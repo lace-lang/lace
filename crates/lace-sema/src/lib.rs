@@ -731,8 +731,8 @@ impl CheckedProgram {
     /// `Some(false)` is a static proof that the complete payload product is
     /// uninhabited. `Some(true)` includes both a concrete finite construction
     /// witness and conservative uncertainty. `None` means the case is foreign,
-    /// unknown, or belongs to a generic source template whose applications
-    /// have not entered inhabitation analysis yet. The complete payload
+    /// unknown, or belongs to a generic source template for which a case
+    /// identity alone cannot select one application. The complete payload
     /// contract remains compiler-owned; this query never publishes hidden slot
     /// names or source evidence.
     pub fn enum_case_may_be_inhabited(&self, case: EnumCaseID) -> Option<bool> {
@@ -740,6 +740,7 @@ impl CheckedProgram {
         if self.enum_is_generic_template(case.owner()) {
             return None;
         }
+        let enumeration_type = self.enum_signature(case.owner())?.checked_type();
         Some(
             inhabitation::InhabitationAnalysis::new(
                 &self.types,
@@ -747,23 +748,53 @@ impl CheckedProgram {
                 &self.structs,
                 &self.semantic_database,
             )
-            .enum_case_may_be_inhabited(case),
+            .enum_case_may_be_inhabited(enumeration_type, case),
+        )
+    }
+
+    /// Reports whether one source case may occur in an exact enum type.
+    ///
+    /// The checked type selects a concrete or rigid application while the case
+    /// retains its source-owned identity. `Some(false)` proves that at least one
+    /// required instantiated payload slot is uninhabited. `Some(true)` includes
+    /// conservative uncertainty; `None` means the type or case is foreign,
+    /// unknown, or does not describe the same source enum.
+    pub fn enum_case_may_be_inhabited_for_type(
+        &self,
+        enumeration_type: CheckedTypeTerm,
+        case: EnumCaseID,
+    ) -> Option<bool> {
+        self.enums.case(case).ok()?;
+        let Some(TypeData::Enum(application)) = self.types.data(enumeration_type.type_id()) else {
+            return None;
+        };
+        if application.enum_id() != case.owner() {
+            return None;
+        }
+        Some(
+            inhabitation::InhabitationAnalysis::with_applications(
+                &self.types,
+                &self.declarations,
+                &self.enums,
+                &self.structs,
+                &self.protocols,
+                &self.semantic_database,
+                &self.compile_time_terms,
+            )
+            .enum_case_may_be_inhabited(enumeration_type, case),
         )
     }
 
     /// Reports whether semantic checking can prove that a type has no values.
     pub fn type_is_statically_uninhabited(&self, checked_type: CheckedTypeTerm) -> bool {
-        if matches!(
-            self.types.data(checked_type.type_id()),
-            Some(TypeData::Enum(data)) if self.enum_is_generic_template(data.enum_id())
-        ) {
-            return false;
-        }
-        !inhabitation::InhabitationAnalysis::new(
+        !inhabitation::InhabitationAnalysis::with_applications(
             &self.types,
+            &self.declarations,
             &self.enums,
             &self.structs,
+            &self.protocols,
             &self.semantic_database,
+            &self.compile_time_terms,
         )
         .type_may_be_inhabited(checked_type)
     }
@@ -788,10 +819,49 @@ impl CheckedProgram {
             &self.structs,
             &self.semantic_database,
         );
+        let enumeration_type = self
+            .enum_signature(enumeration)
+            .map(EnumSignature::checked_type);
         self.enums
             .potentially_inhabited_case_use_site_inventory(enumeration, visibility, |case| {
-                generic_template || inhabitation.enum_case_may_be_inhabited(case)
+                generic_template
+                    || enumeration_type.is_none_or(|enumeration_type| {
+                        inhabitation.enum_case_may_be_inhabited(enumeration_type, case)
+                    })
             })
+    }
+
+    /// Projects application-specific coverage facts through one visibility boundary.
+    ///
+    /// The exact enum type selects payload substitutions before the enum store
+    /// hides cases. Visible possible cases retain source identities; every
+    /// hidden possible case collapses into one opaque remainder bit. `None`
+    /// means the checked term does not denote a local enum type, or the enum is
+    /// not visible through `visibility`.
+    pub fn enum_case_use_site_inventory_for_type<V: DeclarationVisibility + ?Sized>(
+        &self,
+        enumeration_type: CheckedTypeTerm,
+        visibility: &V,
+    ) -> Option<EnumCaseUseSiteInventory> {
+        let Some(TypeData::Enum(application)) = self.types.data(enumeration_type.type_id()) else {
+            return None;
+        };
+        let inhabitation = inhabitation::InhabitationAnalysis::with_applications(
+            &self.types,
+            &self.declarations,
+            &self.enums,
+            &self.structs,
+            &self.protocols,
+            &self.semantic_database,
+            &self.compile_time_terms,
+        );
+        self.enums
+            .potentially_inhabited_case_use_site_inventory(
+                application.enum_id(),
+                visibility,
+                |case| inhabitation.enum_case_may_be_inhabited(enumeration_type, case),
+            )
+            .ok()
     }
 
     /// Returns an enum's exact checked declaration, type, and payload contract.
@@ -814,8 +884,8 @@ impl CheckedProgram {
     ///
     /// Source case identities alone do not identify a closed application.
     /// Queries keyed only by [`EnumID`] or [`EnumCaseID`] must therefore remain
-    /// conservative until the applied-enum checkpoints provide an
-    /// application-indexed analysis.
+    /// conservative; callers that possess an exact [`CheckedTypeTerm`] can use
+    /// the application-indexed queries above instead.
     fn enum_is_generic_template(&self, enumeration: EnumID) -> bool {
         enum_source_is_generic_template(&self.declarations, &self.semantic_database, enumeration)
     }
@@ -2279,16 +2349,25 @@ fn summarize_hir_expression_control_flow(
                     )
                 })
                 .collect::<Vec<_>>();
-            summarize_hir_expression_control_flow(
+            let scrutinee_flow = summarize_hir_expression_control_flow(
                 types,
                 enums,
                 structs,
                 declarations,
                 semantic_database,
                 expression.scrutinee(),
-            )
-            .then_alternatives(&arm_flows)
-            .then(&result_flow(expression.checked_type()))
+            );
+            let match_flow = if arm_flows.is_empty() {
+                assert!(
+                    expression.decision().exact_decisions().is_empty()
+                        && expression.decision().fallback_arm().is_none(),
+                    "an empty exhaustive match retains no selected source arm",
+                );
+                scrutinee_flow.then_impossible_choice()
+            } else {
+                scrutinee_flow.then_alternatives(&arm_flows)
+            };
+            match_flow.then(&result_flow(expression.checked_type()))
         }
         HIRExpression::Unit(_)
         | HIRExpression::BooleanLiteral(_)
@@ -2328,8 +2407,9 @@ fn summarize_hir_expression_result_control_flow(
 /// explicit prevents semantic precision from silently producing an invalid
 /// downstream graph. Direct non-generic enum results have source-authenticated
 /// evidence here. Generic enum applications instead stay conservative because
-/// source-owned case identities cannot select application-indexed evidence;
-/// match coverage and public queries observe the same boundary.
+/// source-owned case identities cannot select application-indexed evidence.
+/// Match planning carries the exact application and may therefore prove more
+/// than this deliberately narrower lowering-facing predicate.
 fn checked_type_has_lowerable_uninhabited_evidence(
     types: &TypeStore,
     enums: &EnumStore,
@@ -2351,8 +2431,8 @@ fn checked_type_has_lowerable_uninhabited_evidence(
 /// Recognizes a source enum whose checked declaration is one generic template.
 ///
 /// Case and payload identities are source-owned, so an [`EnumID`] cannot name
-/// one particular application. Every source-keyed inhabitation consumer must
-/// use this guard until the applied-enum checkpoint introduces
+/// one particular application. Source-keyed consumers use this guard when they
+/// do not possess the exact [`CheckedTypeTerm`] required to select
 /// application-indexed evidence.
 fn enum_source_is_generic_template(
     declarations: &DeclarationIndex,

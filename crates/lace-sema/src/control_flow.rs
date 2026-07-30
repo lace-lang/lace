@@ -221,6 +221,22 @@ impl HIRControlFlowSummary {
         self
     }
 
+    /// Summarizes `self`, followed by an exhaustive choice with no alternatives.
+    ///
+    /// The caller must hold separate semantic proof that the chosen value is
+    /// uninhabited. Its normally returning evaluation path therefore ends
+    /// without a statically named transfer target. Keeping this operation
+    /// separate from [`Self::then_alternatives`] makes that exceptional proof
+    /// obligation explicit while preserving transfers and failures that occur
+    /// before the impossible value would have been produced.
+    pub(crate) fn then_impossible_choice(mut self) -> Self {
+        if self.has_normal_continuation {
+            self.has_normal_continuation = false;
+            self.has_untargeted_noncontinuation = true;
+        }
+        self
+    }
+
     /// Summarizes a condition-controlled loop without constant evaluation.
     ///
     /// A normally completing condition can either be false, which reaches the
@@ -462,5 +478,30 @@ mod tests {
     fn continuing_prefix_rejects_an_empty_exhaustive_choice() {
         HIRControlFlowSummary::normal()
             .then_alternatives(std::iter::empty::<&HIRControlFlowSummary>());
+    }
+
+    #[test]
+    fn an_explicit_impossible_choice_ends_only_the_normal_prefix_path() {
+        let (target, _) = targets();
+        let prefix = HIRControlFlowSummary {
+            has_normal_continuation: true,
+            transfers: vec![HIRControlTransfer {
+                kind: HIRControlTransferKind::Return,
+                target,
+            }],
+            has_untargeted_noncontinuation: false,
+        };
+
+        assert_eq!(
+            prefix.then_impossible_choice(),
+            HIRControlFlowSummary {
+                has_normal_continuation: false,
+                transfers: vec![HIRControlTransfer {
+                    kind: HIRControlTransferKind::Return,
+                    target,
+                }],
+                has_untargeted_noncontinuation: true,
+            }
+        );
     }
 }

@@ -1,13 +1,14 @@
 //! Checked best-match case-tag decisions over nominal enum values.
 //!
 //! Source match arms are a presentation list, not a priority chain. Semantic
-//! checking resolves their patterns against one closed enum, proves coverage,
-//! and records visible exact-case selections plus an optional fallback. That
-//! sparse plan decides every complete case without copying hidden case
-//! identities across the use-site visibility boundary. Both statement and
-//! expression HIR retain the same [`HIRMatchDecisionPlan`], so later lowering
-//! consumes a sealed decision instead of interpreting pattern syntax or source
-//! order again.
+//! checking resolves their patterns against one exact enum application, proves
+//! application-specific coverage, and records visible exact-case selections
+//! plus an optional fallback. That sparse plan decides every runtime-possible
+//! case without copying hidden case identities across the use-site visibility
+//! boundary. Both statement and expression HIR retain the same
+//! [`HIRMatchDecisionPlan`], including the applied scrutinee type, so later
+//! lowering consumes a sealed decision instead of interpreting pattern syntax,
+//! source order, or generic substitutions again.
 //!
 //! Exact case patterns and the equivalent wildcard/default pattern form the
 //! first statically comparable subset. An exact case is strictly more specific
@@ -35,10 +36,12 @@ use lace_syntax::{
 use crate::{
     declaration_visibility::IndexedDeclarationAvailability,
     elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression},
+    nominal_instantiation::AppliedNominalInstantiationError,
     solver::{ActiveInferenceRoot, InferenceDraftOwner, SolvedInferenceRoot, SolverError},
     CheckedTypeTerm, DeclContentKind, EnumCaseID, EnumCasePayloadSlotID, EnumCaseUseSiteInventory,
-    EnumID, FunctionBodyEnvironment, HIRBlock, HIRControlFlowSummary, HIRErrorExpression,
-    HIRExpression, HIRLocalBinding, LocalBindingMutability, NameLookup, SemanticChecker, TypeData,
+    EnumID, EnumSignature, FunctionBodyEnvironment, HIRBlock, HIRControlFlowSummary,
+    HIRErrorExpression, HIRExpression, HIRLocalBinding, LocalBindingMutability, NameLookup,
+    SemanticChecker, TypeData,
 };
 
 /// Identifies one source-written arm within its owning HIR match.
@@ -227,14 +230,17 @@ impl HIRMatchCaseDecision {
 
 /// Sealed best-match evidence shared by statement and expression HIR.
 ///
-/// Exact decisions appear in case-ordinal order and contain only cases visible
-/// at the use site. The optional fallback selects every other complete case,
-/// including any case hidden behind the visibility boundary. An empty enum may
-/// therefore have no exact decisions and no fallback. Semantic checking is the
-/// only producer.
+/// Exact decisions appear in case-ordinal order and contain only possible cases
+/// visible at the use site. The optional fallback selects every other
+/// runtime-possible case, including any possible case hidden behind the
+/// visibility boundary. The exact scrutinee type retains the application needed
+/// to distinguish those cases from impossible source cases without publishing
+/// hidden identities. A fully uninhabited application may therefore have no
+/// exact decisions and no fallback. Semantic checking is the only producer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRMatchDecisionPlan {
     enumeration: EnumID,
+    scrutinee_type: CheckedTypeTerm,
     exact: Box<[HIRMatchCaseDecision]>,
     fallback: Option<HIRMatchArmIndex>,
 }
@@ -242,6 +248,7 @@ pub struct HIRMatchDecisionPlan {
 impl HIRMatchDecisionPlan {
     pub(crate) fn new(
         enumeration: EnumID,
+        scrutinee_type: CheckedTypeTerm,
         exact: Vec<HIRMatchCaseDecision>,
         fallback: Option<HIRMatchArmIndex>,
         arm_count: usize,
@@ -278,6 +285,7 @@ impl HIRMatchDecisionPlan {
         );
         Self {
             enumeration,
+            scrutinee_type,
             exact: exact.into_boxed_slice(),
             fallback,
         }
@@ -286,6 +294,15 @@ impl HIRMatchDecisionPlan {
     /// Returns the nominal enum whose complete cases are decided.
     pub fn enum_id(&self) -> EnumID {
         self.enumeration
+    }
+
+    /// Returns the exact rigid or applied enum type decided by this plan.
+    ///
+    /// Source case identities remain stable across applications; this term is
+    /// the substitution authority needed to recover their exact payload and
+    /// inhabitation contracts.
+    pub fn scrutinee_type(&self) -> CheckedTypeTerm {
+        self.scrutinee_type
     }
 
     /// Returns visible exact-case decisions in canonical case-ordinal order.
@@ -298,7 +315,10 @@ impl HIRMatchDecisionPlan {
         self.fallback
     }
 
-    /// Returns the selected arm for a case of this plan's enum.
+    /// Returns the selected arm for a runtime-possible case of this plan's enum.
+    ///
+    /// Callers that enumerate source cases must first use `scrutinee_type` to
+    /// discard application-specific impossible cases.
     pub fn selected_arm(&self, case: EnumCaseID) -> Option<HIRMatchArmIndex> {
         if case.owner() != self.enumeration {
             return None;
@@ -375,6 +395,11 @@ impl HIRMatchStatement {
         control_flow_summary: HIRControlFlowSummary,
     ) -> Self {
         assert_arm_index_order(&arms, HIRMatchStatementArm::index);
+        assert_eq!(
+            scrutinee.checked_type(),
+            decision.scrutinee_type(),
+            "a match decision retains the exact type of its evaluated scrutinee",
+        );
         Self {
             span,
             scrutinee,
@@ -474,6 +499,11 @@ impl HIRMatchExpression {
         checked_type: CheckedTypeTerm,
     ) -> Self {
         assert_arm_index_order(&arms, HIRMatchExpressionArm::index);
+        assert_eq!(
+            scrutinee.checked_type(),
+            decision.scrutinee_type(),
+            "a match decision retains the exact type of its evaluated scrutinee",
+        );
         assert!(
             arms.iter()
                 .all(|arm| arm.expression().checked_type() == checked_type),
@@ -623,7 +653,10 @@ fn analyze_match_coverage(
 }
 
 /// Seals valid resolved patterns into source-order-independent HIR evidence.
-fn assemble_match_decision(enumeration: EnumID, resolved: ResolvedMatchPatterns) -> PlannedMatch {
+fn assemble_match_decision(
+    signature: &EnumSignature,
+    resolved: ResolvedMatchPatterns,
+) -> PlannedMatch {
     let mut exact = resolved
         .exact
         .into_iter()
@@ -631,7 +664,8 @@ fn assemble_match_decision(enumeration: EnumID, resolved: ResolvedMatchPatterns)
         .collect::<Vec<_>>();
     exact.sort_by_key(|decision| decision.case().ordinal());
     let decision = HIRMatchDecisionPlan::new(
-        enumeration,
+        signature.enum_id(),
+        signature.checked_type(),
         exact,
         resolved.fallback.map(|selection| selection.arm),
         resolved.patterns.len(),
@@ -797,9 +831,17 @@ impl CheckedMatchStatementDraft {
             .iter()
             .map(|arm| arm.body().control_flow_summary())
             .collect::<Vec<_>>();
-        let control_flow_summary = checker
-            .summarize_expression_control_flow(&scrutinee)
-            .then_alternatives(alternatives);
+        let scrutinee_flow = checker.summarize_expression_control_flow(&scrutinee);
+        let control_flow_summary = if alternatives.is_empty() {
+            assert!(
+                self.decision.exact_decisions().is_empty()
+                    && self.decision.fallback_arm().is_none(),
+                "an empty exhaustive match retains no selected source arm",
+            );
+            scrutinee_flow.then_impossible_choice()
+        } else {
+            scrutinee_flow.then_alternatives(alternatives)
+        };
 
         Ok(HIRMatchStatement::new(
             self.span,
@@ -823,7 +865,7 @@ impl SemanticChecker<'_> {
         sequence: &mut crate::EffectiveStatementSequence,
     ) -> Option<CheckedMatchStatementDraft> {
         let expression_environment = environment.with_local_bindings(&sequence.local_bindings);
-        let (scrutinee, enumeration) = self.check_match_scrutinee(
+        let (scrutinee, signature) = self.check_match_scrutinee(
             statement_root,
             statement.scrutinee(),
             &expression_environment,
@@ -832,7 +874,7 @@ impl SemanticChecker<'_> {
             statement_root,
             statement.span(),
             statement.arms().iter().map(|arm| arm.pattern()),
-            enumeration,
+            &signature,
             &expression_environment,
         )?;
 
@@ -885,7 +927,7 @@ impl SemanticChecker<'_> {
         expression: &MatchExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
-        let Some((scrutinee, enumeration)) =
+        let Some((scrutinee, signature)) =
             self.check_match_scrutinee(inference_root, expression.scrutinee(), environment)
         else {
             return self.error_match_expression(expression.span());
@@ -894,7 +936,7 @@ impl SemanticChecker<'_> {
             inference_root,
             expression.span(),
             expression.arms().iter().map(|arm| arm.pattern()),
-            enumeration,
+            &signature,
             environment,
         ) else {
             return self.error_match_expression(expression.span());
@@ -1071,7 +1113,7 @@ impl SemanticChecker<'_> {
         inference_root: &ActiveInferenceRoot,
         expression: &lace_syntax::ExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
-    ) -> Option<(CheckedExpressionDraft, EnumID)> {
+    ) -> Option<(CheckedExpressionDraft, EnumSignature)> {
         let expression = self.precheck_expression(inference_root, expression, environment);
         let expression_span = expression.span();
         let checked = self.synthesize_expression(inference_root, expression);
@@ -1089,10 +1131,10 @@ impl SemanticChecker<'_> {
         if scrutinee.contains_error() {
             return None;
         }
-        let Some(TypeData::Enum(data)) = self.types.data(scrutinee.checked_type().type_id()) else {
-            let found = lace_diagnostics::format_diagnostic_display(
-                &self.types.display(scrutinee.checked_type()),
-            );
+        let checked_type = scrutinee.checked_type();
+        let Some(TypeData::Enum(data)) = self.types.data(checked_type.type_id()) else {
+            let found =
+                lace_diagnostics::format_diagnostic_display(&self.types.display(checked_type));
             self.emit_inference_diagnostic(
                 inference_root,
                 Diagnostic::new(
@@ -1106,26 +1148,30 @@ impl SemanticChecker<'_> {
             );
             return None;
         };
-        if !self
-            .declarations
-            .substitution_environment(data.declaration().substitutions())
-            .expect("a checked enum type retains its selected environment")
-            .is_empty()
-        {
-            self.emit_inference_diagnostic(
-                inference_root,
-                Diagnostic::new(
-                    Severity::Error,
-                    "matching applied generic enums is not implemented yet",
-                    Label::new(
-                        expression_span,
-                        "construction is available, but applied case patterns are not implemented yet",
+        let enumeration = data.enum_id();
+        let signature = match self.instantiate_enum_signature(Some(inference_root), checked_type) {
+            Ok(signature) => signature,
+            Err(AppliedNominalInstantiationError::Capability(reason)) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "generic enum application cannot be matched here yet",
+                        Label::new(expression_span, reason.to_string()),
                     ),
-                ),
-            );
-            return None;
-        }
-        Some((checked, data.enum_id()))
+                );
+                return None;
+            }
+            Err(AppliedNominalInstantiationError::Invariant(reason)) => {
+                panic!("enum matching violated applied-signature invariants: {reason}")
+            }
+        };
+        assert_eq!(
+            (signature.enum_id(), signature.checked_type()),
+            (enumeration, checked_type),
+            "match planning retains the exact enum application synthesized for its scrutinee",
+        );
+        Some((checked, signature))
     }
 
     fn plan_enum_match<'pattern>(
@@ -1133,21 +1179,26 @@ impl SemanticChecker<'_> {
         inference_root: &ActiveInferenceRoot,
         match_span: Span,
         source_patterns: impl IntoIterator<Item = &'pattern MatchArmPatternSyntax>,
-        enumeration: EnumID,
+        signature: &EnumSignature,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<PlannedMatch> {
         let source_patterns = source_patterns.into_iter().collect::<Vec<_>>();
+        let enumeration = signature.enum_id();
 
-        // One fixed-point analysis classifies the complete private inventory.
+        // One application-aware fixed-point analysis classifies the complete
+        // private source inventory under the exact scrutinee substitution.
         // Reusing this opaque set for exact-arm diagnostics and the later
         // visibility projection prevents repeated traversal while keeping
         // hidden identities inside the planner.
         let potentially_inhabited_cases = {
-            let inhabitation = crate::inhabitation::InhabitationAnalysis::new(
+            let inhabitation = crate::inhabitation::InhabitationAnalysis::with_applications(
                 &self.types,
+                &self.declarations,
                 &self.enums,
                 &self.structs,
+                &self.protocols,
                 &self.semantic_database,
+                &self.compile_time_terms,
             );
             self.enums
                 .definition(enumeration)
@@ -1156,7 +1207,7 @@ impl SemanticChecker<'_> {
                 .iter()
                 .filter_map(|case| {
                     inhabitation
-                        .enum_case_may_be_inhabited(case.id())
+                        .enum_case_may_be_inhabited(signature.checked_type(), case.id())
                         .then_some(case.id())
                 })
                 .collect::<HashSet<_>>()
@@ -1164,7 +1215,7 @@ impl SemanticChecker<'_> {
         let resolved = self.resolve_match_patterns(
             inference_root,
             &source_patterns,
-            enumeration,
+            signature,
             &potentially_inhabited_cases,
             environment,
         )?;
@@ -1190,7 +1241,7 @@ impl SemanticChecker<'_> {
             return None;
         }
 
-        Some(assemble_match_decision(enumeration, resolved))
+        Some(assemble_match_decision(signature, resolved))
     }
 
     /// Resolves presentation patterns and rejects semantic duplicates.
@@ -1203,10 +1254,11 @@ impl SemanticChecker<'_> {
         &mut self,
         inference_root: &ActiveInferenceRoot,
         source_patterns: &[&MatchArmPatternSyntax],
-        enumeration: EnumID,
+        signature: &EnumSignature,
         potentially_inhabited_cases: &HashSet<EnumCaseID>,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<ResolvedMatchPatterns> {
+        let enumeration = signature.enum_id();
         let mut patterns = Vec::with_capacity(source_patterns.len());
         let mut exact = HashMap::<EnumCaseID, MatchPatternSelection>::new();
         let mut fallback = None::<MatchPatternSelection>;
@@ -1274,9 +1326,12 @@ impl SemanticChecker<'_> {
                         valid = false;
                         continue;
                     }
-                    let Some(payload) =
-                        self.resolve_match_payload_pattern(inference_root, case_pattern, case)
-                    else {
+                    let Some(payload) = self.resolve_match_payload_pattern(
+                        inference_root,
+                        case_pattern,
+                        case,
+                        signature,
+                    ) else {
                         valid = false;
                         continue;
                     };
@@ -1347,8 +1402,8 @@ impl SemanticChecker<'_> {
         inference_root: &ActiveInferenceRoot,
         pattern: &lace_syntax::EnumCasePatternSyntax,
         case: EnumCaseID,
+        signature: &EnumSignature,
     ) -> Option<Box<[ResolvedEnumCasePayloadPattern]>> {
-        let signature = self.query_enum_signature(Some(inference_root), case.owner());
         let slots = signature
             .payload_for_case(case)
             .expect("a resolved case belongs to its checked enum signature");
@@ -1700,6 +1755,7 @@ mod tests {
     #[test]
     fn hidden_remainders_require_and_are_sealed_behind_one_fallback() {
         let program = SemanticProgramID::fresh();
+        let scrutinee_type = crate::TypeStore::new(program).error();
         let enumeration = EnumID::new(program, 0);
         let visible = EnumCaseID::new(enumeration, 0);
         let compiler_private_hidden_case = EnumCaseID::new(enumeration, 1);
@@ -1722,10 +1778,12 @@ mod tests {
         let otherwise_arm = HIRMatchArmIndex::new(1);
         let plan = HIRMatchDecisionPlan::new(
             enumeration,
+            scrutinee_type,
             vec![HIRMatchCaseDecision::new(visible, exact_arm)],
             Some(otherwise_arm),
             2,
         );
+        assert_eq!(plan.scrutinee_type(), scrutinee_type);
         assert_eq!(
             plan.exact_decisions()
                 .iter()

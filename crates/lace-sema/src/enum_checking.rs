@@ -11,9 +11,9 @@
 //! [`crate::EnumDefinition`]. A generic enum therefore keeps one rigid source
 //! template and derives applied payload views under exact substitutions,
 //! following the struct-signature model without redefining nominal case
-//! storage or asking consumers to recheck source annotations. Matching,
-//! inhabitation, and runtime lowering of those applications remain explicit
-//! later boundaries.
+//! storage or asking consumers to recheck source annotations. Matching and
+//! inhabitation consume that derived application view; runtime lowering remains
+//! an explicit later boundary.
 
 use std::collections::{hash_map::Entry, HashMap};
 

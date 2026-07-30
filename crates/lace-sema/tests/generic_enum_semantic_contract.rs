@@ -6,9 +6,10 @@
 //! derives a substituted payload view without manufacturing application-local
 //! case identities or rechecking source syntax.
 //!
-//! This contract stops at semantic construction. Generic enum matching,
-//! inhabitation, Generic LIR publication, representation planning, and Core
-//! `Result` belong to later compiler checkpoints.
+//! Matching carries the exact applied scrutinee type into its sealed decision,
+//! substitutes payload bindings from that application, and computes coverage
+//! from application-specific inhabitation. Generic LIR publication,
+//! representation planning, and Core `Result` remain later checkpoints.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -16,9 +17,10 @@ mod kernel_environment;
 use kernel_environment::StandardKernelModule;
 use lace_diagnostics::Diagnostic;
 use lace_sema::{
-    check_module, CheckedProgram, CompileTimeNormalForm, DeclContentKind, HIRDeclaration,
-    HIREnumCaseConstructionExpression, HIRExpression, HIRFunction, HIRStatement, NameLookup,
-    SemanticError, SemanticFact, SemanticQuery, TypeConvertibilityWitness, TypeData,
+    check_module, CheckedProgram, CompileTimeNormalForm, DeclContentKind, DeclarationVisibility,
+    HIRDeclaration, HIREnumCaseConstructionExpression, HIREnumCasePayloadPattern, HIRExpression,
+    HIRFunction, HIRMatchPattern, HIRStatement, NameLookup, SemanticError, SemanticFact,
+    SemanticQuery, SyntaxID, TypeConvertibilityWitness, TypeData,
 };
 
 #[test]
@@ -229,7 +231,7 @@ fn explicit_applications_are_canonical_and_reuse_source_case_slot_identities() {
     );
     assert!(
         !checked.type_is_statically_uninhabited(first.checked_type()),
-        "applied generic-enum inhabitation remains a conservative later checkpoint",
+        "Result<Int32, Bool> has two concretely inhabited alternatives",
     );
 }
 
@@ -330,7 +332,344 @@ fn a_recursive_payload_reuses_the_rigid_template_under_its_own_application() {
 }
 
 #[test]
-fn applied_enums_do_not_supply_uninhabited_control_flow_evidence_yet() {
+fn applied_matches_retain_the_exact_scrutinee_and_substituted_binding_types() {
+    let checked = check(
+        "enum Result<Value, Error> { case Success(Value); case Failure(Error) }\n\
+         func inspect(result: Result<Int32, Bool>) -> Int32 {\n\
+             return match result {\n\
+             case .Success(let value): value\n\
+             case .Failure(let error): 0\n\
+             }\n\
+         }\n",
+    );
+    let function = function_named(&checked, "inspect");
+    let matched = returned_match_expression(function);
+    let expected_scrutinee_type = function.parameters()[0].checked_type();
+    let binding_types_and_ordinals = matched
+        .arms()
+        .iter()
+        .map(|arm| {
+            let HIRMatchPattern::EnumCase { payload, .. } = arm.pattern() else {
+                panic!("each Result arm should retain one exact case pattern");
+            };
+            let [HIREnumCasePayloadPattern::Binding(binding)] = payload.as_ref() else {
+                panic!("each Result arm should retain one payload binding");
+            };
+            (
+                binding.binding().stored_type(),
+                binding.binding().id().ordinal(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(matched.scrutinee().checked_type(), expected_scrutinee_type);
+    assert_eq!(matched.decision().scrutinee_type(), expected_scrutinee_type);
+    assert_eq!(
+        binding_types_and_ordinals,
+        [
+            (checked.types().int32(), 0),
+            (checked.types().bool_type(), 1),
+        ],
+        "applied payload types change while function-local identity order stays source-stable",
+    );
+}
+
+#[test]
+fn application_specific_coverage_omits_only_proven_impossible_cases() {
+    let checked = check(
+        "enum Impossible {}\n\
+         enum Result<Value, Error> { case Success(Value); case Failure(Error) }\n\
+         func unwrap(result: Result<Int32, Impossible>) -> Int32 {\n\
+             match result { case .Success(let value): return value }\n\
+         }\n\
+         func inspect(result: Result<Int32, Bool>) -> Int32 {\n\
+             match result {\n\
+             case .Success(let value): return value\n\
+             case .Failure(_): return 0\n\
+             }\n\
+         }\n",
+    );
+    let unwrap_function = function_named(&checked, "unwrap");
+    let matched = match_statement(unwrap_function);
+    let complete_match = match_statement(function_named(&checked, "inspect"));
+    let (_, enumeration) = generic_enum_named(&checked, "Result");
+    let definition = checked
+        .enums()
+        .definition(enumeration)
+        .expect("Result should retain its source cases");
+    let [success, failure] = definition.cases() else {
+        panic!("Result should retain Success and Failure");
+    };
+    let result_type = unwrap_function.parameters()[0].checked_type();
+    let complete_result_type = complete_match.scrutinee().checked_type();
+
+    assert_eq!(matched.decision().scrutinee_type(), result_type);
+    assert_eq!(matched.decision().exact_decisions().len(), 1);
+    assert_eq!(matched.decision().exact_decisions()[0].case(), success.id());
+    assert_eq!(matched.decision().fallback_arm(), None);
+    assert_eq!(
+        checked.enum_case_may_be_inhabited_for_type(result_type, success.id()),
+        Some(true),
+    );
+    assert_eq!(
+        checked.enum_case_may_be_inhabited_for_type(result_type, failure.id()),
+        Some(false),
+    );
+    assert_ne!(result_type, complete_result_type);
+    assert_eq!(
+        complete_match.decision().scrutinee_type(),
+        complete_result_type,
+    );
+    assert_eq!(complete_match.decision().exact_decisions().len(), 2);
+    assert_eq!(
+        checked.enum_case_may_be_inhabited_for_type(complete_result_type, failure.id()),
+        Some(true),
+        "a case result cached for one application must not leak through its source case identity",
+    );
+}
+
+#[test]
+fn a_fully_impossible_application_admits_a_contextual_empty_match() {
+    let checked = check(
+        "enum Impossible {}\n\
+         enum Result<Value, Error> { case Success(Value); case Failure(Error) }\n\
+         func absurd(result: Result<Impossible, Impossible>) -> Int32 {\n\
+             return match result {}\n\
+         }\n",
+    );
+    let function = function_named(&checked, "absurd");
+    let result_type = function.parameters()[0].checked_type();
+    let matched = returned_match_expression(function);
+
+    assert!(checked.type_is_statically_uninhabited(result_type));
+    assert_eq!(matched.decision().scrutinee_type(), result_type);
+    assert!(matched.arms().is_empty());
+    assert!(matched.decision().exact_decisions().is_empty());
+    assert_eq!(matched.decision().fallback_arm(), None);
+    assert_eq!(matched.checked_type(), checked.types().int32());
+    let flow = checked
+        .expression_control_flow_summary(strip_identity_coercions(returned_expression(function)));
+    assert!(!flow.has_normal_continuation());
+    assert!(flow.transfers().is_empty());
+    assert!(
+        flow.has_untargeted_noncontinuation(),
+        "the checked empty match must retain its semantic proof of noncontinuation",
+    );
+}
+
+#[test]
+fn rigid_generic_payloads_remain_possible_and_require_every_case() {
+    let error = check_error(
+        "enum Result<Value, Error> { case Success(Value); case Failure(Error) }\n\
+         func invalid<Value, Error>(result: Result<Value, Error>) -> Unit {\n\
+             match result { case .Success(_): return }\n\
+         }\n",
+    );
+
+    assert_eq!(only_diagnostic(&error).message(), "non-exhaustive match");
+
+    let checked = check(
+        "enum Impossible {}\n\
+         enum Result<Value, Error> { case Success(Value); case Failure(Error) }\n\
+         func valid<Value>(result: Result<Value, Impossible>) -> Unit {\n\
+             match result { case .Success(_): return }\n\
+         }\n",
+    );
+    let matched = match_statement(generic_function_named(&checked, "valid"));
+
+    assert_eq!(
+        matched.decision().exact_decisions().len(),
+        1,
+        "a rigid payload remains possible without masking another case's proven impossible payload",
+    );
+}
+
+#[test]
+fn an_exact_arm_for_an_impossible_applied_case_is_unreachable() {
+    let error = check_error(
+        "enum Impossible {}\n\
+         enum Result<Value, Error> { case Success(Value); case Failure(Error) }\n\
+         func invalid(result: Result<Int32, Impossible>) -> Unit {\n\
+             match result {\n\
+             case .Success(_): return\n\
+             case .Failure(_): return\n\
+             }\n\
+         }\n",
+    );
+    let diagnostic = only_diagnostic(&error);
+
+    assert_eq!(diagnostic.message(), "unreachable match arm");
+    assert!(diagnostic
+        .primary()
+        .message()
+        .contains("has an uninhabited payload"));
+}
+
+#[test]
+fn hidden_applied_cases_contribute_only_an_opaque_possible_remainder() {
+    let checked = check(
+        "enum Impossible {}\n\
+         enum Choice<Value, Hidden> { case Public(Value); case Secret(Hidden) }\n\
+         func live(value: Choice<Int32, Bool>) -> Unit { return }\n\
+         func dead(value: Choice<Int32, Impossible>) -> Unit { return }\n",
+    );
+    let (_, enumeration) = generic_enum_named(&checked, "Choice");
+    let definition = checked
+        .enums()
+        .definition(enumeration)
+        .expect("Choice should retain its complete private inventory");
+    let [public, secret] = definition.cases() else {
+        panic!("Choice should retain Public and Secret");
+    };
+    let visibility = SelectedSyntaxVisibility::new([definition.syntax(), public.source().syntax()]);
+    let live_type = function_named(&checked, "live").parameters()[0].checked_type();
+    let dead_type = function_named(&checked, "dead").parameters()[0].checked_type();
+    let live_inventory = checked
+        .enum_case_use_site_inventory_for_type(live_type, &visibility)
+        .expect("the live application should produce a visibility-safe inventory");
+    let dead_inventory = checked
+        .enum_case_use_site_inventory_for_type(dead_type, &visibility)
+        .expect("the dead application should produce a visibility-safe inventory");
+
+    assert_eq!(
+        live_inventory.visible_potentially_inhabited_cases(),
+        [public.id()],
+    );
+    assert!(live_inventory.has_additional_potentially_inhabited_cases());
+    assert!(!live_inventory
+        .visible_potentially_inhabited_cases()
+        .contains(&secret.id()));
+    assert_eq!(
+        dead_inventory.visible_potentially_inhabited_cases(),
+        [public.id()],
+    );
+    assert!(
+        !dead_inventory.has_additional_potentially_inhabited_cases(),
+        "one hidden impossible case contributes neither identity nor an opaque remainder",
+    );
+    assert!(!dead_inventory
+        .visible_potentially_inhabited_cases()
+        .contains(&secret.id()));
+}
+
+#[test]
+fn an_enum_application_remains_distinct_and_not_convertible_to_its_payload() {
+    let error = check_error(
+        "enum Impossible {}\n\
+         enum Result<Value, Error> { case Success(Value); case Failure(Error) }\n\
+         func invalid(result: Result<Int32, Impossible>) -> Int32 {\n\
+             return result\n\
+         }\n",
+    );
+
+    assert_eq!(
+        only_diagnostic(&error).message(),
+        "expected `Int32`, found `Result<Int32, Impossible>`",
+    );
+}
+
+#[test]
+fn recursive_applications_follow_the_finite_construction_fixed_point() {
+    let checked = check(
+        "enum Impossible {}\n\
+         enum List<Value> { case Cons(Value, List<Value>); case Nil }\n\
+         enum Endless<Value> { case Loop(Endless<Value>) }\n\
+         func list(value: List<Impossible>) -> Unit { return }\n\
+         func endless(value: Endless<Int32>) -> Int32 {\n\
+             return match value {}\n\
+         }\n",
+    );
+    let list_type = function_named(&checked, "list").parameters()[0].checked_type();
+    let endless_function = function_named(&checked, "endless");
+    let endless_type = endless_function.parameters()[0].checked_type();
+
+    assert!(
+        !checked.type_is_statically_uninhabited(list_type),
+        "the Nil base case constructs a finite List even when Cons is impossible",
+    );
+    assert!(
+        checked.type_is_statically_uninhabited(endless_type),
+        "a recursive case without a finite base never enters the least fixed point",
+    );
+    assert!(returned_match_expression(endless_function)
+        .decision()
+        .exact_decisions()
+        .is_empty(),);
+}
+
+#[test]
+fn application_aware_queries_reject_mismatched_and_foreign_case_identities() {
+    let checked = check(
+        "enum Result<Value, Error> { case Success(Value); case Failure(Error) }\n\
+         enum Other { case Value }\n\
+         func use(result: Result<Int32, Bool>) -> Unit { return }\n",
+    );
+    let result_type = function_named(&checked, "use").parameters()[0].checked_type();
+    let (_, result) = generic_enum_named(&checked, "Result");
+    let result_case = checked
+        .enums()
+        .definition(result)
+        .expect("Result should retain its cases")
+        .cases()[0]
+        .id();
+    let NameLookup::Unique(other) = checked
+        .declarations()
+        .lookup(checked.module_scope(), "Other")
+    else {
+        panic!("Other should have one direct declaration");
+    };
+    let DeclContentKind::Enum(other) = checked
+        .declarations()
+        .content(other.declaration().content())
+        .expect("Other should resolve")
+        .kind()
+    else {
+        panic!("Other should be a direct enum");
+    };
+    let other_case = checked
+        .enums()
+        .definition(other.enum_id())
+        .expect("Other should retain its case")
+        .cases()[0]
+        .id();
+    let foreign = check("enum Foreign { case Value }\n");
+    let NameLookup::Unique(foreign_enum) = foreign
+        .declarations()
+        .lookup(foreign.module_scope(), "Foreign")
+    else {
+        panic!("Foreign should have one direct declaration");
+    };
+    let DeclContentKind::Enum(foreign_enum) = foreign
+        .declarations()
+        .content(foreign_enum.declaration().content())
+        .expect("Foreign should resolve")
+        .kind()
+    else {
+        panic!("Foreign should be a direct enum");
+    };
+    let foreign_case = foreign
+        .enums()
+        .definition(foreign_enum.enum_id())
+        .expect("Foreign should retain its case")
+        .cases()[0]
+        .id();
+
+    assert_eq!(
+        checked.enum_case_may_be_inhabited_for_type(result_type, result_case),
+        Some(true),
+    );
+    assert_eq!(
+        checked.enum_case_may_be_inhabited_for_type(result_type, other_case),
+        None,
+    );
+    assert_eq!(
+        checked.enum_case_may_be_inhabited_for_type(result_type, foreign_case),
+        None,
+    );
+}
+
+#[test]
+fn direct_applied_enum_value_results_do_not_supply_lowering_evidence_yet() {
     let error = check_error(
         "enum Empty<Value> {}\n\
          func invalid(value: Empty<Int32>) -> Unit {\n\
@@ -417,21 +756,6 @@ fn applied_cases_retain_strict_case_and_payload_diagnostics() {
     }
 }
 
-#[test]
-fn matching_an_applied_enum_remains_a_focused_later_checkpoint() {
-    let error = check_error(
-        "enum Optional<Value> { case Some(Value); case None }\n\
-         func bad(value: Optional<Int32>) -> Int32 {\n\
-             match value { case .Some(let item): return item; case .None: return 0 }\n\
-         }\n",
-    );
-
-    assert_eq!(
-        only_diagnostic(&error).message(),
-        "matching applied generic enums is not implemented yet",
-    );
-}
-
 fn check(text: &str) -> CheckedProgram {
     let module = StandardKernelModule::parse(file!(), text);
     check_module(module.kernel_input(), module.module())
@@ -499,6 +823,26 @@ fn function_named<'program>(
         .unwrap_or_else(|| panic!("checked HIR should contain `{expected_name}`"))
 }
 
+fn generic_function_named<'program>(
+    program: &'program CheckedProgram,
+    expected_name: &str,
+) -> &'program HIRFunction {
+    program
+        .primary_hir_module()
+        .declarations()
+        .iter()
+        .find_map(|declaration| match declaration {
+            HIRDeclaration::Generic(generic) if generic.name() == expected_name => {
+                let HIRDeclaration::Function(function) = generic.inner_declaration() else {
+                    panic!("generic `{expected_name}` should wrap one function");
+                };
+                Some(function)
+            }
+            HIRDeclaration::Function(_) | HIRDeclaration::Generic(_) => None,
+        })
+        .unwrap_or_else(|| panic!("checked HIR should contain generic function `{expected_name}`"))
+}
+
 fn returned_construction(function: &HIRFunction) -> &HIREnumCaseConstructionExpression {
     let [HIRStatement::Return(statement)] = function.body().statements() else {
         panic!("the fixture function should contain one return statement");
@@ -518,6 +862,21 @@ fn returned_expression(function: &HIRFunction) -> &HIRExpression {
     statement.expression()
 }
 
+fn match_statement(function: &HIRFunction) -> &lace_sema::HIRMatchStatement {
+    let [HIRStatement::Match(statement)] = function.body().statements() else {
+        panic!("the fixture function should contain one match statement");
+    };
+    statement
+}
+
+fn returned_match_expression(function: &HIRFunction) -> &lace_sema::HIRMatchExpression {
+    let expression = strip_identity_coercions(returned_expression(function));
+    let HIRExpression::Match(expression) = expression else {
+        panic!("the fixture function should return one match expression");
+    };
+    expression
+}
+
 fn strip_identity_coercions(mut expression: &HIRExpression) -> &HIRExpression {
     while let HIRExpression::Coercion(coercion) = expression {
         assert!(matches!(
@@ -527,4 +886,22 @@ fn strip_identity_coercions(mut expression: &HIRExpression) -> &HIRExpression {
         expression = coercion.operand();
     }
     expression
+}
+
+struct SelectedSyntaxVisibility {
+    visible: Vec<SyntaxID>,
+}
+
+impl SelectedSyntaxVisibility {
+    fn new(visible: impl IntoIterator<Item = SyntaxID>) -> Self {
+        Self {
+            visible: visible.into_iter().collect(),
+        }
+    }
+}
+
+impl DeclarationVisibility for SelectedSyntaxVisibility {
+    fn is_declaration_visible(&self, syntax: SyntaxID) -> bool {
+        self.visible.contains(&syntax)
+    }
 }
