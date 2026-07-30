@@ -287,9 +287,9 @@ fn assert_complete_stored_fields(
         .declaration(definition.declaration())
         .expect("a struct definition's declaration belongs to its program");
     let boundary = if declaration.outer_content().is_some() {
-        StoredTypeBoundary::ParametricTemplate
+        AggregateTypeBoundary::ParametricStructTemplate
     } else {
-        StoredTypeBoundary::DirectRuntime
+        AggregateTypeBoundary::DirectStructRuntime
     };
     let mut field_names = HashSet::new();
     for (ordinal, field) in definition.fields().iter().enumerate() {
@@ -311,7 +311,7 @@ fn assert_stored_field<'name>(
     definition: &GenericLIRStructDefinition,
     field: &'name GenericLIRStoredField,
     ordinal: usize,
-    boundary: StoredTypeBoundary,
+    boundary: AggregateTypeBoundary,
     field_names: &mut HashSet<&'name str>,
 ) {
     assert_eq!(
@@ -338,7 +338,7 @@ fn assert_stored_field<'name>(
         field.annotation_span(),
         "a stored-field declaration span contains its type annotation",
     );
-    assert_stored_type_is_well_formed(program, field.declared_type(), boundary);
+    assert_aggregate_data_type_is_well_formed(program, field.declared_type(), boundary);
 }
 
 /// Recomputes and proves the direct non-generic containment graph acyclic.
@@ -377,7 +377,7 @@ enum TemplateTypeCarrier {
     Int,
     /// A target-owned logical leaf with no nominal by-value containment edge.
     TargetOwned,
-    /// A payload-free nominal sum, whose physical layout remains a later decision.
+    /// A nominal sum, whose payload and physical layout remain later decisions.
     DirectEnum(crate::GenericLIREnumID),
     DirectStruct(GenericLIRStructID),
     /// A binder whose runtime meaning is supplied by a closed application.
@@ -395,9 +395,10 @@ enum TemplateTypeCarrier {
 /// single layout yet, so their template may retain binders, logical `Int`, and
 /// applied generic nominals for reachable planning to close.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StoredTypeBoundary {
-    DirectRuntime,
-    ParametricTemplate,
+pub(super) enum AggregateTypeBoundary {
+    DirectStructRuntime,
+    ClosedEnumPayload,
+    ParametricStructTemplate,
 }
 
 /// Classifies one retained parametric type or rejects a non-type shape.
@@ -408,13 +409,13 @@ fn template_type_carrier(
 ) -> TemplateTypeCarrier {
     let term = program
         .term(type_.term())
-        .expect("stored-field types belong to their generic LIR program");
+        .expect("aggregate data types belong to their generic LIR program");
     let GenericLIRCompileTimeTermType::Known(classifier) = term.type_descriptor() else {
-        panic!("a stored-field type is classified by the ordinary Type value")
+        panic!("an aggregate data type is classified by the ordinary Type value")
     };
     let classifier = program
         .term(classifier.term())
-        .expect("stored-field classifiers belong to their generic LIR program");
+        .expect("aggregate data-type classifiers belong to their generic LIR program");
     assert!(
         matches!(
             classifier.kind(),
@@ -422,7 +423,7 @@ fn template_type_carrier(
                 GenericLIRBuiltinType::Type
             ))
         ),
-        "a stored-field type is classified by the canonical Type value"
+        "an aggregate data type is classified by the canonical Type value"
     );
 
     match term.kind() {
@@ -457,8 +458,13 @@ fn template_type_carrier(
             TemplateTypeCarrier::TargetOwned
         }
         _ => {
+            // This is a compiler-owned data boundary, not an inventory of every
+            // term classified by `Type`. In particular, semantic checking keeps
+            // function types outside stored fields and enum payloads until
+            // first-class function values gain a storage representation.
+            //
             panic!(
-                "stored-field types are parametric data-type terms over built-ins, binders, authenticated target carriers or pointers, nominal structs, and structural tuples"
+                "aggregate data types are terms over built-ins, binders, authenticated target carriers or pointers, nominal data types, and structural tuples"
             )
         }
     }
@@ -482,51 +488,57 @@ fn struct_source_for_generic_declaration(
     Some(structure)
 }
 
-/// Proves one complete stored type tree is a parametric data-type expression.
+/// Proves one complete aggregate type tree is a data-type expression.
 ///
 /// Nominal leaves must be the exact canonical type of a retained definition.
 /// Tuple nodes recursively validate every ordered child. Pointer nodes close
-/// without visiting their pointee because pointee structure is not stored by
-/// value in the enclosing aggregate.
+/// without visiting their pointee because pointee structure is not contained by
+/// value in the enclosing aggregate. The boundary distinguishes a direct
+/// runtime-ready struct, a closed enum payload preserved ahead of native
+/// readiness, and a binder-bearing generic struct template.
 ///
-fn assert_stored_type_is_well_formed(
+pub(super) fn assert_aggregate_data_type_is_well_formed(
     program: &GenericLIRProgram,
     type_: GenericLIRType,
-    boundary: StoredTypeBoundary,
+    boundary: AggregateTypeBoundary,
 ) {
     match template_type_carrier(program, type_) {
         TemplateTypeCarrier::DirectEnum(enumeration) => {
             let definition = program
                 .enum_definition(enumeration)
-                .expect("an enum-valued field names a local nominal definition");
+                .expect("an enum-valued aggregate component names a local nominal definition");
             assert_eq!(
                 type_,
                 definition.type_(),
-                "an enum-valued field uses its target's canonical nominal type",
+                "an enum-valued aggregate component uses its target's canonical nominal type",
             );
         }
         TemplateTypeCarrier::DirectStruct(child) => {
             let child_definition = program
                 .struct_definition(child)
-                .expect("a struct-valued field names a local nominal definition");
+                .expect("a struct-valued aggregate component names a local nominal definition");
             assert_eq!(
                 type_,
                 child_definition.type_(),
-                "a struct-valued field uses its target's canonical nominal type"
+                "a struct-valued aggregate component uses its target's canonical nominal type"
             );
         }
         TemplateTypeCarrier::SpecializedStruct(child) => {
-            assert_eq!(
-                boundary,
-                StoredTypeBoundary::ParametricTemplate,
-                "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, nominal structs, or structural tuples over those types",
-            );
             assert_specialized_struct_application(program, type_, child);
+            if boundary != AggregateTypeBoundary::ParametricStructTemplate {
+                let substitutions = SubstitutionMap::default();
+                let shape =
+                    TermInstantiator::new(program, &substitutions).instantiate(type_.term());
+                assert!(
+                    !term_shape_contains_binder(&shape),
+                    "a direct stored type contains no unresolved generic binder",
+                );
+            }
         }
         TemplateTypeCarrier::Tuple => {
             let term = program
                 .term(type_.term())
-                .expect("a tuple-valued field type belongs to its generic LIR program");
+                .expect("a tuple-valued aggregate type belongs to its generic LIR program");
             let GenericLIRCompileTimeTermKind::TupleType { elements } = term.kind() else {
                 unreachable!("runtime carrier classification identified tuple structure")
             };
@@ -535,18 +547,65 @@ fn assert_stored_type_is_well_formed(
                 "Unit is the only generic-LIR representation of the empty tuple type"
             );
             for element in elements {
-                assert_stored_type_is_well_formed(program, *element, boundary);
+                assert_aggregate_data_type_is_well_formed(program, *element, boundary);
             }
         }
-        TemplateTypeCarrier::Int | TemplateTypeCarrier::Binder => assert_eq!(
+        TemplateTypeCarrier::Int => assert_ne!(
             boundary,
-            StoredTypeBoundary::ParametricTemplate,
+            AggregateTypeBoundary::DirectStructRuntime,
             "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, nominal structs, or structural tuples over those types",
+        ),
+        TemplateTypeCarrier::Binder => assert_eq!(
+            boundary,
+            AggregateTypeBoundary::ParametricStructTemplate,
+            "a closed aggregate data type contains no unresolved generic binder",
         ),
         TemplateTypeCarrier::Unit
         | TemplateTypeCarrier::Bool
         | TemplateTypeCarrier::Int32
         | TemplateTypeCarrier::TargetOwned => {}
+    }
+}
+
+/// Reports whether a retained type shape still depends on a generic binder.
+///
+/// A direct definition may name a concrete application of a generic struct,
+/// but that application must already be closed. Generic templates deliberately
+/// retain binders for the specialization planner to substitute later.
+fn term_shape_contains_binder(shape: &TermShape) -> bool {
+    match shape {
+        TermShape::Binder(_) => true,
+        TermShape::Concrete(ConcreteShape::SignedInteger { type_, .. }) => {
+            term_shape_contains_binder(type_)
+        }
+        TermShape::Concrete(_) => false,
+        TermShape::TupleType { elements }
+        | TermShape::IntrinsicApplication {
+            arguments: elements,
+            ..
+        } => elements.iter().any(term_shape_contains_binder),
+        TermShape::TargetPointerType { pointee, .. } => term_shape_contains_binder(pointee),
+        TermShape::FunctionType {
+            parameters,
+            result_type,
+            ..
+        } => {
+            parameters
+                .iter()
+                .any(|parameter| term_shape_contains_binder(&parameter.type_))
+                || term_shape_contains_binder(result_type)
+        }
+        TermShape::Specialization {
+            environment,
+            arguments,
+            ..
+        } => {
+            environment
+                .0
+                .iter()
+                .any(|frame| frame.arguments.iter().any(term_shape_contains_binder))
+                || arguments.iter().any(term_shape_contains_binder)
+        }
     }
 }
 

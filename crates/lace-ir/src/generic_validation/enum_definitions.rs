@@ -1,13 +1,18 @@
-//! Publication validation for nominal generic-LIR enum definitions.
+//! Publication validation for nominal generic-LIR sum definitions.
 //!
 //! Generic lowering rehomes semantic enum and case identities. This validator
 //! proves that the translated definition remains complete, owner-qualified,
-//! and joined to its exact declaration and canonical nominal type. Case source
-//! spans are validated independently because scrap expansion may place a case
-//! outside the enum declaration's source block.
+//! and joined to its exact declaration and canonical nominal type. Each case's
+//! payload retains exact slot identities and type terms. The separate runtime
+//! inventory must be an ordered subset of complete source cases; this proves
+//! availability without mistaking packed position for source identity.
+//!
+//! Case and slot source spans are validated independently because scrap
+//! expansion may place them outside the enum declaration's source block.
 
 use std::collections::HashSet;
 
+use super::struct_definitions::{assert_aggregate_data_type_is_well_formed, AggregateTypeBoundary};
 use crate::{
     GenericLIRBindingOrigin, GenericLIRCompileTimeTermKind, GenericLIRConcreteValue,
     GenericLIRDeclarationKind, GenericLIREnumDefinition, GenericLIRProgram,
@@ -17,7 +22,8 @@ use crate::{
 pub(crate) fn assert_enum_definitions_are_well_formed(program: &GenericLIRProgram) {
     for definition in program.enum_definitions() {
         assert_definition_identity(program, definition);
-        assert_complete_cases(definition);
+        assert_complete_cases(program, definition);
+        assert_runtime_possible_cases(definition);
     }
 }
 
@@ -32,7 +38,7 @@ fn assert_definition_identity(program: &GenericLIRProgram, definition: &GenericL
     );
     assert!(
         declaration.outer_content().is_none(),
-        "payload-free enum declarations are not generic in this checkpoint",
+        "enum declarations are not generic in this checkpoint",
     );
     let binding = program
         .binding(declaration.binding())
@@ -89,7 +95,7 @@ fn assert_definition_identity(program: &GenericLIRProgram, definition: &GenericL
     );
 }
 
-fn assert_complete_cases(definition: &GenericLIREnumDefinition) {
+fn assert_complete_cases(program: &GenericLIRProgram, definition: &GenericLIREnumDefinition) {
     assert_eq!(
         definition.indexed_case_count,
         definition.cases().len(),
@@ -117,6 +123,59 @@ fn assert_complete_cases(definition: &GenericLIREnumDefinition) {
             case.name_span(),
             "a case declaration span contains its written name",
         );
+        for (slot_ordinal, slot) in case.payload().iter().enumerate() {
+            assert_eq!(
+                slot.id().case(),
+                case.id(),
+                "every enum payload slot belongs to its enclosing case",
+            );
+            assert_eq!(
+                slot.id().ordinal(),
+                slot_ordinal,
+                "enum payload slots preserve exact declaration order",
+            );
+            if let Some(label) = slot.external_label() {
+                assert!(!label.is_empty(), "an external payload label is nonempty");
+            }
+            assert_contains_span(
+                case.source_span(),
+                slot.declaration_evidence_span(),
+                "a case declaration span contains each payload slot",
+            );
+            assert_contains_span(
+                case.source_span(),
+                slot.type_expression_span(),
+                "a case declaration span contains each payload type expression",
+            );
+            assert_aggregate_data_type_is_well_formed(
+                program,
+                slot.declared_type(),
+                AggregateTypeBoundary::ClosedEnumPayload,
+            );
+        }
+    }
+}
+
+/// Proves that runtime availability is one source-ordered case subset.
+///
+/// The vector deliberately does not carry or imply a dense tag. Its only
+/// meaningful ordering is inherited from complete source case ordinals.
+fn assert_runtime_possible_cases(definition: &GenericLIREnumDefinition) {
+    let mut previous_ordinal = None;
+    let mut seen = HashSet::new();
+    for case in definition.runtime_possible_cases() {
+        definition
+            .case(*case)
+            .expect("a runtime-possible case belongs to its complete source definition");
+        assert!(
+            seen.insert(*case),
+            "a runtime-possible case appears exactly once",
+        );
+        assert!(
+            previous_ordinal.is_none_or(|previous| previous < case.ordinal()),
+            "runtime-possible cases preserve source declaration order",
+        );
+        previous_ordinal = Some(case.ordinal());
     }
 }
 

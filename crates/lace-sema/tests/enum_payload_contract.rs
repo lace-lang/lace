@@ -911,6 +911,23 @@ fn invalid_and_duplicate_payload_declarations_keep_independent_source_evidence()
 }
 
 #[test]
+fn function_types_remain_outside_the_enum_payload_data_boundary() {
+    let text = "enum Deferred { case Value(Func (Int32) -> Int32) }\n";
+    let error = check_error(text);
+    let diagnostic = only_diagnostic(&error);
+
+    assert_eq!(
+        diagnostic.message(),
+        "enum payload annotation must denote a data type",
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "`Func (Int32) -> Int32` is not a data type",
+    );
+    assert_label_text(diagnostic.primary(), text, "Func (Int32) -> Int32");
+}
+
+#[test]
 fn use_site_case_visibility_never_projects_hidden_payload_shape() {
     let checked = check(
         "enum Message {\n\

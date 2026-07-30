@@ -127,7 +127,7 @@ pub fn dump_monomorphization_plan(
         }
         for block in &instance.closure().blocks {
             for instruction in &block.instructions {
-                let Some(construction) = instruction.enum_case_construction else {
+                let Some(construction) = &instruction.enum_case_construction else {
                     continue;
                 };
                 let enumeration = plan

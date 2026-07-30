@@ -361,8 +361,35 @@ impl<'program> GenericLIRTreeDumper<'program> {
             self.declaration_name(definition.declaration())
         ));
         self.indented(|dumper| {
+            let has_payloads = definition
+                .cases()
+                .iter()
+                .any(|case| !case.payload().is_empty());
             for case in definition.cases() {
-                dumper.line(format_args!("case {}", case.name()));
+                let payload = case
+                    .payload()
+                    .iter()
+                    .map(|slot| {
+                        let type_ = dumper.render_type(slot.declared_type());
+                        slot.external_label()
+                            .map_or(type_.to_owned(), |label| format!("{label}: {type_}"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let payload = (!payload.is_empty()).then(|| format!("({payload})"));
+                let runtime = has_payloads.then(|| {
+                    if definition.runtime_possible_cases().contains(&case.id()) {
+                        " [runtime: possible]"
+                    } else {
+                        " [runtime: impossible]"
+                    }
+                });
+                dumper.line(format_args!(
+                    "case {}{}{}",
+                    case.name(),
+                    payload.as_deref().unwrap_or(""),
+                    runtime.unwrap_or(""),
+                ));
             }
         });
     }
@@ -619,7 +646,7 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     self.declaration_name(definition.declaration()),
                 ));
             }
-            GenericLIRInstructionKind::ConstructEnumCase { case } => {
+            GenericLIRInstructionKind::ConstructEnumCase { case, initializers } => {
                 let definition = self
                     .program
                     .enum_definition(case.enumeration())
@@ -627,10 +654,25 @@ impl<'program> GenericLIRTreeDumper<'program> {
                 let case = definition
                     .case(*case)
                     .expect("a validated construction retains exact case identity");
+                let payload = initializers
+                    .iter()
+                    .map(|initializer| {
+                        let slot = case
+                            .payload_slot(initializer.slot())
+                            .expect("validated construction slots resolve by exact identity");
+                        let label = slot
+                            .external_label()
+                            .map_or_else(String::new, |label| format!("{label}: "));
+                        format!("{label}{}", value_name(initializer.value()))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let payload = (!payload.is_empty()).then(|| format!("({payload})"));
                 self.line(format_args!(
-                    "{result} = construct case {}.{} : {result_type}",
+                    "{result} = construct case {}.{}{} : {result_type}",
                     self.declaration_name(definition.declaration()),
                     case.name(),
+                    payload.as_deref().unwrap_or(""),
                 ));
             }
             GenericLIRInstructionKind::ProjectField { base, field } => {

@@ -21,10 +21,11 @@
 //! # Approach
 //!
 //! [`lower_checked_program`] first consults semantic runtime readiness for
-//! concrete non-generic structs and rejects payload-bearing enums until generic
-//! LIR can preserve their slot values. Payload-free enum definitions,
-//! construction, and checked logical matching cross this boundary through
-//! owner-qualified nominal identities. Generic structs cross the boundary as
+//! concrete non-generic structs and for checked constructs whose payload flow
+//! is not yet representable. Enum definitions and construction cross through
+//! owner-qualified case and payload-slot identities; payload-binding matches
+//! remain outside this checkpoint because their CFG edges must carry extracted
+//! values explicitly. Generic structs cross the boundary as
 //! binder-bearing templates:
 //! their eventual runtime shape depends
 //! on the closed application selected by a reachable use, so the specialization
@@ -68,13 +69,13 @@ use lace_sema::{
     BuiltinType, CallableEffects, CheckedModuleProvenance, CheckedProgram, CheckedTypeTerm,
     CompileTimeIntrinsic, CompileTimeNormalForm, ConcreteValue, ConformanceEvidence,
     ConformanceWitnessID, DeclBindingID, DeclContentID, DeclContentKind, DeclName, DeclOrigin,
-    DeclRef, EnumCaseID, EnumDefinition, EnumID, EnvironmentModuleRole, FieldID, ForeignABIResult,
-    ForeignABIValueType, ForeignFunctionID, GenericConformanceRequirement,
-    GenericParameterSignature, HIRBlock, HIRDeclaration, HIRExpression, HIRFunction,
-    HIRFunctionCompletion, HIRPlace, HIRStatement, ImplementationKind, KernelIntrinsic,
-    NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID,
-    ProtocolSignature, SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition,
-    StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
+    DeclRef, EnumCaseID, EnumCasePayloadSlotID, EnumDefinition, EnumID, EnvironmentModuleRole,
+    FieldID, ForeignABIResult, ForeignABIValueType, ForeignFunctionID,
+    GenericConformanceRequirement, GenericParameterSignature, HIRBlock, HIRDeclaration,
+    HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace, HIRStatement, ImplementationKind,
+    KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID,
+    ProtocolPropositionID, ProtocolSignature, SemanticFact, SemanticQuery, StoredFieldMutability,
+    StructDefinition, StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
     SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier, TargetOperation,
     TargetOperationID, TargetPointerConstructorID, TypeConvertibilityWitness, TypeData, TypeID,
 };
@@ -117,10 +118,10 @@ pub fn lower_checked_program(
 
 /// Returns diagnostics for checked constructs generic LIR cannot represent.
 ///
-/// Enum readiness is declaration-global because the current generic-LIR enum
-/// vocabulary can represent only case tags. Every payload-bearing enum is
-/// rejected once at its owning declaration, even if no function constructs it;
-/// reachability must not turn silent payload erasure into a valid program.
+/// Enum definitions and direct construction are lossless at this boundary.
+/// Payload-binding match patterns remain a function-body capability gap: until
+/// switch edges can carry extracted values, accepting one would publish an arm
+/// local without any defining SSA value.
 ///
 /// Struct readiness remains transitive: several enclosing structs may report
 /// the same unsupported type contained by one terminal field. Tuple layers are
@@ -133,39 +134,7 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
     let mut diagnosed_terminal_fields = HashSet::new();
     let mut diagnostics = Vec::new();
 
-    // Semantic checking and HIR intentionally accept payload-bearing enums
-    // before generic LIR has a payload representation. Diagnose the complete
-    // declaration inventory here, including dormant enums, before Lowerer
-    // reservation can silently copy only case tags.
-    //
-    for definition in program.enums().definitions() {
-        let signature = program
-            .enum_signature(definition.id())
-            .expect("every checked enum must retain one rigid source signature");
-        if signature
-            .cases()
-            .iter()
-            .all(|case| case.payload().is_empty())
-        {
-            continue;
-        }
-        diagnostics.push(
-            Diagnostic::new(
-                Severity::Error,
-                format!(
-                    "generic LIR does not support payload-bearing enum `{}` yet",
-                    definition.name()
-                ),
-                Label::new(
-                    definition.name_span(),
-                    "this enum contains payload values the current generic-LIR representation cannot preserve",
-                ),
-            )
-            .with_note(
-                "semantic checking and HIR preserve this declaration; this is a compiler capability limitation",
-            ),
-        );
-    }
+    diagnostics.extend(enum_payload_match_readiness_diagnostics(program));
 
     for definition in program.structs().definitions() {
         let signature = program
@@ -245,6 +214,182 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
     }
 
     diagnostics
+}
+
+/// Finds checked match bindings whose values require payload-carrying edges.
+///
+/// Definition and construction lowering can preserve payload products without
+/// extracting them. A binding pattern is different: the selected switch edge
+/// must define the arm-local SSA value before the body can read it. This
+/// traversal rejects exactly those uses at the atomic lowering boundary,
+/// leaving wildcard payload patterns available because they introduce no
+/// runtime value.
+fn enum_payload_match_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for (_, function) in program.function_definitions() {
+        collect_enum_payload_match_diagnostics_from_block(function.body(), &mut diagnostics);
+    }
+    diagnostics
+}
+
+fn collect_enum_payload_match_diagnostics_from_block(
+    block: &HIRBlock,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for statement in block.statements() {
+        match statement {
+            HIRStatement::Expression(statement) => {
+                collect_enum_payload_match_diagnostics_from_expression(
+                    statement.expression(),
+                    diagnostics,
+                );
+            }
+            HIRStatement::Binding(binding) => {
+                collect_enum_payload_match_diagnostics_from_expression(
+                    binding.initializer(),
+                    diagnostics,
+                );
+            }
+            HIRStatement::Assignment(assignment) => {
+                collect_enum_payload_match_diagnostics_from_expression(
+                    assignment.value(),
+                    diagnostics,
+                );
+            }
+            HIRStatement::Conditional(conditional) => {
+                for arm in conditional.arms() {
+                    collect_enum_payload_match_diagnostics_from_expression(
+                        arm.condition(),
+                        diagnostics,
+                    );
+                    collect_enum_payload_match_diagnostics_from_block(arm.body(), diagnostics);
+                }
+                if let Some(else_block) = conditional.else_block() {
+                    collect_enum_payload_match_diagnostics_from_block(else_block, diagnostics);
+                }
+            }
+            HIRStatement::Match(matched) => {
+                collect_enum_payload_match_diagnostics_from_expression(
+                    matched.scrutinee(),
+                    diagnostics,
+                );
+                for arm in matched.arms() {
+                    collect_enum_payload_binding_pattern_diagnostics(arm.pattern(), diagnostics);
+                    collect_enum_payload_match_diagnostics_from_block(arm.body(), diagnostics);
+                }
+            }
+            HIRStatement::While(loop_statement) => {
+                collect_enum_payload_match_diagnostics_from_expression(
+                    loop_statement.condition(),
+                    diagnostics,
+                );
+                collect_enum_payload_match_diagnostics_from_block(
+                    loop_statement.body(),
+                    diagnostics,
+                );
+            }
+            HIRStatement::Return(returned) => {
+                collect_enum_payload_match_diagnostics_from_expression(
+                    returned.expression(),
+                    diagnostics,
+                );
+            }
+            HIRStatement::ScrapReference(scrap) => {
+                for body in scrap.definition_bodies() {
+                    collect_enum_payload_match_diagnostics_from_block(body, diagnostics);
+                }
+            }
+        }
+    }
+}
+
+fn collect_enum_payload_match_diagnostics_from_expression(
+    expression: &HIRExpression,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match expression {
+        HIRExpression::Error(_)
+        | HIRExpression::Unit(_)
+        | HIRExpression::BooleanLiteral(_)
+        | HIRExpression::IntegerLiteral(_)
+        | HIRExpression::PlaceRead(_)
+        | HIRExpression::ParameterReference(_) => {}
+        HIRExpression::Call(call) => {
+            for argument in call.arguments() {
+                collect_enum_payload_match_diagnostics_from_expression(argument, diagnostics);
+            }
+        }
+        HIRExpression::StructConstruction(construction) => {
+            for initializer in construction.initializers() {
+                collect_enum_payload_match_diagnostics_from_expression(
+                    initializer.value(),
+                    diagnostics,
+                );
+            }
+        }
+        HIRExpression::EnumCaseConstruction(construction) => {
+            for initializer in construction.initializers() {
+                collect_enum_payload_match_diagnostics_from_expression(
+                    initializer.value(),
+                    diagnostics,
+                );
+            }
+        }
+        HIRExpression::Match(matched) => {
+            collect_enum_payload_match_diagnostics_from_expression(
+                matched.scrutinee(),
+                diagnostics,
+            );
+            for arm in matched.arms() {
+                collect_enum_payload_binding_pattern_diagnostics(arm.pattern(), diagnostics);
+                collect_enum_payload_match_diagnostics_from_expression(
+                    arm.expression(),
+                    diagnostics,
+                );
+            }
+        }
+        HIRExpression::StoredFieldProjection(projection) => {
+            collect_enum_payload_match_diagnostics_from_expression(projection.base(), diagnostics);
+        }
+        HIRExpression::TupleElementProjection(projection) => {
+            collect_enum_payload_match_diagnostics_from_expression(projection.base(), diagnostics);
+        }
+        HIRExpression::Tuple(tuple) => {
+            for element in tuple.elements() {
+                collect_enum_payload_match_diagnostics_from_expression(element, diagnostics);
+            }
+        }
+        HIRExpression::Coercion(coercion) => {
+            collect_enum_payload_match_diagnostics_from_expression(coercion.operand(), diagnostics);
+        }
+    }
+}
+
+fn collect_enum_payload_binding_pattern_diagnostics(
+    pattern: &lace_sema::HIRMatchPattern,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(payload) = pattern.payload() else {
+        return;
+    };
+    for pattern in payload {
+        if pattern.binding().is_none() {
+            continue;
+        }
+        diagnostics.push(
+            Diagnostic::new(
+                Severity::Error,
+                "generic LIR cannot carry an enum payload binding into a match arm",
+                Label::new(
+                    pattern.span(),
+                    "this binding requires an extracted payload value on the selected switch edge",
+                ),
+            )
+            .with_note(
+                "enum payload definitions and construction are preserved; payload-carrying match edges remain a compiler capability limitation",
+            ),
+        );
+    }
 }
 
 type RequirementKey = (DeclContentID, usize);
@@ -1139,6 +1284,28 @@ impl<'program> Lowerer<'program> {
         GenericLIREnumCaseID::new(self.ensure_enum(case.owner()), case.ordinal())
     }
 
+    /// Rehomes one checked payload position under its translated case owner.
+    fn lower_enum_payload_slot(
+        &mut self,
+        slot: EnumCasePayloadSlotID,
+    ) -> GenericLIREnumPayloadSlotID {
+        let signature = self
+            .program
+            .enum_signature(slot.owner())
+            .expect("checked enum payload slots retain one healthy owner signature");
+        let stored = signature
+            .payload_for_case(slot.case())
+            .and_then(|payload| payload.get(slot.ordinal()))
+            .filter(|stored| stored.id() == slot)
+            .expect("checked enum payload slots retain exact owner-local identity");
+        assert_eq!(
+            stored.id(),
+            slot,
+            "semantic payload-slot lookup preserves exact owner-qualified identity",
+        );
+        GenericLIREnumPayloadSlotID::new(self.lower_enum_case(slot.case()), slot.ordinal())
+    }
+
     /// Translates one semantic aggregate field after proving its exact owner.
     ///
     /// Field ordinals are stable only within their owner. Resolving through
@@ -1546,7 +1713,7 @@ impl<'program> Lowerer<'program> {
         }
     }
 
-    /// Populates complete ordered payload-free cases after identity reservation.
+    /// Populates complete ordered cases and payload products after reservation.
     fn populate_enum_definitions(&mut self) {
         for (index, key) in self.enum_keys.clone().into_iter().enumerate() {
             if self.enum_definitions[index].is_some() {
@@ -1570,16 +1737,24 @@ impl<'program> Lowerer<'program> {
             .enum_signature(key)
             .expect("a reserved enum identity has a healthy checked signature")
             .clone();
-        assert!(
-            signature
-                .cases()
-                .iter()
-                .all(|case| case.payload().is_empty()),
-            "generic-LIR readiness excludes payload-bearing enum definitions",
+        assert_eq!(
+            signature.cases().len(),
+            definition.cases().len(),
+            "generic LIR copies every checked enum case signature",
         );
         let normalization = self.normalization(signature.declaration().substitutions());
         let enumeration = self.ensure_enum(key);
-        let cases = self.lower_enum_cases(&definition, enumeration);
+        let cases = self.lower_enum_cases(&definition, &signature, enumeration, &normalization);
+        let runtime_possible_cases = definition
+            .cases()
+            .iter()
+            .filter(|case| {
+                self.program
+                    .enum_case_may_be_inhabited(case.id())
+                    .expect("an enum definition contains only local checked cases")
+            })
+            .map(|case| GenericLIREnumCaseID::new(enumeration, case.id().ordinal()))
+            .collect();
         GenericLIREnumDefinition {
             id: enumeration,
             declaration: self.ensure_reference(signature.declaration()),
@@ -1588,26 +1763,50 @@ impl<'program> Lowerer<'program> {
             name_span: definition.name_span(),
             indexed_case_count: definition.cases().len(),
             cases,
+            runtime_possible_cases,
         }
     }
 
     fn lower_enum_cases(
-        &self,
+        &mut self,
         definition: &EnumDefinition,
+        signature: &lace_sema::EnumSignature,
         enumeration: GenericLIREnumID,
+        normalization: &NormalizationEnvironment,
     ) -> Vec<GenericLIREnumCase> {
         definition
             .cases()
             .iter()
+            .zip(signature.cases())
             .enumerate()
-            .map(|(ordinal, case)| {
+            .map(|(ordinal, (case, checked_case))| {
                 assert_eq!(case.id().owner(), definition.id());
                 assert_eq!(case.id().ordinal(), ordinal);
+                assert_eq!(checked_case.case(), case.id());
+                let case_id = GenericLIREnumCaseID::new(enumeration, ordinal);
+                let payload = checked_case
+                    .payload()
+                    .iter()
+                    .enumerate()
+                    .map(|(slot_ordinal, slot)| {
+                        assert_eq!(slot.id().case(), case.id());
+                        assert_eq!(slot.id().ordinal(), slot_ordinal);
+                        GenericLIREnumPayloadSlot {
+                            id: GenericLIREnumPayloadSlotID::new(case_id, slot_ordinal),
+                            external_label: slot.external_label().map(str::to_owned),
+                            declaration_evidence_span: slot.declaration_evidence_span(),
+                            type_expression_span: slot.type_expression_span(),
+                            declared_type: self
+                                .lower_checked_type(slot.checked_type(), normalization),
+                        }
+                    })
+                    .collect();
                 GenericLIREnumCase {
-                    id: GenericLIREnumCaseID::new(enumeration, ordinal),
+                    id: case_id,
                     name: case.name().to_owned(),
                     source_span: case.span(),
                     name_span: case.name_span(),
+                    payload,
                 }
             })
             .collect()
@@ -2864,11 +3063,11 @@ impl<'program> Lowerer<'program> {
                 }
             }
             HIRExpression::EnumCaseConstruction(construction) => {
-                assert!(
-                    construction.initializers().is_empty(),
-                    "generic-LIR readiness excludes payload-bearing enum construction",
-                );
                 self.lower_enum_case(construction.case());
+                for initializer in construction.initializers() {
+                    self.lower_enum_payload_slot(initializer.slot());
+                    self.discover_expression(initializer.value());
+                }
             }
             HIRExpression::Match(matched) => {
                 self.discover_expression(matched.scrutinee());

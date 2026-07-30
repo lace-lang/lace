@@ -647,7 +647,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 initializers,
                 values_by_id,
             ),
-            MonomorphicLIRInstructionKind::ConstructEnumCase { case } => {
+            MonomorphicLIRInstructionKind::ConstructEnumCase { case, .. } => {
                 assert_eq!(
                     instruction.result_type(),
                     MonomorphicLIRType::Enum(case.enumeration()),

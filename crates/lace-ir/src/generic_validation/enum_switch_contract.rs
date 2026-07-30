@@ -1,9 +1,9 @@
 //! Adversarial contracts for generic logical enum control flow.
 //!
-//! Checked lowering constructs one complete switch from private semantic enum
-//! inventory. These tests corrupt one relationship after that boundary so the
-//! generic publication validator must independently recover coverage, owner,
-//! edge, operand, and uninhabitedness failures.
+//! Checked lowering constructs one complete switch from the semantic enum's
+//! runtime-possible inventory. These tests corrupt one relationship after that
+//! boundary so the generic publication validator must independently recover
+//! coverage, owner, edge, operand, and uninhabitedness failures.
 
 use super::*;
 use crate::GenericLIREnumSwitchCaseGroup;
@@ -18,7 +18,7 @@ const SOURCE: &str = "enum Direction { case North; case South; case East }\n\
     }\n";
 
 #[test]
-#[should_panic(expected = "an enum switch covers every case exactly once")]
+#[should_panic(expected = "an enum switch covers every runtime-possible case exactly once")]
 fn a_switch_missing_one_private_case_is_rejected() {
     let (program, mut function) = fixture();
     switch_groups_mut(&mut function)[1].cases.pop();

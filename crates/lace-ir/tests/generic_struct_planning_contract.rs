@@ -271,11 +271,11 @@ fn direct_mutual_and_expanding_cycles_are_deterministic_and_field_anchored() {
 
         assert_eq!(
             diagnostic.message(),
-            "recursive by-value struct containment after specialization",
+            "recursive by-value aggregate containment after specialization",
         );
         assert_eq!(
             diagnostic.primary().message(),
-            "this field re-enters an active struct template by value",
+            "this runtime-possible aggregate path re-enters an active nominal template by value",
         );
         let span = diagnostic.primary().span();
         assert_eq!(

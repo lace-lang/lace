@@ -142,6 +142,53 @@ impl MonomorphicLIRProgram {
                     case.name_span,
                     "a sealed enum case span contains its written name",
                 );
+                for (slot_ordinal, slot) in case.payload.iter().enumerate() {
+                    assert_eq!(
+                        slot.id.case(),
+                        case.id,
+                        "a sealed payload slot retains its exact case owner",
+                    );
+                    assert_eq!(
+                        slot.id.ordinal(),
+                        slot_ordinal,
+                        "sealed payload slots preserve declaration order",
+                    );
+                    if let Some(label) = &slot.external_label {
+                        assert!(!label.is_empty(), "a sealed payload label is nonempty");
+                    }
+                    assert_contains_span(
+                        case.source_span,
+                        slot.declaration_evidence_span,
+                        "a sealed case span contains each payload position",
+                    );
+                    assert_contains_span(
+                        case.source_span,
+                        slot.type_expression_span,
+                        "a sealed case span contains each written payload type",
+                    );
+                    self.assert_type_belongs(slot.declared_type);
+                    assert_eq!(
+                        self.enum_payload_slot(slot.id).map(|stored| stored.id),
+                        Some(slot.id),
+                        "a sealed payload identity resolves exactly",
+                    );
+                }
+            }
+            let mut previous_ordinal = None;
+            let mut runtime_cases = HashSet::new();
+            for case in &definition.runtime_possible_cases {
+                definition
+                    .case(*case)
+                    .expect("a runtime-possible case belongs to its complete sealed enum");
+                assert!(
+                    runtime_cases.insert(*case),
+                    "a runtime-possible sealed case appears once",
+                );
+                assert!(
+                    previous_ordinal.is_none_or(|previous| previous < case.ordinal()),
+                    "runtime-possible sealed cases preserve source declaration order",
+                );
+                previous_ordinal = Some(case.ordinal());
             }
         }
 
@@ -191,8 +238,6 @@ impl MonomorphicLIRProgram {
                 self.assert_type_belongs(field.type_);
             }
         }
-        self.assert_acyclic_nominal_containment();
-
         for (index, function) in self.functions.iter().enumerate() {
             assert_eq!(
                 function.id,
@@ -203,6 +248,17 @@ impl MonomorphicLIRProgram {
                 self.assert_type_belongs(parameter.type_);
             }
             self.assert_type_belongs(function.return_type);
+            for block in &function.blocks {
+                for parameter in &block.parameters {
+                    self.assert_type_belongs(parameter.type_);
+                }
+                for instruction in &block.instructions {
+                    self.assert_type_belongs(instruction.result_type);
+                }
+            }
+        }
+        self.assert_acyclic_nominal_containment();
+        for function in &self.functions {
             FunctionValidator::new(self, function).validate();
         }
 
@@ -428,16 +484,70 @@ impl MonomorphicLIRProgram {
         }
     }
 
-    /// Recomputes the by-value containment proof at the publication boundary.
+    /// Recomputes runtime by-value containment at the publication boundary.
     ///
-    /// Generic LIR already rejects recursive layouts, but a private draft is
-    /// not backend evidence. Repeating the graph proof here ensures sealed
-    /// definitions always admit a finite physical layout once a backend
-    /// chooses concrete field representations.
+    /// Complete payload metadata may retain a nominal definition that is
+    /// reachable only through an impossible case. Such a definition need not
+    /// have a runtime layout. Roots therefore come from actual callable and SSA
+    /// types; traversal then follows every struct field and only the
+    /// runtime-possible payloads of an enum. Repeating that proof here ensures
+    /// every runtime-used definition admits a finite physical layout without
+    /// mistaking source-complete metadata for storage.
     fn assert_acyclic_nominal_containment(&self) {
-        let mut states = vec![NominalTraversalState::Unvisited; self.struct_definitions.len()];
-        for definition in &self.struct_definitions {
-            visit_nominal_definition(self, definition.id, &mut states);
+        let mut enum_states = vec![NominalTraversalState::Unvisited; self.enum_definitions.len()];
+        let mut struct_states =
+            vec![NominalTraversalState::Unvisited; self.struct_definitions.len()];
+
+        for foreign in &self.foreign_functions {
+            for parameter in &foreign.signature.parameters {
+                visit_contained_type(self, parameter.type_, &mut enum_states, &mut struct_states);
+            }
+            visit_contained_type(
+                self,
+                foreign.signature.result_type,
+                &mut enum_states,
+                &mut struct_states,
+            );
+        }
+        for operation in &self.target_operations {
+            for parameter in &operation.parameters {
+                visit_contained_type(self, parameter.type_, &mut enum_states, &mut struct_states);
+            }
+            visit_contained_type(
+                self,
+                operation.result_type,
+                &mut enum_states,
+                &mut struct_states,
+            );
+        }
+        for function in &self.functions {
+            for parameter in &function.parameters {
+                visit_contained_type(self, parameter.type_, &mut enum_states, &mut struct_states);
+            }
+            visit_contained_type(
+                self,
+                function.return_type,
+                &mut enum_states,
+                &mut struct_states,
+            );
+            for block in &function.blocks {
+                for parameter in &block.parameters {
+                    visit_contained_type(
+                        self,
+                        parameter.type_,
+                        &mut enum_states,
+                        &mut struct_states,
+                    );
+                }
+                for instruction in &block.instructions {
+                    visit_contained_type(
+                        self,
+                        instruction.result_type,
+                        &mut enum_states,
+                        &mut struct_states,
+                    );
+                }
+            }
         }
     }
 }
@@ -449,52 +559,85 @@ enum NominalTraversalState {
     Visited,
 }
 
-fn visit_nominal_definition(
+fn visit_struct_definition(
     program: &MonomorphicLIRProgram,
     structure: MonomorphicLIRStructID,
-    states: &mut [NominalTraversalState],
+    enum_states: &mut [NominalTraversalState],
+    struct_states: &mut [NominalTraversalState],
 ) {
     let definition = program
         .struct_definition(structure)
         .expect("nominal containment visits only program-owned definitions");
-    match states[structure.index()] {
+    match struct_states[structure.index()] {
         NominalTraversalState::Visited => return,
         NominalTraversalState::Visiting => {
             panic!("sealed nominal by-value containment is acyclic")
         }
         NominalTraversalState::Unvisited => {}
     }
-    states[structure.index()] = NominalTraversalState::Visiting;
+    struct_states[structure.index()] = NominalTraversalState::Visiting;
     for field in &definition.fields {
-        visit_contained_type(program, field.type_, states);
+        visit_contained_type(program, field.type_, enum_states, struct_states);
     }
-    states[structure.index()] = NominalTraversalState::Visited;
+    struct_states[structure.index()] = NominalTraversalState::Visited;
+}
+
+/// Follows only enum cases that can contribute a runtime payload.
+fn visit_enum_definition(
+    program: &MonomorphicLIRProgram,
+    enumeration: MonomorphicLIREnumID,
+    enum_states: &mut [NominalTraversalState],
+    struct_states: &mut [NominalTraversalState],
+) {
+    let definition = program
+        .enum_definition(enumeration)
+        .expect("enum containment visits only program-owned definitions");
+    match enum_states[enumeration.index()] {
+        NominalTraversalState::Visited => return,
+        NominalTraversalState::Visiting => {
+            panic!("sealed nominal by-value containment is acyclic")
+        }
+        NominalTraversalState::Unvisited => {}
+    }
+    enum_states[enumeration.index()] = NominalTraversalState::Visiting;
+    for case in &definition.runtime_possible_cases {
+        let case = definition
+            .case(*case)
+            .expect("runtime containment uses one complete sealed case");
+        for slot in &case.payload {
+            visit_contained_type(program, slot.declared_type, enum_states, struct_states);
+        }
+    }
+    enum_states[enumeration.index()] = NominalTraversalState::Visited;
 }
 
 /// Follows nominal containment through transparent structural tuple shapes.
 fn visit_contained_type(
     program: &MonomorphicLIRProgram,
     type_: MonomorphicLIRType,
-    states: &mut [NominalTraversalState],
+    enum_states: &mut [NominalTraversalState],
+    struct_states: &mut [NominalTraversalState],
 ) {
     match type_ {
         MonomorphicLIRType::Struct(contained) => {
-            visit_nominal_definition(program, contained, states);
+            visit_struct_definition(program, contained, enum_states, struct_states);
+        }
+        MonomorphicLIRType::Enum(contained) => {
+            visit_enum_definition(program, contained, enum_states, struct_states);
         }
         MonomorphicLIRType::Tuple(tuple) => {
             let tuple = program
                 .tuple_type(tuple)
                 .expect("nominal containment traverses program-owned tuple shapes");
             for element in tuple.elements() {
-                visit_contained_type(program, *element, states);
+                visit_contained_type(program, *element, enum_states, struct_states);
             }
         }
         MonomorphicLIRType::Bool
         | MonomorphicLIRType::Unit
         | MonomorphicLIRType::Int32
         | MonomorphicLIRType::TargetInteger(_)
-        | MonomorphicLIRType::TargetPointer(_)
-        | MonomorphicLIRType::Enum(_) => {}
+        | MonomorphicLIRType::TargetPointer(_) => {}
     }
 }
 
@@ -745,6 +888,10 @@ impl<'program> FunctionValidator<'program> {
                                 .enum_case(*case)
                                 .expect("every sealed switch case resolves exactly");
                             assert!(
+                                definition.runtime_possible_cases.contains(case),
+                                "every sealed enum switch case is runtime-possible",
+                            );
+                            assert!(
                                 previous_ordinal.is_none_or(|ordinal| ordinal < case.ordinal()),
                                 "cases inside one sealed switch group retain canonical order"
                             );
@@ -758,13 +905,13 @@ impl<'program> FunctionValidator<'program> {
                     }
                     assert_eq!(
                         seen_cases.len(),
-                        definition.cases().len(),
-                        "a sealed enum switch covers every case exactly once"
+                        definition.runtime_possible_cases().len(),
+                        "a sealed enum switch covers every runtime-possible case exactly once"
                     );
-                    for case in definition.cases() {
+                    for case in definition.runtime_possible_cases() {
                         assert!(
-                            seen_cases.contains(&case.id()),
-                            "a sealed enum switch exhausts its complete case inventory"
+                            seen_cases.contains(case),
+                            "a sealed enum switch exhausts its runtime-possible case inventory"
                         );
                     }
                 }
@@ -778,7 +925,7 @@ impl<'program> FunctionValidator<'program> {
                         .enum_definition(enumeration)
                         .expect("a sealed unreachable source names one local enum definition");
                     assert!(
-                        definition.cases().is_empty(),
+                        definition.runtime_possible_cases().is_empty(),
                         "a sealed unreachable terminator consumes an uninhabited enum value"
                     );
                 }
@@ -991,19 +1138,39 @@ impl<'program> FunctionValidator<'program> {
                     );
                 }
             }
-            MonomorphicLIRInstructionKind::ConstructEnumCase { case } => {
+            MonomorphicLIRInstructionKind::ConstructEnumCase { case, initializers } => {
                 let definition = self
                     .program
                     .enum_definition(case.enumeration())
                     .expect("a sealed enum construction names a local nominal definition");
-                definition
+                let stored_case = definition
                     .case(*case)
                     .expect("a sealed enum construction retains exact case identity");
+                assert!(
+                    definition.runtime_possible_cases.contains(case),
+                    "a sealed enum construction selects a runtime-possible case",
+                );
                 assert_eq!(
                     instruction.result_type,
                     MonomorphicLIRType::Enum(definition.id),
                     "a sealed enum construction has its case owner's exact nominal type",
                 );
+                assert_eq!(
+                    initializers.len(),
+                    stored_case.payload.len(),
+                    "a sealed enum construction supplies every payload position exactly once",
+                );
+                for (initializer, slot) in initializers.iter().zip(&stored_case.payload) {
+                    assert_eq!(
+                        initializer.slot, slot.id,
+                        "a sealed enum construction initializes payload positions in declaration order",
+                    );
+                    assert_eq!(
+                        self.require_available_value(initializer.value, use_location),
+                        slot.declared_type,
+                        "a sealed enum construction operand has its exact payload type",
+                    );
+                }
             }
             MonomorphicLIRInstructionKind::ProjectField { base, field } => {
                 let stored = self

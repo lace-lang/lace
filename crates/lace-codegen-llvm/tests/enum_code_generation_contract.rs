@@ -1,15 +1,20 @@
-//! Black-box contracts for payload-free enum lowering into LLVM.
+//! Black-box contracts for enum lowering and readiness at the LLVM boundary.
 //!
 //! Sealed monomorphic LIR already decides nominal identity, case identity,
 //! exhaustive best-match selection, and grouped control-flow destinations.
 //! LLVM may privately choose how to encode those facts. These tests observe
 //! verified textual and object artifacts without freezing a tag width, numeric
-//! tag value, foreign ABI, or stable aggregate layout.
+//! tag value, foreign ABI, or stable aggregate layout. Payload-bearing enums
+//! remain valid sealed LIR, but are rejected explicitly until LLVM owns a
+//! complete payload layout and operation contract.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
 
-use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
+use lace_codegen_llvm::{
+    generate_target_artifact_with_llvm, LLVMCodeGenerationErrorKind, TargetArtifact,
+    TargetArtifactFormat,
+};
 use lace_ir::{
     lower_checked_program, monomorphize_lir, MonomorphicLIRFunction, MonomorphicLIRProgram,
 };
@@ -114,6 +119,24 @@ fn payload_free_enum_fixture_forms_verified_textual_and_object_artifacts() {
     assert!(
         !object.is_empty(),
         "the complete enum value graph should form host object code"
+    );
+}
+
+#[test]
+fn payload_bearing_enums_are_rejected_before_payload_free_lowering_can_erase_operands() {
+    let program = monomorphic_program_with_prelude(
+        "enum Message { case Live(code: Int32, Bool) }\n\
+         func make(code: Int32) -> Message {\n\
+             return Message.Live(code: code, true)\n\
+         }\n",
+    );
+
+    let error = generate_target_artifact_with_llvm(&program, TargetArtifactFormat::TextualLLVMIR)
+        .expect_err("payload-bearing enums need an explicit LLVM layout checkpoint");
+    assert_eq!(error.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
+    assert_eq!(
+        error.to_string(),
+        "LLVM code generation does not yet support payload-bearing enum `Message`",
     );
 }
 

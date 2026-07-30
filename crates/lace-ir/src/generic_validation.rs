@@ -2,12 +2,13 @@
 //!
 //! Generic lowering constructs arena records incrementally, but every client of
 //! [`GenericLIRProgram`] receives a sealed graph. Two independent proof families
-//! meet at that boundary. Nominal validation checks complete enum case sets and
-//! struct templates, exact declarations and owner-local member identities,
-//! parametric logical type structure, and direct non-generic by-value
-//! containment. Closed generic runtime readiness and finite instantiated
-//! containment belong to specialization planning. Function validation checks
-//! each typed SSA CFG, including nominal construction and aggregate operations
+//! meet at that boundary. Nominal validation checks complete enum payloads,
+//! their distinct runtime-possible case subsets, struct templates, exact
+//! declarations and owner-local member identities, parametric logical type
+//! structure, and direct non-generic struct containment. Closed aggregate
+//! runtime readiness and finite instantiated enum/struct containment belong to
+//! specialization planning. Function validation checks each typed SSA CFG,
+//! including exact enum payload construction and aggregate operations
 //! instantiated against their exact applied type. A violation in either family
 //! is a compiler bug in lowering, never a source diagnostic.
 //!
@@ -303,6 +304,10 @@ impl<'program> FunctionValidator<'program> {
                                 .enum_case(*case)
                                 .expect("every switch case resolves in its enum definition");
                             assert!(
+                                definition.runtime_possible_cases().contains(case),
+                                "every enum switch case is runtime-possible",
+                            );
+                            assert!(
                                 previous_ordinal.is_none_or(|ordinal| ordinal < case.ordinal()),
                                 "cases inside one switch group retain canonical ordinal order"
                             );
@@ -316,13 +321,13 @@ impl<'program> FunctionValidator<'program> {
                     }
                     assert_eq!(
                         seen_cases.len(),
-                        definition.cases().len(),
-                        "an enum switch covers every case exactly once"
+                        definition.runtime_possible_cases().len(),
+                        "an enum switch covers every runtime-possible case exactly once"
                     );
-                    for case in definition.cases() {
+                    for case in definition.runtime_possible_cases() {
                         assert!(
-                            seen_cases.contains(&case.id()),
-                            "an enum switch exhausts the complete private case inventory"
+                            seen_cases.contains(case),
+                            "an enum switch exhausts the runtime-possible case inventory"
                         );
                     }
                 }
@@ -334,7 +339,7 @@ impl<'program> FunctionValidator<'program> {
                         .enum_definition(enumeration)
                         .expect("an unreachable source names one local enum definition");
                     assert!(
-                        definition.cases().is_empty(),
+                        definition.runtime_possible_cases().is_empty(),
                         "an unreachable terminator consumes a statically uninhabited enum value"
                     );
                 }
@@ -463,9 +468,13 @@ impl<'program> FunctionValidator<'program> {
                 initializers,
                 use_location,
             ),
-            GenericLIRInstructionKind::ConstructEnumCase { case } => {
-                self.validate_enum_case_construction(instruction.result_type(), *case)
-            }
+            GenericLIRInstructionKind::ConstructEnumCase { case, initializers } => self
+                .validate_enum_case_construction(
+                    instruction.result_type(),
+                    *case,
+                    initializers,
+                    use_location,
+                ),
             GenericLIRInstructionKind::ProjectField { base, field } => self
                 .validate_field_projection(instruction.result_type(), *base, *field, use_location),
             GenericLIRInstructionKind::UpdateField { base, field, value } => self
@@ -627,19 +636,30 @@ impl<'program> FunctionValidator<'program> {
         }
     }
 
-    /// Joins a payload-free case operation to its exact nominal result type.
+    /// Proves one available case and its complete ordered payload construction.
+    ///
+    /// Case identity, payload-slot identities, vector order, result type, and
+    /// operand types are independently retained facts. Joining them against the
+    /// published definition prevents an unavailable case or an equal-shaped
+    /// foreign payload from crossing the generic-LIR publication seal.
     fn validate_enum_case_construction(
         &self,
         result_type: GenericLIRType,
         case: crate::GenericLIREnumCaseID,
+        initializers: &[crate::GenericLIREnumPayloadInitializer],
+        use_location: ValueUseLocation,
     ) {
         let definition = self
             .program
             .enum_definition(case.enumeration())
             .expect("a constructed enum belongs to its generic LIR program");
-        definition
+        let stored_case = definition
             .case(case)
             .expect("an enum construction retains exact owner-qualified case identity");
+        assert!(
+            definition.runtime_possible_cases().contains(&case),
+            "an enum construction selects a runtime-possible case",
+        );
         assert_eq!(
             self.type_shape(result_type),
             RuntimeType(TermShape::Concrete(ConcreteShape::NominalEnumType(
@@ -647,6 +667,24 @@ impl<'program> FunctionValidator<'program> {
             ))),
             "an enum construction result has its case owner's exact nominal type",
         );
+        assert_eq!(
+            initializers.len(),
+            stored_case.payload().len(),
+            "an enum construction initializes every payload slot exactly once",
+        );
+        for (initializer, slot) in initializers.iter().zip(stored_case.payload()) {
+            assert_eq!(
+                initializer.slot(),
+                slot.id(),
+                "an enum construction preserves exact slot identity and declaration order",
+            );
+            let value_type = self.require_available_value(initializer.value(), use_location);
+            self.assert_same_type(
+                value_type,
+                slot.declared_type(),
+                "an enum payload initializer has its exact slot type",
+            );
+        }
     }
 
     /// Proves nominal ownership, exact field identity, and operand availability.
@@ -2009,7 +2047,7 @@ mod tests {
         let program = lower(enum_construction_fixture());
         let foreign_case = enum_named(&program, "Other").cases()[0].id();
         let mut make = function_named(&program, "make").clone();
-        let GenericLIRInstructionKind::ConstructEnumCase { case } =
+        let GenericLIRInstructionKind::ConstructEnumCase { case, .. } =
             &mut make.blocks[0].instructions[0].kind
         else {
             panic!("the enum construction fixture should contain one enum instruction")
@@ -2025,7 +2063,7 @@ mod tests {
         let program = lower(enum_construction_fixture());
         let owner = enum_named(&program, "Choice").id();
         let mut make = function_named(&program, "make").clone();
-        let GenericLIRInstructionKind::ConstructEnumCase { case } =
+        let GenericLIRInstructionKind::ConstructEnumCase { case, .. } =
             &mut make.blocks[0].instructions[0].kind
         else {
             panic!("the enum construction fixture should contain one enum instruction")
@@ -2044,6 +2082,38 @@ mod tests {
         let foreign_type = enum_named(&program, "Other").type_();
         let mut make = function_named(&program, "make").clone();
         make.blocks[0].instructions[0].result_type = foreign_type;
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(expected = "an enum construction initializes every payload slot exactly once")]
+    fn enum_construction_rejects_a_missing_payload_initializer() {
+        let program = lower(payload_enum_construction_fixture());
+        let mut make = function_named(&program, "make").clone();
+        enum_payload_initializers_mut(&mut make).pop();
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "an enum construction preserves exact slot identity and declaration order"
+    )]
+    fn enum_construction_rejects_reordered_payload_slots() {
+        let program = lower(payload_enum_construction_fixture());
+        let mut make = function_named(&program, "make").clone();
+        enum_payload_initializers_mut(&mut make).swap(0, 1);
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(expected = "an enum payload initializer has its exact slot type")]
+    fn enum_construction_rejects_a_wrong_typed_payload_operand() {
+        let program = lower(payload_enum_construction_fixture());
+        let mut make = function_named(&program, "make").clone();
+        enum_payload_initializers_mut(&mut make)[0].value = make.parameters[1].value;
 
         assert_function_is_well_formed(&program, &make);
     }
@@ -2530,6 +2600,22 @@ mod tests {
         initializers
     }
 
+    fn enum_payload_initializers_mut(
+        function: &mut GenericLIRFunction,
+    ) -> &mut Vec<crate::GenericLIREnumPayloadInitializer> {
+        function
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.instructions)
+            .find_map(|instruction| match &mut instruction.kind {
+                GenericLIRInstructionKind::ConstructEnumCase { initializers, .. } => {
+                    Some(initializers)
+                }
+                _ => None,
+            })
+            .expect("the payload fixture should contain one enum construction")
+    }
+
     fn tuple_elements_mut(function: &mut GenericLIRFunction) -> &mut Vec<GenericLIRValueID> {
         let GenericLIRInstructionKind::ConstructTuple { elements } =
             &mut function.blocks[0].instructions[0].kind
@@ -2602,6 +2688,13 @@ mod tests {
         "enum Choice { case Same }\n\
          enum Other { case Same }\n\
          func make() -> Choice { return Choice.Same() }\n"
+    }
+
+    fn payload_enum_construction_fixture() -> &'static str {
+        "enum Choice { case Pair(Int32, Bool) }\n\
+         func make(value: Int32, marker: Bool) -> Choice {\n\
+             return Choice.Pair(value, marker)\n\
+         }\n"
     }
 
     fn tuple_validation_fixture() -> &'static str {

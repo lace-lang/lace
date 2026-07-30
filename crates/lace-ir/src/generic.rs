@@ -45,13 +45,16 @@
 //! construction, field projection, and functional field update explicitly.
 //! Updates produce rebuilt aggregate SSA values rather than implying mutable
 //! storage; specialization and physical layout remain later-phase decisions.
-//! Nominal payload-free enums likewise retain complete ordered cases under an
-//! owner-qualified identity. Case construction names that exact logical
-//! identity without selecting a tag value, width, or storage representation.
-//! Exhaustive selection is an explicit logical switch whose case groups form a
-//! complete disjoint partition of that definition. Empty nominal enums instead
-//! support an evidence-bearing unreachable terminator, so lowering never
-//! fabricates a value or destination for an impossible path.
+//! Nominal enums likewise retain complete ordered cases and ordered payload
+//! products under owner-qualified identities. A separate source-ordered subset
+//! records which cases can occur at runtime without renumbering source cases.
+//! Construction retains exact slot/value pairs without selecting a tag value,
+//! width, or payload storage. Exhaustive selection is an explicit logical
+//! switch whose case groups form a complete disjoint partition of the
+//! runtime-possible subset. Payload-binding patterns stop at this boundary
+//! until Generic LIR can represent extracted values. Empty nominal enums
+//! instead support an evidence-bearing unreachable terminator, so lowering
+//! never fabricates a value or destination for an impossible path.
 //!
 //! Program assembly is crate-private. Consumers receive immutable handles and
 //! resolve them through [`GenericLIRProgram`], which makes ownership checks a
@@ -69,6 +72,7 @@ use lace_target::{ForeignCallingConvention, TargetDescription};
 
 use crate::{
     GenericLIREnumCase, GenericLIREnumCaseID, GenericLIREnumDefinition, GenericLIREnumID,
+    GenericLIREnumPayloadInitializer, GenericLIREnumPayloadSlot, GenericLIREnumPayloadSlotID,
     GenericLIRFieldID, GenericLIRStoredField, GenericLIRStructDefinition,
     GenericLIRStructFieldInitializer, GenericLIRStructID, LIRForeignABICompatibilitySignature,
     LIRForeignABILoweringSignature, LIRForeignABIParameterSlot, LIRForeignABIResult,
@@ -1804,9 +1808,18 @@ impl GenericLIRProgram {
         self.resolve(id.owner, id.index(), &self.enum_definitions)
     }
 
-    /// Resolves a payload-free case through its nominal owner and ordinal.
+    /// Resolves a case through its nominal owner and source ordinal.
     pub fn enum_case(&self, id: GenericLIREnumCaseID) -> Option<&GenericLIREnumCase> {
         self.enum_definition(id.enumeration())?.case(id)
+    }
+
+    /// Resolves one enum payload slot through its exact case and ordinal.
+    pub fn enum_payload_slot(
+        &self,
+        id: GenericLIREnumPayloadSlotID,
+    ) -> Option<&GenericLIREnumPayloadSlot> {
+        self.enum_definition(id.case().enumeration())?
+            .payload_slot(id)
     }
 
     /// Resolves a nominal struct definition owned by this program.
@@ -3752,11 +3765,17 @@ pub enum GenericLIRInstructionKind {
         ///
         initializers: Vec<GenericLIRStructFieldInitializer>,
     },
-    /// Produces one payload-free nominal enum case.
+    /// Produces one nominal enum case from its complete ordered payload.
     ///
     /// The case identity includes its nominal owner and flattened source
-    /// ordinal. No physical tag or payload operand exists at this boundary.
-    ConstructEnumCase { case: GenericLIREnumCaseID },
+    /// ordinal. Initializers retain exact slot/value correspondence without
+    /// choosing a physical tag or payload layout.
+    ConstructEnumCase {
+        /// The exact source case operation being applied.
+        case: GenericLIREnumCaseID,
+        /// Complete payload operands in declaration and evaluation order.
+        initializers: Vec<GenericLIREnumPayloadInitializer>,
+    },
     /// Selects one exact logical field from an aggregate SSA value.
     ProjectField {
         /// The already-evaluated aggregate value being projected.
@@ -3817,17 +3836,17 @@ pub enum GenericLIRTerminatorKind {
         true_destination: GenericLIRBranchDestination,
         false_destination: GenericLIRBranchDestination,
     },
-    /// Selects one destination from a complete closed enum case inventory.
+    /// Selects one destination from a complete runtime-possible case inventory.
     ///
     /// Every group is nonempty, targets a distinct edge, and retains cases in
     /// canonical definition order. Groups are ordered by the ascending ordinal
     /// of their first case; their flattened cases need not be globally ordered.
-    /// The groups together cover each case once, so one wildcard/default body
-    /// appears as one group and one edge.
+    /// The groups together cover each runtime-possible case once, so one
+    /// wildcard/default body appears as one group and one edge.
     SwitchEnum {
         /// The already-evaluated nominal enum value being selected.
         scrutinee: GenericLIRValueID,
-        /// A complete disjoint partition of cases by selected destination.
+        /// A complete disjoint partition of runtime-possible cases by destination.
         case_groups: Vec<GenericLIREnumSwitchCaseGroup>,
     },
     /// Ends an untargeted path after producing an uninhabited logical value.

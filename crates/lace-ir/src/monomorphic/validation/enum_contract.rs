@@ -1,9 +1,9 @@
-//! Adversarial contracts for sealed payload-free enums.
+//! Adversarial contracts for sealed enum definitions and instructions.
 //!
 //! These tests corrupt one redundant definition or instruction relationship
 //! after valid source has crossed every earlier phase. The final publication
-//! seal must rediscover each malformed owner, ordinal, inventory, and result
-//! type rather than trusting private specialization records.
+//! seal must rediscover each malformed owner, ordinal, inventory, payload, and
+//! result type rather than trusting private specialization records.
 
 use super::super::*;
 
@@ -42,7 +42,7 @@ fn a_case_with_the_wrong_owner_local_ordinal_is_rejected() {
 fn construction_rejects_an_unknown_case_ordinal() {
     let mut program = fixture();
     let left = enum_named(&program, "Left").id;
-    let MonomorphicLIRInstructionKind::ConstructEnumCase { case } =
+    let MonomorphicLIRInstructionKind::ConstructEnumCase { case, .. } =
         &mut construction_instruction_mut(&mut program, "make_left").kind
     else {
         unreachable!("the helper selected enum construction")
@@ -57,7 +57,7 @@ fn construction_rejects_an_unknown_case_ordinal() {
 fn construction_rejects_a_case_from_another_enum() {
     let mut program = fixture();
     let right_case = enum_named(&program, "Right").cases[0].id;
-    let MonomorphicLIRInstructionKind::ConstructEnumCase { case } =
+    let MonomorphicLIRInstructionKind::ConstructEnumCase { case, .. } =
         &mut construction_instruction_mut(&mut program, "make_left").kind
     else {
         unreachable!("the helper selected enum construction")
@@ -79,7 +79,39 @@ fn construction_rejects_the_wrong_result_type() {
 }
 
 #[test]
-#[should_panic(expected = "a sealed enum switch covers every case exactly once")]
+#[should_panic(
+    expected = "a sealed enum construction supplies every payload position exactly once"
+)]
+fn construction_rejects_a_missing_payload_initializer() {
+    let mut program = payload_fixture();
+    payload_initializers_mut(&mut program).pop();
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(
+    expected = "a sealed enum construction initializes payload positions in declaration order"
+)]
+fn construction_rejects_reordered_payload_initializers() {
+    let mut program = payload_fixture();
+    payload_initializers_mut(&mut program).swap(0, 1);
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a sealed enum construction operand has its exact payload type")]
+fn construction_rejects_a_wrong_typed_payload_operand() {
+    let mut program = payload_fixture();
+    let marker = function_named(&program, "make_payload").parameters[1].value;
+    payload_initializers_mut(&mut program)[0].value = marker;
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a sealed enum switch covers every runtime-possible case exactly once")]
 fn a_sealed_switch_missing_one_case_is_rejected() {
     let mut program = fixture();
     switch_groups_mut(&mut program).pop();
@@ -198,6 +230,17 @@ fn construction_instruction_mut<'program>(
         .unwrap_or_else(|| panic!("`{function_name}` should construct one enum case"))
 }
 
+fn payload_initializers_mut(
+    program: &mut MonomorphicLIRProgram,
+) -> &mut Vec<MonomorphicLIREnumPayloadInitializer> {
+    let MonomorphicLIRInstructionKind::ConstructEnumCase { initializers, .. } =
+        &mut construction_instruction_mut(program, "make_payload").kind
+    else {
+        unreachable!("the helper selected enum construction")
+    };
+    initializers
+}
+
 fn function_named<'program>(
     program: &'program MonomorphicLIRProgram,
     name: &str,
@@ -238,10 +281,21 @@ fn switch_groups_mut(
 }
 
 fn fixture() -> MonomorphicLIRProgram {
-    let fixture = crate::semantic_test_support::StandardKernelModule::parse(
-        "monomorphic-enum-validation.lace",
-        SOURCE,
-    );
+    lower_fixture("monomorphic-enum-validation.lace", SOURCE)
+}
+
+fn payload_fixture() -> MonomorphicLIRProgram {
+    lower_fixture(
+        "monomorphic-enum-payload-validation.lace",
+        "enum Choice { case Pair(Int32, Bool) }\n\
+         func make_payload(value: Int32, marker: Bool) -> Choice {\n\
+             return Choice.Pair(value, marker)\n\
+         }\n",
+    )
+}
+
+fn lower_fixture(path: &str, source: &str) -> MonomorphicLIRProgram {
+    let fixture = crate::semantic_test_support::StandardKernelModule::parse(path, source);
     let checked = lace_sema::check_module(fixture.kernel_input(), fixture.module())
         .expect("the monomorphic enum fixture should pass semantic checking");
     let generic = crate::lower_checked_program(&checked).expect("fixture should reach generic LIR");

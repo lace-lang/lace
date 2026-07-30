@@ -24,14 +24,16 @@
 //! logical ordinal. This representation gives backends complete checked type
 //! structure while leaving physical aggregation and zero-sized layout open.
 //!
-//! Reachable payload-free enums cross as complete nominal definitions with
-//! owner-qualified case identities. Case construction produces the owning
-//! enum type, and exhaustive switches retain complete disjoint case groups and
-//! typed destinations under the sealed owner. Empty-enum paths retain their
-//! dominating uninhabited source value in an explicit unreachable terminator.
-//! This logical boundary chooses no tag number, width, or storage. A native
-//! backend must make that later representation decision explicitly or refuse
-//! the program.
+//! Reachable enums cross as complete nominal definitions with owner-qualified
+//! case and payload-slot identities. The complete source inventory remains
+//! distinct from the cases that can occur at runtime. Case construction
+//! preserves exact slot/value pairs, and exhaustive switches retain complete
+//! disjoint groups of runtime-possible cases and typed destinations under the
+//! sealed owner.
+//! Empty-enum paths retain their dominating uninhabited source value in an
+//! explicit unreachable terminator. This logical boundary chooses no tag
+//! number, width, or payload storage. A native backend must make those later
+//! representation decisions explicitly or refuse the program.
 //!
 //! A function's control flow is identified independently from how its blocks
 //! happen to be ordered for presentation. Each block identity combines the
@@ -64,9 +66,9 @@ use crate::type_specialization::{
     materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedBlock,
     TypeSpecializedBlockID, TypeSpecializedBranchDestination, TypeSpecializedCallable,
     TypeSpecializedEnumCaseID, TypeSpecializedEnumDefinition, TypeSpecializedEnumID,
-    TypeSpecializedExternalCallable, TypeSpecializedFieldID, TypeSpecializedForeignFunction,
-    TypeSpecializedFunction, TypeSpecializedFunctionID, TypeSpecializedInstruction,
-    TypeSpecializedInstructionKind, TypeSpecializedStructConstructorID,
+    TypeSpecializedEnumPayloadSlotID, TypeSpecializedExternalCallable, TypeSpecializedFieldID,
+    TypeSpecializedForeignFunction, TypeSpecializedFunction, TypeSpecializedFunctionID,
+    TypeSpecializedInstruction, TypeSpecializedInstructionKind, TypeSpecializedStructConstructorID,
     TypeSpecializedStructDefinition, TypeSpecializedStructID, TypeSpecializedTargetOperation,
     TypeSpecializedTerminator, TypeSpecializedTerminatorKind, TypeSpecializedType,
     TypeSpecializedValueID,
@@ -157,11 +159,34 @@ impl MonomorphicLIREnumID {
     }
 }
 
-/// Identifies one payload-free case by nominal owner and source ordinal.
+/// Identifies one case by nominal owner and source ordinal.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct MonomorphicLIREnumCaseID {
     enumeration: MonomorphicLIREnumID,
     ordinal: usize,
+}
+
+/// Identifies one payload position by exact sealed case and source ordinal.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MonomorphicLIREnumPayloadSlotID {
+    case: MonomorphicLIREnumCaseID,
+    ordinal: usize,
+}
+
+impl MonomorphicLIREnumPayloadSlotID {
+    const fn new(case: MonomorphicLIREnumCaseID, ordinal: usize) -> Self {
+        Self { case, ordinal }
+    }
+
+    /// Returns the exact sealed case that owns this slot.
+    pub const fn case(self) -> MonomorphicLIREnumCaseID {
+        self.case
+    }
+
+    /// Returns the declaration position within the owning case payload.
+    pub const fn ordinal(self) -> usize {
+        self.ordinal
+    }
 }
 
 impl MonomorphicLIREnumCaseID {
@@ -836,6 +861,15 @@ impl MonomorphicLIRProgram {
         self.enum_definition(id.enumeration())?.case(id)
     }
 
+    /// Resolves one owner-qualified payload slot exactly.
+    pub fn enum_payload_slot(
+        &self,
+        id: MonomorphicLIREnumPayloadSlotID,
+    ) -> Option<&MonomorphicLIREnumPayloadSlot> {
+        self.enum_definition(id.case().enumeration())?
+            .payload_slot(id)
+    }
+
     /// Returns reachable nominal definitions in deterministic plan order.
     pub fn struct_definitions(&self) -> &[MonomorphicLIRStructDefinition] {
         &self.struct_definitions
@@ -973,7 +1007,7 @@ impl MonomorphicLIRTupleType {
     }
 }
 
-/// One reachable nominal payload-free enum with complete source cases.
+/// One reachable nominal enum with distinct source and runtime inventories.
 #[derive(Debug)]
 pub struct MonomorphicLIREnumDefinition {
     id: MonomorphicLIREnumID,
@@ -981,6 +1015,7 @@ pub struct MonomorphicLIREnumDefinition {
     source_span: Span,
     indexed_case_count: usize,
     cases: Vec<MonomorphicLIREnumCase>,
+    runtime_possible_cases: Vec<MonomorphicLIREnumCaseID>,
 }
 
 impl MonomorphicLIREnumDefinition {
@@ -1009,6 +1044,14 @@ impl MonomorphicLIREnumDefinition {
         &self.cases
     }
 
+    /// Returns the source-ordered subset that can contribute runtime values.
+    ///
+    /// The positions in this slice are not physical tags; each case retains
+    /// its original source ordinal.
+    pub fn runtime_possible_cases(&self) -> &[MonomorphicLIREnumCaseID] {
+        &self.runtime_possible_cases
+    }
+
     /// Resolves a case only when owner, ordinal, and stored identity agree.
     pub fn case(&self, id: MonomorphicLIREnumCaseID) -> Option<&MonomorphicLIREnumCase> {
         (id.enumeration() == self.id)
@@ -1016,15 +1059,27 @@ impl MonomorphicLIREnumDefinition {
             .flatten()
             .filter(|case| case.id == id)
     }
+
+    /// Resolves a slot only when every owner and ordinal agrees.
+    pub fn payload_slot(
+        &self,
+        id: MonomorphicLIREnumPayloadSlotID,
+    ) -> Option<&MonomorphicLIREnumPayloadSlot> {
+        self.case(id.case())?
+            .payload
+            .get(id.ordinal())
+            .filter(|slot| slot.id == id)
+    }
 }
 
-/// One payload-free case in a sealed nominal enum definition.
+/// One complete case in a sealed nominal enum definition.
 #[derive(Debug)]
 pub struct MonomorphicLIREnumCase {
     id: MonomorphicLIREnumCaseID,
     name: String,
     source_span: Span,
     name_span: Span,
+    payload: Vec<MonomorphicLIREnumPayloadSlot>,
 }
 
 impl MonomorphicLIREnumCase {
@@ -1046,6 +1101,48 @@ impl MonomorphicLIREnumCase {
     /// Returns the source extent of the case name.
     pub const fn name_span(&self) -> Span {
         self.name_span
+    }
+
+    /// Returns the complete payload product in declaration order.
+    pub fn payload(&self) -> &[MonomorphicLIREnumPayloadSlot] {
+        &self.payload
+    }
+}
+
+/// One exact sealed payload position and its closed logical type.
+#[derive(Debug)]
+pub struct MonomorphicLIREnumPayloadSlot {
+    id: MonomorphicLIREnumPayloadSlotID,
+    external_label: Option<String>,
+    declaration_evidence_span: Span,
+    type_expression_span: Span,
+    declared_type: MonomorphicLIRType,
+}
+
+impl MonomorphicLIREnumPayloadSlot {
+    /// Returns this slot's exact owner-qualified identity.
+    pub const fn id(&self) -> MonomorphicLIREnumPayloadSlotID {
+        self.id
+    }
+
+    /// Returns the construction label, or `None` for a positional slot.
+    pub fn external_label(&self) -> Option<&str> {
+        self.external_label.as_deref()
+    }
+
+    /// Returns the source evidence introducing this payload position.
+    pub const fn declaration_evidence_span(&self) -> Span {
+        self.declaration_evidence_span
+    }
+
+    /// Returns the source extent of the written type expression.
+    pub const fn type_expression_span(&self) -> Span {
+        self.type_expression_span
+    }
+
+    /// Returns the closed logical type stored in this slot.
+    pub const fn type_(&self) -> MonomorphicLIRType {
+        self.declared_type
     }
 }
 
@@ -1263,7 +1360,7 @@ pub enum MonomorphicLIRType {
     TargetPointer(MonomorphicLIRTargetPointerType),
     /// One canonical nonempty structural tuple shape.
     Tuple(MonomorphicLIRTupleID),
-    /// One exact program-owned nominal payload-free enum instance.
+    /// One exact program-owned nominal enum instance.
     Enum(MonomorphicLIREnumID),
     /// One exact program-owned nominal product instance.
     Struct(MonomorphicLIRStructID),
@@ -1552,8 +1649,13 @@ pub enum MonomorphicLIRInstructionKind {
         /// One owner-qualified operand for every logical field, in order.
         initializers: Vec<MonomorphicLIRStructFieldInitializer>,
     },
-    /// Produces one exact payload-free nominal case value.
-    ConstructEnumCase { case: MonomorphicLIREnumCaseID },
+    /// Produces one exact nominal case from its complete payload product.
+    ConstructEnumCase {
+        /// The exact owner-qualified case being constructed.
+        case: MonomorphicLIREnumCaseID,
+        /// One exact typed operand for every payload position, in order.
+        initializers: Vec<MonomorphicLIREnumPayloadInitializer>,
+    },
     /// Reads one exact logical field from an aggregate SSA value.
     ProjectField {
         /// The already-evaluated aggregate value being projected.
@@ -1603,6 +1705,25 @@ impl MonomorphicLIRStructFieldInitializer {
     }
 
     /// Returns the typed SSA value assigned to the field.
+    pub const fn value(self) -> MonomorphicLIRValueID {
+        self.value
+    }
+}
+
+/// One owner-qualified operand of a complete enum payload construction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MonomorphicLIREnumPayloadInitializer {
+    slot: MonomorphicLIREnumPayloadSlotID,
+    value: MonomorphicLIRValueID,
+}
+
+impl MonomorphicLIREnumPayloadInitializer {
+    /// Returns the exact payload position initialized by this operand.
+    pub const fn slot(self) -> MonomorphicLIREnumPayloadSlotID {
+        self.slot
+    }
+
+    /// Returns the typed SSA value assigned to the payload position.
     pub const fn value(self) -> MonomorphicLIRValueID {
         self.value
     }
@@ -1686,16 +1807,16 @@ pub enum MonomorphicLIRTerminatorKind {
         /// The destination selected when `condition` is false.
         false_destination: MonomorphicLIRBranchDestination,
     },
-    /// Selects one destination from a complete program-owned enum case set.
+    /// Selects one destination from the complete runtime-possible case set.
     ///
     /// Every group is nonempty, targets a distinct edge, and retains cases in
     /// canonical definition order. Groups are ordered by the ascending ordinal
     /// of their first case; their flattened cases need not be globally ordered.
-    /// Together the groups cover each case exactly once.
+    /// Together the groups cover each runtime-possible case exactly once.
     SwitchEnum {
         /// The already-evaluated nominal enum value being selected.
         scrutinee: MonomorphicLIRValueID,
-        /// A complete disjoint partition of cases by selected destination.
+        /// A complete disjoint partition of runtime-possible cases by destination.
         case_groups: Vec<MonomorphicLIREnumSwitchCaseGroup>,
     },
     /// Ends after one available value of a sealed uninhabited logical type.
@@ -1851,7 +1972,7 @@ fn seal_monomorphic_lir(
         .enums
         .iter()
         .map(|definition| seal_enum_definition(draft, definition, &type_identities))
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, MonomorphizationError>>()?;
     let struct_definitions = draft
         .structs
         .iter()
@@ -2058,12 +2179,12 @@ fn seal_external_callable(
     }
 }
 
-/// Seals one complete payload-free enum after all enum IDs are available.
+/// Seals one complete enum after all enum IDs are available.
 fn seal_enum_definition(
     draft: &TypeSpecializationDraft<'_>,
     definition: &TypeSpecializedEnumDefinition,
     identities: &MonomorphicTypeIdentityMap,
-) -> MonomorphicLIREnumDefinition {
+) -> Result<MonomorphicLIREnumDefinition, MonomorphizationError> {
     let source = draft
         .source
         .enum_definition(definition.source)
@@ -2083,15 +2204,43 @@ fn seal_enum_definition(
         .zip(source.cases())
         .map(|(case, source_case)| {
             assert_eq!(case.source, source_case.id());
-            MonomorphicLIREnumCase {
-                id: identities.get_enum_case(draft, case.id),
+            assert_eq!(case.payload.len(), source_case.payload().len());
+            let id = identities.get_enum_case(draft, case.id);
+            let payload = case
+                .payload
+                .iter()
+                .zip(source_case.payload())
+                .map(|(slot, source_slot)| {
+                    assert_eq!(slot.source, source_slot.id());
+                    Ok(MonomorphicLIREnumPayloadSlot {
+                        id: identities.get_enum_payload_slot(draft, slot.id),
+                        external_label: slot.external_label.clone(),
+                        declaration_evidence_span: slot.declaration_evidence_span,
+                        type_expression_span: slot.type_expression_span,
+                        declared_type: seal_type(
+                            draft,
+                            identities,
+                            slot.declared_type,
+                            Some(slot.type_expression_span),
+                        )?,
+                    })
+                })
+                .collect::<Result<Vec<_>, MonomorphizationError>>()?;
+            Ok(MonomorphicLIREnumCase {
+                id,
                 name: case.name.clone(),
                 source_span: case.source_span,
                 name_span: case.name_span,
-            }
+                payload,
+            })
         })
+        .collect::<Result<Vec<_>, MonomorphizationError>>()?;
+    let runtime_possible_cases = definition
+        .runtime_possible_cases
+        .iter()
+        .map(|case| identities.get_enum_case(draft, *case))
         .collect();
-    MonomorphicLIREnumDefinition {
+    Ok(MonomorphicLIREnumDefinition {
         id,
         display_name: declaration_name(draft.source, source.declaration())
             .unwrap_or("<anonymous>")
@@ -2099,7 +2248,8 @@ fn seal_enum_definition(
         source_span: source.source_span(),
         indexed_case_count: source.cases().len(),
         cases,
-    }
+        runtime_possible_cases,
+    })
 }
 
 /// Seals one complete nominal definition after every nominal ID is available.
@@ -2391,11 +2541,20 @@ fn seal_instruction(
                 })
                 .collect(),
         },
-        TypeSpecializedInstructionKind::ConstructEnumCase { case } => {
+        TypeSpecializedInstructionKind::ConstructEnumCase { case, initializers } => {
             MonomorphicLIRInstructionKind::ConstructEnumCase {
                 case: body_sealing
                     .type_identities
                     .get_enum_case(body_sealing.draft, *case),
+                initializers: initializers
+                    .iter()
+                    .map(|initializer| MonomorphicLIREnumPayloadInitializer {
+                        slot: body_sealing
+                            .type_identities
+                            .get_enum_payload_slot(body_sealing.draft, initializer.slot),
+                        value: identities.get_value(initializer.value),
+                    })
+                    .collect(),
             }
         }
         TypeSpecializedInstructionKind::ProjectField { base, field } => {
@@ -2680,6 +2839,20 @@ impl MonomorphicTypeIdentityMap {
             .enum_case(source)
             .expect("a specialized enum case names one exact case");
         MonomorphicLIREnumCaseID::new(self.get_enum(source.enumeration()), source.ordinal())
+    }
+
+    fn get_enum_payload_slot(
+        &self,
+        draft: &TypeSpecializationDraft<'_>,
+        source: TypeSpecializedEnumPayloadSlotID,
+    ) -> MonomorphicLIREnumPayloadSlotID {
+        draft
+            .enum_payload_slot(source)
+            .expect("a specialized enum payload slot names one exact position");
+        MonomorphicLIREnumPayloadSlotID::new(
+            self.get_enum_case(draft, source.case()),
+            source.ordinal(),
+        )
     }
 
     /// Resolves one predeclared specialized nominal identity exactly.

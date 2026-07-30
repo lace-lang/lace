@@ -100,9 +100,42 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
             format_term(draft.source, draft.plan, enumeration.type_.term()),
         )
         .expect("writing to a string cannot fail");
+        let has_payloads = enumeration
+            .cases
+            .iter()
+            .any(|case| !case.payload.is_empty());
         for case in &enumeration.cases {
-            writeln!(output, "  case #{} {}", case.id.ordinal(), case.name,)
-                .expect("writing to a string cannot fail");
+            if !has_payloads {
+                writeln!(output, "  case #{} {}", case.id.ordinal(), case.name,)
+                    .expect("writing to a string cannot fail");
+                continue;
+            }
+            let payload = case
+                .payload
+                .iter()
+                .map(|slot| {
+                    let type_ = format_term(draft.source, draft.plan, slot.declared_type.term());
+                    match &slot.external_label {
+                        Some(label) => format!("{label}: {type_}"),
+                        None => type_,
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let runtime = if enumeration.runtime_possible_cases.contains(&case.id) {
+                "possible"
+            } else {
+                "impossible"
+            };
+            let payload = (!payload.is_empty()).then(|| format!("({payload})"));
+            writeln!(
+                output,
+                "  case #{} {}{} [runtime: {runtime}]",
+                case.id.ordinal(),
+                case.name,
+                payload.as_deref().unwrap_or(""),
+            )
+            .expect("writing to a string cannot fail");
         }
     }
     for structure in &draft.structs {
@@ -282,21 +315,47 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         )
                         .expect("writing to a string cannot fail");
                     }
-                    TypeSpecializedInstructionKind::ConstructEnumCase { case } => {
+                    TypeSpecializedInstructionKind::ConstructEnumCase { case, initializers } => {
                         let definition = draft
                             .enum_definition(case.enumeration())
                             .expect("a rendered enum construction belongs to its draft");
                         let case = draft
                             .enum_case(*case)
                             .expect("a rendered enum construction retains exact case identity");
-                        writeln!(
-                            output,
-                            "    %{result} = construct case {}@enum<{}>.{} : {type_}",
-                            enum_name(draft, definition.source),
-                            definition.id.index(),
-                            case.name,
-                        )
-                        .expect("writing to a string cannot fail");
+                        let initializers = initializers
+                            .iter()
+                            .map(|initializer| {
+                                let slot = draft
+                                    .enum_payload_slot(initializer.slot)
+                                    .expect("a rendered enum initializer belongs to its case");
+                                match &slot.external_label {
+                                    Some(label) => {
+                                        format!("{label}: %{}", initializer.value.index())
+                                    }
+                                    None => format!("%{}", initializer.value.index()),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if initializers.is_empty() {
+                            writeln!(
+                                output,
+                                "    %{result} = construct case {}@enum<{}>.{} : {type_}",
+                                enum_name(draft, definition.source),
+                                definition.id.index(),
+                                case.name,
+                            )
+                            .expect("writing to a string cannot fail");
+                        } else {
+                            writeln!(
+                                output,
+                                "    %{result} = construct case {}@enum<{}>.{}({initializers}) : {type_}",
+                                enum_name(draft, definition.source),
+                                definition.id.index(),
+                                case.name,
+                            )
+                            .expect("writing to a string cannot fail");
+                        }
                     }
                     TypeSpecializedInstructionKind::ProjectField { base, field } => {
                         let definition = draft

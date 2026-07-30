@@ -94,12 +94,43 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
     for definition in program.enum_definitions() {
         writeln!(output, "enum {}", format_enum_reference(definition),)
             .expect("writing to a string cannot fail");
+        let has_payloads = definition
+            .cases()
+            .iter()
+            .any(|case| !case.payload().is_empty());
         for case in definition.cases() {
+            if !has_payloads {
+                writeln!(
+                    output,
+                    "  case {}@case<{}>",
+                    case.name(),
+                    case.id().ordinal(),
+                )
+                .expect("writing to a string cannot fail");
+                continue;
+            }
+            let payload = case
+                .payload()
+                .iter()
+                .map(|slot| {
+                    let type_ = format_type(program, slot.type_());
+                    slot.external_label()
+                        .map_or(type_.clone(), |label| format!("{label}: {type_}"))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let runtime = if definition.runtime_possible_cases().contains(&case.id()) {
+                "possible"
+            } else {
+                "impossible"
+            };
+            let payload = (!payload.is_empty()).then(|| format!("({payload})"));
             writeln!(
                 output,
-                "  case {}@case<{}>",
+                "  case {}@case<{}>{} [runtime: {runtime}]",
                 case.name(),
                 case.id().ordinal(),
+                payload.as_deref().unwrap_or(""),
             )
             .expect("writing to a string cannot fail");
         }
@@ -281,20 +312,45 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         )
                         .expect("writing to a string cannot fail");
                     }
-                    MonomorphicLIRInstructionKind::ConstructEnumCase { case } => {
+                    MonomorphicLIRInstructionKind::ConstructEnumCase { case, initializers } => {
                         let definition = program
                             .enum_definition(case.enumeration())
                             .expect("a rendered enum construction belongs to its program");
                         let case = definition
                             .case(*case)
                             .expect("a rendered construction retains exact case identity");
-                        writeln!(
-                            output,
-                            "    %{result} = construct case {}.{} : {type_}",
-                            format_enum_reference(definition),
-                            case.name(),
-                        )
-                        .expect("writing to a string cannot fail");
+                        let initializers = initializers
+                            .iter()
+                            .map(|initializer| {
+                                let slot = definition
+                                    .payload_slot(initializer.slot())
+                                    .expect("a rendered enum initializer belongs to its case");
+                                match slot.external_label() {
+                                    Some(label) => {
+                                        format!("{label}: %{}", initializer.value().index())
+                                    }
+                                    None => format!("%{}", initializer.value().index()),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if initializers.is_empty() {
+                            writeln!(
+                                output,
+                                "    %{result} = construct case {}.{} : {type_}",
+                                format_enum_reference(definition),
+                                case.name(),
+                            )
+                            .expect("writing to a string cannot fail");
+                        } else {
+                            writeln!(
+                                output,
+                                "    %{result} = construct case {}.{}({initializers}) : {type_}",
+                                format_enum_reference(definition),
+                                case.name(),
+                            )
+                            .expect("writing to a string cannot fail");
+                        }
                     }
                     MonomorphicLIRInstructionKind::ProjectField { base, field } => {
                         let (definition, stored) = resolve_field(program, *field);

@@ -48,7 +48,7 @@
 //! locals through memory.
 //!
 //! A checked enum match evaluates its scrutinee exactly once, expands the sparse
-//! best-match decision against the semantic definition's complete private case
+//! best-match decision against the semantic definition's runtime-possible case
 //! inventory, and emits one logical switch group per selected source arm.
 //! Statement and expression forms share the same join construction, with outer
 //! mutable locals followed by the optional expression result. An empty enum
@@ -84,9 +84,9 @@ use lace_source::Span;
 use crate::generic_cfg_builder::{GenericLIRCFGConstructionError, GenericLIRFunctionBuilder};
 use crate::{
     GenericLIRBlockID, GenericLIRBranchDestination, GenericLIRCallableReference,
-    GenericLIREnumSwitchCaseGroup, GenericLIRFunction, GenericLIRFunctionID,
-    GenericLIRInstructionKind, GenericLIRStructFieldInitializer, GenericLIRTerminatorKind,
-    GenericLIRType, GenericLIRValueID, LIRCallAuthorization,
+    GenericLIREnumPayloadInitializer, GenericLIREnumSwitchCaseGroup, GenericLIRFunction,
+    GenericLIRFunctionID, GenericLIRInstructionKind, GenericLIRStructFieldInitializer,
+    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID, LIRCallAuthorization,
 };
 
 use super::Lowerer;
@@ -488,13 +488,13 @@ impl CheckedFunctionCFGLowerer {
         }
     }
 
-    /// Lowers one checked statement match through its complete logical cases.
+    /// Lowers one checked statement match through runtime-possible cases.
     ///
     /// The semantic plan selects source arms sparsely because hidden case
     /// identities cannot cross a use-site visibility boundary. Generic
-    /// lowering may consult the compiler-private definition: it expands every
-    /// exact case in canonical order, grouping every case selected by one
-    /// fallback arm under its single body destination.
+    /// lowering may consult compiler-private inhabitation evidence: it expands
+    /// every case not disproved at runtime in canonical source order, grouping
+    /// every case selected by one fallback arm under its single destination.
     fn lower_match_statement(&mut self, matched: &HIRMatchStatement, lowerer: &mut Lowerer<'_>) {
         let outer_local_values = self.local_values.fork();
         let LoweredExpression::Continues(scrutinee) =
@@ -664,7 +664,7 @@ impl CheckedFunctionCFGLowerer {
         LoweredExpression::Continues(result)
     }
 
-    /// Expands one visibility-safe decision over the complete private enum.
+    /// Expands one visibility-safe decision over runtime-possible cases.
     fn expand_match_decision(
         &self,
         decision: &HIRMatchDecisionPlan,
@@ -677,14 +677,26 @@ impl CheckedFunctionCFGLowerer {
             .definition(decision.enum_id())
             .expect("a checked match decision retains its complete local enum");
         assert!(
-            !definition.cases().is_empty(),
-            "an empty enum scrutinee cannot continue to a logical switch"
+            definition.cases().iter().any(|case| {
+                lowerer
+                    .program
+                    .enum_case_may_be_inhabited(case.id())
+                    .expect("a matched enum retains only local checked cases")
+            }),
+            "a statically uninhabited enum scrutinee cannot continue to a logical switch",
         );
         let mut cases_by_arm = vec![Vec::new(); arm_blocks.len()];
         for case in definition.cases() {
+            if !lowerer
+                .program
+                .enum_case_may_be_inhabited(case.id())
+                .expect("a matched enum retains only local checked cases")
+            {
+                continue;
+            }
             let selected = decision
                 .selected_arm(case.id())
-                .expect("an exhaustive checked plan selects every complete enum case");
+                .expect("an exhaustive checked plan selects every runtime-possible enum case");
             cases_by_arm
                 .get_mut(selected.index())
                 .expect("a checked match decision selects one source arm block")
@@ -1184,17 +1196,25 @@ impl CheckedFunctionCFGLowerer {
                 ))
             }
             HIRExpression::EnumCaseConstruction(construction) => {
-                assert!(
-                    construction.initializers().is_empty(),
-                    "generic-LIR readiness excludes payload-bearing enum construction",
-                );
+                let mut initializers = Vec::with_capacity(construction.initializers().len());
+                for initializer in construction.initializers() {
+                    let LoweredExpression::Continues(value) =
+                        self.lower_expression(initializer.value(), lowerer)
+                    else {
+                        return LoweredExpression::DoesNotContinue;
+                    };
+                    initializers.push(GenericLIREnumPayloadInitializer {
+                        slot: lowerer.lower_enum_payload_slot(initializer.slot()),
+                        value,
+                    });
+                }
                 let result_type =
                     lowerer.lower_checked_type(construction.checked_type(), &self.normalization);
                 let case = lowerer.lower_enum_case(construction.case());
                 LoweredExpression::Continues(self.emit_instruction(
                     result_type,
                     Some(construction.span()),
-                    GenericLIRInstructionKind::ConstructEnumCase { case },
+                    GenericLIRInstructionKind::ConstructEnumCase { case, initializers },
                 ))
             }
             HIRExpression::Match(matched) => self.lower_match_expression(matched, lowerer),

@@ -73,7 +73,7 @@ fn generic_definitions_and_construction_preserve_nominal_case_identity() {
             )
         })
         .expect("north should contain one enum-case construction");
-    let GenericLIRInstructionKind::ConstructEnumCase { case } = construction.kind() else {
+    let GenericLIRInstructionKind::ConstructEnumCase { case, .. } = construction.kind() else {
         unreachable!("the search selected enum construction")
     };
     assert_eq!(*case, direction.cases()[0].id());
@@ -242,7 +242,7 @@ fn planning_and_monomorphization_keep_only_reachable_enum_instances() {
             )
         })
         .expect("north should retain one sealed enum construction");
-    let MonomorphicLIRInstructionKind::ConstructEnumCase { case } = instruction.kind() else {
+    let MonomorphicLIRInstructionKind::ConstructEnumCase { case, .. } = instruction.kind() else {
         unreachable!("the search selected enum construction")
     };
     assert_eq!(*case, direction.cases()[0].id());

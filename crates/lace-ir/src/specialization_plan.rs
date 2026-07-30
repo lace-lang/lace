@@ -8,13 +8,14 @@
 //! Planning does not clone executable bodies. It discovers reachable
 //! template/environment pairs, normalizes the compile-time facts that make up
 //! their keys, and records exact call edges. Closing runtime types also reserves
-//! exact nominal instances. Payload-free enum instances retain their complete
-//! case set without choosing a tag representation. A reachable logical switch
-//! closes its scrutinee type, exact nominal instance, and source case groups so
-//! later materialization can rehome every case without repeating type
-//! interpretation. A separate worklist closes
-//! struct instances' ordered stored fields and transitively discovers every
-//! contained nominal type, without copying unused generic-LIR definitions.
+//! exact nominal instances. Enum instances retain complete source payload
+//! products and a distinct runtime-possible case subset without choosing tag or
+//! payload representation. A reachable logical switch closes its scrutinee
+//! type, exact nominal instance, and runtime case groups so later
+//! materialization can rehome every case without repeating type interpretation.
+//! A separate worklist closes struct instances' ordered stored fields and
+//! transitively discovers every contained nominal type, without copying unused
+//! generic-LIR definitions.
 //! Generic nominal applications reconstruct their source telescope from the
 //! closed specialization key. Nominal keys contain the canonical closed type
 //! as well as the source definition, so equal applications share one instance
@@ -523,19 +524,20 @@ fn planned_value_type(
     panic!("every planned switch value has one aligned closed definition")
 }
 
-/// Exact nominal meaning retained for one payload-free case construction.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Exact nominal meaning retained for one enum case construction.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PlannedEnumCaseConstruction {
     pub(crate) enumeration: PlannedEnumInstanceID,
     pub(crate) case: GenericLIREnumCaseID,
+    pub(crate) slots: Vec<crate::GenericLIREnumPayloadSlotID>,
 }
 
 /// Planner-closed meaning aligned with one exact generic-LIR terminator.
 ///
 /// Ordinary transfers need no type-level evidence after their function values
 /// are closed. A logical enum switch additionally retains the planned nominal
-/// instance and its complete source cases so specialization cannot re-home
-/// case ordinals under an unrelated equal-shaped enum.
+/// instance and its runtime-possible source cases so specialization cannot
+/// re-home case ordinals under an unrelated equal-shaped enum.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PlannedTerminatorClosure {
     Return,
@@ -545,7 +547,7 @@ pub(crate) enum PlannedTerminatorClosure {
     Unreachable,
 }
 
-/// Exact nominal meaning retained for one complete logical enum switch.
+/// Exact nominal meaning retained for one complete runtime enum switch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PlannedEnumSwitchClosure {
     pub(crate) source_scrutinee: GenericLIRValueID,
@@ -593,25 +595,52 @@ impl PlannedEnumSpecializationKey {
     }
 }
 
-/// One exact source case retained in a planned enum instance.
+/// The closed type of one exact source payload slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlannedEnumPayloadSlotClosure {
+    source: crate::GenericLIREnumPayloadSlotID,
+    type_: CanonicalSpecializationTermID,
+}
+
+impl PlannedEnumPayloadSlotClosure {
+    /// Returns the owner-qualified generic-LIR payload-slot identity.
+    pub const fn source(self) -> crate::GenericLIREnumPayloadSlotID {
+        self.source
+    }
+
+    /// Returns the payload type closed under the owning enum instance.
+    pub const fn type_(self) -> CanonicalSpecializationTermID {
+        self.type_
+    }
+}
+
+/// One exact source case retained in a planned enum instance.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlannedEnumCaseClosure {
     source: GenericLIREnumCaseID,
+    payload: Vec<PlannedEnumPayloadSlotClosure>,
 }
 
 impl PlannedEnumCaseClosure {
     /// Returns the owner-qualified generic-LIR case identity.
-    pub const fn source(self) -> GenericLIREnumCaseID {
+    pub const fn source(&self) -> GenericLIREnumCaseID {
         self.source
+    }
+
+    /// Returns the complete source-ordered closed payload product.
+    pub fn payload(&self) -> &[PlannedEnumPayloadSlotClosure] {
+        &self.payload
     }
 }
 
-/// One reachable payload-free nominal enum and its complete case inventory.
+/// One reachable nominal enum and its distinct source/runtime inventories.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlannedEnumInstance {
     id: PlannedEnumInstanceID,
     key: PlannedEnumSpecializationKey,
-    cases: Vec<PlannedEnumCaseClosure>,
+    cases: Option<Vec<PlannedEnumCaseClosure>>,
+    runtime_possible_cases: Vec<GenericLIREnumCaseID>,
+    metadata_identity_closure_complete: bool,
 }
 
 impl PlannedEnumInstance {
@@ -627,7 +656,17 @@ impl PlannedEnumInstance {
 
     /// Returns cases in source definition order.
     pub fn cases(&self) -> &[PlannedEnumCaseClosure] {
-        &self.cases
+        self.cases
+            .as_deref()
+            .expect("every published enum instance has closed source cases")
+    }
+
+    /// Returns source-ordered cases that may contribute runtime values.
+    ///
+    /// Positions in this slice are closure order only; they are not physical
+    /// tags and do not replace the case IDs' source ordinals.
+    pub fn runtime_possible_cases(&self) -> &[GenericLIREnumCaseID] {
+        &self.runtime_possible_cases
     }
 }
 
@@ -679,6 +718,8 @@ pub struct PlannedStructInstance {
     id: PlannedStructInstanceID,
     key: PlannedStructSpecializationKey,
     fields: Option<Vec<PlannedStructFieldClosure>>,
+    metadata_identity_closure_complete: bool,
+    runtime_reachability_closed: bool,
 }
 
 impl PlannedStructInstance {
@@ -1199,6 +1240,24 @@ fn struct_source_for_generic_declaration(
     Some(structure)
 }
 
+/// One nominal source template active on a by-value containment path.
+///
+/// Source template identity, rather than a particular closed application,
+/// catches expanding generic recursion. Distinguishing structs from enums keeps
+/// equal arena ordinals unrelated while allowing one proof to span both kinds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AggregateTemplate {
+    Enum(GenericLIREnumID),
+    Struct(GenericLIRStructID),
+}
+
+/// One exact planned instance active during metadata-identity closure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MetadataAggregateInstance {
+    Enum(PlannedEnumInstanceID),
+    Struct(PlannedStructInstanceID),
+}
+
 struct Planner<'program> {
     program: &'program GenericLIRProgram,
     id: MonomorphizationPlanID,
@@ -1303,20 +1362,11 @@ impl<'program> Planner<'program> {
             self.close_instance_runtime(PlannedFunctionInstanceID::new(self.id, index))?;
         }
 
-        // Nominal closure is a second worklist because closing one field type
-        // can discover another struct. Function traversal reserves the roots;
-        // this loop computes their complete transitive field-type closure.
-        // Recursive descent within one root retains the active source-template
-        // lineage, while this outer cursor gives every independently reserved
-        // root the same deterministic treatment.
-        let mut next_struct = 0;
-        while next_struct < self.structs.len() {
-            self.close_struct_instance(
-                PlannedStructInstanceID::new(self.id, next_struct),
-                &mut Vec::new(),
-            )?;
-            next_struct += 1;
-        }
+        // Runtime closure descends eagerly from each callable type through
+        // every struct field and runtime-possible enum payload. Complete
+        // payload metadata may additionally reserve structs reachable only
+        // through impossible cases; those definitions close separately and
+        // intentionally do not become runtime-layout roots here.
 
         let plan = MonomorphizationPlan {
             id: self.id,
@@ -1542,34 +1592,43 @@ impl<'program> Planner<'program> {
         span: Option<Span>,
     ) -> Result<CanonicalSpecializationTermID, MonomorphizationPlanningError> {
         let closed = self.close_term(source, context, span)?;
-        self.reserve_runtime_type_reachability(closed);
+        self.close_runtime_type_reachability(closed, span, &mut Vec::new())?;
         Ok(closed)
     }
 
-    /// Reserves nominal definitions reachable through one already-closed type.
+    /// Closes definitions and containment reachable through one runtime type.
     ///
     /// Canonical closure is also used for compile-time specialization facts,
     /// where a tuple-shaped term must not make runtime definitions reachable.
     /// This separate traversal applies only at runtime type sites and follows
     /// structural tuple elements until it reaches nominal leaves.
-    fn reserve_runtime_type_reachability(&mut self, closed: CanonicalSpecializationTermID) {
+    fn close_runtime_type_reachability(
+        &mut self,
+        closed: CanonicalSpecializationTermID,
+        span: Option<Span>,
+        lineage: &mut Vec<AggregateTemplate>,
+    ) -> Result<(), MonomorphizationPlanningError> {
         if let Some(enumeration) = self.enum_source_for_closed_type(closed) {
-            self.reserve_enum_instance(enumeration, closed);
-            return;
+            let instance = self.reserve_enum_instance(enumeration, closed);
+            return self.close_enum_instance(instance, span, lineage);
         }
         if let Some(structure) = self.struct_source_for_closed_type(closed) {
-            self.reserve_struct_instance(structure, closed);
-            return;
+            if lineage.contains(&AggregateTemplate::Struct(structure)) {
+                return Err(self.recursive_aggregate_containment_diagnostic(span));
+            }
+            let instance = self.reserve_struct_instance(structure, closed);
+            return self.close_struct_instance(instance, lineage);
         }
         let kind = self.terms[closed.index].kind.clone();
         if let CanonicalSpecializationTermKind::TupleType { elements } = kind {
             for element in elements {
-                self.reserve_runtime_type_reachability(element);
+                self.close_runtime_type_reachability(element, span, lineage)?;
             }
             if self.runtime_tuple_type_set.insert(closed) {
                 self.runtime_tuple_types.push(closed);
             }
         }
+        Ok(())
     }
 
     fn reserve_enum_instance(
@@ -1586,14 +1645,244 @@ impl<'program> Planner<'program> {
             .enum_definition(source)
             .expect("a reachable enum type names a local generic-LIR definition");
         let id = PlannedEnumInstanceID::new(self.id, self.enums.len());
-        let cases = definition
-            .cases()
-            .iter()
-            .map(|case| PlannedEnumCaseClosure { source: case.id() })
-            .collect();
-        self.enums.push(PlannedEnumInstance { id, key, cases });
+        self.enums.push(PlannedEnumInstance {
+            id,
+            key,
+            cases: None,
+            runtime_possible_cases: definition.runtime_possible_cases().to_vec(),
+            metadata_identity_closure_complete: false,
+        });
         self.enum_keys.insert(key, id);
         id
+    }
+
+    /// Closes source payload types before following runtime containment.
+    ///
+    /// Complete cases are metadata even when a case is impossible. Their
+    /// payload types must therefore close and reserve the identities needed by
+    /// monomorphic LIR, while only `runtime_possible_cases` contribute storage
+    /// edges. Publishing the complete case vector before reserving nested type
+    /// identities breaks recursive metadata graphs without weakening the later
+    /// runtime-cycle proof.
+    fn close_enum_definition(
+        &mut self,
+        id: PlannedEnumInstanceID,
+        span: Option<Span>,
+    ) -> Result<(), MonomorphizationPlanningError> {
+        if self.enums[id.index].cases.as_ref().is_some() {
+            return Ok(());
+        }
+        let source = self.enums[id.index].key.source;
+        let source_cases = self
+            .program
+            .enum_definition(source)
+            .expect("a planned enum retains its generic-LIR definition")
+            .cases()
+            .iter()
+            .map(|case| {
+                (
+                    case.id(),
+                    case.payload()
+                        .iter()
+                        .map(|slot| {
+                            (
+                                slot.id(),
+                                slot.declared_type().term(),
+                                Some(slot.type_expression_span()),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let context = ClosingContext::default();
+        let mut cases = Vec::with_capacity(source_cases.len());
+        for (source, payload) in source_cases {
+            let mut closed_payload = Vec::with_capacity(payload.len());
+            for (source, type_, type_span) in payload {
+                let type_ = self.close_term(type_, &context, type_span.or(span))?;
+                closed_payload.push(PlannedEnumPayloadSlotClosure { source, type_ });
+            }
+            cases.push(PlannedEnumCaseClosure {
+                source,
+                payload: closed_payload,
+            });
+        }
+        assert!(self.enums[id.index].cases.replace(cases).is_none());
+
+        Ok(())
+    }
+
+    /// Reserves definitions required to name a complete source payload type.
+    ///
+    /// This traversal does not assert storage reachability. In particular, a
+    /// nominal mentioned only by an impossible case remains representable
+    /// metadata without making that case participate in finite-layout cycles.
+    fn reserve_payload_type_identities(
+        &mut self,
+        closed: CanonicalSpecializationTermID,
+        span: Option<Span>,
+    ) -> Result<(), MonomorphizationPlanningError> {
+        self.reserve_payload_type_identities_with_lineage(closed, span, &mut Vec::new())
+    }
+
+    /// Closes the finite definition graph needed to name one payload type.
+    ///
+    /// Revisiting the same exact instance closes an ordinary recursive metadata
+    /// graph. Revisiting one source template through a distinct application is
+    /// instead an expanding graph with no finite set of closed definitions.
+    fn reserve_payload_type_identities_with_lineage(
+        &mut self,
+        closed: CanonicalSpecializationTermID,
+        span: Option<Span>,
+        lineage: &mut Vec<(AggregateTemplate, MetadataAggregateInstance)>,
+    ) -> Result<(), MonomorphizationPlanningError> {
+        if let Some(enumeration) = self.enum_source_for_closed_type(closed) {
+            let instance = self.reserve_enum_instance(enumeration, closed);
+            if self.enums[instance.index].metadata_identity_closure_complete {
+                return Ok(());
+            }
+            let template = AggregateTemplate::Enum(enumeration);
+            let exact = MetadataAggregateInstance::Enum(instance);
+            if let Some((_, active)) = lineage
+                .iter()
+                .find(|(active_template, _)| *active_template == template)
+            {
+                return if *active == exact {
+                    Ok(())
+                } else {
+                    Err(self.recursive_aggregate_metadata_diagnostic(span))
+                };
+            }
+            lineage.push((template, exact));
+            self.close_enum_definition(instance, span)?;
+            let payload_types = self.enums[instance.index]
+                .cases()
+                .iter()
+                .flat_map(PlannedEnumCaseClosure::payload)
+                .map(|slot| {
+                    let source = self
+                        .program
+                        .enum_payload_slot(slot.source())
+                        .expect("planned payload metadata retains its source slot");
+                    (slot.type_(), Some(source.type_expression_span()))
+                })
+                .collect::<Vec<_>>();
+            for (type_, type_span) in payload_types {
+                if let Err(error) = self.reserve_payload_type_identities_with_lineage(
+                    type_,
+                    type_span.or(span),
+                    lineage,
+                ) {
+                    assert_eq!(lineage.pop(), Some((template, exact)));
+                    return Err(error);
+                }
+            }
+            assert_eq!(lineage.pop(), Some((template, exact)));
+            self.enums[instance.index].metadata_identity_closure_complete = true;
+            return Ok(());
+        }
+        if let Some(structure) = self.struct_source_for_closed_type(closed) {
+            let instance = self.reserve_struct_instance(structure, closed);
+            if self.structs[instance.index].metadata_identity_closure_complete {
+                return Ok(());
+            }
+            let template = AggregateTemplate::Struct(structure);
+            let exact = MetadataAggregateInstance::Struct(instance);
+            if let Some((_, active)) = lineage
+                .iter()
+                .find(|(active_template, _)| *active_template == template)
+            {
+                return if *active == exact {
+                    Ok(())
+                } else {
+                    Err(self.recursive_aggregate_metadata_diagnostic(span))
+                };
+            }
+            lineage.push((template, exact));
+            self.close_struct_definition(instance, span)?;
+            let source = self
+                .program
+                .struct_definition(structure)
+                .expect("planned struct metadata retains its source definition");
+            let field_types = self.structs[instance.index]
+                .fields()
+                .iter()
+                .zip(source.fields())
+                .map(|(field, source)| (field.type_(), Some(source.annotation_span())))
+                .collect::<Vec<_>>();
+            for (type_, type_span) in field_types {
+                if let Err(error) = self.reserve_payload_type_identities_with_lineage(
+                    type_,
+                    type_span.or(span),
+                    lineage,
+                ) {
+                    assert_eq!(lineage.pop(), Some((template, exact)));
+                    return Err(error);
+                }
+            }
+            assert_eq!(lineage.pop(), Some((template, exact)));
+            self.structs[instance.index].metadata_identity_closure_complete = true;
+            return Ok(());
+        }
+        let kind = self.terms[closed.index].kind.clone();
+        if let CanonicalSpecializationTermKind::TupleType { elements } = kind {
+            for element in elements {
+                self.reserve_payload_type_identities_with_lineage(element, span, lineage)?;
+            }
+            if self.runtime_tuple_type_set.insert(closed) {
+                self.runtime_tuple_types.push(closed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Follows only payloads that can occur in a runtime enum value.
+    fn close_enum_instance(
+        &mut self,
+        id: PlannedEnumInstanceID,
+        span: Option<Span>,
+        lineage: &mut Vec<AggregateTemplate>,
+    ) -> Result<(), MonomorphizationPlanningError> {
+        self.close_enum_definition(id, span)?;
+        let source = self.enums[id.index].key.source;
+        let template = AggregateTemplate::Enum(source);
+        if lineage.contains(&template) {
+            return Err(self.recursive_aggregate_containment_diagnostic(span));
+        }
+        lineage.push(template);
+
+        let runtime_cases = self.enums[id.index].runtime_possible_cases.clone();
+        let runtime_payload_types = runtime_cases
+            .iter()
+            .flat_map(|case| {
+                self.enums[id.index]
+                    .cases()
+                    .iter()
+                    .find(|closed| closed.source() == *case)
+                    .expect("runtime cases belong to the complete closed inventory")
+                    .payload()
+            })
+            .map(|slot| {
+                let source = self
+                    .program
+                    .enum_payload_slot(slot.source())
+                    .expect("runtime payload closure retains its exact source slot");
+                (slot.type_(), Some(source.type_expression_span()))
+            })
+            .collect::<Vec<_>>();
+        for (type_, payload_span) in runtime_payload_types {
+            if let Err(error) =
+                self.close_runtime_type_reachability(type_, payload_span.or(span), lineage)
+            {
+                assert_eq!(lineage.pop(), Some(template));
+                return Err(error);
+            }
+        }
+        assert_eq!(lineage.pop(), Some(template));
+        self.reserve_payload_type_identities(self.enums[id.index].key.type_, span)?;
+        Ok(())
     }
 
     fn enum_source_for_closed_type(
@@ -1623,6 +1912,8 @@ impl<'program> Planner<'program> {
             id,
             key,
             fields: None,
+            metadata_identity_closure_complete: false,
+            runtime_reachability_closed: false,
         });
         self.struct_keys.insert(key, id);
         id
@@ -1712,42 +2003,20 @@ impl<'program> Planner<'program> {
         }
     }
 
-    /// Closes and validates one stored field under its owning instance.
-    ///
-    /// This is the native-layout readiness boundary for generic struct fields.
-    /// The whole source annotation is retained while descending through tuples,
-    /// so an unsupported nested leaf or recursive nominal child diagnoses the
-    /// field contract that requested the invalid layout.
-    fn close_struct_field_type(
-        &mut self,
-        source: GenericLIRCompileTimeTermID,
-        context: &ClosingContext,
-        span: Option<Span>,
-        lineage: &mut Vec<GenericLIRStructID>,
-    ) -> Result<CanonicalSpecializationTermID, MonomorphizationPlanningError> {
-        let closed = self.close_term(source, context, span)?;
-        self.close_struct_field_reachability(closed, span, lineage)?;
-        Ok(closed)
-    }
-
     /// Follows the by-value runtime shape of one closed stored-field type.
     fn close_struct_field_reachability(
         &mut self,
         closed: CanonicalSpecializationTermID,
         span: Option<Span>,
-        lineage: &mut Vec<GenericLIRStructID>,
+        lineage: &mut Vec<AggregateTemplate>,
     ) -> Result<(), MonomorphizationPlanningError> {
         if let Some(source) = self.enum_source_for_closed_type(closed) {
-            self.reserve_enum_instance(source, closed);
-            return Ok(());
+            let instance = self.reserve_enum_instance(source, closed);
+            return self.close_enum_instance(instance, span, lineage);
         }
         if let Some(source) = self.struct_source_for_closed_type(closed) {
-            if lineage.contains(&source) {
-                return Err(self.diagnostic(
-                    "recursive by-value struct containment after specialization",
-                    span,
-                    "this field re-enters an active struct template by value",
-                ));
+            if lineage.contains(&AggregateTemplate::Struct(source)) {
+                return Err(self.recursive_aggregate_containment_diagnostic(span));
             }
             let child = self.reserve_struct_instance(source, closed);
             return self.close_struct_instance(child, lineage);
@@ -1781,21 +2050,18 @@ impl<'program> Planner<'program> {
         }
     }
 
-    /// Closes a reserved definition under its exact nominal application.
+    /// Closes one struct's source fields as representational metadata.
     ///
-    /// Direct definitions use the empty context. A generic instance key names
-    /// the outer `Generic` declaration and retains the canonical arguments for
-    /// its struct telescope; installing that frame closes each binder-bearing
-    /// stored-field template without cloning or rewriting generic LIR.
-    ///
-    /// The active lineage tracks source templates rather than only canonical
-    /// keys. Re-entering a template through by-value storage is infinite even
-    /// when every step changes its application, as in `Grow<T>` containing
-    /// `Grow<Tuple<T, Unit>>`.
-    fn close_struct_instance(
+    /// This operation deliberately does not follow runtime containment. An
+    /// impossible enum case can mention a struct that would form an infinite
+    /// layout if stored, yet no value of that case can exist. Monomorphic LIR
+    /// still needs the struct definition in order to preserve the payload
+    /// slot's exact type, so definition closure and runtime reachability are
+    /// separate planner obligations.
+    fn close_struct_definition(
         &mut self,
         id: PlannedStructInstanceID,
-        lineage: &mut Vec<GenericLIRStructID>,
+        span: Option<Span>,
     ) -> Result<(), MonomorphizationPlanningError> {
         if self.structs[id.index].fields.is_some() {
             return Ok(());
@@ -1805,8 +2071,8 @@ impl<'program> Planner<'program> {
             .program
             .struct_definition(key.source)
             .expect("a planned nominal instance retains its source definition");
-        let context = self.struct_closing_context(key, Some(definition.name_span()))?;
-        let fields = definition
+        let context = self.struct_closing_context(key, span.or(Some(definition.name_span())))?;
+        let source_fields = definition
             .fields()
             .iter()
             .map(|field| {
@@ -1817,28 +2083,86 @@ impl<'program> Planner<'program> {
                 )
             })
             .collect::<Vec<_>>();
+
+        let mut fields = Vec::with_capacity(source_fields.len());
+        for (source, type_, type_span) in source_fields {
+            let type_ = self.close_term(type_, &context, type_span.or(span))?;
+            fields.push(PlannedStructFieldClosure { source, type_ });
+        }
+        assert!(self.structs[id.index].fields.replace(fields).is_none());
+
+        Ok(())
+    }
+
+    /// Closes a reserved definition under its exact nominal application.
+    ///
+    /// Direct definitions use the empty context. A generic instance key names
+    /// the outer `Generic` declaration and retains the canonical arguments for
+    /// its struct telescope; installing that frame closes each binder-bearing
+    /// stored-field template without cloning or rewriting generic LIR.
+    ///
+    /// The active lineage tracks nominal source templates rather than only
+    /// canonical keys. Re-entering a struct or enum through runtime-possible
+    /// by-value storage is infinite even when each generic struct step changes
+    /// its application.
+    fn close_struct_instance(
+        &mut self,
+        id: PlannedStructInstanceID,
+        lineage: &mut Vec<AggregateTemplate>,
+    ) -> Result<(), MonomorphizationPlanningError> {
+        let key = self.structs[id.index].key;
+        let definition = self
+            .program
+            .struct_definition(key.source)
+            .expect("a planned nominal instance retains its source definition");
+        self.close_struct_definition(id, Some(definition.name_span()))?;
+        if self.structs[id.index].runtime_reachability_closed {
+            return Ok(());
+        }
+        let fields = self.structs[id.index]
+            .fields()
+            .iter()
+            .zip(definition.fields())
+            .map(|(closed, source)| (closed.type_(), Some(source.annotation_span())))
+            .collect::<Vec<_>>();
+        let template = AggregateTemplate::Struct(key.source);
         assert!(
-            !lineage.contains(&key.source),
+            !lineage.contains(&template),
             "callers diagnose a by-value template re-entry before descending",
         );
-        lineage.push(key.source);
-        let mut closed_fields = Vec::with_capacity(fields.len());
-        for (source, type_, span) in fields {
-            let type_ = match self.close_struct_field_type(type_, &context, span, lineage) {
-                Ok(type_) => type_,
-                Err(error) => {
-                    assert_eq!(lineage.pop(), Some(key.source));
-                    return Err(error);
-                }
-            };
-            closed_fields.push(PlannedStructFieldClosure { source, type_ });
+        lineage.push(template);
+        for (type_, span) in fields {
+            if let Err(error) = self.close_struct_field_reachability(type_, span, lineage) {
+                assert_eq!(lineage.pop(), Some(template));
+                return Err(error);
+            }
         }
-        assert_eq!(lineage.pop(), Some(key.source));
-        assert!(self.structs[id.index]
-            .fields
-            .replace(closed_fields)
-            .is_none());
+        assert_eq!(lineage.pop(), Some(template));
+        self.structs[id.index].metadata_identity_closure_complete = true;
+        self.structs[id.index].runtime_reachability_closed = true;
         Ok(())
+    }
+
+    fn recursive_aggregate_containment_diagnostic(
+        &self,
+        span: Option<Span>,
+    ) -> MonomorphizationPlanningError {
+        self.diagnostic(
+            "recursive by-value aggregate containment after specialization",
+            span,
+            "this runtime-possible aggregate path re-enters an active nominal template by value",
+        )
+    }
+
+    fn recursive_aggregate_metadata_diagnostic(
+        &self,
+        span: Option<Span>,
+    ) -> MonomorphizationPlanningError {
+        self.diagnostic(
+            "aggregate specialization requires an infinite definition graph",
+            span,
+            "this payload metadata re-enters one nominal template through a distinct application",
+        )
     }
 
     /// Resolves the planned closed instance named by an aggregate operation.
@@ -2060,12 +2384,16 @@ impl<'program> Planner<'program> {
                                 .collect(),
                         });
                     }
-                    GenericLIRInstructionKind::ConstructEnumCase { case } => {
+                    GenericLIRInstructionKind::ConstructEnumCase { case, initializers } => {
                         let source = case.enumeration();
                         let enumeration = self.reserve_enum_instance(source, result_type);
                         enum_case_construction = Some(PlannedEnumCaseConstruction {
                             enumeration,
                             case: *case,
+                            slots: initializers
+                                .iter()
+                                .map(|initializer| initializer.slot())
+                                .collect(),
                         });
                     }
                     GenericLIRInstructionKind::ProjectField { base, field } => {
@@ -3100,14 +3428,25 @@ impl MonomorphizationPlan {
                         }
                         (_, None) => {}
                     }
-                    match (source.kind(), closed.enum_case_construction) {
-                        (GenericLIRInstructionKind::ConstructEnumCase { case }, Some(planned)) => {
+                    match (source.kind(), &closed.enum_case_construction) {
+                        (
+                            GenericLIRInstructionKind::ConstructEnumCase { case, initializers },
+                            Some(planned),
+                        ) => {
                             let enumeration = self
                                 .enum_instance(planned.enumeration)
                                 .expect("a planned case construction names a planned enum");
                             assert_eq!(enumeration.key().source(), case.enumeration());
                             assert_eq!(enumeration.key().type_(), closed.result_type);
                             assert_eq!(planned.case, *case);
+                            assert_eq!(
+                                planned.slots,
+                                initializers
+                                    .iter()
+                                    .map(|initializer| initializer.slot())
+                                    .collect::<Vec<_>>(),
+                                "a planned construction retains every exact source payload slot",
+                            );
                             assert!(
                                 enumeration
                                     .cases()
@@ -3156,7 +3495,7 @@ impl MonomorphizationPlan {
                                 .iter()
                                 .map(|group| group.cases().to_vec())
                                 .collect::<Vec<_>>(),
-                            "a planned enum switch retains its exact complete case partition",
+                            "a planned enum switch retains its exact runtime-possible case partition",
                         );
                         let enumeration = self
                             .enum_instance(planned.enumeration)
@@ -3200,14 +3539,33 @@ impl MonomorphizationPlan {
                 ),
                 "a planned enum key denotes its exact source definition",
             );
-            assert_eq!(enumeration.cases.len(), source.cases().len());
+            assert_eq!(enumeration.cases().len(), source.cases().len());
+            for (closed, source_case) in enumeration.cases().iter().zip(source.cases()) {
+                assert_eq!(
+                    closed.source(),
+                    source_case.id(),
+                    "a planned enum retains every source case in declaration order",
+                );
+                assert_eq!(closed.payload().len(), source_case.payload().len());
+                for (closed_slot, source_slot) in closed.payload().iter().zip(source_case.payload())
+                {
+                    assert_eq!(
+                        closed_slot.source(),
+                        source_slot.id(),
+                        "a planned case retains every source payload slot in order",
+                    );
+                    self.term(closed_slot.type_())
+                        .expect("a planned payload type belongs to the same plan");
+                }
+            }
+            assert_eq!(
+                enumeration.runtime_possible_cases(),
+                source.runtime_possible_cases(),
+                "planning preserves the source-ordered runtime-possible subset",
+            );
             assert!(
-                enumeration
-                    .cases
-                    .iter()
-                    .zip(source.cases())
-                    .all(|(closed, source)| closed.source == source.id()),
-                "a planned enum retains every source case in declaration order",
+                enumeration.metadata_identity_closure_complete,
+                "every planned enum has a finite complete payload-type definition graph",
             );
         }
         for (index, structure) in self.structs.iter().enumerate() {
@@ -3240,6 +3598,10 @@ impl MonomorphizationPlan {
                 .fields
                 .as_ref()
                 .expect("every planned nominal instance was closed before publication");
+            assert!(
+                structure.metadata_identity_closure_complete,
+                "every planned struct has a finite complete field-type definition graph",
+            );
             assert_eq!(fields.len(), source.fields().len());
             for (closed, source_field) in fields.iter().zip(source.fields()) {
                 assert_eq!(closed.source, source_field.id());

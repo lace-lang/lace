@@ -85,11 +85,32 @@ impl TypeSpecializedEnumID {
     }
 }
 
-/// Identifies one payload-free case by draft-owned enum and source ordinal.
+/// Identifies one case by draft-owned enum and source ordinal.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct TypeSpecializedEnumCaseID {
     enumeration: TypeSpecializedEnumID,
     ordinal: usize,
+}
+
+/// Identifies one payload slot by exact case and source ordinal.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct TypeSpecializedEnumPayloadSlotID {
+    case: TypeSpecializedEnumCaseID,
+    ordinal: usize,
+}
+
+impl TypeSpecializedEnumPayloadSlotID {
+    const fn new(case: TypeSpecializedEnumCaseID, ordinal: usize) -> Self {
+        Self { case, ordinal }
+    }
+
+    pub(crate) const fn case(self) -> TypeSpecializedEnumCaseID {
+        self.case
+    }
+
+    pub(crate) const fn ordinal(self) -> usize {
+        self.ordinal
+    }
 }
 
 impl TypeSpecializedEnumCaseID {
@@ -395,6 +416,15 @@ impl TypeSpecializationDraft<'_> {
         self.enum_definition(id.enumeration())?.case(id)
     }
 
+    /// Resolves one exact payload position through its draft-owned enum.
+    pub(crate) fn enum_payload_slot(
+        &self,
+        id: TypeSpecializedEnumPayloadSlotID,
+    ) -> Option<&TypeSpecializedEnumPayloadSlot> {
+        self.enum_definition(id.case().enumeration())?
+            .payload_slot(id)
+    }
+
     /// Resolves the materialized nominal definition for one closed type.
     pub(crate) fn struct_definition_for_type(
         &self,
@@ -483,12 +513,13 @@ pub(crate) struct TypeSpecializedForeignSymbolContract {
     pub(crate) first_declaration: TypeSpecializedForeignFunctionID,
 }
 
-/// One reachable, closed nominal payload-free enum definition.
+/// One reachable, closed nominal enum definition.
 ///
 /// The record joins the source definition, canonical planned type, and
-/// complete ordered case inventory under one draft-owned identity. It remains
-/// logical: neither this record nor its cases choose physical tag values,
-/// widths, or storage.
+/// complete ordered case inventory under one draft-owned identity. Its
+/// source-complete and runtime-possible case inventories remain distinct. It
+/// remains logical: neither this record nor its cases choose physical tag
+/// values, widths, or payload storage.
 pub(crate) struct TypeSpecializedEnumDefinition {
     /// Fresh identity owned by this specialization draft.
     pub(crate) id: TypeSpecializedEnumID,
@@ -500,6 +531,8 @@ pub(crate) struct TypeSpecializedEnumDefinition {
     pub(crate) type_: TypeSpecializedType,
     /// Complete cases in flattened source declaration order.
     pub(crate) cases: Vec<TypeSpecializedEnumCase>,
+    /// Source-ordered subset whose payload products can occur at runtime.
+    pub(crate) runtime_possible_cases: Vec<TypeSpecializedEnumCaseID>,
 }
 
 impl TypeSpecializedEnumDefinition {
@@ -510,9 +543,19 @@ impl TypeSpecializedEnumDefinition {
             .flatten()
             .filter(|case| case.id == id)
     }
+
+    fn payload_slot(
+        &self,
+        id: TypeSpecializedEnumPayloadSlotID,
+    ) -> Option<&TypeSpecializedEnumPayloadSlot> {
+        let case = self.case(id.case())?;
+        case.payload
+            .get(id.ordinal())
+            .filter(|stored| stored.id == id)
+    }
 }
 
-/// One payload-free case rehomed into the specialization draft.
+/// One complete case rehomed into the specialization draft.
 ///
 /// Source identity and spans remain diagnostic evidence; `id` is the only
 /// runtime-semantic case identity at this phase.
@@ -527,6 +570,18 @@ pub(crate) struct TypeSpecializedEnumCase {
     pub(crate) source_span: Span,
     /// Exact written-name extent inside the case declaration.
     pub(crate) name_span: Span,
+    /// Complete payload product in declaration and construction order.
+    pub(crate) payload: Vec<TypeSpecializedEnumPayloadSlot>,
+}
+
+/// One exact payload position closed under its owning enum instance.
+pub(crate) struct TypeSpecializedEnumPayloadSlot {
+    pub(crate) id: TypeSpecializedEnumPayloadSlotID,
+    pub(crate) source: crate::GenericLIREnumPayloadSlotID,
+    pub(crate) external_label: Option<String>,
+    pub(crate) declaration_evidence_span: Span,
+    pub(crate) type_expression_span: Span,
+    pub(crate) declared_type: TypeSpecializedType,
 }
 
 /// One reachable, closed nominal product definition.
@@ -654,8 +709,11 @@ pub(crate) enum TypeSpecializedInstructionKind {
         constructor: TypeSpecializedStructConstructorID,
         initializers: Vec<TypeSpecializedStructFieldInitializer>,
     },
-    /// Creates one exact payload-free nominal case.
-    ConstructEnumCase { case: TypeSpecializedEnumCaseID },
+    /// Creates one exact nominal case from its complete payload product.
+    ConstructEnumCase {
+        case: TypeSpecializedEnumCaseID,
+        initializers: Vec<TypeSpecializedEnumPayloadInitializer>,
+    },
     /// Reads one exact owner-qualified field from an aggregate value.
     ProjectField {
         base: TypeSpecializedValueID,
@@ -679,6 +737,13 @@ pub(crate) enum TypeSpecializedInstructionKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TypeSpecializedStructFieldInitializer {
     pub(crate) field: TypeSpecializedFieldID,
+    pub(crate) value: TypeSpecializedValueID,
+}
+
+/// One exact payload slot/value pair supplied to an enum constructor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TypeSpecializedEnumPayloadInitializer {
+    pub(crate) slot: TypeSpecializedEnumPayloadSlotID,
     pub(crate) value: TypeSpecializedValueID,
 }
 
@@ -734,7 +799,7 @@ pub(crate) enum TypeSpecializedTerminatorKind {
         true_destination: TypeSpecializedBranchDestination,
         false_destination: TypeSpecializedBranchDestination,
     },
-    /// Selects one destination from a complete specialized enum inventory.
+    /// Selects one destination from a complete runtime-possible enum inventory.
     SwitchEnum {
         scrutinee: TypeSpecializedValueID,
         case_groups: Vec<TypeSpecializedEnumSwitchCaseGroup>,
@@ -974,7 +1039,7 @@ pub(crate) fn materialize_type_specializations<'input>(
     draft
 }
 
-/// Fills one payload-free enum after all draft-owned enum IDs exist.
+/// Fills one complete enum after all draft-owned enum IDs exist.
 fn materialize_enum_definition(
     source: &GenericLIRProgram,
     instance: &crate::PlannedEnumInstance,
@@ -991,14 +1056,38 @@ fn materialize_enum_definition(
         .zip(instance.cases())
         .map(|(case, closed)| {
             assert_eq!(closed.source(), case.id());
+            assert_eq!(closed.payload().len(), case.payload().len());
+            let id = TypeSpecializedEnumCaseID::new(id, case.id().ordinal());
+            let payload = case
+                .payload()
+                .iter()
+                .zip(closed.payload())
+                .map(|(slot, closed_slot)| {
+                    assert_eq!(closed_slot.source(), slot.id());
+                    TypeSpecializedEnumPayloadSlot {
+                        id: TypeSpecializedEnumPayloadSlotID::new(id, slot.id().ordinal()),
+                        source: slot.id(),
+                        external_label: slot.external_label().map(str::to_owned),
+                        declaration_evidence_span: slot.declaration_evidence_span(),
+                        type_expression_span: slot.type_expression_span(),
+                        declared_type: TypeSpecializedType(closed_slot.type_()),
+                    }
+                })
+                .collect();
             TypeSpecializedEnumCase {
-                id: TypeSpecializedEnumCaseID::new(id, case.id().ordinal()),
+                id,
                 source: case.id(),
                 name: case.name().to_owned(),
                 source_span: case.source_span(),
                 name_span: case.name_span(),
+                payload,
             }
         })
+        .collect();
+    let runtime_possible_cases = instance
+        .runtime_possible_cases()
+        .iter()
+        .map(|case| TypeSpecializedEnumCaseID::new(id, case.ordinal()))
         .collect();
     TypeSpecializedEnumDefinition {
         id,
@@ -1006,6 +1095,7 @@ fn materialize_enum_definition(
         source: source_definition.id(),
         type_: TypeSpecializedType(instance.key().type_()),
         cases,
+        runtime_possible_cases,
     }
 }
 
@@ -1416,16 +1506,33 @@ fn materialize_instruction(
                     .collect(),
             }
         }
-        GenericLIRInstructionKind::ConstructEnumCase { case } => {
+        GenericLIRInstructionKind::ConstructEnumCase { case, initializers } => {
             assert!(closed.materialization.is_none());
             assert!(closed.aggregate.is_none());
             let planned = closed
                 .enum_case_construction
+                .as_ref()
                 .expect("planned enum construction retains exact case closure");
             assert_eq!(planned.case, *case);
+            assert_eq!(planned.slots.len(), initializers.len());
             let enumeration = materialization.enum_ids[planned.enumeration.index()];
+            let case = TypeSpecializedEnumCaseID::new(enumeration, case.ordinal());
             TypeSpecializedInstructionKind::ConstructEnumCase {
-                case: TypeSpecializedEnumCaseID::new(enumeration, case.ordinal()),
+                case,
+                initializers: initializers
+                    .iter()
+                    .zip(&planned.slots)
+                    .map(|(initializer, planned_slot)| {
+                        assert_eq!(initializer.slot(), *planned_slot);
+                        TypeSpecializedEnumPayloadInitializer {
+                            slot: TypeSpecializedEnumPayloadSlotID::new(
+                                case,
+                                planned_slot.ordinal(),
+                            ),
+                            value: identities.get_value(initializer.value()),
+                        }
+                    })
+                    .collect(),
             }
         }
         GenericLIRInstructionKind::ProjectField { base, field } => {
@@ -2167,7 +2274,42 @@ impl TypeSpecializationDraft<'_> {
                 assert_eq!(case.source_span, source_case.source_span());
                 assert_eq!(case.name_span, source_case.name_span());
                 assert_eq!(self.enum_case(case.id).map(|case| case.id), Some(case.id));
+                assert_eq!(case.payload.len(), source_case.payload().len());
+                assert_eq!(case.payload.len(), closed_case.payload().len());
+                for ((slot, source_slot), closed_slot) in case
+                    .payload
+                    .iter()
+                    .zip(source_case.payload())
+                    .zip(closed_case.payload())
+                {
+                    assert_eq!(slot.id.case(), case.id);
+                    assert_eq!(slot.id.ordinal(), source_slot.id().ordinal());
+                    assert_eq!(slot.source, source_slot.id());
+                    assert_eq!(slot.source, closed_slot.source());
+                    assert_eq!(slot.external_label.as_deref(), source_slot.external_label());
+                    assert_eq!(
+                        slot.declaration_evidence_span,
+                        source_slot.declaration_evidence_span()
+                    );
+                    assert_eq!(
+                        slot.type_expression_span,
+                        source_slot.type_expression_span()
+                    );
+                    assert_eq!(slot.declared_type.term(), closed_slot.type_());
+                    assert_eq!(
+                        self.enum_payload_slot(slot.id).map(|stored| stored.id),
+                        Some(slot.id),
+                    );
+                }
             }
+            assert_eq!(
+                enumeration.runtime_possible_cases,
+                planned
+                    .runtime_possible_cases()
+                    .iter()
+                    .map(|case| TypeSpecializedEnumCaseID::new(enumeration.id, case.ordinal()))
+                    .collect::<Vec<_>>(),
+            );
         }
 
         // Nominal definitions are complete before any function body can name
@@ -2441,9 +2583,14 @@ impl TypeSpecializationDraft<'_> {
                                 );
                             }
                         }
-                        TypeSpecializedInstructionKind::ConstructEnumCase { case } => {
-                            let GenericLIRInstructionKind::ConstructEnumCase { case: source_case } =
-                                source_instruction.kind()
+                        TypeSpecializedInstructionKind::ConstructEnumCase {
+                            case,
+                            initializers,
+                        } => {
+                            let GenericLIRInstructionKind::ConstructEnumCase {
+                                case: source_case,
+                                initializers: source_initializers,
+                            } = source_instruction.kind()
                             else {
                                 panic!(
                                     "a specialized enum construction retains its source operation"
@@ -2451,6 +2598,7 @@ impl TypeSpecializationDraft<'_> {
                             };
                             let planned = closed_instruction
                                 .enum_case_construction
+                                .as_ref()
                                 .expect("a specialized enum construction retains planned evidence");
                             assert_eq!(planned.case, *source_case);
                             let enumeration = &self.enums[planned.enumeration.index()];
@@ -2461,6 +2609,26 @@ impl TypeSpecializationDraft<'_> {
                                 Some(*source_case),
                             );
                             assert_eq!(instruction.result_type, enumeration.type_);
+                            assert_eq!(initializers.len(), source_initializers.len());
+                            assert_eq!(initializers.len(), planned.slots.len());
+                            for ((initializer, source_initializer), planned_slot) in initializers
+                                .iter()
+                                .zip(source_initializers)
+                                .zip(&planned.slots)
+                            {
+                                assert_eq!(source_initializer.slot(), *planned_slot);
+                                assert_eq!(initializer.slot.case(), *case);
+                                assert_eq!(initializer.slot.ordinal(), planned_slot.ordinal());
+                                assert_eq!(
+                                    initializer.value,
+                                    identities.get_value(source_initializer.value())
+                                );
+                                assert_eq!(
+                                    self.enum_payload_slot(initializer.slot)
+                                        .map(|slot| slot.source),
+                                    Some(*planned_slot),
+                                );
+                            }
                         }
                         TypeSpecializedInstructionKind::ProjectField { base, field } => {
                             let GenericLIRInstructionKind::ProjectField {
