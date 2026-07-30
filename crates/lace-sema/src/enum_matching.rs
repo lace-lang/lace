@@ -1,4 +1,4 @@
-//! Checked best-match decisions over payload-free nominal enum values.
+//! Checked best-match case-tag decisions over nominal enum values.
 //!
 //! Source match arms are a presentation list, not a priority chain. Semantic
 //! checking resolves their patterns against one closed enum, proves coverage,
@@ -55,7 +55,7 @@ impl HIRMatchArmIndex {
 /// Semantic pattern retained by a checked narrow match arm.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum HIRMatchPattern {
-    /// One exact owner-qualified payload-free enum case.
+    /// One exact owner-qualified enum case without payload destructuring.
     EnumCase {
         /// The stable semantic case tested by this pattern.
         case: EnumCaseID,

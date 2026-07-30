@@ -3,8 +3,9 @@
 //! [`crate::EnumStore`] owns declaration-independent enum and case identity.
 //! Consumers that lower a checked enum also need the exact declaration
 //! selection and canonical type term authenticated by semantic checking.
-//! [`EnumSignature`] joins those facts without teaching the enum store about
-//! declaration graphs or type interning.
+//! [`EnumSignature`] joins those facts with the checked label/type contract for
+//! every payload slot without teaching the enum store about declaration graphs,
+//! type interning, or construction shape.
 //!
 //! The signature is a memoized semantic fact rather than data embedded in an
 //! [`crate::EnumDefinition`]. A future generic enum can therefore keep one
@@ -12,10 +13,92 @@
 //! following the existing struct-signature model, without redefining nominal
 //! case storage or asking lowering to scan declaration content.
 
+use std::collections::{hash_map::Entry, HashMap};
+
+use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
+use lace_source::Span;
+
 use crate::{
-    semantic_database, CheckedTypeTerm, DeclContentKind, DeclRef, EnumDefinition, EnumID,
-    EnumStore, SemanticChecker, SemanticFact, SemanticQuery, TypeData, TypeStore,
+    semantic_database, solver::ActiveInferenceRoot, CheckedTypeTerm, DeclContentKind, DeclRef,
+    EnumCaseID, EnumCasePayloadSlotID, EnumDefinition, EnumID, EnumStore, InferenceRootBoundary,
+    SemanticChecker, SemanticFact, SemanticQuery, TypeData, TypeStore,
 };
+
+/// Checked meaning of one ordered enum-case payload slot.
+///
+/// A slot is not a field and cannot be projected from the resulting enum. Its
+/// identity exists so construction HIR can retain the exact declaration
+/// position that supplied an external label and expected type.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnumCasePayloadSlot {
+    id: EnumCasePayloadSlotID,
+    external_label: Option<String>,
+    declaration_evidence_span: Span,
+    type_expression_span: Span,
+    checked_type: CheckedTypeTerm,
+}
+
+impl EnumCasePayloadSlot {
+    fn new(
+        id: EnumCasePayloadSlotID,
+        external_label: Option<String>,
+        declaration_evidence_span: Span,
+        type_expression_span: Span,
+        checked_type: CheckedTypeTerm,
+    ) -> Self {
+        Self {
+            id,
+            external_label,
+            declaration_evidence_span,
+            type_expression_span,
+            checked_type,
+        }
+    }
+
+    /// Returns the owner-qualified declaration position.
+    pub fn id(&self) -> EnumCasePayloadSlotID {
+        self.id
+    }
+
+    /// Returns the exact external construction label, when present.
+    pub fn external_label(&self) -> Option<&str> {
+        self.external_label.as_deref()
+    }
+
+    /// Returns the source evidence identifying this required slot.
+    pub fn declaration_evidence_span(&self) -> Span {
+        self.declaration_evidence_span
+    }
+
+    /// Returns the type-expression source extent used for contextual checking.
+    pub fn type_expression_span(&self) -> Span {
+        self.type_expression_span
+    }
+
+    /// Returns the checked data type required by this slot.
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+}
+
+/// Checked ordered payload contract for one exact enum case.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnumCaseSignature {
+    case: EnumCaseID,
+    payload: Box<[EnumCasePayloadSlot]>,
+}
+
+impl EnumCaseSignature {
+    /// Returns the owner-qualified case construction operation.
+    pub fn case(&self) -> EnumCaseID {
+        self.case
+    }
+
+    /// Returns payload slots in declaration and evaluation order.
+    pub fn payload(&self) -> &[EnumCasePayloadSlot] {
+        &self.payload
+    }
+}
 
 /// Checked declaration and canonical type meaning for one nominal enum.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -23,6 +106,7 @@ pub struct EnumSignature {
     enumeration: EnumID,
     declaration: DeclRef,
     checked_type: CheckedTypeTerm,
+    cases: Box<[EnumCaseSignature]>,
 }
 
 impl EnumSignature {
@@ -32,6 +116,7 @@ impl EnumSignature {
         definition: &EnumDefinition,
         declaration: DeclRef,
         checked_type: CheckedTypeTerm,
+        cases: Vec<EnumCaseSignature>,
     ) -> Self {
         let enumeration = definition.id();
         assert_eq!(
@@ -55,10 +140,34 @@ impl EnumSignature {
                 ),
             "a healthy enum signature denotes its exact selected nominal type"
         );
+        assert_eq!(
+            cases.len(),
+            definition.cases().len(),
+            "an enum signature covers the complete flattened case sequence",
+        );
+        for (expected_case, checked_case) in definition.cases().iter().zip(&cases) {
+            assert_eq!(
+                checked_case.case,
+                expected_case.id(),
+                "checked enum cases retain store-owned declaration order",
+            );
+            for (ordinal, slot) in checked_case.payload.iter().enumerate() {
+                assert_eq!(
+                    (slot.id.case(), slot.id.ordinal()),
+                    (checked_case.case, ordinal),
+                    "checked payload slots retain exact case-local order",
+                );
+                assert!(
+                    slot.id.belongs_to(enums.program()),
+                    "checked payload slots belong to the enum store's program",
+                );
+            }
+        }
         Self {
             enumeration,
             declaration,
             checked_type,
+            cases: cases.into_boxed_slice(),
         }
     }
 
@@ -77,15 +186,41 @@ impl EnumSignature {
         self.checked_type
     }
 
+    /// Returns checked cases in the enum's flattened declaration order.
+    pub fn cases(&self) -> &[EnumCaseSignature] {
+        &self.cases
+    }
+
+    /// Returns the payload contract only when `case` belongs to this enum.
+    pub fn payload_for_case(&self, case: EnumCaseID) -> Option<&[EnumCasePayloadSlot]> {
+        if case.owner() != self.enumeration {
+            return None;
+        }
+        self.cases
+            .get(case.ordinal())
+            .filter(|signature| signature.case == case)
+            .map(EnumCaseSignature::payload)
+    }
+
     pub(crate) fn contains_error(&self) -> bool {
         self.checked_type.contains_error()
+            || self
+                .cases
+                .iter()
+                .flat_map(EnumCaseSignature::payload)
+                .any(|slot| slot.checked_type.contains_error())
     }
 }
 
 impl SemanticChecker<'_> {
-    /// Demands the exact declaration/type association for one indexed enum.
-    pub(super) fn query_enum_signature(&mut self, enumeration: EnumID) -> EnumSignature {
+    /// Demands the exact declaration/type/payload contract for one indexed enum.
+    pub(super) fn query_enum_signature(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        enumeration: EnumID,
+    ) -> EnumSignature {
         let query = SemanticQuery::EnumSignature(enumeration);
+        let query_span = self.declaration_query_span(query);
         match self.semantic_database.begin(query) {
             semantic_database::SemanticQueryEvaluation::Cached(fact) => {
                 let SemanticFact::EnumSignature(signature) = *fact else {
@@ -94,7 +229,18 @@ impl SemanticChecker<'_> {
                 signature
             }
             semantic_database::SemanticQueryEvaluation::Start => {
-                let signature = self.compute_enum_signature(enumeration);
+                let root = self
+                    .solver
+                    .begin_inference_root(
+                        &self.types,
+                        parent_root,
+                        InferenceRootBoundary::Declaration(
+                            query_span.expect("an enum signature retains its declaration span"),
+                        ),
+                    )
+                    .expect("a cold enum-signature query begins one inference root");
+                let signature = self.compute_enum_signature(&root, enumeration);
+                let signature = self.finish_declaration_inference(root, query_span, signature);
                 self.semantic_database
                     .finish(query, SemanticFact::EnumSignature(signature.clone()));
                 signature
@@ -108,16 +254,23 @@ impl SemanticChecker<'_> {
         }
     }
 
-    fn compute_enum_signature(&self, enumeration: EnumID) -> EnumSignature {
+    /// Resolves all payload annotations while retaining independent failures.
+    fn compute_enum_signature(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        enumeration: EnumID,
+    ) -> EnumSignature {
         let indexed = self
             .indexed_enums
             .iter()
             .find(|indexed| indexed.enumeration == enumeration)
+            .cloned()
             .expect("an enum-signature query targets indexed enum syntax");
         let definition = self
             .enums
             .definition(enumeration)
-            .expect("signature checking requires a structurally complete enum definition");
+            .expect("signature checking requires a structurally complete enum definition")
+            .clone();
         let declaration = self.declarations.reference_to_content(indexed.content);
         let content = self
             .declarations
@@ -135,12 +288,96 @@ impl SemanticChecker<'_> {
             .types
             .enum_type_for_declaration(enumeration, declaration)
             .expect("an indexed enum retains its canonical non-generic type");
+
+        let mut cases = Vec::with_capacity(indexed.cases.len());
+        for (case_ordinal, indexed_case) in indexed.cases.iter().enumerate() {
+            assert_eq!(
+                (indexed_case.id.owner(), indexed_case.id.ordinal()),
+                (enumeration, case_ordinal),
+                "checker-local case syntax retains store-owned flattened order",
+            );
+            let syntax_slots = indexed_case
+                .syntax
+                .payload()
+                .map_or(&[][..], |payload| payload.slots());
+            let mut payload = Vec::with_capacity(syntax_slots.len());
+            let mut first_label_spans = HashMap::new();
+            for (ordinal, syntax_slot) in syntax_slots.iter().enumerate() {
+                let expression = syntax_slot.type_expression();
+                if let Some(label) = syntax_slot.external_label() {
+                    match first_label_spans.entry(label.text().to_owned()) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(label.span());
+                        }
+                        Entry::Occupied(first) => {
+                            self.emit_inference_diagnostic(
+                                inference_root,
+                                Diagnostic::new(
+                                    Severity::Error,
+                                    format!("duplicate enum payload label `{}`", label.text()),
+                                    Label::new(
+                                        label.span(),
+                                        "this construction label is already used by the same case",
+                                    ),
+                                )
+                                .with_secondary_label(Label::new(
+                                    *first.get(),
+                                    "first declared here",
+                                )),
+                            );
+                        }
+                    }
+                }
+                let mut checked_slot_type = self.resolve_rigid_type_expression(
+                    inference_root,
+                    expression,
+                    indexed.signature_scope,
+                    &[],
+                );
+                if !checked_slot_type.contains_error()
+                    && !self.types.is_data_type(checked_slot_type)
+                {
+                    let written_type =
+                        format_diagnostic_display(&self.types.display(checked_slot_type));
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            "enum payload annotation must denote a data type",
+                            Label::new(
+                                expression.span(),
+                                format!("`{written_type}` is not a data type"),
+                            ),
+                        ),
+                    );
+                    checked_slot_type = self.types.error();
+                }
+                let external_label = syntax_slot
+                    .external_label()
+                    .map(|label| label.text().to_owned());
+                let declaration_evidence_span = syntax_slot
+                    .external_label()
+                    .map_or_else(|| expression.span(), |label| label.span());
+                payload.push(EnumCasePayloadSlot::new(
+                    EnumCasePayloadSlotID::new(indexed_case.id, ordinal),
+                    external_label,
+                    declaration_evidence_span,
+                    expression.span(),
+                    checked_slot_type,
+                ));
+            }
+            cases.push(EnumCaseSignature {
+                case: indexed_case.id,
+                payload: payload.into_boxed_slice(),
+            });
+        }
         EnumSignature::new(
             &self.enums,
             &self.types,
-            definition,
+            &definition,
             declaration,
             checked_type,
+            cases,
         )
     }
 }

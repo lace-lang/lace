@@ -223,15 +223,14 @@ impl DeclarationSyntax {
     }
 }
 
-// ## Payload-Free Closed Sums
+// ## Closed Nominal Sums
 //
 // An enum body is a closed inventory of stable case occurrences, not a
-// declaration scope. The first executable subset keeps cases payload-free so
-// syntax can establish the nominal owner and exact case order without
-// prematurely borrowing parameter or record-field machinery from later
-// milestones.
+// declaration scope. A case payload is an ordered sequence of typed
+// construction slots. Its optional names are external labels only: payload
+// declarations introduce neither internal bindings nor case-local scope.
 
-/// Concrete syntax for one nominal payload-free enum declaration.
+/// Concrete syntax for one nominal enum declaration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumDeclarationSyntax {
     span: Span,
@@ -259,7 +258,7 @@ impl EnumDeclarationSyntax {
 
     /// Returns the written generic telescope, when present.
     ///
-    /// The payload-free execution milestone rejects this surface semantically;
+    /// The initial execution milestone rejects this surface semantically;
     /// preserving it here keeps declaration syntax source-faithful and leaves
     /// generic enum meaning to its owning language milestone.
     pub fn generic_parameters(&self) -> Option<&GenericParameterClauseSyntax> {
@@ -272,7 +271,7 @@ impl EnumDeclarationSyntax {
     }
 }
 
-/// A brace-delimited sequence of payload-free enum cases.
+/// A brace-delimited sequence of enum cases.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumBodySyntax {
     span: Span,
@@ -325,7 +324,7 @@ impl EnumBodyElementSequenceSyntax {
 /// One direct element of an enum body or enum-body scrap definition.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EnumBodyElementSyntax {
-    /// One payload-free case occurrence.
+    /// One case occurrence.
     Case(Box<EnumCaseDeclarationSyntax>),
     /// A literate scrap whose definitions contribute more cases.
     ScrapReference(ScrapReferenceSyntax),
@@ -341,12 +340,13 @@ impl EnumBodyElementSyntax {
     }
 }
 
-/// One payload-free case occurrence in an enum body.
+/// One case occurrence in an enum body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumCaseDeclarationSyntax {
     span: Span,
     case_token: SyntaxToken,
     name: SyntaxToken,
+    payload: Option<EnumCasePayloadListSyntax>,
     terminator: BodylessFormTerminatorSyntax,
 }
 
@@ -366,9 +366,151 @@ impl EnumCaseDeclarationSyntax {
         &self.name
     }
 
+    /// Returns the written payload clause, when the case has one.
+    pub fn payload(&self) -> Option<&EnumCasePayloadListSyntax> {
+        self.payload.as_ref()
+    }
+
     /// Returns the explicit or implicit case terminator.
     pub fn terminator(&self) -> &BodylessFormTerminatorSyntax {
         &self.terminator
+    }
+}
+
+/// A parenthesized ordered enum-case payload declaration.
+///
+/// Parentheses and commas remain source syntax. The semantic payload contract
+/// is carried by the slot sequence: each slot is positional, and its optional
+/// external label validates that exact construction position without enabling
+/// argument reordering.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnumCasePayloadListSyntax {
+    span: Span,
+    left_parenthesis: SyntaxToken,
+    slots: Vec<EnumCasePayloadSlotSyntax>,
+    comma_tokens: Vec<SyntaxToken>,
+    right_parenthesis: SyntaxToken,
+}
+
+impl EnumCasePayloadListSyntax {
+    /// Returns the complete parenthesized payload extent.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening parenthesis.
+    pub fn left_parenthesis(&self) -> &SyntaxToken {
+        &self.left_parenthesis
+    }
+
+    /// Returns payload slots in declaration and construction order.
+    pub fn slots(&self) -> &[EnumCasePayloadSlotSyntax] {
+        &self.slots
+    }
+
+    /// Returns comma separators in source order.
+    pub fn comma_tokens(&self) -> &[SyntaxToken] {
+        &self.comma_tokens
+    }
+
+    /// Returns the closing parenthesis.
+    pub fn right_parenthesis(&self) -> &SyntaxToken {
+        &self.right_parenthesis
+    }
+}
+
+/// One type-bearing slot in an enum case payload.
+///
+/// A label clause begins with either an identifier or `_`. The former is the
+/// external construction label; the latter is source-faithful evidence for the
+/// explicit unlabeled spelling and has the same semantic meaning as omitting
+/// the label and colon. No form introduces an internal binding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnumCasePayloadSlotSyntax {
+    span: Span,
+    label_clause: Option<EnumCasePayloadLabelClauseSyntax>,
+    type_expression: ExpressionSyntax,
+}
+
+impl EnumCasePayloadSlotSyntax {
+    /// Returns the complete source extent of this payload slot.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the optional external-label or explicit-unlabeled clause.
+    pub fn label_clause(&self) -> Option<&EnumCasePayloadLabelClauseSyntax> {
+        self.label_clause.as_ref()
+    }
+
+    /// Returns the external construction label, excluding an explicit `_`.
+    pub fn external_label(&self) -> Option<&SyntaxToken> {
+        self.label_clause
+            .as_ref()
+            .and_then(EnumCasePayloadLabelClauseSyntax::external_label)
+    }
+
+    /// Returns the colon following an explicit label spelling.
+    pub fn colon(&self) -> Option<&SyntaxToken> {
+        self.label_clause
+            .as_ref()
+            .map(EnumCasePayloadLabelClauseSyntax::colon)
+    }
+
+    /// Returns the ordinary expression parsed as the slot's type.
+    pub fn type_expression(&self) -> &ExpressionSyntax {
+        &self.type_expression
+    }
+}
+
+/// The two meaningful prefix forms for an enum payload type.
+///
+/// Keeping `_:` distinct from an external label prevents syntax consumers from
+/// accidentally treating the wildcard as a source-facing name. Both variants
+/// retain their colon and exact token provenance.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EnumCasePayloadLabelClauseSyntax {
+    /// A construction label such as `radius:` or `to:`.
+    External(ExternalLabelClauseSyntax),
+    /// An explicit opt-out spelling such as `_:`.
+    ExplicitlyUnlabeled {
+        span: Span,
+        wildcard: SyntaxToken,
+        colon: SyntaxToken,
+    },
+}
+
+impl EnumCasePayloadLabelClauseSyntax {
+    /// Returns the complete prefix extent, including the colon.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::External(clause) => clause.span(),
+            Self::ExplicitlyUnlabeled { span, .. } => *span,
+        }
+    }
+
+    /// Returns the external construction label, when this is the named form.
+    pub fn external_label(&self) -> Option<&SyntaxToken> {
+        match self {
+            Self::External(clause) => Some(clause.label()),
+            Self::ExplicitlyUnlabeled { .. } => None,
+        }
+    }
+
+    /// Returns the `_` token, when the source explicitly requested no label.
+    pub fn explicit_unlabeled_token(&self) -> Option<&SyntaxToken> {
+        match self {
+            Self::External(_) => None,
+            Self::ExplicitlyUnlabeled { wildcard, .. } => Some(wildcard),
+        }
+    }
+
+    /// Returns the colon retained by either prefix form.
+    pub fn colon(&self) -> &SyntaxToken {
+        match self {
+            Self::External(clause) => clause.colon(),
+            Self::ExplicitlyUnlabeled { colon, .. } => colon,
+        }
     }
 }
 
@@ -5665,7 +5807,7 @@ impl<'code> Parser<'code> {
         })
     }
 
-    /// Parses one payload-free case or nested case-position scrap reference.
+    /// Parses one case or nested case-position scrap reference.
     fn parse_enum_body_element(&mut self) -> Result<EnumBodyElementSyntax, ParseError> {
         if self.current_token_kind() == Some(&TokenKind::ScrapReference) {
             return self
@@ -5681,32 +5823,138 @@ impl<'code> Parser<'code> {
 
         Err(self.error_at_current(
             "expected an enum case or enum-body scrap reference",
-            "an enum body contains only payload-free `case` declarations",
+            "an enum body contains only `case` declarations",
         ))
     }
 
-    /// Parses one case occurrence in the payload-free syntax subset.
+    /// Parses one case occurrence and its optional ordered payload clause.
     fn parse_enum_case_declaration(&mut self) -> Result<EnumCaseDeclarationSyntax, ParseError> {
         let case_token = self.expect_contextual_identifier("case", "`case`")?;
         let name = self.expect_user_defined_name("enum case name")?;
-        if self.current_token_kind() == Some(&TokenKind::LeftParenthesis)
+        let payload = if self.current_token_kind() == Some(&TokenKind::LeftParenthesis)
             && !self.current_token_starts_line()
         {
-            return Err(self.error_at_current(
-                "enum case payloads are not implemented yet",
-                "this payload-free enum subset accepts a case name without parameters",
-            ));
-        }
+            Some(self.parse_enum_case_payload_list()?)
+        } else {
+            None
+        };
         let terminator = self.parse_declaration_terminator()?;
+        let declaration_end = payload
+            .as_ref()
+            .map_or_else(|| name.span(), EnumCasePayloadListSyntax::span);
         let end_span = terminator
             .semicolon()
-            .map_or_else(|| name.span(), SyntaxToken::span);
+            .map_or(declaration_end, SyntaxToken::span);
 
         Ok(EnumCaseDeclarationSyntax {
             span: span_between(case_token.span(), end_span),
             case_token,
             name,
+            payload,
             terminator,
+        })
+    }
+
+    /// Parses payload slots without borrowing function-parameter name meaning.
+    ///
+    /// `label: Type` uses its sole identifier as the external construction
+    /// label. `_:` explicitly opts out, while bare `Type` is the concise
+    /// unlabeled form. A second word before `:` cannot have semantic meaning
+    /// because an enum case owns no body scope, so reject it in syntax rather
+    /// than preserving a misleading internal-name-shaped token.
+    fn parse_enum_case_payload_list(&mut self) -> Result<EnumCasePayloadListSyntax, ParseError> {
+        let left_parenthesis =
+            self.expect_token_kind(TokenKind::LeftParenthesis, "opening payload parenthesis")?;
+        let mut slots = Vec::new();
+        let mut comma_tokens = Vec::new();
+
+        if self.current_token_kind() != Some(&TokenKind::RightParenthesis) {
+            loop {
+                slots.push(self.parse_enum_case_payload_slot()?);
+                if self.current_token_kind() != Some(&TokenKind::Comma) {
+                    break;
+                }
+                comma_tokens.push(self.consume_current_token()?);
+            }
+        } else {
+            return Err(self.error_at_current(
+                "empty enum payload clauses are not allowed",
+                "omit these parentheses for a payload-free case",
+            ));
+        }
+
+        let right_parenthesis =
+            self.expect_token_kind(TokenKind::RightParenthesis, "closing payload parenthesis")?;
+        let span = span_between(left_parenthesis.span(), right_parenthesis.span());
+        Ok(EnumCasePayloadListSyntax {
+            span,
+            left_parenthesis,
+            slots,
+            comma_tokens,
+            right_parenthesis,
+        })
+    }
+
+    /// Parses one label/type pair or one bare payload type.
+    fn parse_enum_case_payload_slot(&mut self) -> Result<EnumCasePayloadSlotSyntax, ParseError> {
+        let mut two_name_probe = self.clone();
+        let first = two_name_probe.consume_current_token();
+        let second = two_name_probe.consume_current_token();
+        if let (Ok(first), Ok(second), Some(TokenKind::Colon)) =
+            (first, second, two_name_probe.current_token_kind())
+        {
+            if first.kind() == &TokenKind::Identifier && second.kind() == &TokenKind::Identifier {
+                return Err(self.error_at_span(
+                    second.span(),
+                    "enum payload slots do not declare internal names",
+                    "write `label: Type` or omit the label and write only `Type`",
+                ));
+            }
+            if first.kind() == &TokenKind::Identifier && second.kind() == &TokenKind::Wildcard {
+                return Err(self.error_at_span(
+                    second.span(),
+                    "enum payload slots do not accept a second name",
+                    "write `label: Type`, `_: Type`, or bare `Type`",
+                ));
+            }
+        }
+
+        let label_clause = if self.current_token_kind() == Some(&TokenKind::Identifier)
+            && self.next_token_kind() == Some(&TokenKind::Colon)
+        {
+            Some(EnumCasePayloadLabelClauseSyntax::External(
+                self.parse_external_label_clause()?,
+            ))
+        } else if self.current_token_kind() == Some(&TokenKind::Wildcard)
+            && self.next_token_kind() == Some(&TokenKind::Colon)
+        {
+            let wildcard = self.consume_current_token()?;
+            let colon =
+                self.expect_token_kind(TokenKind::Colon, "`:` after explicit payload `_`")?;
+            Some(EnumCasePayloadLabelClauseSyntax::ExplicitlyUnlabeled {
+                span: span_between(wildcard.span(), colon.span()),
+                wildcard,
+                colon,
+            })
+        } else {
+            None
+        };
+        if !self.current_token_can_start_primary_expression() {
+            return Err(self.error_at_current(
+                "expected an enum payload type",
+                "this payload slot has no type expression",
+            ));
+        }
+        let type_expression = self.parse_expression()?;
+        let span = label_clause.as_ref().map_or_else(
+            || type_expression.span(),
+            |clause| span_between(clause.span(), type_expression.span()),
+        );
+
+        Ok(EnumCasePayloadSlotSyntax {
+            span,
+            label_clause,
+            type_expression,
         })
     }
 

@@ -647,6 +647,12 @@ with the same meaning. The initial language rejects and reserves two-name forms
 such as `external internal: Type` and `external _: Type`; payload slots have no
 internal parameter names to declare.
 
+When a payload clause is present, it contains at least one slot. A payload-free
+case is written without parentheses (`case Empty`), not as `case Empty()`.
+Present external labels must be unique within one case. Unlabeled slots may
+occur any number of times because their declaration position, rather than a
+name, identifies them.
+
 This one-name rule deliberately differs from function parameters, where one
 name denotes the internal binding and an external label is a separate slot.
 An enum payload declaration has no case-body scope in which an internal name

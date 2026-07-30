@@ -1,4 +1,4 @@
-//! Program-owned nominal enum definitions and payload-free case identities.
+//! Program-owned nominal enum definitions and case identities.
 //!
 //! An enum's declaration name participates in ordinary lexical lookup, but its
 //! cases do not. [`EnumStore`] instead gives each declaration one owner-qualified
@@ -185,7 +185,7 @@ impl EnumCaseSource {
     }
 }
 
-/// Indexed source meaning for one payload-free enum case.
+/// Indexed identity and source provenance for one enum case.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumCase {
     id: EnumCaseID,
@@ -238,7 +238,7 @@ impl EnumCase {
     }
 }
 
-/// Immutable indexed definition of one nominal payload-free enum.
+/// Immutable indexed definition of one nominal enum.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumDefinition {
     id: EnumID,

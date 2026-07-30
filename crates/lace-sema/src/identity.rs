@@ -156,11 +156,12 @@ impl SyntaxID {
 
 // ## Nominal Enum Identity
 //
-// An enum declaration and each of its cases have source-stable semantic
-// identities before lowering chooses a runtime tag representation. The enum's
-// append-only index provides nominal equality. A case is addressed by its
-// owner and flattened source-order ordinal, keeping similarly named cases in
-// unrelated enums distinct without creating lexical case declarations.
+// An enum declaration, each case, and each typed payload slot have source-stable
+// semantic identities before lowering chooses a runtime representation. The
+// enum's append-only index provides nominal equality. A case is addressed by
+// its owner and flattened source-order ordinal; a payload slot is addressed by
+// that case plus its local ordinal. This keeps similarly shaped cases in
+// unrelated enums distinct without creating lexical declarations or fields.
 //
 
 /// Identifies one nominal enum declaration in a semantic-program revision.
@@ -207,6 +208,41 @@ impl EnumCaseID {
     }
 
     /// Returns the case's zero-based position after scrap flattening.
+    pub fn ordinal(self) -> usize {
+        self.ordinal
+    }
+}
+
+/// Identifies one typed payload slot by its case and declaration ordinal.
+///
+/// A slot identity denotes the semantic position initialized during enum
+/// construction. It does not denote a field or introduce a projectable name.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct EnumCasePayloadSlotID {
+    case: EnumCaseID,
+    ordinal: usize,
+}
+
+impl EnumCasePayloadSlotID {
+    pub(crate) fn new(case: EnumCaseID, ordinal: usize) -> Self {
+        Self { case, ordinal }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.case.belongs_to(program)
+    }
+
+    /// Returns the exact enum case that owns this slot.
+    pub fn case(self) -> EnumCaseID {
+        self.case
+    }
+
+    /// Returns the nominal enum that transitively owns this slot.
+    pub fn owner(self) -> EnumID {
+        self.case.owner()
+    }
+
+    /// Returns the slot's zero-based position within its case payload.
     pub fn ordinal(self) -> usize {
         self.ordinal
     }

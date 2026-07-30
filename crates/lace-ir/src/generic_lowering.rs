@@ -21,9 +21,11 @@
 //! # Approach
 //!
 //! [`lower_checked_program`] first consults semantic runtime readiness for
-//! concrete non-generic structs. Enum definitions, construction, and checked
-//! logical matching cross this boundary through owner-qualified nominal
-//! identities. Generic structs cross the boundary as binder-bearing templates:
+//! concrete non-generic structs and rejects payload-bearing enums until generic
+//! LIR can preserve their slot values. Payload-free enum definitions,
+//! construction, and checked logical matching cross this boundary through
+//! owner-qualified nominal identities. Generic structs cross the boundary as
+//! binder-bearing templates:
 //! their eventual runtime shape depends
 //! on the closed application selected by a reachable use, so the specialization
 //! planner owns that later readiness judgment. Target carriers and pointers
@@ -115,6 +117,11 @@ pub fn lower_checked_program(
 
 /// Returns diagnostics for checked constructs generic LIR cannot represent.
 ///
+/// Enum readiness is declaration-global because the current generic-LIR enum
+/// vocabulary can represent only case tags. Every payload-bearing enum is
+/// rejected once at its owning declaration, even if no function constructs it;
+/// reachability must not turn silent payload erasure into a valid program.
+///
 /// Struct readiness remains transitive: several enclosing structs may report
 /// the same unsupported type contained by one terminal field. Tuple layers are
 /// transparent in the retained nominal field path, so the leaf need not be the
@@ -125,6 +132,40 @@ pub fn lower_checked_program(
 fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
     let mut diagnosed_terminal_fields = HashSet::new();
     let mut diagnostics = Vec::new();
+
+    // Semantic checking and HIR intentionally accept payload-bearing enums
+    // before generic LIR has a payload representation. Diagnose the complete
+    // declaration inventory here, including dormant enums, before Lowerer
+    // reservation can silently copy only case tags.
+    //
+    for definition in program.enums().definitions() {
+        let signature = program
+            .enum_signature(definition.id())
+            .expect("every checked enum must retain one rigid source signature");
+        if signature
+            .cases()
+            .iter()
+            .all(|case| case.payload().is_empty())
+        {
+            continue;
+        }
+        diagnostics.push(
+            Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "generic LIR does not support payload-bearing enum `{}` yet",
+                    definition.name()
+                ),
+                Label::new(
+                    definition.name_span(),
+                    "this enum contains payload values the current generic-LIR representation cannot preserve",
+                ),
+            )
+            .with_note(
+                "semantic checking and HIR preserve this declaration; this is a compiler capability limitation",
+            ),
+        );
+    }
 
     for definition in program.structs().definitions() {
         let signature = program
@@ -1529,6 +1570,13 @@ impl<'program> Lowerer<'program> {
             .enum_signature(key)
             .expect("a reserved enum identity has a healthy checked signature")
             .clone();
+        assert!(
+            signature
+                .cases()
+                .iter()
+                .all(|case| case.payload().is_empty()),
+            "generic-LIR readiness excludes payload-bearing enum definitions",
+        );
         let normalization = self.normalization(signature.declaration().substitutions());
         let enumeration = self.ensure_enum(key);
         let cases = self.lower_enum_cases(&definition, enumeration);
@@ -2816,6 +2864,10 @@ impl<'program> Lowerer<'program> {
                 }
             }
             HIRExpression::EnumCaseConstruction(construction) => {
+                assert!(
+                    construction.initializers().is_empty(),
+                    "generic-LIR readiness excludes payload-bearing enum construction",
+                );
                 self.lower_enum_case(construction.case());
             }
             HIRExpression::Match(matched) => {

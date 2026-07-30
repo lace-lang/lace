@@ -1,10 +1,10 @@
-//! Public concrete-syntax contracts for payload-free enums and narrow matches.
+//! Public concrete-syntax contracts for enums and narrow matches.
 //!
 //! Enum bodies and match bodies are not general declaration or statement
-//! blocks. The former preserves one ordered sequence of payload-free cases.
-//! The latter separates pattern labels from statement or expression bodies so
-//! semantic checking can compare every arm without reconstructing boundaries
-//! from source order.
+//! blocks. The former preserves one ordered sequence of cases and, for each
+//! case, one source-faithful payload-slot sequence. The latter separates pattern
+//! labels from statement or expression bodies so semantic checking can compare
+//! every arm without reconstructing boundaries from source order.
 
 use lace_literate::{DocumentCodeBlock, TokenRange};
 use lace_source::{BytePosition, SourceManager};
@@ -51,6 +51,12 @@ fn payload_free_enum_declarations_preserve_stable_case_occurrences() {
         .terminator()
         .semicolon()
         .is_none());
+    assert!(direction
+        .body()
+        .elements()
+        .iter()
+        .map(enum_case)
+        .all(|case| case.payload().is_none()));
     assert_eq!(
         enum_case(&direction.body().elements()[1])
             .terminator()
@@ -71,10 +77,141 @@ fn payload_free_enum_declarations_preserve_stable_case_occurrences() {
 }
 
 #[test]
+fn enum_payload_declarations_preserve_ordered_label_and_type_spelling() {
+    let module = parse_module(
+        "enum Shape {\n\
+             case Circle(radius: Float)\n\
+             case Segment(Point, Point)\n\
+             case Marker(_: Point)\n\
+             case Opaque(some Printable, any Displayable)\n\
+         }\n",
+    );
+    let [DeclarationSyntax::Enum(shape)] = module.declarations() else {
+        panic!("the module should contain one enum declaration");
+    };
+    let [circle, segment, marker, opaque] = shape.body().elements() else {
+        panic!("Shape should retain four payload-bearing cases");
+    };
+
+    let circle = enum_case(circle)
+        .payload()
+        .expect("Circle should retain its payload clause");
+    let [radius] = circle.slots() else {
+        panic!("Circle should retain one payload slot");
+    };
+    assert_eq!(circle.left_parenthesis().text(), "(");
+    assert_eq!(circle.right_parenthesis().text(), ")");
+    assert!(circle.comma_tokens().is_empty());
+    assert_eq!(
+        radius
+            .external_label()
+            .expect("radius should be an external label")
+            .text(),
+        "radius"
+    );
+    assert_eq!(
+        radius
+            .colon()
+            .expect("a labeled payload slot retains its colon")
+            .text(),
+        ":"
+    );
+    assert!(matches!(
+        radius.type_expression(),
+        ExpressionSyntax::Identifier(identifier) if identifier.name().text() == "Float"
+    ));
+
+    let segment = enum_case(segment)
+        .payload()
+        .expect("Segment should retain its payload clause");
+    assert_eq!(segment.slots().len(), 2);
+    assert_eq!(segment.comma_tokens()[0].text(), ",");
+    assert!(segment
+        .slots()
+        .iter()
+        .all(|slot| slot.external_label().is_none()
+            && slot.label_clause().is_none()
+            && slot.colon().is_none()));
+
+    let marker = enum_case(marker)
+        .payload()
+        .expect("Marker should retain its payload clause");
+    let [point] = marker.slots() else {
+        panic!("Marker should retain one explicitly unlabeled slot");
+    };
+    assert!(point.external_label().is_none());
+    assert_eq!(
+        point
+            .label_clause()
+            .and_then(|clause| clause.explicit_unlabeled_token())
+            .expect("the explicit `_` spelling remains source-faithful")
+            .text(),
+        "_"
+    );
+    assert_eq!(
+        point
+            .colon()
+            .expect("the explicit unlabeled form retains its colon")
+            .text(),
+        ":"
+    );
+
+    let opaque = enum_case(opaque)
+        .payload()
+        .expect("Opaque should retain its payload clause");
+    assert!(matches!(
+        opaque.slots()[0].type_expression(),
+        ExpressionSyntax::Some(_)
+    ));
+    assert!(matches!(
+        opaque.slots()[1].type_expression(),
+        ExpressionSyntax::Any(_)
+    ));
+}
+
+#[test]
+fn enum_construction_spelling_remains_ordinary_member_call_syntax() {
+    let module = parse_module(
+        "func build(x: Int32, y: Int32) {\n\
+             Shape.Rectangle(width: x, height: y)\n\
+             Shape.Segment(x, y)\n\
+             Direction.North()\n\
+         }\n",
+    );
+    let [rectangle, segment, north] = only_function(&module).body().statements() else {
+        panic!("the fixture should retain three expression statements");
+    };
+
+    for (statement, expected_member, expected_labels) in [
+        (rectangle, "Rectangle", vec![Some("width"), Some("height")]),
+        (segment, "Segment", vec![None, None]),
+        (north, "North", vec![]),
+    ] {
+        let StatementSyntax::Expression(statement) = statement else {
+            panic!("enum construction syntax should remain an expression statement");
+        };
+        let ExpressionSyntax::Call(call) = statement.expression() else {
+            panic!("enum construction syntax should remain an ordinary call");
+        };
+        let ExpressionSyntax::MemberAccess(member) = call.callee() else {
+            panic!("the call callee should remain an ordinary member access");
+        };
+        assert_eq!(member.member().text(), expected_member);
+        assert_eq!(
+            call.arguments()
+                .iter()
+                .map(|argument| argument.external_label().map(|label| label.text()))
+                .collect::<Vec<_>>(),
+            expected_labels,
+        );
+    }
+}
+
+#[test]
 fn enum_body_scraps_preserve_nested_case_provenance() {
     let texts = [
         "enum Direction {\n    <<directions>>\n}\n",
-        "<<directions>>+=\ncase North\n<<remaining>>\n",
+        "<<directions>>+=\ncase North(value: Int32)\n<<remaining>>\n",
         "<<directions>>+=\ncase South\n",
         "<<remaining>>=\ncase East\n",
     ];
@@ -100,6 +237,16 @@ fn enum_body_scraps_preserve_nested_case_provenance() {
         panic!("the second definition should retain South");
     };
     assert_eq!(north.name().text(), "North");
+    assert_eq!(
+        north
+            .payload()
+            .expect("the scrap-defined North case should retain its payload")
+            .slots()[0]
+            .external_label()
+            .expect("the payload should retain its external label")
+            .text(),
+        "value",
+    );
     assert_eq!(south.name().text(), "South");
 
     let nested = parse_resolved_enum_body_scrap_reference(&lexed, &graph, 1, remaining)
@@ -265,11 +412,23 @@ fn contextual_match_calls_and_arm_body_scraps_keep_their_ordinary_grammars() {
 }
 
 #[test]
-fn enum_and_match_parsers_reject_surface_owned_by_later_milestones() {
+fn enum_payload_parser_rejects_reserved_and_noncanonical_declarations() {
     assert_parse_error(
-        "enum Optional { case Some(Int32) }\n",
-        "enum case payloads are not implemented yet",
+        "enum Message { case Routed(from source: Int32) }\n",
+        "enum payload slots do not declare internal names",
     );
+    assert_parse_error(
+        "enum Message { case Routed(from _: Int32) }\n",
+        "enum payload slots do not accept a second name",
+    );
+    assert_parse_error(
+        "enum Message { case Empty() }\n",
+        "empty enum payload clauses are not allowed",
+    );
+}
+
+#[test]
+fn match_parser_rejects_surface_owned_by_later_milestones() {
     assert_parse_error(
         "func classify(direction: Direction) -> Int32 {\n\
              match direction { case .North where true: return 1 default: return 2 }\n\

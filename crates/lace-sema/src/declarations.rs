@@ -112,7 +112,7 @@ pub enum IndexedSyntaxKind {
     StructDeclaration,
     /// A nominal enum declaration occurrence.
     EnumDeclaration,
-    /// A payload-free case occurrence inside a nominal enum body.
+    /// A case occurrence inside a nominal enum body.
     ///
     /// Cases retain exact syntax provenance but never enter lexical lookup.
     EnumCaseDeclaration,
@@ -407,7 +407,7 @@ pub enum DeclContentKind {
     /// A nominal struct declaration's type-denoting content.
     ///
     Struct(StructDeclContent),
-    /// A nominal payload-free enum declaration's type-denoting content.
+    /// A nominal enum declaration's type-denoting content.
     Enum(EnumDeclContent),
     /// One runtime parameter introduced by function content.
     FunctionParameter(FunctionParameterDeclContent),

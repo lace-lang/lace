@@ -1184,6 +1184,10 @@ impl CheckedFunctionCFGLowerer {
                 ))
             }
             HIRExpression::EnumCaseConstruction(construction) => {
+                assert!(
+                    construction.initializers().is_empty(),
+                    "generic-LIR readiness excludes payload-bearing enum construction",
+                );
                 let result_type =
                     lowerer.lower_checked_type(construction.checked_type(), &self.normalization);
                 let case = lowerer.lower_enum_case(construction.case());

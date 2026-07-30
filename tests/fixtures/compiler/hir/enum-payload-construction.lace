@@ -1,0 +1,25 @@
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
+
+enum Message
+{
+    case Routed(from: Int32, Bool, _: Unit)
+    case Empty
+}
+
+func route() -> Message
+{
+    return Message.Routed(from: 1, true, ())
+}
+
+// CHECK-LABEL: module
+// CHECK: function route -> Message
+// CHECK: construct case Message.Routed : Message
+// CHECK-NEXT: payload 0
+// CHECK-NEXT: integer 1 : Int32
+// CHECK-NEXT: payload 1
+// CHECK-NEXT: coercion identity : Bool
+// CHECK-NEXT: boolean true : Bool
+// CHECK-NEXT: payload 2
+// CHECK-NEXT: coercion identity : Unit
+// CHECK-NEXT: unit : Unit
+// PROFILE: minimal-host-test

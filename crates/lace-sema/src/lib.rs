@@ -30,11 +30,12 @@
 //!
 //! One [`CheckedProgram`] owns every semantic identity that gives its HIR
 //! meaning. [`TypeID`], [`DeclBindingID`], [`DeclContentID`], [`EnumID`],
-//! [`EnumCaseID`], [`StructID`], protocol identities, substitution environments,
-//! and related handles are valid only with the stores from that exact program.
-//! Spelling and arena index alone are never semantic identity. Public accessors
-//! resolve or inspect those handles; clients do not construct HIR nodes or
-//! combine stores from independent checks.
+//! [`EnumCaseID`], [`EnumCasePayloadSlotID`], [`StructID`], protocol identities,
+//! substitution environments, and related handles are valid only with the
+//! stores from that exact program. Spelling and arena index alone are never
+//! semantic identity. Public accessors resolve or inspect those handles;
+//! clients do not construct HIR nodes or combine stores from independent
+//! checks.
 //!
 //! HIR is checked semantic evidence, not a second syntax tree and not a stable
 //! interchange format. It retains the selected declaration reference, normalized
@@ -165,8 +166,8 @@ pub use declarations::{
     SynthesizedDeclOrigin, SynthesizedDeclRole, TargetCarrierDeclContent,
     TargetOperationDeclContent, TargetPointerConstructorDeclContent,
 };
-pub use enum_checking::EnumSignature;
-pub use enum_construction::HIREnumCaseConstructionExpression;
+pub use enum_checking::{EnumCasePayloadSlot, EnumCaseSignature, EnumSignature};
+pub use enum_construction::{HIREnumCaseConstructionExpression, HIREnumCasePayloadInitializer};
 pub use enum_matching::{
     HIRMatchArmIndex, HIRMatchCaseDecision, HIRMatchDecisionPlan, HIRMatchExpression,
     HIRMatchExpressionArm, HIRMatchPattern, HIRMatchStatement, HIRMatchStatementArm,
@@ -191,8 +192,8 @@ pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
 };
 pub use identity::{
-    ConformanceWitnessID, DeclBindingID, DeclContentID, EnumCaseID, EnumID, FieldID,
-    FunctionTypeID, ModuleID, ModuleProviderClosureID, OperatorDeclarationID,
+    ConformanceWitnessID, DeclBindingID, DeclContentID, EnumCaseID, EnumCasePayloadSlotID, EnumID,
+    FieldID, FunctionTypeID, ModuleID, ModuleProviderClosureID, OperatorDeclarationID,
     OperatorMetadataProviderID, PrecedenceGroupID, ProtocolConstructorID, ProtocolPropositionID,
     ScopeID, SemanticProgramID, StructConstructorID, StructID, SubstitutionEnvironmentID, SyntaxID,
     TupleTypeID, TypeID,
@@ -304,7 +305,7 @@ use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, BindingPatternKindSyntax, BindingPatternSyntax, BindingStatementSyntax,
     BlockSyntax, CallExpressionSyntax, DeclarationSyntax, EnumBodyElementSyntax,
-    EnumDeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax,
+    EnumCaseDeclarationSyntax, EnumDeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax,
     ForeignFunctionDeclarationSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
     FunctionSignatureSyntax, FunctionTypeExpressionSyntax, GenericApplicationExpressionSyntax,
     GenericParameterSyntax, IdentifierExpressionSyntax, IfStatementSyntax,
@@ -687,7 +688,7 @@ impl CheckedProgram {
         &self.declarations
     }
 
-    /// Returns nominal enum definitions and owner-qualified payload-free cases.
+    /// Returns nominal enum definitions and owner-qualified case provenance.
     pub fn enums(&self) -> &EnumStore {
         &self.enums
     }
@@ -705,7 +706,7 @@ impl CheckedProgram {
         summarize_hir_expression_control_flow(&self.types, &self.enums, expression)
     }
 
-    /// Returns an enum's exact checked declaration and canonical type.
+    /// Returns an enum's exact checked declaration, type, and payload contract.
     ///
     /// This operation observes an already completed semantic fact and never
     /// triggers checking. `None` means the identity is foreign, unknown, or did
@@ -1968,7 +1969,7 @@ pub enum HIRExpression {
     Call(Box<HIRCallExpression>),
     /// A nominal product value initialized through its synthetic constructor.
     StructConstruction(Box<HIRStructConstructionExpression>),
-    /// A payload-free nominal sum value selected by owner-qualified case.
+    /// A nominal sum value selected by case with ordered payload initializers.
     EnumCaseConstruction(HIREnumCaseConstructionExpression),
     /// A structural product value whose children remain in evaluation order.
     Tuple(Box<HIRTupleExpression>),
@@ -2033,7 +2034,10 @@ impl HIRExpression {
                 .initializers
                 .iter()
                 .any(|initializer| initializer.value.contains_error()),
-            Self::EnumCaseConstruction(_) => false,
+            Self::EnumCaseConstruction(expression) => expression
+                .initializers()
+                .iter()
+                .any(|initializer| initializer.value().contains_error()),
             Self::Tuple(expression) => expression.elements().iter().any(Self::contains_error),
             Self::Match(expression) => {
                 expression.scrutinee().contains_error()
@@ -2096,6 +2100,17 @@ fn summarize_hir_expression_control_flow(
                 ))
             })
             .then(&result_flow(expression.checked_type())),
+        HIRExpression::EnumCaseConstruction(expression) => expression
+            .initializers()
+            .iter()
+            .fold(HIRControlFlowSummary::normal(), |summary, initializer| {
+                summary.then(&summarize_hir_expression_control_flow(
+                    types,
+                    enums,
+                    initializer.value(),
+                ))
+            })
+            .then(&result_flow(expression.checked_type())),
         HIRExpression::Tuple(expression) => expression
             .elements()
             .iter()
@@ -2117,7 +2132,6 @@ fn summarize_hir_expression_control_flow(
         }
         HIRExpression::Unit(_)
         | HIRExpression::BooleanLiteral(_)
-        | HIRExpression::EnumCaseConstruction(_)
         | HIRExpression::IntegerLiteral(_)
         | HIRExpression::ParameterReference(_)
         | HIRExpression::PlaceRead(_) => result_flow(expression.checked_type()),
@@ -2602,6 +2616,8 @@ struct IndexedAlias<'syntax> {
 struct IndexedEnum<'syntax> {
     enumeration: EnumID,
     content: DeclContentID,
+    signature_scope: ScopeID,
+    cases: Vec<IndexedEnumCase>,
     has_structural_error: bool,
     placement: IndexedEnumPlacement,
     syntax: &'syntax EnumDeclarationSyntax,
@@ -2614,12 +2630,24 @@ enum IndexedEnumPlacement {
     Implementation,
 }
 
+/// One stable case identity paired with its unvalidated payload syntax.
+///
+/// EnumStore retains identity and literate provenance only. This checker-local
+/// bridge lets signature checking resolve payload type expressions without
+/// turning labels or types into durable store facts.
+#[derive(Clone)]
+struct IndexedEnumCase {
+    id: EnumCaseID,
+    syntax: EnumCaseDeclarationSyntax,
+}
+
 /// Correlated state for flattening one enum's effective case sequence.
 struct EnumCaseIndexingState {
     owner: EnumID,
     expansion_path: Vec<EnumCaseScrapExpansion>,
     first_name_spans: HashMap<String, Span>,
     cases: Vec<EnumCase>,
+    indexed_cases: Vec<IndexedEnumCase>,
     is_structurally_valid: bool,
 }
 
@@ -2630,8 +2658,13 @@ impl EnumCaseIndexingState {
             expansion_path: Vec::new(),
             first_name_spans: HashMap::new(),
             cases: Vec::new(),
+            indexed_cases: Vec::new(),
             is_structurally_valid: true,
         }
+    }
+
+    fn finish(self) -> (bool, Vec<EnumCase>, Vec<IndexedEnumCase>) {
+        (self.is_structurally_valid, self.cases, self.indexed_cases)
     }
 }
 
@@ -5075,7 +5108,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     continue;
                 }
             };
-            self.query_enum_signature(indexed.enumeration);
+            self.query_enum_signature(None, indexed.enumeration);
             hir_modules[module.index()]
                 .as_mut()
                 .expect("enum placement requires one HIR owner")
@@ -6308,8 +6341,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             syntax.body().elements(),
             &mut state,
         );
-        let has_structural_error = !state.is_structurally_valid;
-        if state.is_structurally_valid {
+        let (is_structurally_valid, cases, indexed_cases) = state.finish();
+        let has_structural_error = !is_structurally_valid;
+        if is_structurally_valid {
             self.enums
                 .define_enum(EnumDefinition::new(
                     enumeration,
@@ -6317,7 +6351,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     syntax.name().text().to_owned(),
                     syntax.span(),
                     syntax.name().span(),
-                    state.cases,
+                    cases,
                 ))
                 .expect("a structurally validated enum must satisfy store invariants");
         }
@@ -6325,6 +6359,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.indexed_enums.push(IndexedEnum {
             enumeration,
             content: indexed.content(),
+            signature_scope: context.declaration_scope,
+            cases: indexed_cases,
             has_structural_error,
             placement: match context.implementation_content {
                 Some(_) => IndexedEnumPlacement::Implementation,
@@ -6403,6 +6439,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                         case.span(),
                         case.name().span(),
                     ));
+                    state.indexed_cases.push(IndexedEnumCase {
+                        id,
+                        syntax: case.as_ref().clone(),
+                    });
                 }
                 EnumBodyElementSyntax::ScrapReference(reference) => {
                     let Some(parsed) = self
@@ -12398,6 +12438,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     expression,
                     member,
                     authorization,
+                    &written_arguments,
                     environment,
                 ) {
                     return construction;
@@ -14223,6 +14264,12 @@ impl<'program> HIRTreeDumper<'program> {
                     case.name(),
                     format_diagnostic_display(&self.types.display(expression.checked_type()))
                 ));
+                self.indented(|dumper| {
+                    for initializer in expression.initializers() {
+                        dumper.line(format_args!("payload {}", initializer.slot().ordinal()));
+                        dumper.indented(|dumper| dumper.dump_expression(initializer.value()));
+                    }
+                });
             }
             HIRExpression::Tuple(expression) => {
                 self.line(format_args!(

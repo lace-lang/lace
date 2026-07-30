@@ -310,7 +310,7 @@ fn case_operations_require_direct_payload_free_invocation() {
         (
             "enum Direction { case North }\n\
              func invalid() -> Direction { return Direction.North(1) }\n",
-            "payload-free enum case `Direction.North` expects 0 arguments, but 1 was provided",
+            "enum case `Direction.North` expects 0 arguments, but 1 was provided",
         ),
     ];
 
@@ -1017,13 +1017,17 @@ fn count_expression_calls(expression: &HIRExpression) -> usize {
                     .map(|arm| count_expression_calls(arm.expression()))
                     .sum::<usize>()
         }
+        HIRExpression::EnumCaseConstruction(construction) => construction
+            .initializers()
+            .iter()
+            .map(|initializer| count_expression_calls(initializer.value()))
+            .sum(),
         HIRExpression::Error(_)
         | HIRExpression::Unit(_)
         | HIRExpression::BooleanLiteral(_)
         | HIRExpression::IntegerLiteral(_)
         | HIRExpression::ParameterReference(_)
-        | HIRExpression::PlaceRead(_)
-        | HIRExpression::EnumCaseConstruction(_) => 0,
+        | HIRExpression::PlaceRead(_) => 0,
     }
 }
 
