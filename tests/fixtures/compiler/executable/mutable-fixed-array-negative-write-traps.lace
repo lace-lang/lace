@@ -1,0 +1,19 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// A negative runtime index traps while preparing an assignment destination.
+// The write must not form an unchecked address merely because its aggregate
+// base is already writable.
+
+func overwrite(values: inout Array<2, Int32>, index: Int)
+{
+    values[index] = 7
+}
+
+func main() -> Int32
+{
+    var values: Array<2, Int32> = [0, 1]
+    overwrite(inout values, -1)
+    return 0
+}

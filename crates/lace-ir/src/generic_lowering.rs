@@ -73,9 +73,9 @@ use lace_sema::{
     ConformanceWitnessID, DeclBindingID, DeclContentID, DeclContentKind, DeclName, DeclOrigin,
     DeclRef, EnumCaseID, EnumCasePayloadSlotID, EnumDefinition, EnumID, EnvironmentModuleRole,
     FieldID, ForeignABIResult, ForeignABIValueType, ForeignFunctionID,
-    GenericConformanceRequirement, GenericParameterSignature, HIRArrayCountBase, HIRArrayIndexBase,
-    HIRBlock, HIRCallArgument, HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion,
-    HIRPlace, HIRStatement, ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm,
+    GenericConformanceRequirement, GenericParameterSignature, HIRArrayCountBase, HIRBlock,
+    HIRCallArgument, HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace,
+    HIRPlaceProjection, HIRStatement, ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm,
     NormalizationEnvironment, ParameterPassingMode, ProtocolConstructorID, ProtocolPropositionID,
     ProtocolSignature, SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition,
     StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
@@ -3083,10 +3083,7 @@ impl<'program> Lowerer<'program> {
                 HIRArrayCountBase::Place(place) => self.discover_place(place),
             },
             HIRExpression::ArrayIndex(index) => {
-                match index.base() {
-                    HIRArrayIndexBase::Value(base) => self.discover_expression(base),
-                    HIRArrayIndexBase::Place(place) => self.discover_place(place),
-                }
+                self.discover_expression(index.base());
                 self.discover_expression(index.index());
             }
             HIRExpression::Coercion(coercion) => {
@@ -3105,8 +3102,18 @@ impl<'program> Lowerer<'program> {
     fn discover_place(&mut self, place: &HIRPlace) {
         if let HIRPlace::Projected(place) = place {
             for projection in place.projections() {
-                if let Some(field) = projection.as_stored_field() {
-                    self.lower_struct_field(field.field());
+                match projection {
+                    HIRPlaceProjection::StoredField(field) => {
+                        self.lower_struct_field(field.field());
+                    }
+                    HIRPlaceProjection::TupleElement(_) => {}
+                    HIRPlaceProjection::ArrayElement(selection) => {
+                        // The projection owns the index expression's sole
+                        // evaluation site. Discovering it with the place keeps
+                        // calls and nominal types reachable before CFG lowering
+                        // consumes the selection recipe.
+                        self.discover_expression(selection.index());
+                    }
                 }
             }
         }

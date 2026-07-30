@@ -74,13 +74,12 @@ use super::{
         GenericSpecializationError, PreparedGenericArgumentPrefix, SourceSpecializationArgument,
         SpecializationArgument,
     },
-    CallableEffects, CallableParameterSignature, CallableSignature, CheckedTypeTerm,
-    ConformanceEvidence, ConformanceResolutionError, DeclContent, DeclContentKind, DeclOrigin,
-    DeclRef, GenericConformanceRequirement, GenericSignature, HIRCallArgument,
+    ActiveInoutArgument, CallableEffects, CallableParameterSignature, CallableSignature,
+    CheckedTypeTerm, ConformanceEvidence, ConformanceResolutionError, DeclContent, DeclContentKind,
+    DeclOrigin, DeclRef, GenericConformanceRequirement, GenericSignature, HIRCallArgument,
     HIRCallAuthorization, HIRCallExpression, HIRCallSite, HIRErrorExpression, HIRExpression,
-    HIRPlaceRootIdentity, OperatorCallableRole, OperatorDeclarationID, ParameterPassingMode,
-    ProtocolConstructorID, ProviderVisibilityContext, SemanticChecker, SynthesizedDeclRole,
-    TypeConvertibilityWitness,
+    OperatorCallableRole, OperatorDeclarationID, ParameterPassingMode, ProtocolConstructorID,
+    ProviderVisibilityContext, SemanticChecker, SynthesizedDeclRole, TypeConvertibilityWitness,
 };
 
 /// A reader-facing callable inventory preserved until contextual selection.
@@ -2760,7 +2759,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let mut positional_arguments = (0..selected_signature.parameters().len())
             .map(|_| None)
             .collect::<Vec<Option<HIRCallArgument>>>();
-        let mut active_inout_roots = Vec::<(HIRPlaceRootIdentity, Span)>::new();
+        let mut active_inout_arguments = Vec::<ActiveInoutArgument>::new();
         for (((written, argument), plan), parameter_ordinal) in written_arguments
             .arguments()
             .iter()
@@ -2775,7 +2774,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     let Some(argument) = self.accept_value_call_argument(
                         inference_root,
                         checked,
-                        &active_inout_roots,
+                        &active_inout_arguments,
                     ) else {
                         return HIRExpression::Error(HIRErrorExpression::new(
                             span,
@@ -2797,7 +2796,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         marker_span,
                         place,
                         selected_signature.parameters()[parameter_ordinal].checked_type(),
-                        &mut active_inout_roots,
+                        &mut active_inout_arguments,
                     ) else {
                         return HIRExpression::Error(HIRErrorExpression::new(
                             span,

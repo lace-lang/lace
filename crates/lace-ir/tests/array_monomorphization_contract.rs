@@ -190,21 +190,16 @@ fn specialization_resolves_generic_count_and_index_bounds_without_erasing_runtim
             && monomorphic_dump.contains("[known index 1]"),
         "the sealed dump should preserve both executable bounds states:\n{monomorphic_dump}",
     );
-    let count_selection =
-        only_instruction_matching(function_named(&program, "select_count"), |kind| {
-            matches!(
-                kind,
-                MonomorphicLIRInstructionKind::SelectArrayElement { .. }
-            )
-        });
-    let MonomorphicLIRInstructionKind::SelectArrayElement {
+    let count_check = only_instruction_matching(function_named(&program, "select_count"), |kind| {
+        matches!(kind, MonomorphicLIRInstructionKind::CheckArrayIndex { .. })
+    });
+    let MonomorphicLIRInstructionKind::CheckArrayIndex {
         array,
-        base,
         index,
         bounds_evidence,
-    } = count_selection.kind()
+    } = count_check.kind()
     else {
-        unreachable!("the selected instruction is an Array element selection")
+        unreachable!("the selected instruction is an Array index check")
     };
     assert_eq!(
         program
@@ -217,23 +212,35 @@ fn specialization_resolves_generic_count_and_index_bounds_without_erasing_runtim
         *bounds_evidence,
         MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired,
     );
-    assert_ne!(
-        base, index,
-        "the dynamic selection retains distinct runtime base and index operands",
-    );
-
-    let known_selection =
-        only_instruction_matching(function_named(&program, "select_index"), |kind| {
+    let count_selection =
+        only_instruction_matching(function_named(&program, "select_count"), |kind| {
             matches!(
                 kind,
                 MonomorphicLIRInstructionKind::SelectArrayElement { .. }
             )
         });
     let MonomorphicLIRInstructionKind::SelectArrayElement {
-        bounds_evidence, ..
-    } = known_selection.kind()
+        base,
+        checked_index,
+        ..
+    } = count_selection.kind()
     else {
         unreachable!("the selected instruction is an Array element selection")
+    };
+    assert_eq!(*checked_index, count_check.result());
+    assert_ne!(
+        base, index,
+        "the dynamic selection retains distinct runtime base and index operands",
+    );
+
+    let known_check = only_instruction_matching(function_named(&program, "select_index"), |kind| {
+        matches!(kind, MonomorphicLIRInstructionKind::CheckArrayIndex { .. })
+    });
+    let MonomorphicLIRInstructionKind::CheckArrayIndex {
+        bounds_evidence, ..
+    } = known_check.kind()
+    else {
+        unreachable!("the selected instruction is an Array index check")
     };
     assert_eq!(
         *bounds_evidence,
@@ -328,25 +335,25 @@ fn specialization_does_not_diagnose_a_deferred_index_in_a_pruned_arm() {
          }\n",
     );
     let select = function_named(&program, "select");
-    let selections = select
+    let checks = select
         .blocks()
         .iter()
         .flat_map(|block| block.instructions())
         .filter(|instruction| {
             matches!(
                 instruction.kind(),
-                MonomorphicLIRInstructionKind::SelectArrayElement { .. }
+                MonomorphicLIRInstructionKind::CheckArrayIndex { .. }
             )
         })
         .collect::<Vec<_>>();
-    let [selection] = selections.as_slice() else {
-        panic!("only the possible Success arm should retain an Array selection")
+    let [check] = checks.as_slice() else {
+        panic!("only the possible Success arm should retain an Array index check")
     };
-    let MonomorphicLIRInstructionKind::SelectArrayElement {
+    let MonomorphicLIRInstructionKind::CheckArrayIndex {
         bounds_evidence, ..
-    } = selection.kind()
+    } = check.kind()
     else {
-        unreachable!("the selected instruction is an Array element selection")
+        unreachable!("the selected instruction is an Array index check")
     };
     assert_eq!(
         *bounds_evidence,

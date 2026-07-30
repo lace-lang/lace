@@ -1351,12 +1351,12 @@ func [](this: inout MyCollection, index: Int) -> inout Element
 
 With the mutable form, `my_collection[i] = new_value` and `modify(inout my_collection[i])` are both valid.
 
-These examples describe the intended behavior once borrowed subscript results
-can form places. The exact writable-place formation and assignment rules for
-subscripts are deferred; the initial assignment contract covers only writable
-local or direct-`inout`-parameter places and aggregate projection paths rooted
-at either kind. Those paths may contain stored-field and tuple-element
-projections, but not borrowed subscript results.
+These examples describe the intended behavior once user-declared borrowed
+subscript results can form places. Their exact writable-place formation and
+assignment rules remain deferred. The structural fixed-Array subscript is a
+compiler-owned exception: indexing a writable local- or
+direct-`inout`-parameter-rooted Array projects a checked element place under
+the fixed-Array rules, without selecting a user-declared accessor.
 
 By-reference getters are limited to returning borrows of storage that outlives the call frame---they cannot return references to temporaries or locally computed values.
 The lifetime of the returned borrow is tied to the lifetime of the `this` argument at the call site: as long as the borrow of the element is live, the borrow of the collection is extended to cover it.
@@ -1502,8 +1502,8 @@ This is intended behavior once borrowed property results can form places. The
 exact writable-place formation and assignment rules for properties are
 deferred; the initial assignment contract covers only writable local or
 direct-`inout`-parameter places and aggregate projection paths rooted at either
-kind. Those paths may contain stored-field and tuple-element projections, but
-not borrowed property results.
+kind. Those paths may contain stored-field, tuple-element, and structural
+fixed-Array element projections, but not borrowed property results.
 
 **Read-only accessor coroutine.**
 A `property accessor func` may yield an immutable borrow, performing setup or conversion before yielding:

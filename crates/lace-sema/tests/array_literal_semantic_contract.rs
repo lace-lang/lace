@@ -16,9 +16,9 @@ use lace_frontend_test_support::parse_plain_module;
 use lace_sema::{
     check_module, check_semantic_program, CheckedProgram, CompileTimeNormalForm,
     EnvironmentModuleRole, EnvironmentModuleSyntaxInput, HIRArrayBoundsEvidence, HIRDeclaration,
-    HIRExpression, HIRFunction, HIRStatement, KnownEnvironmentModule, LogicalModuleSyntaxInput,
-    ModuleSyntaxInput, ParsedScrapSyntaxInput, PreludeSyntaxInput, SemanticError,
-    SemanticProgramCheckError, SemanticProgramInput, TypeConvertibilityWitness,
+    HIRExpression, HIRFunction, HIRPlaceProjection, HIRStatement, KnownEnvironmentModule,
+    LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput, PreludeSyntaxInput,
+    SemanticError, SemanticProgramCheckError, SemanticProgramInput, TypeConvertibilityWitness,
     EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::SourceManager;
@@ -246,10 +246,7 @@ fn indexing_retains_value_or_place_base_and_complete_bounds_evidence() {
     else {
         panic!("a known literal access should retain Array-index HIR");
     };
-    assert!(matches!(
-        literal.base().as_value(),
-        Some(HIRExpression::Array(_))
-    ));
+    assert!(matches!(literal.base(), HIRExpression::Array(_)));
     assert_eq!(normal_count(literal.count()), 2);
     assert_eq!(
         normalized_int_value(literal.normalized_known_index()),
@@ -261,12 +258,14 @@ fn indexing_retains_value_or_place_base_and_complete_bounds_evidence() {
     );
     assert_eq!(literal.checked_type(), checked.types().int());
 
-    let HIRExpression::ArrayIndex(local) =
+    let HIRExpression::PlaceRead(local) =
         strip_identity_coercions(returned_expression(function_named(&checked, "local")))
     else {
-        panic!("a local Array access should retain its place base");
+        panic!("a local Array access should read one projected place");
     };
-    assert!(local.base().as_place().is_some());
+    let [HIRPlaceProjection::ArrayElement(local)] = local.place().projections() else {
+        panic!("the local read should retain one Array element edge");
+    };
     assert_eq!(normal_count(local.count()), 3);
     assert!(local.normalized_known_index().is_none());
     assert_eq!(
@@ -282,8 +281,8 @@ fn indexing_retains_value_or_place_base_and_complete_bounds_evidence() {
         panic!("an Array parameter access should retain its value base");
     };
     assert!(matches!(
-        parameter.base().as_value(),
-        Some(HIRExpression::ParameterReference(_))
+        parameter.base(),
+        HIRExpression::ParameterReference(_)
     ));
     assert_eq!(
         parameter.bounds_evidence(),

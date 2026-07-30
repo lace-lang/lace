@@ -67,12 +67,13 @@
 //! requires `N` to become one concrete nonnegative target-`Int` value before
 //! native publication. Logical closure always retains `T`; runtime-layout
 //! closure follows it only when `N` is positive, so `Array<0, T>` can name its
-//! exact element type without demanding a carrier for `T`. A reachable element
-//! selection adds a stricter obligation: planning closes its count and optional
+//! exact element type without demanding a carrier for `T`. A reachable index
+//! check adds a stricter obligation: planning closes its count and optional
 //! normalized index together, rejects a zero-count or statically invalid
 //! specialization at the source index, and publishes either a concrete bounds
-//! proof or an explicit runtime-guard requirement. Deferred evidence therefore
-//! cannot escape into an executable draft.
+//! proof or an explicit runtime-guard requirement. Element selection and
+//! functional update reuse that check result, so deferred evidence cannot
+//! escape into an executable draft.
 //!
 //! Runtime structural shapes share one child-first dependency ledger across
 //! tuples and Arrays. Runtime type closure separately follows physical
@@ -525,18 +526,20 @@ pub(crate) struct PlannedInstructionClosure {
     pub(crate) enum_case_construction: Option<PlannedEnumCaseConstruction>,
     /// Closed Array identity retained by one structural `.count` operation.
     pub(crate) array_count_type: Option<CanonicalSpecializationTermID>,
-    /// Closed Array identity and discharged bounds obligation for a selection.
-    pub(crate) array_selection: Option<PlannedArrayElementSelection>,
+    /// Closed Array identity and discharged obligation for one index check.
+    pub(crate) array_index_check: Option<PlannedArrayIndexCheck>,
+    /// Closed Array identity used by one payload selection or functional update.
+    pub(crate) array_element_operation_type: Option<CanonicalSpecializationTermID>,
 }
 
-/// Specialization-complete meaning for one reachable Array element selection.
+/// Specialization-complete meaning for one reachable Array index check.
 ///
-/// The generic operation still owns its runtime base and index values. This
-/// record owns only the compile-time facts planning must close exactly once:
-/// the structural Array identity and a bounds decision from which the deferred
-/// state has been eliminated.
+/// The generic operation still owns its runtime index value. This record owns
+/// only the compile-time facts planning must close exactly once: the structural
+/// Array identity and a bounds decision from which the deferred state has been
+/// eliminated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PlannedArrayElementSelection {
+pub(crate) struct PlannedArrayIndexCheck {
     pub(crate) array_type: CanonicalSpecializationTermID,
     pub(crate) bounds_evidence: PlannedArrayBoundsEvidence,
 }
@@ -2066,22 +2069,22 @@ impl<'program> Planner<'program> {
         Ok(*value)
     }
 
-    /// Closes one reachable Array selection and eliminates deferred evidence.
+    /// Closes one reachable Array index check and eliminates deferred evidence.
     ///
-    /// Semantic checking can prove a concrete selection, require a runtime
+    /// Semantic checking can prove a concrete index, require a runtime
     /// guard, or defer either the count or normalized index while a generic
     /// binder remains rigid. This is the unique refinement point: both terms
     /// are now closed under the selected instance, necessarily invalid
     /// specializations are diagnosed at the source index, and every surviving
     /// operation receives one of the two executable bounds states.
-    fn close_array_element_selection(
+    fn close_array_index_check(
         &mut self,
         source_array_type: GenericLIRType,
         source_normalized_index: Option<GenericLIRCompileTimeTermID>,
         source_evidence: GenericLIRArrayBoundsEvidence,
         context: &ClosingContext,
         index_span: Span,
-    ) -> Result<PlannedArrayElementSelection, MonomorphizationPlanningError> {
+    ) -> Result<PlannedArrayIndexCheck, MonomorphizationPlanningError> {
         let array_type =
             self.close_runtime_type(source_array_type.term(), context, Some(index_span))?;
         let CanonicalSpecializationTermKind::ArrayType {
@@ -2090,10 +2093,10 @@ impl<'program> Planner<'program> {
             .terms
             .get(array_type.index)
             .filter(|term| term.id() == array_type)
-            .expect("a closed Array selection type belongs to its plan")
+            .expect("a closed Array index-check type belongs to its plan")
             .kind
         else {
-            panic!("generic-LIR validation proves an Array selection has structural Array type")
+            panic!("generic-LIR validation proves an Array index check has structural Array type")
         };
         let count = self.require_nonnegative_array_count(*count_term, Some(index_span))?;
 
@@ -2155,7 +2158,7 @@ impl<'program> Planner<'program> {
             GenericLIRArrayBoundsEvidence::DeferredToSpecialization => {}
         }
 
-        Ok(PlannedArrayElementSelection {
+        Ok(PlannedArrayIndexCheck {
             array_type,
             bounds_evidence,
         })
@@ -3234,7 +3237,8 @@ impl<'program> Planner<'program> {
                 let mut aggregate = None;
                 let mut enum_case_construction = None;
                 let mut array_count_type = None;
-                let mut array_selection = None;
+                let mut array_index_check = None;
+                let mut array_element_operation_type = None;
                 match instruction.kind() {
                     GenericLIRInstructionKind::UnitConstant
                     | GenericLIRInstructionKind::BooleanConstant(_)
@@ -3251,19 +3255,27 @@ impl<'program> Planner<'program> {
                             instruction.source_span().or(declaration_span),
                         )?);
                     }
-                    GenericLIRInstructionKind::SelectArrayElement {
+                    GenericLIRInstructionKind::CheckArrayIndex {
                         index_span,
                         array_type,
                         normalized_index,
                         bounds_evidence,
                         ..
                     } => {
-                        array_selection = Some(self.close_array_element_selection(
+                        array_index_check = Some(self.close_array_index_check(
                             *array_type,
                             *normalized_index,
                             *bounds_evidence,
                             &context,
                             *index_span,
+                        )?);
+                    }
+                    GenericLIRInstructionKind::SelectArrayElement { array_type, .. }
+                    | GenericLIRInstructionKind::UpdateArrayElements { array_type, .. } => {
+                        array_element_operation_type = Some(self.close_runtime_type(
+                            array_type.term(),
+                            &context,
+                            instruction.source_span().or(declaration_span),
                         )?);
                     }
                     GenericLIRInstructionKind::ConstructStruct {
@@ -3328,7 +3340,8 @@ impl<'program> Planner<'program> {
                     aggregate,
                     enum_case_construction,
                     array_count_type,
-                    array_selection,
+                    array_index_check,
+                    array_element_operation_type,
                 });
             }
             let terminator = reachable_terminators
@@ -4380,24 +4393,20 @@ impl MonomorphizationPlan {
                         }
                         (_, None) => {}
                     }
-                    match (source.kind(), closed.array_selection) {
+                    match (source.kind(), closed.array_index_check) {
                         (
-                            GenericLIRInstructionKind::SelectArrayElement {
-                                base,
+                            GenericLIRInstructionKind::CheckArrayIndex {
                                 index,
                                 bounds_evidence,
                                 ..
                             },
-                            Some(selection),
+                            Some(check),
                         ) => {
-                            assert_eq!(
-                                planned_value_type(function, closure, *base),
-                                selection.array_type,
-                                "a planned Array selection closes its exact base type",
-                            );
                             assert!(matches!(
                                 self.term(planned_value_type(function, closure, *index))
-                                    .expect("a planned Array index type belongs to its plan")
+                                    .expect(
+                                        "a planned Array check operand type belongs to its plan"
+                                    )
                                     .kind(),
                                 CanonicalSpecializationTermKind::Concrete(
                                     CanonicalSpecializationValue::BuiltinType(
@@ -4406,16 +4415,23 @@ impl MonomorphizationPlan {
                                 )
                             ));
                             let CanonicalSpecializationTermKind::ArrayType { count, element } =
-                                self.term(selection.array_type)
-                                    .expect("a planned Array selection type belongs to its plan")
+                                self.term(check.array_type)
+                                    .expect("a planned Array check type belongs to its plan")
                                     .kind()
                             else {
-                                panic!("a planned Array selection retains structural Array type")
+                                panic!("a planned Array check retains structural Array type")
                             };
-                            assert_eq!(
-                                *element, closed.result_type,
-                                "a planned Array selection produces its exact element type",
-                            );
+                            let _ = element;
+                            assert!(matches!(
+                                self.term(closed.result_type)
+                                    .expect("a planned Array check result type belongs to its plan")
+                                    .kind(),
+                                CanonicalSpecializationTermKind::Concrete(
+                                    CanonicalSpecializationValue::BuiltinType(
+                                        GenericLIRBuiltinType::Int
+                                    )
+                                )
+                            ));
                             let CanonicalSpecializationTermKind::Concrete(
                                 CanonicalSpecializationValue::SignedInteger {
                                     value: count, ..
@@ -4425,15 +4441,15 @@ impl MonomorphizationPlan {
                                 .expect("a published Array count belongs to its plan")
                                 .kind()
                             else {
-                                panic!("a published Array selection has a concrete count")
+                                panic!("a published Array check has a concrete count")
                             };
                             let count = *count;
                             assert!(count >= 0, "a published Array count is nonnegative");
                             assert!(
                                 count > 0,
-                                "a published Array selection has at least one logical element",
+                                "a published Array check has at least one logical element",
                             );
-                            match selection.bounds_evidence {
+                            match check.bounds_evidence {
                                 PlannedArrayBoundsEvidence::KnownInBounds { index } => {
                                     assert!(
                                         (0..count).contains(&index),
@@ -4444,21 +4460,87 @@ impl MonomorphizationPlan {
                             }
                             match bounds_evidence {
                                 GenericLIRArrayBoundsEvidence::KnownInBounds => assert!(matches!(
-                                    selection.bounds_evidence,
+                                    check.bounds_evidence,
                                     PlannedArrayBoundsEvidence::KnownInBounds { .. }
                                 )),
                                 GenericLIRArrayBoundsEvidence::RuntimeGuardRequired => assert_eq!(
-                                    selection.bounds_evidence,
+                                    check.bounds_evidence,
                                     PlannedArrayBoundsEvidence::RuntimeGuardRequired,
                                 ),
                                 GenericLIRArrayBoundsEvidence::DeferredToSpecialization => {}
                             }
                         }
-                        (GenericLIRInstructionKind::SelectArrayElement { .. }, None) => {
-                            panic!("every Array selection has one planned bounds closure")
+                        (GenericLIRInstructionKind::CheckArrayIndex { .. }, None) => {
+                            panic!("every Array index check has one planned bounds closure")
                         }
                         (_, Some(_)) => {
-                            panic!("only Array selections carry planned bounds closure")
+                            panic!("only Array index checks carry planned bounds closure")
+                        }
+                        (_, None) => {}
+                    }
+                    match (source.kind(), closed.array_element_operation_type) {
+                        (
+                            GenericLIRInstructionKind::SelectArrayElement { base, .. },
+                            Some(array_type),
+                        ) => {
+                            assert_eq!(
+                                planned_value_type(function, closure, *base),
+                                array_type,
+                                "a planned Array selection closes its exact base type",
+                            );
+                            let CanonicalSpecializationTermKind::ArrayType { element, .. } = self
+                                .term(array_type)
+                                .expect("a planned Array selection type belongs to its plan")
+                                .kind()
+                            else {
+                                panic!("a planned Array selection retains structural Array type")
+                            };
+                            assert_eq!(
+                                *element, closed.result_type,
+                                "a planned Array selection produces its exact element type",
+                            );
+                        }
+                        (
+                            GenericLIRInstructionKind::UpdateArrayElements {
+                                base, updates, ..
+                            },
+                            Some(array_type),
+                        ) => {
+                            assert_eq!(
+                                planned_value_type(function, closure, *base),
+                                array_type,
+                                "a planned Array update closes its exact base type",
+                            );
+                            assert_eq!(
+                                closed.result_type, array_type,
+                                "a planned Array update preserves its exact Array type",
+                            );
+                            let CanonicalSpecializationTermKind::ArrayType { element, .. } = self
+                                .term(array_type)
+                                .expect("a planned Array update type belongs to its plan")
+                                .kind()
+                            else {
+                                panic!("a planned Array update retains structural Array type")
+                            };
+                            for update in updates {
+                                assert_eq!(
+                                    planned_value_type(function, closure, update.value()),
+                                    *element,
+                                    "a planned Array replacement closes to the element type",
+                                );
+                            }
+                        }
+                        (
+                            GenericLIRInstructionKind::SelectArrayElement { .. }
+                            | GenericLIRInstructionKind::UpdateArrayElements { .. },
+                            None,
+                        ) => {
+                            panic!("every Array element operation has one planned Array closure")
+                        }
+                        (_, Some(_)) => {
+                            panic!(
+                                "only Array element operations carry their planned Array closure"
+                            )
                         }
                         (_, None) => {}
                     }

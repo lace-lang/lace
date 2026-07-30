@@ -30,10 +30,12 @@
 //! acquiring declaration identities. Tuples retain their ordered logical
 //! elements, while fixed Arrays retain one count term and one element type
 //! rather than expanding `N` copies of that type. Their executable operations
-//! retain logical operands, ordinals, and the distinction between evaluating a
-//! count base and merely designating a place. Generic LIR selects no physical
-//! product layout: a symbolic Array count remains available for specialization,
-//! and later phases decide whether a closed shape needs storage at all.
+//! retain logical operands, ordinals, the distinction between evaluating a
+//! count base and merely designating a place, and reusable checked-index SSA
+//! provenance for element reads and functional writeback. Generic LIR selects
+//! no physical product layout: a symbolic Array count remains available for
+//! specialization, and later phases decide whether a closed shape needs
+//! storage at all.
 //! Target-owned type identities follow the same metadata/runtime split.
 //! Generic LIR preserves carriers and recursive `C.Ptr<T>` applications as
 //! structural compile-time terms, while the authenticated declarations that
@@ -3919,11 +3921,11 @@ impl GenericLIRInstruction {
     }
 }
 
-/// The stage at which one fixed-Array selection discharges its bounds check.
+/// The stage at which one fixed-Array index check discharges its obligation.
 ///
 /// Generic LIR preserves semantic evidence instead of inferring it again from
-/// operands. A known selection needs no runtime guard, a runtime selection has
-/// a concrete count but no normalized source index, and a deferred selection
+/// operands. A known index needs no runtime guard, a runtime index has
+/// a concrete count but no normalized source index, and a deferred check
 /// retains at least one rigid term for specialization to resolve.
 ///
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -3934,6 +3936,39 @@ pub enum GenericLIRArrayBoundsEvidence {
     RuntimeGuardRequired,
     /// A rigid count or normalized rigid index requires specialization.
     DeferredToSpecialization,
+}
+
+/// One checked index and replacement value in a functional Array update.
+///
+/// The checked index must be the result of a [`GenericLIRInstructionKind::CheckArrayIndex`]
+/// for the Array updated by the containing instruction. Keeping that provenance
+/// in SSA lets one checked index be reused for a preceding read and a later
+/// writeback without reevaluating an operand or repeating a dynamic trap.
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GenericLIRArrayElementUpdate {
+    pub(crate) checked_index: GenericLIRValueID,
+    pub(crate) value: GenericLIRValueID,
+}
+
+impl GenericLIRArrayElementUpdate {
+    /// Creates one typed replacement from an already checked Array index.
+    pub(crate) const fn new(checked_index: GenericLIRValueID, value: GenericLIRValueID) -> Self {
+        Self {
+            checked_index,
+            value,
+        }
+    }
+
+    /// Returns the same-Array checked index that designates the replaced element.
+    pub const fn checked_index(&self) -> GenericLIRValueID {
+        self.checked_index
+    }
+
+    /// Returns the new logical element value.
+    pub const fn value(&self) -> GenericLIRValueID {
+        self.value
+    }
 }
 
 /// Executable operations preserved before specialization.
@@ -3974,25 +4009,50 @@ pub enum GenericLIRInstructionKind {
         /// The evaluated value base, or `None` for a place designation.
         evaluated_base: Option<GenericLIRValueID>,
     },
-    /// Selects one logical element after evaluating the Array and index once.
+    /// Checks one evaluated target-`Int` index against an exact Array type.
     ///
-    /// The operation remains independent of physical storage. Its exact Array
-    /// type carries the normalized count and element type; the optional
-    /// normalized index and bounds evidence tell specialization whether it can
-    /// remove, must retain, or must finish deciding the dynamic guard.
-    SelectArrayElement {
-        /// The complete Array value available when selection occurs.
-        base: GenericLIRValueID,
-        /// The target-`Int` index evaluated after value production or place designation.
+    /// This operation is the sole owner of the bounds obligation. It returns
+    /// the same logical index after proving it usable, either statically or
+    /// through a runtime guard. Selection and update consume that result as
+    /// provenance rather than carrying duplicate evidence.
+    CheckArrayIndex {
+        /// The target-`Int` index evaluated after place designation.
         index: GenericLIRValueID,
         /// The exact source range of the index operand.
         index_span: Span,
-        /// The exact structural Array type of `base`.
+        /// The exact structural Array type against which `index` is checked.
         array_type: GenericLIRType,
         /// The normalized source index, when semantic evaluation found one.
         normalized_index: Option<GenericLIRCompileTimeTermID>,
         /// The retained semantic or specialization-time bounds obligation.
         bounds_evidence: GenericLIRArrayBoundsEvidence,
+    },
+    /// Selects one logical element through a same-Array checked index.
+    ///
+    /// The operation remains independent of physical storage. The checked
+    /// index's defining instruction owns all bounds behavior, so a backend
+    /// cannot accidentally guard a read differently from a later writeback.
+    SelectArrayElement {
+        /// The complete Array value available when selection occurs.
+        base: GenericLIRValueID,
+        /// The result of a same-Array `CheckArrayIndex`.
+        checked_index: GenericLIRValueID,
+        /// The exact structural Array type of `base`.
+        array_type: GenericLIRType,
+    },
+    /// Produces a new Array with one or more logical elements replaced.
+    ///
+    /// This operation is functional: `base` remains unchanged. A batch groups
+    /// writebacks under one root reconstruction. Multi-element batches require
+    /// pairwise-distinct known indices; a single replacement may retain a
+    /// runtime-checked index.
+    UpdateArrayElements {
+        /// The exact structural Array type of `base` and the result.
+        array_type: GenericLIRType,
+        /// The old Array whose other logical elements are preserved.
+        base: GenericLIRValueID,
+        /// Complete checked-index/value replacements.
+        updates: Vec<GenericLIRArrayElementUpdate>,
     },
     /// Selects one logical element from an already-evaluated tuple value.
     ProjectTupleElement {

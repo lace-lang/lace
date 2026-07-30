@@ -29,10 +29,12 @@
 //! terminating paths contribute nothing, and branch-local versions escape to
 //! neither siblings nor the continuation. A condition or scrutinee may itself
 //! complete an `inout` call, so every successor begins from the post-expression
-//! environment. Straight-line assignment captures the old root aggregate, lets
-//! its right-hand side read the unchanged environment, and rebuilds any
-//! nominal-field or structural-tuple path from the leaf upward before replacing
-//! only that root entry.
+//! environment. Straight-line assignment first prepares any effectful Array
+//! indices, then evaluates its right-hand side against the current
+//! environment. Only afterward does it read the then-current root aggregate
+//! and rebuild the prepared field, tuple, or Array path from the leaf upward.
+//! That ordering preserves disjoint right-hand-side mutations beneath the same
+//! root without reevaluating destination indices.
 //!
 //! A binding lowers its initializer once before applying the checked receiver
 //! shape. Named leaves publish the value presented to them, tuple nodes emit
@@ -82,13 +84,14 @@ use std::collections::{HashMap, HashSet};
 
 use lace_sema::{
     CheckedTypeTerm, DeclContentKind, DeclRef, HIRArrayBoundsEvidence, HIRArrayCountBase,
-    HIRArrayCountExpression, HIRArrayExpression, HIRArrayIndexBase, HIRArrayIndexExpression,
+    HIRArrayCountExpression, HIRArrayElementSelection, HIRArrayExpression, HIRArrayIndexExpression,
     HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRBlock,
     HIRBooleanLiteralExpression, HIRCallArgument, HIRCallAuthorization, HIRCoercionExpression,
     HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression, HIRFunctionCompletion,
     HIRIntegerLiteralExpression, HIRLocalBinding, HIRMatchDecisionPlan, HIRMatchExpression,
     HIRMatchPattern, HIRMatchStatement, HIRParameterReferenceExpression, HIRPlace,
     HIRPlaceProjection, HIRPlaceReadExpression, HIRPlaceRootIdentity, HIRStatement,
+    HIRStoredFieldPlaceProjection, HIRTupleElementPlaceProjection,
     HIRTupleElementProjectionExpression, HIRTupleExpression, HIRUnitExpression, LocalBindingID,
     NormalizationEnvironment, TypeConvertibilityWitness,
 };
@@ -96,11 +99,11 @@ use lace_source::Span;
 
 use crate::generic_cfg_builder::{GenericLIRCFGConstructionError, GenericLIRFunctionBuilder};
 use crate::{
-    GenericLIRArrayBoundsEvidence, GenericLIRBlockID, GenericLIRBranchDestination,
-    GenericLIRCallableReference, GenericLIREnumPayloadInitializer, GenericLIREnumSwitchCaseGroup,
-    GenericLIRFunction, GenericLIRFunctionID, GenericLIRIncomingOperand, GenericLIRInstructionKind,
-    GenericLIRStructFieldInitializer, GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
-    LIRCallAuthorization,
+    GenericLIRArrayBoundsEvidence, GenericLIRArrayElementUpdate, GenericLIRBlockID,
+    GenericLIRBranchDestination, GenericLIRCallableReference, GenericLIREnumPayloadInitializer,
+    GenericLIREnumSwitchCaseGroup, GenericLIRFunction, GenericLIRFunctionID,
+    GenericLIRIncomingOperand, GenericLIRInstructionKind, GenericLIRStructFieldInitializer,
+    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID, LIRCallAuthorization,
 };
 
 use super::Lowerer;
@@ -225,14 +228,40 @@ enum LoweredExpression {
     DoesNotContinue,
 }
 
-/// One caller place prepared before a direct `inout` invocation.
+/// One caller place whose effectful designation has completed.
 ///
-/// Aggregate bases are captured while arguments are evaluated left-to-right.
-/// They remain ordinary SSA values until the call returns, when the matching
-/// hidden outcome element rebuilds and republishes the exact root.
-struct PreparedInoutWriteback<'hir> {
+/// Array edges retain the checked-index SSA result produced while arguments
+/// were evaluated left-to-right. Field and tuple edges need no preparation.
+/// No aggregate value is captured here: after all arguments are prepared, one
+/// current root value becomes the common base for grouped writeback.
+struct PreparedPlace<'hir> {
     place: &'hir HIRPlace,
-    captured_aggregates: Vec<GenericLIRValueID>,
+    projections: Vec<PreparedPlaceProjection<'hir>>,
+}
+
+/// One prepared aggregate edge in a caller place.
+///
+/// The semantic selection remains the authority for types and normalized
+/// identity. Its checked-index value is the sole dynamic-bounds provenance
+/// consumed by both a pre-call read and a post-call functional update.
+enum PreparedPlaceProjection<'hir> {
+    StoredField(HIRStoredFieldPlaceProjection),
+    TupleElement(HIRTupleElementPlaceProjection),
+    ArrayElement {
+        selection: &'hir HIRArrayElementSelection,
+        checked_index: GenericLIRValueID,
+    },
+}
+
+/// One caller place prepared before a direct `inout` invocation.
+struct PreparedInoutWriteback<'hir> {
+    prepared_place: PreparedPlace<'hir>,
+}
+
+/// One hidden call outcome paired with its already-prepared caller place.
+struct ReturnedInoutWriteback<'hir> {
+    prepared_place: PreparedPlace<'hir>,
+    value: GenericLIRValueID,
 }
 
 /// Lowers one checked function body into an explicit generic-LIR CFG.
@@ -1072,15 +1101,16 @@ impl CheckedFunctionCFGLowerer {
         }
     }
 
-    /// Evaluates a replacement against the old place map and then publishes it.
+    /// Prepares a destination, evaluates its replacement, and publishes it.
     ///
-    /// This ordering is the observable meaning of `current = next(current)`:
-    /// every local read in the right-hand side resolves before the root entry
-    /// changes. A projected destination first captures its containing
-    /// aggregates from the current root, then uses pure aggregate-update
-    /// operations in reverse path order. Checked HIR supplies the exact
-    /// writable path and converted terminal value; lowering never repeats
-    /// member lookup or turns source mutation into address-backed storage.
+    /// Array indices belong to place designation, so each is evaluated and
+    /// checked before the right-hand side. After the replacement continues,
+    /// the then-current complete root becomes the functional-update base,
+    /// preserving disjoint mutations performed by that expression. A trap or
+    /// nonreturning index prevents the right-hand side from running; a
+    /// nonreturning right-hand side prevents publication. Checked HIR supplies
+    /// the exact writable path and converted terminal value, so lowering never
+    /// repeats lookup, index evaluation, or exclusivity reasoning.
     fn lower_assignment(&mut self, statement: &HIRAssignmentStatement, lowerer: &mut Lowerer<'_>) {
         let destination = statement.destination();
         let root = destination.root_identity();
@@ -1104,16 +1134,8 @@ impl CheckedFunctionCFGLowerer {
             "an assignment root preserves its introduced storage type"
         );
 
-        // An SSA-modeled aggregate path has no effectful address computation. Its
-        // only runtime preparation is retaining each old containing aggregate
-        // needed by reverse rebuilding. Emit those pure projections before the
-        // RHS so later updates use one destination snapshot even if the RHS
-        // reads the same local again.
-        let captured_aggregates = match destination {
-            HIRPlace::Local(_) | HIRPlace::InoutParameter(_) => Vec::new(),
-            HIRPlace::Projected(place) => {
-                self.capture_projected_aggregates(previous.value, place.projections(), lowerer)
-            }
+        let Some(prepared) = self.prepare_place(destination, lowerer) else {
+            return;
         };
         let LoweredExpression::Continues(value) = self.lower_expression(statement.value(), lowerer)
         else {
@@ -1129,41 +1151,33 @@ impl CheckedFunctionCFGLowerer {
             "an assignment terminal value is owned by its lowered function"
         );
 
-        self.publish_place_replacement(destination, captured_aggregates, value, lowerer);
+        // Resolving a destination retains its indices, not a stale copy of
+        // every containing aggregate. The RHS may validly mutate a disjoint
+        // place below the same root; rebuilding from the root current after
+        // RHS conversion preserves that mutation while applying this write.
+        let update_base = self
+            .place_values
+            .get(root)
+            .expect("a continuing assignment RHS retains the destination root")
+            .value;
+        let captured_aggregates =
+            self.capture_prepared_aggregates(update_base, &prepared.projections, lowerer);
+        let replacement =
+            self.rebuild_captured_place(captured_aggregates, &prepared.projections, value, lowerer);
+        self.publish_root_replacement(destination, replacement);
     }
 
-    /// Rebuilds one prepared place and publishes its root's next SSA version.
+    /// Publishes one complete replacement for a checked place's root.
     ///
-    /// Assignment and direct-call writeback share this operation so both obey
-    /// exactly the same aggregate reconstruction and root-identity contracts.
-    ///
-    fn publish_place_replacement(
-        &mut self,
-        destination: &HIRPlace,
-        captured_aggregates: Vec<GenericLIRValueID>,
-        value: GenericLIRValueID,
-        lowerer: &mut Lowerer<'_>,
-    ) {
+    /// Functional rebuilding happens before this boundary. Centralizing the
+    /// environment update makes assignment and grouped call writeback agree on
+    /// root identity, exact stored type, and one-publication semantics.
+    fn publish_root_replacement(&mut self, destination: &HIRPlace, replacement: GenericLIRValueID) {
         let root = destination.root_identity();
         let previous = self
             .place_values
             .get(root)
             .expect("a checked writable place has one current root value");
-        let replacement = match destination {
-            HIRPlace::Local(_) | HIRPlace::InoutParameter(_) => {
-                assert!(
-                    captured_aggregates.is_empty(),
-                    "an unprojected root needs no containing aggregate"
-                );
-                value
-            }
-            HIRPlace::Projected(place) => self.rebuild_projected_aggregates(
-                captured_aggregates,
-                place.projections(),
-                value,
-                lowerer,
-            ),
-        };
         assert_eq!(
             replacement.function(),
             self.function,
@@ -1183,53 +1197,113 @@ impl CheckedFunctionCFGLowerer {
         );
     }
 
-    /// Captures every old aggregate needed to rebuild one projected place.
+    /// Evaluates and checks every effectful edge of one place designation.
     ///
-    /// A path with `N` aggregate edges needs exactly `N` aggregate bases: the root
-    /// for the first edge and one projection result for every nonterminal edge.
-    /// The terminal component's old value is deliberately not read because
-    /// assignment replaces it wholesale.
-    fn capture_projected_aggregates(
+    /// Edges are visited root-to-leaf. Array indices therefore run exactly once
+    /// in source order and each successful check yields the SSA provenance used
+    /// by all later reads or updates of that prepared place. `None` means an
+    /// index expression already terminated the active continuation.
+    fn prepare_place<'hir>(
         &mut self,
-        root: GenericLIRValueID,
-        projections: &[HIRPlaceProjection],
+        place: &'hir HIRPlace,
         lowerer: &mut Lowerer<'_>,
-    ) -> Vec<GenericLIRValueID> {
-        assert!(
-            !projections.is_empty(),
-            "a projected assignment retains a nonempty aggregate path"
-        );
-        let mut aggregates = Vec::with_capacity(projections.len());
-        aggregates.push(root);
-        for projection in projections.iter().take(projections.len() - 1) {
-            let base = *aggregates
-                .last()
-                .expect("the root begins every projected aggregate path");
-            let nested = self.emit_place_projection(base, *projection, lowerer);
-            aggregates.push(nested);
+    ) -> Option<PreparedPlace<'hir>> {
+        self.assert_root_belongs_to_function(place.root_identity());
+        let mut projections = Vec::with_capacity(place.projections().len());
+        for projection in place.projections() {
+            let prepared = match projection {
+                HIRPlaceProjection::StoredField(projection) => {
+                    PreparedPlaceProjection::StoredField(*projection)
+                }
+                HIRPlaceProjection::TupleElement(projection) => {
+                    PreparedPlaceProjection::TupleElement(*projection)
+                }
+                HIRPlaceProjection::ArrayElement(selection) => {
+                    let LoweredExpression::Continues(index) =
+                        self.lower_expression(selection.index(), lowerer)
+                    else {
+                        return None;
+                    };
+                    let checked_index = self.emit_array_index_check(selection, index, lowerer);
+                    PreparedPlaceProjection::ArrayElement {
+                        selection,
+                        checked_index,
+                    }
+                }
+            };
+            projections.push(prepared);
         }
-        aggregates
+        Some(PreparedPlace { place, projections })
     }
 
-    /// Rebuilds captured aggregates from the terminal component to the root.
+    /// Reads one prepared place from the root version current at this point.
     ///
-    /// Each inner result has exactly the type expected by its next outer edge.
-    /// The final result is the complete new root SSA value.
-    fn rebuild_projected_aggregates(
+    /// Preparation and reading are deliberately distinct. An index expression
+    /// may itself update storage, and later call arguments may update disjoint
+    /// storage, so the aggregate base must be selected only when the language
+    /// operation actually observes it.
+    fn read_prepared_place(
+        &mut self,
+        prepared: &PreparedPlace<'_>,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        let root = prepared.place.root_identity();
+        let lowered = self
+            .place_values
+            .get(root)
+            .expect("a prepared place follows its root on this CFG path");
+        assert_eq!(
+            lowered.stored_type,
+            prepared.place.root().stored_type(),
+            "a prepared place preserves its root's exact stored type",
+        );
+        let mut value = lowered.value;
+        for projection in &prepared.projections {
+            value = self.emit_prepared_projection(value, projection, lowerer);
+        }
+        value
+    }
+
+    /// Captures every aggregate base needed to rebuild one prepared path.
+    ///
+    /// Capture occurs after index preparation and after the replacement has
+    /// continued normally. The latter point is essential: the replacement may
+    /// mutate storage disjoint from the destination beneath the same root, and
+    /// those changes must feed the final functional rebuild. The terminal old
+    /// value is not read because assignment replaces it wholesale.
+    fn capture_prepared_aggregates(
+        &mut self,
+        base: GenericLIRValueID,
+        projections: &[PreparedPlaceProjection<'_>],
+        lowerer: &mut Lowerer<'_>,
+    ) -> Vec<GenericLIRValueID> {
+        let mut captured = Vec::with_capacity(projections.len());
+        let mut current = base;
+        for (ordinal, projection) in projections.iter().enumerate() {
+            captured.push(current);
+            if ordinal + 1 != projections.len() {
+                current = self.emit_prepared_projection(current, projection, lowerer);
+            }
+        }
+        captured
+    }
+
+    /// Folds a prepared assignment's captured aggregates back to its root.
+    fn rebuild_captured_place(
         &mut self,
         captured_aggregates: Vec<GenericLIRValueID>,
-        projections: &[HIRPlaceProjection],
+        projections: &[PreparedPlaceProjection<'_>],
         terminal_value: GenericLIRValueID,
         lowerer: &mut Lowerer<'_>,
     ) -> GenericLIRValueID {
         assert_eq!(
             captured_aggregates.len(),
             projections.len(),
-            "one captured aggregate corresponds to every aggregate edge"
+            "one captured aggregate corresponds to every prepared edge",
         );
         let mut replacement = terminal_value;
         for (base, projection) in captured_aggregates.into_iter().zip(projections).rev() {
-            replacement = self.emit_place_update(base, *projection, replacement, lowerer);
+            replacement = self.emit_prepared_update(base, projection, replacement, lowerer);
         }
         replacement
     }
@@ -1336,9 +1410,7 @@ impl CheckedFunctionCFGLowerer {
             HIRExpression::IntegerLiteral(literal) => {
                 LoweredExpression::Continues(self.lower_integer(literal, lowerer))
             }
-            HIRExpression::PlaceRead(read) => {
-                LoweredExpression::Continues(self.lower_place_read(read, lowerer))
-            }
+            HIRExpression::PlaceRead(read) => self.lower_place_read(read, lowerer),
             HIRExpression::ParameterReference(reference) => {
                 LoweredExpression::Continues(self.lower_parameter(reference, lowerer))
             }
@@ -1368,42 +1440,12 @@ impl CheckedFunctionCFGLowerer {
                         }
                         HIRCallArgument::Inout(argument) => {
                             let place = argument.place();
-                            let root = place.root_identity();
-                            self.assert_root_belongs_to_function(root);
-                            let current = self
-                                .place_values
-                                .get(root)
-                                .expect("a checked inout argument has one current root value");
-                            let (captured_aggregates, value) = match place {
-                                HIRPlace::Local(_) | HIRPlace::InoutParameter(_) => {
-                                    (Vec::new(), current.value)
-                                }
-                                HIRPlace::Projected(projected) => {
-                                    let captured = self.capture_projected_aggregates(
-                                        current.value,
-                                        projected.projections(),
-                                        lowerer,
-                                    );
-                                    let terminal_base = *captured
-                                        .last()
-                                        .expect("a projected place captures its terminal base");
-                                    let terminal_projection = *projected
-                                        .projections()
-                                        .last()
-                                        .expect("a projected place has one terminal edge");
-                                    let value = self.emit_place_projection(
-                                        terminal_base,
-                                        terminal_projection,
-                                        lowerer,
-                                    );
-                                    (captured, value)
-                                }
+                            let Some(prepared_place) = self.prepare_place(place, lowerer) else {
+                                return LoweredExpression::DoesNotContinue;
                             };
+                            let value = self.read_prepared_place(&prepared_place, lowerer);
                             arguments.push(value);
-                            writebacks.push(PreparedInoutWriteback {
-                                place,
-                                captured_aggregates,
-                            });
+                            writebacks.push(PreparedInoutWriteback { prepared_place });
                         }
                     }
                 }
@@ -1571,7 +1613,12 @@ impl CheckedFunctionCFGLowerer {
         ))
     }
 
-    /// Preserves value-base evaluation while avoiding any read of a place base.
+    /// Preserves value-base evaluation and prepares place-base designations.
+    ///
+    /// A place base contributes no Array payload value, but nested Array edges
+    /// still own observable index evaluation and bounds checks. Preparing and
+    /// then discarding the designation preserves those effects without loading
+    /// or copying the terminal Array merely to obtain its static cardinality.
     fn lower_array_count(
         &mut self,
         count: &HIRArrayCountExpression,
@@ -1585,7 +1632,12 @@ impl CheckedFunctionCFGLowerer {
                 };
                 Some(base)
             }
-            HIRArrayCountBase::Place(_) => None,
+            HIRArrayCountBase::Place(place) => {
+                if self.prepare_place(place, lowerer).is_none() {
+                    return LoweredExpression::DoesNotContinue;
+                }
+                None
+            }
         };
         let array_type =
             lowerer.lower_checked_type(count.base().checked_type(), &self.normalization);
@@ -1600,56 +1652,49 @@ impl CheckedFunctionCFGLowerer {
         ))
     }
 
-    /// Evaluates base then index and publishes one evidence-bearing selection.
-    ///
-    /// A value base is produced completely before index evaluation. A place
-    /// base is instead designated before the index and read afterward through
-    /// the shared current-value path. That distinction lets an effectful index
-    /// update the designated storage before selection without making the base
-    /// expression run twice. A diverging operand prevents publication of a
-    /// partial selection.
-    ///
+    /// Evaluates a value base then checks and selects its index exactly once.
     fn lower_array_index(
         &mut self,
         indexed: &HIRArrayIndexExpression,
         lowerer: &mut Lowerer<'_>,
     ) -> LoweredExpression {
-        let evaluated_value_base = match indexed.base() {
-            HIRArrayIndexBase::Value(base) => {
-                let LoweredExpression::Continues(base) = self.lower_expression(base, lowerer)
-                else {
-                    return LoweredExpression::DoesNotContinue;
-                };
-                Some(base)
-            }
-            HIRArrayIndexBase::Place(place) => {
-                assert!(
-                    place.capabilities().is_readable(),
-                    "a checked Array value selection reads a readable place",
-                );
-                None
-            }
+        let LoweredExpression::Continues(base) = self.lower_expression(indexed.base(), lowerer)
+        else {
+            return LoweredExpression::DoesNotContinue;
         };
         let LoweredExpression::Continues(index) = self.lower_expression(indexed.index(), lowerer)
         else {
             return LoweredExpression::DoesNotContinue;
         };
-        let base = match (evaluated_value_base, indexed.base()) {
-            (Some(base), HIRArrayIndexBase::Value(_)) => base,
-            (None, HIRArrayIndexBase::Place(place)) => {
-                self.lower_current_place_value(place, lowerer)
-            }
-            _ => unreachable!("an Array base preserves one value-or-place lowering path"),
-        };
-
+        let checked_index = self.emit_array_index_check(indexed.selection(), index, lowerer);
         let array_type =
             lowerer.lower_checked_type(indexed.selection().array_type(), &self.normalization);
+        let result_type = lowerer.lower_checked_type(indexed.checked_type(), &self.normalization);
+        LoweredExpression::Continues(self.emit_instruction(
+            result_type,
+            Some(indexed.span()),
+            GenericLIRInstructionKind::SelectArrayElement {
+                base,
+                checked_index,
+                array_type,
+            },
+        ))
+    }
+
+    /// Emits the sole bounds obligation for one evaluated Array index.
+    fn emit_array_index_check(
+        &mut self,
+        selection: &HIRArrayElementSelection,
+        index: GenericLIRValueID,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        let array_type = lowerer.lower_checked_type(selection.array_type(), &self.normalization);
         let index_type =
-            lowerer.lower_checked_type(indexed.index().checked_type(), &self.normalization);
-        let normalized_index = indexed
+            lowerer.lower_checked_type(selection.index().checked_type(), &self.normalization);
+        let normalized_index = selection
             .normalized_known_index()
             .map(|normal| lowerer.lower_normal(normal, index_type, &self.normalization));
-        let bounds_evidence = match indexed.bounds_evidence() {
+        let bounds_evidence = match selection.bounds_evidence() {
             HIRArrayBoundsEvidence::KnownInBounds => GenericLIRArrayBoundsEvidence::KnownInBounds,
             HIRArrayBoundsEvidence::RuntimeGuardRequired => {
                 GenericLIRArrayBoundsEvidence::RuntimeGuardRequired
@@ -1658,19 +1703,17 @@ impl CheckedFunctionCFGLowerer {
                 GenericLIRArrayBoundsEvidence::DeferredToSpecialization
             }
         };
-        let result_type = lowerer.lower_checked_type(indexed.checked_type(), &self.normalization);
-        LoweredExpression::Continues(self.emit_instruction(
-            result_type,
-            Some(indexed.span()),
-            GenericLIRInstructionKind::SelectArrayElement {
-                base,
+        self.emit_instruction(
+            index_type,
+            Some(selection.index().span()),
+            GenericLIRInstructionKind::CheckArrayIndex {
                 index,
-                index_span: indexed.index().span(),
+                index_span: selection.index().span(),
                 array_type,
                 normalized_index,
                 bounds_evidence,
             },
-        ))
+        )
     }
 
     /// Lowers an already-selected ordinal after evaluating its tuple base once.
@@ -1714,7 +1757,7 @@ impl CheckedFunctionCFGLowerer {
         &mut self,
         read: &HIRPlaceReadExpression,
         lowerer: &mut Lowerer<'_>,
-    ) -> GenericLIRValueID {
+    ) -> LoweredExpression {
         assert!(
             read.place().capabilities().is_readable(),
             "a checked place-read expression denotes readable storage"
@@ -1725,44 +1768,10 @@ impl CheckedFunctionCFGLowerer {
             "a checked place read has its place's exact stored type"
         );
 
-        self.lower_current_place_value(read.place(), lowerer)
-    }
-
-    /// Reads one local- or `inout`-rooted place through checked projections.
-    ///
-    /// Every value-producing consumer of a place shares this path. Keeping the
-    /// current-root lookup and projection walk here prevents Array selection,
-    /// ordinary reads, and later place consumers from acquiring subtly
-    /// different accounts of the same storage designation.
-    ///
-    fn lower_current_place_value(
-        &mut self,
-        place: &HIRPlace,
-        lowerer: &mut Lowerer<'_>,
-    ) -> GenericLIRValueID {
-        let root = place.root_identity();
-        self.assert_root_belongs_to_function(root);
-        let lowered = self
-            .place_values
-            .get(root)
-            .expect("a checked place use follows its root on the same lexical CFG path");
-        assert_eq!(
-            lowered.stored_type,
-            place.root().stored_type(),
-            "a checked place use preserves its root's canonical stored type"
-        );
-        assert_eq!(
-            lowered.value.function(),
-            self.function,
-            "a current place value belongs to its lowered function"
-        );
-        let mut value = lowered.value;
-        if let HIRPlace::Projected(projected) = place {
-            for projection in projected.projections() {
-                value = self.emit_place_projection(value, *projection, lowerer);
-            }
-        }
-        value
+        let Some(prepared) = self.prepare_place(read.place(), lowerer) else {
+            return LoweredExpression::DoesNotContinue;
+        };
+        LoweredExpression::Continues(self.read_prepared_place(&prepared, lowerer))
     }
 
     /// Proves that one checked root belongs to this lowering activation.
@@ -1785,22 +1794,22 @@ impl CheckedFunctionCFGLowerer {
         }
     }
 
-    /// Emits one exact value projection selected by checked place evidence.
-    fn emit_place_projection(
+    /// Emits one exact value projection through a prepared aggregate edge.
+    fn emit_prepared_projection(
         &mut self,
         base: GenericLIRValueID,
-        projection: HIRPlaceProjection,
+        projection: &PreparedPlaceProjection<'_>,
         lowerer: &mut Lowerer<'_>,
     ) -> GenericLIRValueID {
         match projection {
-            HIRPlaceProjection::StoredField(projection) => self.emit_stored_field_projection(
+            PreparedPlaceProjection::StoredField(projection) => self.emit_stored_field_projection(
                 base,
                 projection.field(),
                 projection.stored_type(),
                 projection.span(),
                 lowerer,
             ),
-            HIRPlaceProjection::TupleElement(projection) => {
+            PreparedPlaceProjection::TupleElement(projection) => {
                 let result_type =
                     lowerer.lower_checked_type(projection.stored_type(), &self.normalization);
                 self.emit_instruction(
@@ -1809,6 +1818,24 @@ impl CheckedFunctionCFGLowerer {
                     GenericLIRInstructionKind::ProjectTupleElement {
                         base,
                         ordinal: projection.ordinal(),
+                    },
+                )
+            }
+            PreparedPlaceProjection::ArrayElement {
+                selection,
+                checked_index,
+            } => {
+                let array_type =
+                    lowerer.lower_checked_type(selection.array_type(), &self.normalization);
+                let result_type =
+                    lowerer.lower_checked_type(selection.element_type(), &self.normalization);
+                self.emit_instruction(
+                    result_type,
+                    Some(selection.span()),
+                    GenericLIRInstructionKind::SelectArrayElement {
+                        base,
+                        checked_index: *checked_index,
+                        array_type,
                     },
                 )
             }
@@ -1852,16 +1879,16 @@ impl CheckedFunctionCFGLowerer {
         )
     }
 
-    /// Emits one pure aggregate result with an exact component replaced.
-    fn emit_place_update(
+    /// Emits one pure aggregate result with one prepared component replaced.
+    fn emit_prepared_update(
         &mut self,
         base: GenericLIRValueID,
-        projection: HIRPlaceProjection,
+        projection: &PreparedPlaceProjection<'_>,
         value: GenericLIRValueID,
         lowerer: &mut Lowerer<'_>,
     ) -> GenericLIRValueID {
         match projection {
-            HIRPlaceProjection::StoredField(projection) => self.emit_stored_field_update(
+            PreparedPlaceProjection::StoredField(projection) => self.emit_stored_field_update(
                 base,
                 projection.field(),
                 value,
@@ -1869,7 +1896,7 @@ impl CheckedFunctionCFGLowerer {
                 projection.span(),
                 lowerer,
             ),
-            HIRPlaceProjection::TupleElement(projection) => {
+            PreparedPlaceProjection::TupleElement(projection) => {
                 let result_type =
                     lowerer.lower_checked_type(projection.base_type(), &self.normalization);
                 self.emit_instruction(
@@ -1882,7 +1909,40 @@ impl CheckedFunctionCFGLowerer {
                     },
                 )
             }
+            PreparedPlaceProjection::ArrayElement {
+                selection,
+                checked_index,
+            } => self.emit_array_elements_update(
+                base,
+                selection,
+                vec![GenericLIRArrayElementUpdate::new(*checked_index, value)],
+                lowerer,
+            ),
         }
+    }
+
+    /// Emits one functional Array update under already checked indices.
+    fn emit_array_elements_update(
+        &mut self,
+        base: GenericLIRValueID,
+        selection: &HIRArrayElementSelection,
+        updates: Vec<GenericLIRArrayElementUpdate>,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        assert!(
+            !updates.is_empty(),
+            "one Array update replaces at least one logical element",
+        );
+        let array_type = lowerer.lower_checked_type(selection.array_type(), &self.normalization);
+        self.emit_instruction(
+            array_type,
+            Some(selection.span()),
+            GenericLIRInstructionKind::UpdateArrayElements {
+                array_type,
+                base,
+                updates,
+            },
+        )
     }
 
     /// Emits Lace's singleton Unit as one ordinary typed SSA definition.
@@ -2036,7 +2096,10 @@ impl CheckedFunctionCFGLowerer {
         let mut outcome_elements = Vec::with_capacity(writebacks.len() + 1);
         outcome_elements.push(lowerer.lower_checked_type(logical_result_type, &self.normalization));
         outcome_elements.extend(writebacks.iter().map(|writeback| {
-            lowerer.lower_checked_type(writeback.place.stored_type(), &self.normalization)
+            lowerer.lower_checked_type(
+                writeback.prepared_place.place.stored_type(),
+                &self.normalization,
+            )
         }));
         let outcome_type = lowerer.intern_structural_tuple_type(outcome_elements);
         let outcome = self.emit_instruction(
@@ -2050,22 +2113,203 @@ impl CheckedFunctionCFGLowerer {
         );
         let logical_result =
             self.emit_tuple_element_projection(outcome, 0, logical_result_type, span, lowerer);
+        let mut returned = Vec::with_capacity(writebacks.len());
         for (ordinal, writeback) in writebacks.into_iter().enumerate() {
+            let place = writeback.prepared_place.place;
             let final_value = self.emit_tuple_element_projection(
                 outcome,
                 ordinal + 1,
-                writeback.place.stored_type(),
-                writeback.place.span(),
+                place.stored_type(),
+                place.span(),
                 lowerer,
             );
-            self.publish_place_replacement(
-                writeback.place,
-                writeback.captured_aggregates,
-                final_value,
-                lowerer,
-            );
+            returned.push(ReturnedInoutWriteback {
+                prepared_place: writeback.prepared_place,
+                value: final_value,
+            });
+        }
+
+        // Preserve first-argument root order while publishing every root once.
+        // Semantic disjointness allows several arguments below one Array root;
+        // rebuilding them independently from captured aggregates would let the
+        // last update erase its siblings.
+        while !returned.is_empty() {
+            let root = returned[0].prepared_place.place.root_identity();
+            let mut root_writebacks = Vec::new();
+            let mut remaining = Vec::new();
+            for writeback in returned {
+                if writeback.prepared_place.place.root_identity() == root {
+                    root_writebacks.push(writeback);
+                } else {
+                    remaining.push(writeback);
+                }
+            }
+            returned = remaining;
+            let base = self
+                .place_values
+                .get(root)
+                .expect("prepared call writeback retains its caller root")
+                .value;
+            let root_views = root_writebacks.iter().collect::<Vec<_>>();
+            let replacement = self.rebuild_grouped_writebacks(base, &root_views, 0, lowerer);
+            self.publish_root_replacement(root_writebacks[0].prepared_place.place, replacement);
         }
         logical_result
+    }
+
+    /// Rebuilds one node shared by a nonempty set of disjoint call writebacks.
+    ///
+    /// Equal field, tuple, and Array-element edges are folded once. When paths
+    /// diverge at one Array, replacements are grouped by logical index and
+    /// emitted as one functional batch. Recursing inside an equal index also
+    /// supports paths such as `outer[1].inner[0]` and
+    /// `outer[1].inner[1]` without duplicating either aggregate rebuild.
+    fn rebuild_grouped_writebacks(
+        &mut self,
+        base: GenericLIRValueID,
+        writebacks: &[&ReturnedInoutWriteback<'_>],
+        projection_ordinal: usize,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        assert!(
+            !writebacks.is_empty(),
+            "one grouped rebuild has at least one replacement",
+        );
+        let first_projections = &writebacks[0].prepared_place.projections;
+        let Some(first_projection) = first_projections.get(projection_ordinal) else {
+            assert_eq!(
+                writebacks.len(),
+                1,
+                "two disjoint places cannot both terminate at one logical location",
+            );
+            return writebacks[0].value;
+        };
+
+        match first_projection {
+            PreparedPlaceProjection::StoredField(first) => {
+                assert!(writebacks.iter().all(|writeback| {
+                    matches!(
+                        writeback
+                            .prepared_place
+                            .projections
+                            .get(projection_ordinal),
+                        Some(PreparedPlaceProjection::StoredField(current))
+                            if current.field() == first.field()
+                    )
+                }));
+                let nested = if first_projections.len() == projection_ordinal + 1 {
+                    assert_eq!(
+                        writebacks.len(),
+                        1,
+                        "equal terminal fields cannot be simultaneous mutable arguments",
+                    );
+                    writebacks[0].value
+                } else {
+                    let nested_base =
+                        self.emit_prepared_projection(base, first_projection, lowerer);
+                    self.rebuild_grouped_writebacks(
+                        nested_base,
+                        writebacks,
+                        projection_ordinal + 1,
+                        lowerer,
+                    )
+                };
+                self.emit_prepared_update(base, first_projection, nested, lowerer)
+            }
+            PreparedPlaceProjection::TupleElement(first) => {
+                assert!(writebacks.iter().all(|writeback| {
+                    matches!(
+                        writeback
+                            .prepared_place
+                            .projections
+                            .get(projection_ordinal),
+                        Some(PreparedPlaceProjection::TupleElement(current))
+                            if current.ordinal() == first.ordinal()
+                    )
+                }));
+                let nested = if first_projections.len() == projection_ordinal + 1 {
+                    assert_eq!(
+                        writebacks.len(),
+                        1,
+                        "equal terminal tuple elements cannot be simultaneous mutable arguments",
+                    );
+                    writebacks[0].value
+                } else {
+                    let nested_base =
+                        self.emit_prepared_projection(base, first_projection, lowerer);
+                    self.rebuild_grouped_writebacks(
+                        nested_base,
+                        writebacks,
+                        projection_ordinal + 1,
+                        lowerer,
+                    )
+                };
+                self.emit_prepared_update(base, first_projection, nested, lowerer)
+            }
+            PreparedPlaceProjection::ArrayElement {
+                selection: first_selection,
+                ..
+            } => {
+                let mut index_groups: Vec<Vec<&ReturnedInoutWriteback<'_>>> = Vec::new();
+                for writeback in writebacks {
+                    let Some(PreparedPlaceProjection::ArrayElement { selection, .. }) =
+                        writeback.prepared_place.projections.get(projection_ordinal)
+                    else {
+                        panic!("same-root disjoint paths diverge only at Array indices");
+                    };
+                    assert_eq!(
+                        selection.array_type(),
+                        first_selection.array_type(),
+                        "one grouped Array node has one exact structural type",
+                    );
+                    let existing = index_groups.iter_mut().find(|group| {
+                        let PreparedPlaceProjection::ArrayElement {
+                            selection: grouped, ..
+                        } = &group[0].prepared_place.projections[projection_ordinal]
+                        else {
+                            unreachable!("an Array group starts with an Array edge");
+                        };
+                        grouped.normalized_known_index() == selection.normalized_known_index()
+                    });
+                    match existing {
+                        Some(group) => group.push(*writeback),
+                        None => index_groups.push(vec![*writeback]),
+                    }
+                }
+
+                let mut updates = Vec::with_capacity(index_groups.len());
+                for group in index_groups {
+                    let projection = &group[0].prepared_place.projections[projection_ordinal];
+                    let PreparedPlaceProjection::ArrayElement { checked_index, .. } = projection
+                    else {
+                        unreachable!("an Array group starts with an Array edge");
+                    };
+                    let replacement = if group[0].prepared_place.projections.len()
+                        == projection_ordinal + 1
+                    {
+                        assert_eq!(
+                            group.len(),
+                            1,
+                            "equal Array-element places cannot be simultaneous mutable arguments",
+                        );
+                        group[0].value
+                    } else {
+                        let nested_base = self.emit_prepared_projection(base, projection, lowerer);
+                        self.rebuild_grouped_writebacks(
+                            nested_base,
+                            &group,
+                            projection_ordinal + 1,
+                            lowerer,
+                        )
+                    };
+                    updates.push(GenericLIRArrayElementUpdate::new(
+                        *checked_index,
+                        replacement,
+                    ));
+                }
+                self.emit_array_elements_update(base, first_selection, updates, lowerer)
+            }
+        }
     }
 
     /// Emits a call after the parent lowerer has rehomed its checked target.

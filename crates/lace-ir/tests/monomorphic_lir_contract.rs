@@ -71,9 +71,25 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                     MonomorphicLIRInstructionKind::ArrayCount { evaluated_base, .. } => {
                         assert!(evaluated_base.is_none_or(|base| base.function() == function.id()));
                     }
-                    MonomorphicLIRInstructionKind::SelectArrayElement { base, index, .. } => {
-                        assert_eq!(base.function(), function.id());
+                    MonomorphicLIRInstructionKind::CheckArrayIndex { index, .. } => {
                         assert_eq!(index.function(), function.id());
+                    }
+                    MonomorphicLIRInstructionKind::SelectArrayElement {
+                        base,
+                        checked_index,
+                        ..
+                    } => {
+                        assert_eq!(base.function(), function.id());
+                        assert_eq!(checked_index.function(), function.id());
+                    }
+                    MonomorphicLIRInstructionKind::UpdateArrayElements {
+                        base, updates, ..
+                    } => {
+                        assert_eq!(base.function(), function.id());
+                        assert!(updates.iter().all(|update| {
+                            update.checked_index().function() == function.id()
+                                && update.value().function() == function.id()
+                        }));
                     }
                     MonomorphicLIRInstructionKind::ProjectTupleElement { base, .. } => {
                         assert_eq!(base.function(), function.id());

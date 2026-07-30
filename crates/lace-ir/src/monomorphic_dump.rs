@@ -290,9 +290,8 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         writeln!(output, "    %{result} = array count {array_type} : {type_}")
                             .expect("writing to a string cannot fail");
                     }
-                    MonomorphicLIRInstructionKind::SelectArrayElement {
+                    MonomorphicLIRInstructionKind::CheckArrayIndex {
                         array,
-                        base,
                         index,
                         bounds_evidence,
                     } => {
@@ -307,9 +306,46 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         };
                         writeln!(
                             output,
-                            "    %{result} = select %{}[%{}] from {array_type} [{bounds}] : {type_}",
-                            base.index(),
+                            "    %{result} = check array index %{} for {array_type} [{bounds}] : {type_}",
                             index.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                    MonomorphicLIRInstructionKind::SelectArrayElement {
+                        array,
+                        base,
+                        checked_index,
+                    } => {
+                        let array_type = format_type(program, MonomorphicLIRType::Array(*array));
+                        writeln!(
+                            output,
+                            "    %{result} = select %{}[checked %{}] from {array_type} : {type_}",
+                            base.index(),
+                            checked_index.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                    MonomorphicLIRInstructionKind::UpdateArrayElements {
+                        array,
+                        base,
+                        updates,
+                    } => {
+                        let array_type = format_type(program, MonomorphicLIRType::Array(*array));
+                        let updates = updates
+                            .iter()
+                            .map(|update| {
+                                format!(
+                                    "checked %{} = %{}",
+                                    update.checked_index().index(),
+                                    update.value().index(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        writeln!(
+                            output,
+                            "    %{result} = update %{} in {array_type} with [{updates}] : {type_}",
+                            base.index(),
                         )
                         .expect("writing to a string cannot fail");
                     }

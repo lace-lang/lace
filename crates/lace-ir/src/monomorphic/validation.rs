@@ -18,9 +18,9 @@ use std::collections::{HashMap, HashSet};
 use crate::cfg_validation::Dominance;
 
 use super::{
-    MonomorphicLIRArrayBoundsEvidence, MonomorphicLIRBlock, MonomorphicLIRBlockID,
-    MonomorphicLIRBranchDestination, MonomorphicLIRCallable, MonomorphicLIREnumID,
-    MonomorphicLIRExternalCallable, MonomorphicLIRForeignFunctionID,
+    MonomorphicLIRArrayBoundsEvidence, MonomorphicLIRArrayID, MonomorphicLIRBlock,
+    MonomorphicLIRBlockID, MonomorphicLIRBranchDestination, MonomorphicLIRCallable,
+    MonomorphicLIREnumID, MonomorphicLIRExternalCallable, MonomorphicLIRForeignFunctionID,
     MonomorphicLIRForeignSymbolContractID, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
     MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction, MonomorphicLIRInstructionKind,
     MonomorphicLIRProgram, MonomorphicLIRStructID, MonomorphicLIRStructuralType,
@@ -1325,34 +1325,28 @@ impl<'program> FunctionValidator<'program> {
                     );
                 }
             }
-            MonomorphicLIRInstructionKind::SelectArrayElement {
+            MonomorphicLIRInstructionKind::CheckArrayIndex {
                 array,
-                base,
                 index,
                 bounds_evidence,
             } => {
                 let array_type = self
                     .program
                     .array_type(*array)
-                    .expect("an Array selection type belongs to its sealed program");
+                    .expect("an Array index check type belongs to its sealed program");
                 assert!(
                     array_type.count() > 0,
-                    "a sealed Array selection has at least one logical element",
-                );
-                assert_eq!(
-                    self.require_available_value(*base, use_location),
-                    MonomorphicLIRType::Array(*array),
-                    "an Array selection base has its retained structural type",
+                    "a sealed Array index check has at least one logical element",
                 );
                 assert_eq!(
                     self.require_available_value(*index, use_location),
                     MonomorphicLIRType::Int,
-                    "an Array selection index has the canonical Lace Int type",
+                    "an Array index check operand has the canonical Lace Int type",
                 );
                 assert_eq!(
                     instruction.result_type,
-                    array_type.element(),
-                    "an Array selection result has its structural element type",
+                    MonomorphicLIRType::Int,
+                    "an Array index check result has the canonical Lace Int type",
                 );
                 match bounds_evidence {
                     MonomorphicLIRArrayBoundsEvidence::KnownInBounds { index } => assert!(
@@ -1360,6 +1354,76 @@ impl<'program> FunctionValidator<'program> {
                         "a sealed known Array index lies within its closed count",
                     ),
                     MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired => {}
+                }
+            }
+            MonomorphicLIRInstructionKind::SelectArrayElement {
+                array,
+                base,
+                checked_index,
+            } => {
+                let array_type = self
+                    .program
+                    .array_type(*array)
+                    .expect("an Array selection type belongs to its sealed program");
+                assert_eq!(
+                    self.require_available_value(*base, use_location),
+                    MonomorphicLIRType::Array(*array),
+                    "an Array selection base has its retained structural type",
+                );
+                self.require_same_array_checked_index(*checked_index, *array, use_location);
+                assert_eq!(
+                    instruction.result_type,
+                    array_type.element(),
+                    "an Array selection result has its structural element type",
+                );
+            }
+            MonomorphicLIRInstructionKind::UpdateArrayElements {
+                array,
+                base,
+                updates,
+            } => {
+                let array_type = self
+                    .program
+                    .array_type(*array)
+                    .expect("an Array update type belongs to its sealed program");
+                assert!(
+                    !updates.is_empty(),
+                    "a sealed Array update contains at least one replacement",
+                );
+                assert_eq!(
+                    self.require_available_value(*base, use_location),
+                    MonomorphicLIRType::Array(*array),
+                    "an Array update base has its retained structural type",
+                );
+                assert_eq!(
+                    instruction.result_type,
+                    MonomorphicLIRType::Array(*array),
+                    "an Array update result preserves its base's structural type",
+                );
+                let mut known_indices = HashSet::new();
+                for update in updates {
+                    let evidence = self.require_same_array_checked_index(
+                        update.checked_index(),
+                        *array,
+                        use_location,
+                    );
+                    assert_eq!(
+                        self.require_available_value(update.value(), use_location),
+                        array_type.element(),
+                        "an Array update replacement has the structural element type",
+                    );
+                    if updates.len() > 1 {
+                        let MonomorphicLIRArrayBoundsEvidence::KnownInBounds { index } = evidence
+                        else {
+                            panic!(
+                                "a batched sealed Array update uses only statically known indices"
+                            )
+                        };
+                        assert!(
+                            known_indices.insert(index),
+                            "a batched sealed Array update contains pairwise-distinct indices",
+                        );
+                    }
                 }
             }
             MonomorphicLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
@@ -1759,6 +1823,55 @@ impl<'program> FunctionValidator<'program> {
             .definitions
             .get(&value)
             .expect("every sealed SSA operand resolves to one exact definition")
+    }
+
+    /// Returns the instruction that defines an SSA value, when it has one.
+    fn defining_instruction(
+        &self,
+        value: MonomorphicLIRValueID,
+    ) -> Option<&MonomorphicLIRInstruction> {
+        let definition = self.get_definition(value);
+        let ValueDefinitionLocation::Instruction { block, ordinal } = definition.location else {
+            return None;
+        };
+        Some(
+            self.blocks
+                .get(&block)
+                .expect("an instruction definition names a resolved sealed block")
+                .instructions
+                .get(ordinal)
+                .expect("an instruction definition names its exact sealed block ordinal"),
+        )
+    }
+
+    /// Proves that an element operation reuses a dominating same-Array check.
+    fn require_same_array_checked_index(
+        &self,
+        checked_index: MonomorphicLIRValueID,
+        array: MonomorphicLIRArrayID,
+        use_location: ValueUseLocation,
+    ) -> MonomorphicLIRArrayBoundsEvidence {
+        assert_eq!(
+            self.require_available_value(checked_index, use_location),
+            MonomorphicLIRType::Int,
+            "a checked Array index has the canonical Lace Int type",
+        );
+        let instruction = self
+            .defining_instruction(checked_index)
+            .expect("an Array element operation index is produced by an instruction");
+        let MonomorphicLIRInstructionKind::CheckArrayIndex {
+            array: checked_array,
+            bounds_evidence,
+            ..
+        } = instruction.kind()
+        else {
+            panic!("an Array element operation index is produced by CheckArrayIndex")
+        };
+        assert_eq!(
+            *checked_array, array,
+            "an Array element operation uses a same-Array checked index",
+        );
+        *bounds_evidence
     }
 
     fn require_available_value(

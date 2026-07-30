@@ -8,11 +8,11 @@
 //! families before conversion ranking.
 //!
 //! Exclusive access begins as each argument is prepared from left to right and
-//! ends when the synchronous call returns. This prototype proves spatial
-//! disjointness only for different unique roots. Two paths beneath one root are
-//! conservatively rejected, as is any later argument that accesses an earlier
-//! active root. The inventory is call-local, so sequential calls may reuse the
-//! same place.
+//! ends when the synchronous call returns. Different unique roots prove
+//! spatial disjointness directly; fixed-Array projections may additionally use
+//! unequal compile-time indices. Any other potentially overlapping place, or a
+//! later argument access to an earlier active place, is rejected. The inventory
+//! is call-local, so sequential calls may reuse the same place.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -310,7 +310,7 @@ fn two_different_unique_roots_are_admitted_but_one_shared_root_is_rejected() {
              return\n\
          }\n",
     );
-    assert_diagnostic_contains(&error, "may not share a storage root");
+    assert_diagnostic_contains(&error, "not proven disjoint");
 }
 
 #[test]

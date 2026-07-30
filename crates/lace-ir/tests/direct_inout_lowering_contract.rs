@@ -19,7 +19,17 @@ use lace_ir::{
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
 
-use kernel_environment::StandardKernelModule;
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
+use lace_frontend_test_support::parse_plain_module;
+use lace_sema::{
+    check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
+    KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput,
+    PreludeSyntaxInput, SemanticProgramInput, EMBEDDED_PRELUDE_SOURCE,
+    EMBEDDED_PRELUDE_SOURCE_NAME,
+};
+use lace_source::SourceManager;
+
+const CORE_SOURCE: &str = include_str!("../../../stdlib/core.lace");
 
 // ## Callee Outcome and Caller Writeback
 
@@ -282,6 +292,246 @@ fn projected_and_effectful_arguments_prepare_strictly_left_to_right() {
     );
 }
 
+// ## Mutable Array Place Preparation
+
+#[test]
+fn dynamic_array_assignment_checks_before_its_rhs_and_reuses_the_proof_for_update() {
+    let program = lower_with_core(
+        "func replacement(value: Int32) -> Int32 { return value }\n\
+         func update(values: inout Array [3] Int32, index: Int, value: Int32) -> Unit {\n\
+             values[index] = replacement(value)\n\
+         }\n",
+    );
+    let replacement = generic_function_named(&program, "replacement", 1);
+    let update = generic_function_named(&program, "update", 3);
+    let instructions = entry_block(update).instructions();
+    let check_position = instructions
+        .iter()
+        .position(|instruction| {
+            matches!(
+                instruction.kind(),
+                GenericLIRInstructionKind::CheckArrayIndex { .. }
+            )
+        })
+        .expect("the dynamic destination should perform one bounds check");
+    let rhs_position = call_position_targeting(instructions, replacement.id());
+    let update_position = instructions
+        .iter()
+        .position(|instruction| {
+            matches!(
+                instruction.kind(),
+                GenericLIRInstructionKind::UpdateArrayElements { .. }
+            )
+        })
+        .expect("assignment should functionally replace one Array element");
+
+    assert!(
+        check_position < rhs_position && rhs_position < update_position,
+        "destination preparation should trap before the RHS and publish only afterward",
+    );
+    let GenericLIRInstructionKind::UpdateArrayElements { base, updates, .. } =
+        instructions[update_position].kind()
+    else {
+        unreachable!("the selected position contains an Array update");
+    };
+    assert_eq!(
+        *base,
+        update.parameters()[0].value(),
+        "assignment should rebuild from the root current after the RHS",
+    );
+    assert_eq!(updates.len(), 1);
+    assert_eq!(
+        updates[0].checked_index(),
+        instructions[check_position].result(),
+        "writeback must reuse the destination's sole checked-index result",
+    );
+    assert!(
+        !instructions[..rhs_position]
+            .iter()
+            .any(|instruction| matches!(
+                instruction.kind(),
+                GenericLIRInstructionKind::SelectArrayElement { .. }
+            )),
+        "replacing a complete element does not read its old payload",
+    );
+}
+
+#[test]
+fn assignment_rebuilds_from_rhs_mutations_to_a_disjoint_element() {
+    let program = lower_with_core(
+        "func mutate_and_return(other: inout Int32) -> Int32 {\n\
+             other = 41\n\
+             return 37\n\
+         }\n\
+         func update(values: inout Array [2] Int32) -> Unit {\n\
+             values[0] = mutate_and_return(inout values[1])\n\
+         }\n",
+    );
+    let update = generic_function_named(&program, "update", 1);
+    let instructions = entry_block(update).instructions();
+    let array_updates = instructions
+        .iter()
+        .filter(|instruction| {
+            matches!(
+                instruction.kind(),
+                GenericLIRInstructionKind::UpdateArrayElements { .. }
+            )
+        })
+        .collect::<Vec<_>>();
+    let [rhs_writeback, assignment] = array_updates.as_slice() else {
+        panic!("the RHS writeback and destination write should each rebuild the Array");
+    };
+    let GenericLIRInstructionKind::UpdateArrayElements { base, .. } = assignment.kind() else {
+        unreachable!("the selected instruction is the assignment's Array update");
+    };
+
+    assert_eq!(
+        *base,
+        rhs_writeback.result(),
+        "the destination write must preserve the RHS mutation below the same root",
+    );
+}
+
+#[test]
+fn dynamic_array_inout_checks_once_before_later_arguments_and_reuses_its_index() {
+    let program = lower_with_core(
+        "func observe(value: Int32) -> Int32 { return value }\n\
+         func replace(destination: inout Int32, replacement: Int32) -> Unit {\n\
+             destination = replacement\n\
+         }\n\
+         func caller(values: inout Array [3] Int32, index: Int, value: Int32) -> Unit {\n\
+             replace(inout values[index], observe(value))\n\
+         }\n",
+    );
+    let observe = generic_function_named(&program, "observe", 1);
+    let replace = generic_function_named(&program, "replace", 2);
+    let caller = generic_function_named(&program, "caller", 3);
+    let instructions = entry_block(caller).instructions();
+    let check_position = instructions
+        .iter()
+        .position(|instruction| {
+            matches!(
+                instruction.kind(),
+                GenericLIRInstructionKind::CheckArrayIndex { .. }
+            )
+        })
+        .expect("the mutable element should perform one bounds check");
+    let selection_position = instructions
+        .iter()
+        .position(|instruction| {
+            matches!(
+                instruction.kind(),
+                GenericLIRInstructionKind::SelectArrayElement { .. }
+            )
+        })
+        .expect("the callee should receive the selected old element");
+    let later_argument_position = call_position_targeting(instructions, observe.id());
+    let outer_call_position = call_position_targeting(instructions, replace.id());
+    let update_position = instructions
+        .iter()
+        .position(|instruction| {
+            matches!(
+                instruction.kind(),
+                GenericLIRInstructionKind::UpdateArrayElements { .. }
+            )
+        })
+        .expect("normal return should rebuild the mutable element");
+
+    assert!(
+        check_position < selection_position
+            && selection_position < later_argument_position
+            && later_argument_position < outer_call_position
+            && outer_call_position < update_position,
+        "inout designation and read should precede later argument effects and writeback",
+    );
+    let GenericLIRInstructionKind::SelectArrayElement { checked_index, .. } =
+        instructions[selection_position].kind()
+    else {
+        unreachable!("the selected position contains an Array read");
+    };
+    let GenericLIRInstructionKind::UpdateArrayElements { updates, .. } =
+        instructions[update_position].kind()
+    else {
+        unreachable!("the selected position contains an Array update");
+    };
+    assert_eq!(updates.len(), 1);
+    assert_eq!(*checked_index, instructions[check_position].result());
+    assert_eq!(updates[0].checked_index(), *checked_index);
+}
+
+#[test]
+fn same_root_constant_elements_rebuild_in_one_distinct_index_batch() {
+    let program = lower_with_core(
+        "func swap(left: inout Int32, right: inout Int32) -> Unit {\n\
+             let old = left\n\
+             left = right\n\
+             right = old\n\
+         }\n\
+         func caller(values: inout Array [2] Int32) -> Unit {\n\
+             swap(inout values[0], inout values[1])\n\
+         }\n",
+    );
+    let caller = generic_function_named(&program, "caller", 1);
+    let instructions = entry_block(caller).instructions();
+    let updates = instructions
+        .iter()
+        .filter_map(|instruction| match instruction.kind() {
+            GenericLIRInstructionKind::UpdateArrayElements { updates, .. } => Some(updates),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [updates] = updates.as_slice() else {
+        panic!("same-root swap should publish one grouped Array rebuild");
+    };
+
+    assert_eq!(
+        updates.len(),
+        2,
+        "both disjoint elements should be replaced in one functional batch",
+    );
+    assert_ne!(
+        updates[0].checked_index(),
+        updates[1].checked_index(),
+        "each source argument retains its own checked-index SSA identity",
+    );
+}
+
+#[test]
+fn nested_same_root_groups_rebuild_each_common_array_node_once() {
+    let program = lower_with_core(
+        "struct Row { var cells: Array<2, Int32> }\n\
+         struct Grid { var rows: Array<2, Row> }\n\
+         func rotate(first: inout Int32, second: inout Int32, third: inout Int32) -> Unit {\n\
+             let old_first = first\n\
+             first = second\n\
+             second = third\n\
+             third = old_first\n\
+         }\n\
+         func caller(grid: inout Grid) -> Unit {\n\
+             rotate(\n\
+                 inout grid.rows[0].cells[0],\n\
+                 inout grid.rows[1].cells[0],\n\
+                 inout grid.rows[1].cells[1])\n\
+         }\n",
+    );
+    let caller = generic_function_named(&program, "caller", 1);
+    let mut update_sizes = entry_block(caller)
+        .instructions()
+        .iter()
+        .filter_map(|instruction| match instruction.kind() {
+            GenericLIRInstructionKind::UpdateArrayElements { updates, .. } => Some(updates.len()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    update_sizes.sort_unstable();
+
+    assert_eq!(
+        update_sizes,
+        vec![1, 2, 2],
+        "one inner row receives one element, the other receives two, and the outer Array receives both rebuilt rows",
+    );
+}
+
 // ## Loop-Carried Place State
 
 #[test]
@@ -419,6 +669,47 @@ fn lower(text: &str) -> GenericLIRProgram {
     let checked = lace_sema::check_module(module.kernel_input(), module.module())
         .expect("the direct-inout fixture should check");
     lower_checked_program(&checked).expect("the checked direct-inout fixture should lower")
+}
+
+fn lower_with_core(text: &str) -> GenericLIRProgram {
+    let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
+    let prelude = parse_plain_module(
+        &mut sources,
+        EMBEDDED_PRELUDE_SOURCE_NAME,
+        EMBEDDED_PRELUDE_SOURCE,
+    )
+    .expect("the standard prelude should parse");
+    let core = parse_plain_module(&mut sources, "<lace-core>", CORE_SOURCE)
+        .expect("the compiler-distributed Core source should parse");
+    let primary = parse_plain_module(&mut sources, "mutable-array-inout.lace", text)
+        .expect("the mutable-Array contract source should parse");
+    let core_chunks = [ModuleSyntaxInput::new(0, core.module())];
+    let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];
+    let environments = [EnvironmentModuleSyntaxInput::new(
+        EnvironmentModuleRole::Core,
+        LogicalModuleSyntaxInput::new("Core", &core_chunks),
+    )];
+    let catalog = [KnownEnvironmentModule::new(
+        EnvironmentModuleRole::Core,
+        "Core",
+    )];
+    let roles = [EnvironmentModuleRole::Core];
+    let checked = check_semantic_program(
+        lace_sema::KernelSyntaxInput::new(kernel.module()),
+        SemanticProgramInput::new(
+            Some(PreludeSyntaxInput::new(prelude.module())),
+            &environments,
+            LogicalModuleSyntaxInput::new("application", &primary_chunks),
+            ParsedScrapSyntaxInput::empty(),
+        )
+        .with_known_environment_modules(&catalog)
+        .with_available_environment_modules(&roles)
+        .with_automatic_environment_imports(&roles),
+    )
+    .expect("the mutable-Array direct-inout fixture should check");
+    lower_checked_program(&checked)
+        .expect("the checked mutable-Array direct-inout fixture should lower")
 }
 
 fn monomorphize(text: &str) -> MonomorphicLIRProgram {

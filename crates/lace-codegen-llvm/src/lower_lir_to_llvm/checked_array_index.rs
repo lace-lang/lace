@@ -6,12 +6,13 @@
 //! `inbounds` GEP outside its aggregate would instead create poison. This
 //! boundary therefore proves both sides of `0 <= index < count`, sends either
 //! failure to `llvm.trap`, and exposes only the proven-valid continuation to
-//! payload access.
+//! later instructions.
 //!
-//! The helper deliberately stops at control flow. Its caller owns Array
-//! representation and emits any spill, GEP, and load only after entering the
-//! continuation. That separation also lets a Unit element keep the complete
-//! bounds guard without manufacturing payload storage.
+//! The helper deliberately stops at control flow. `CheckArrayIndex` owns this
+//! expansion, while later selection or functional update instructions own the
+//! Array representation and consume the checked-index SSA value. That
+//! separation prevents duplicate guards and lets a Unit element retain logical
+//! failure without manufacturing payload storage.
 
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
@@ -24,7 +25,7 @@ use lace_ir::MonomorphicLIRValueID;
 
 use super::expect_llvm_builder_result;
 
-/// Function-local LLVM facilities used by one dynamic Array selection.
+/// Function-local LLVM facilities used by one dynamic Array index check.
 pub(super) struct CheckedArrayIndexLowerer<'ctx, 'request> {
     context: &'ctx Context,
     module: &'request Module<'ctx>,

@@ -27,16 +27,17 @@ use std::collections::{HashMap, HashSet};
 
 use crate::cfg_validation::Dominance;
 use crate::{
-    GenericLIRArrayBoundsEvidence, GenericLIRBinderID, GenericLIRBlock, GenericLIRBlockID,
-    GenericLIRBranchDestination, GenericLIRBuiltinType, GenericLIRCallableReference,
-    GenericLIRCompileTimeIntrinsic, GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind,
-    GenericLIRCompileTimeTermType, GenericLIRConcreteValue, GenericLIRDeclarationID,
-    GenericLIRDeclarationKind, GenericLIREnumID, GenericLIRFunction, GenericLIRFunctionReference,
-    GenericLIRGenericID, GenericLIRIncomingOperand, GenericLIRInstruction,
-    GenericLIRInstructionKind, GenericLIRProgram, GenericLIRStructFieldInitializer,
-    GenericLIRStructID, GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
-    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID, LIRCallAuthorization,
-    LIRCallableEffects, LIRKernelCallContract, LIRParameterPassingMode,
+    GenericLIRArrayBoundsEvidence, GenericLIRArrayElementUpdate, GenericLIRBinderID,
+    GenericLIRBlock, GenericLIRBlockID, GenericLIRBranchDestination, GenericLIRBuiltinType,
+    GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic, GenericLIRCompileTimeTermID,
+    GenericLIRCompileTimeTermKind, GenericLIRCompileTimeTermType, GenericLIRConcreteValue,
+    GenericLIRDeclarationID, GenericLIRDeclarationKind, GenericLIREnumID, GenericLIRFunction,
+    GenericLIRFunctionReference, GenericLIRGenericID, GenericLIRIncomingOperand,
+    GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRProgram,
+    GenericLIRStructFieldInitializer, GenericLIRStructID, GenericLIRSubstitutionEnvironmentID,
+    GenericLIRSubstitutionEnvironmentKind, GenericLIRTerminatorKind, GenericLIRType,
+    GenericLIRValueID, LIRCallAuthorization, LIRCallableEffects, LIRKernelCallContract,
+    LIRParameterPassingMode,
 };
 
 mod enum_definitions;
@@ -556,22 +557,42 @@ impl<'program> FunctionValidator<'program> {
                 *evaluated_base,
                 use_location,
             ),
-            GenericLIRInstructionKind::SelectArrayElement {
-                base,
+            GenericLIRInstructionKind::CheckArrayIndex {
                 index,
                 index_span,
                 array_type,
                 normalized_index,
                 bounds_evidence,
-            } => self.validate_array_element_selection(
+            } => self.validate_array_index_check(
                 instruction.source_span(),
                 instruction.result_type(),
-                *base,
                 *index,
                 *index_span,
                 *array_type,
                 *normalized_index,
                 *bounds_evidence,
+                use_location,
+            ),
+            GenericLIRInstructionKind::SelectArrayElement {
+                base,
+                checked_index,
+                array_type,
+            } => self.validate_array_element_selection(
+                instruction.result_type(),
+                *base,
+                *checked_index,
+                *array_type,
+                use_location,
+            ),
+            GenericLIRInstructionKind::UpdateArrayElements {
+                array_type,
+                base,
+                updates,
+            } => self.validate_array_element_updates(
+                instruction.result_type(),
+                *array_type,
+                *base,
+                updates,
                 use_location,
             ),
             GenericLIRInstructionKind::ProjectTupleElement { base, ordinal } => self
@@ -731,21 +752,18 @@ impl<'program> FunctionValidator<'program> {
         }
     }
 
-    /// Proves one checked Array selection and its retained bounds evidence.
+    /// Proves one Array index guard and its retained bounds evidence.
     ///
-    /// The exact Array descriptor is authoritative for count and element type;
-    /// runtime operands prove source evaluation happened before publication.
-    /// The optional normalized index remains a compile-time fact, so it is
-    /// validated independently rather than reconstructed from the runtime SSA
-    /// value. Evidence coherence then prevents later phases from accidentally
-    /// dropping a required guard or rechecking a discharged obligation.
+    /// The exact Array descriptor is authoritative for the count. The optional
+    /// normalized index remains a compile-time fact, so it is validated
+    /// independently rather than reconstructed from runtime SSA. Evidence
+    /// coherence then prevents later phases from dropping a required guard.
     ///
     #[allow(clippy::too_many_arguments)]
-    fn validate_array_element_selection(
+    fn validate_array_index_check(
         &self,
-        selection_span: Option<lace_source::Span>,
+        check_span: Option<lace_source::Span>,
         result_type: GenericLIRType,
-        base: GenericLIRValueID,
         index: GenericLIRValueID,
         index_span: lace_source::Span,
         array_type: GenericLIRType,
@@ -753,36 +771,26 @@ impl<'program> FunctionValidator<'program> {
         bounds_evidence: GenericLIRArrayBoundsEvidence,
         use_location: ValueUseLocation,
     ) {
-        let selection_span =
-            selection_span.expect("an Array element selection retains its complete source range");
-        assert!(
-            selection_span.source_id() == index_span.source_id()
-                && selection_span.start() <= index_span.start()
-                && index_span.end() <= selection_span.end(),
-            "an Array element selection contains its exact index source range",
+        assert_eq!(
+            check_span,
+            Some(index_span),
+            "an Array index check retains its exact index source range",
         );
 
-        let RuntimeType(TermShape::ArrayType { count, element }) = self.type_shape(array_type)
-        else {
-            panic!("an Array element selection retains one structural Array type")
+        let RuntimeType(TermShape::ArrayType { count, .. }) = self.type_shape(array_type) else {
+            panic!("an Array index check retains one structural Array type")
         };
 
-        let base_type = self.require_available_value(base, use_location);
-        self.assert_same_type(
-            base_type,
-            array_type,
-            "an Array element selection base has its retained structural type",
-        );
         let index_type = self.require_available_value(index, use_location);
         assert_eq!(
             self.type_shape(index_type),
             RuntimeType::builtin(GenericLIRBuiltinType::Int),
-            "an Array element selection index has canonical Lace Int type",
+            "an Array index check operand has canonical Lace Int type",
         );
         assert_eq!(
-            self.type_shape(result_type).0,
-            *element,
-            "an Array element selection result has the structural element type",
+            self.type_shape(result_type),
+            RuntimeType::builtin(GenericLIRBuiltinType::Int),
+            "an Array index check result has canonical Lace Int type",
         );
 
         let normalized_index = normalized_index.map(|normalized_index| {
@@ -836,6 +844,124 @@ impl<'program> FunctionValidator<'program> {
                 );
             }
         }
+    }
+
+    /// Proves one pure selection through a same-Array checked index.
+    fn validate_array_element_selection(
+        &self,
+        result_type: GenericLIRType,
+        base: GenericLIRValueID,
+        checked_index: GenericLIRValueID,
+        array_type: GenericLIRType,
+        use_location: ValueUseLocation,
+    ) {
+        let RuntimeType(TermShape::ArrayType { element, .. }) = self.type_shape(array_type) else {
+            panic!("an Array element selection retains one structural Array type")
+        };
+        let base_type = self.require_available_value(base, use_location);
+        self.assert_same_type(
+            base_type,
+            array_type,
+            "an Array element selection base has its retained structural type",
+        );
+        self.require_same_array_checked_index(checked_index, array_type, use_location);
+        assert_eq!(
+            self.type_shape(result_type).0,
+            *element,
+            "an Array element selection result has the structural element type",
+        );
+    }
+
+    /// Proves a functional Array reconstruction and every typed replacement.
+    ///
+    /// A batch represents simultaneous writeback to one root. One dynamic
+    /// checked index is sufficient for ordinary assignment. Multiple updates
+    /// need concrete, pairwise-distinct indices so their element places are
+    /// proven disjoint before any backend sees the operation.
+    fn validate_array_element_updates(
+        &self,
+        result_type: GenericLIRType,
+        array_type: GenericLIRType,
+        base: GenericLIRValueID,
+        updates: &[GenericLIRArrayElementUpdate],
+        use_location: ValueUseLocation,
+    ) {
+        let RuntimeType(TermShape::ArrayType { element, .. }) = self.type_shape(array_type) else {
+            panic!("an Array element update retains one structural Array type")
+        };
+        assert!(
+            !updates.is_empty(),
+            "an Array element update contains at least one replacement",
+        );
+        let base_type = self.require_available_value(base, use_location);
+        self.assert_same_type(
+            base_type,
+            array_type,
+            "an Array element update base has its retained structural type",
+        );
+        self.assert_same_type(
+            result_type,
+            array_type,
+            "an Array element update result preserves its base's structural type",
+        );
+
+        let mut known_indices = HashSet::new();
+        for update in updates {
+            let index = self.require_same_array_checked_index(
+                update.checked_index(),
+                array_type,
+                use_location,
+            );
+            let value_type = self.require_available_value(update.value(), use_location);
+            assert_eq!(
+                self.type_shape(value_type).0,
+                *element,
+                "an Array element update replacement has the structural element type",
+            );
+            if updates.len() > 1 {
+                let index = index
+                    .expect("a batched Array element update uses only compile-time-known indices");
+                assert!(
+                    known_indices.insert(index),
+                    "a batched Array element update contains pairwise-distinct indices",
+                );
+            }
+        }
+    }
+
+    /// Resolves one checked-index SSA definition and proves same-Array provenance.
+    fn require_same_array_checked_index(
+        &self,
+        checked_index: GenericLIRValueID,
+        array_type: GenericLIRType,
+        use_location: ValueUseLocation,
+    ) -> Option<i128> {
+        assert_eq!(
+            self.type_shape(self.require_available_value(checked_index, use_location)),
+            RuntimeType::builtin(GenericLIRBuiltinType::Int),
+            "a checked Array index has canonical Lace Int type",
+        );
+        let instruction = self
+            .defining_instruction(checked_index)
+            .expect("an Array element operation index is produced by an instruction");
+        let GenericLIRInstructionKind::CheckArrayIndex {
+            array_type: checked_array_type,
+            normalized_index,
+            ..
+        } = instruction.kind()
+        else {
+            panic!("an Array element operation index is produced by CheckArrayIndex")
+        };
+        self.assert_same_type(
+            *checked_array_type,
+            array_type,
+            "an Array element operation uses a same-Array checked index",
+        );
+        normalized_index.and_then(|index| {
+            let shape =
+                TermInstantiator::new(self.program, &SubstitutionMap::default()).instantiate(index);
+            signed_integer_term_value(&shape)
+        })
     }
 
     /// Proves an in-range ordinal and its exact structural result type.
@@ -1633,6 +1759,22 @@ impl<'program> FunctionValidator<'program> {
             .definitions
             .get(&value)
             .expect("every generic LIR runtime operand resolves to one exact definition")
+    }
+
+    /// Returns the instruction that defines an SSA value, when it has one.
+    fn defining_instruction(&self, value: GenericLIRValueID) -> Option<&GenericLIRInstruction> {
+        let definition = self.get_definition(value);
+        let ValueDefinitionLocation::Instruction { block, ordinal } = definition.location else {
+            return None;
+        };
+        Some(
+            self.blocks
+                .get(&block)
+                .expect("an instruction definition names a resolved block")
+                .instructions()
+                .get(ordinal)
+                .expect("an instruction definition names its exact block ordinal"),
+        )
     }
 
     fn require_available_value(
@@ -2750,11 +2892,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "an Array element selection retains its complete source range")]
-    fn array_selection_requires_its_complete_source_range() {
+    #[should_panic(expected = "an Array index check retains its exact index source range")]
+    fn array_index_check_requires_its_exact_source_range() {
         let program = lower_with_core(array_validation_fixture());
         let mut select = function_named(&program, "select").clone();
-        array_instruction_mut(&mut select, ArrayCase::Select).source_span = None;
+        array_instruction_mut(&mut select, ArrayCase::Check).source_span = None;
 
         assert_function_is_well_formed(&program, &select);
     }
@@ -2776,15 +2918,15 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "an Array element selection index has canonical Lace Int type")]
-    fn array_selection_rejects_a_wrong_typed_index() {
+    #[should_panic(expected = "an Array index check operand has canonical Lace Int type")]
+    fn array_index_check_rejects_a_wrong_typed_index() {
         let program = lower_with_core(array_validation_fixture());
         let mut select = function_named(&program, "select").clone();
         let scalar = select.parameters[2].value;
-        let GenericLIRInstructionKind::SelectArrayElement { index, .. } =
-            &mut array_instruction_mut(&mut select, ArrayCase::Select).kind
+        let GenericLIRInstructionKind::CheckArrayIndex { index, .. } =
+            &mut array_instruction_mut(&mut select, ArrayCase::Check).kind
         else {
-            unreachable!("the helper selected an Array element selection")
+            unreachable!("the helper selected an Array index check")
         };
         *index = scalar;
 
@@ -2804,16 +2946,16 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "a normalized Array index has canonical Lace Int type")]
-    fn array_selection_rejects_a_wrong_typed_normalized_index() {
+    fn array_index_check_rejects_a_wrong_typed_normalized_index() {
         let program = lower_with_core(array_validation_fixture());
         let mut known = function_named(&program, "known").clone();
-        let GenericLIRInstructionKind::SelectArrayElement {
+        let GenericLIRInstructionKind::CheckArrayIndex {
             array_type,
             normalized_index,
             ..
-        } = &mut array_instruction_mut(&mut known, ArrayCase::Select).kind
+        } = &mut array_instruction_mut(&mut known, ArrayCase::Check).kind
         else {
-            unreachable!("the helper selected an Array element selection")
+            unreachable!("the helper selected an Array index check")
         };
         *normalized_index = Some(array_type.term());
 
@@ -2825,11 +2967,11 @@ mod tests {
     fn array_known_bounds_require_a_normalized_index() {
         let program = lower_with_core(array_validation_fixture());
         let mut known = function_named(&program, "known").clone();
-        let GenericLIRInstructionKind::SelectArrayElement {
+        let GenericLIRInstructionKind::CheckArrayIndex {
             normalized_index, ..
-        } = &mut array_instruction_mut(&mut known, ArrayCase::Select).kind
+        } = &mut array_instruction_mut(&mut known, ArrayCase::Check).kind
         else {
-            unreachable!("the helper selected an Array element selection")
+            unreachable!("the helper selected an Array index check")
         };
         *normalized_index = None;
 
@@ -2842,20 +2984,20 @@ mod tests {
         let program = lower_with_core(array_validation_fixture());
         let known_normal = {
             let known = function_named(&program, "known");
-            let GenericLIRInstructionKind::SelectArrayElement {
+            let GenericLIRInstructionKind::CheckArrayIndex {
                 normalized_index, ..
-            } = array_instruction(known, ArrayCase::Select).kind()
+            } = array_instruction(known, ArrayCase::Check).kind()
             else {
-                unreachable!("the helper selected an Array element selection")
+                unreachable!("the helper selected an Array index check")
             };
             normalized_index.expect("the known selection retains its normalized index")
         };
         let mut select = function_named(&program, "select").clone();
-        let GenericLIRInstructionKind::SelectArrayElement {
+        let GenericLIRInstructionKind::CheckArrayIndex {
             normalized_index, ..
-        } = &mut array_instruction_mut(&mut select, ArrayCase::Select).kind
+        } = &mut array_instruction_mut(&mut select, ArrayCase::Check).kind
         else {
-            unreachable!("the helper selected an Array element selection")
+            unreachable!("the helper selected an Array index check")
         };
         *normalized_index = Some(known_normal);
 
@@ -2867,11 +3009,11 @@ mod tests {
     fn array_deferred_bounds_require_a_rigid_term() {
         let program = lower_with_core(array_validation_fixture());
         let mut select = function_named(&program, "select").clone();
-        let GenericLIRInstructionKind::SelectArrayElement {
+        let GenericLIRInstructionKind::CheckArrayIndex {
             bounds_evidence, ..
-        } = &mut array_instruction_mut(&mut select, ArrayCase::Select).kind
+        } = &mut array_instruction_mut(&mut select, ArrayCase::Check).kind
         else {
-            unreachable!("the helper selected an Array element selection")
+            unreachable!("the helper selected an Array index check")
         };
         *bounds_evidence = GenericLIRArrayBoundsEvidence::DeferredToSpecialization;
 
@@ -3965,6 +4107,7 @@ mod tests {
     enum ArrayCase {
         Construct,
         Count,
+        Check,
         Select,
     }
 
@@ -4001,6 +4144,9 @@ mod tests {
             ) | (
                 GenericLIRInstructionKind::ArrayCount { .. },
                 ArrayCase::Count
+            ) | (
+                GenericLIRInstructionKind::CheckArrayIndex { .. },
+                ArrayCase::Check
             ) | (
                 GenericLIRInstructionKind::SelectArrayElement { .. },
                 ArrayCase::Select

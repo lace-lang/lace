@@ -1,0 +1,70 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// A stateful C observer turns source evaluation order into one executable
+// result. Assignment must prepare its index before its right-hand side, then a
+// direct call must prepare its inout element before evaluating the later value
+// argument. The final counter also proves that no retained index or argument is
+// evaluated more than once.
+
+import C
+
+foreign("C", symbol: "lace_fixture_observe_mutable_array_step")
+unsafe func observe_mutable_array_step(position expected_position: C.Int);
+
+foreign("C", symbol: "lace_fixture_mutable_array_order_status")
+unsafe func mutable_array_order_status() -> C.Int;
+
+func assignment_index() -> Int
+{
+    unsafe observe_mutable_array_step(position: 0)
+    return 1
+}
+
+func assignment_replacement() -> Int32
+{
+    unsafe observe_mutable_array_step(position: 1)
+    return 31
+}
+
+func inout_index() -> Int
+{
+    unsafe observe_mutable_array_step(position: 2)
+    return 0
+}
+
+func later_argument() -> Int32
+{
+    unsafe observe_mutable_array_step(position: 3)
+    return 41
+}
+
+func replace(value: inout Int32, replacement: Int32)
+{
+    value = replacement
+}
+
+func main() -> Int32
+{
+    var values: Array<2, Int32> = [11, 17]
+    values[assignment_index()] = assignment_replacement()
+    replace(inout values[inout_index()], later_argument())
+
+    if values[0] < 42 {} else { return 1 }
+    if values[0] < 41 { return 2 }
+    if values[1] < 32 {} else { return 3 }
+    if values[1] < 31 { return 4 }
+    if C.equal(left: unsafe mutable_array_order_status(), right: 0) { return 0 }
+    return 5
+}

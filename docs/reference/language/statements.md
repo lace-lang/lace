@@ -252,7 +252,10 @@ An assignment statement uses `=` to update an existing writable place:
 x = 42
 ```
 
-The assignment behavior defined here applies when the left-hand side is either a local identifier, a direct `inout` parameter, or a chain of stored-field and tuple-element projections rooted at either kind of place.
+The assignment behavior defined here applies when the left-hand side is either
+a local identifier, a direct `inout` parameter, or a chain of stored-field,
+tuple-element, and structural fixed-Array element projections rooted at either
+kind of place.
 The complete expression must designate a writable place.
 A local introduced by `let` is a place, but it is not writable.
 A value parameter is a value rather than a place, while an `inout` parameter is writable for the duration of its direct synchronous invocation.
@@ -346,19 +349,24 @@ An assignment proceeds in this exact order:
 
 1. Resolve the destination exactly once and verify that it is a writable place.
    For an aggregate path, this resolves the root and every exact nominal field
-   or structural tuple ordinal in the path. This happens before the right-hand
-   side is evaluated.
+   or structural tuple ordinal in the path. For a fixed-Array element, it also
+   evaluates the index exactly once and performs the required bounds check.
+   This happens before the right-hand side is evaluated.
 2. Evaluate the right-hand side exactly once in a value-required context. The
-   destination retains its old value throughout this evaluation and the
-   following conversion.
+   destination is not written yet. Resolving a projected destination does not
+   snapshot its enclosing aggregates: right-hand-side mutations to storage
+   disjoint from the destination remain observable after the assignment.
 3. Check and convert the resulting data value to the destination's stored data
    type using identity evidence or the ordinary single contextual conversion.
    Identity evidence executes no conversion operation. When a user-defined
    conversion is selected, execute that operation exactly once.
 4. Only after the right-hand side and conversion continue normally, write the
    converted value through the already-resolved destination. Aggregate
-   assignment does not repeat member lookup, ordinal selection, or re-evaluate
-   any part of the destination.
+   assignment does not repeat member lookup, ordinal selection, Array-index
+   evaluation, bounds checking, or any other part of the destination. It
+   rebuilds value aggregates from their then-current contents, so applying the
+   destination write preserves any disjoint mutations performed while
+   evaluating the right-hand side.
 
 The conversion is the same bounded contextual conversion used by annotations
 and other expected-type contexts:
@@ -384,8 +392,12 @@ instead requires an existing writable place. The ownership operation used to
 dispose of, copy, move, or otherwise replace the overwritten value is governed
 by the ownership model rather than by assignment evaluation order.
 
-Direct `inout` parameter places follow the same read, right-hand-side evaluation, conversion, and write ordering described above.
-Property and subscript destinations; other parameter modes; general borrowing and lvalue formation; and uninitialized storage require their own rules and are not established by the local-and-aggregate assignment contract above.
+Direct `inout` parameter places and structural fixed-Array element projections
+follow the same destination, right-hand-side evaluation, conversion, and write
+ordering described above.
+User-declared property and subscript destinations; other parameter modes;
+general borrowing and lvalue formation; and uninitialized storage require
+their own rules and are not established by this assignment contract.
 
 > Note:
 >

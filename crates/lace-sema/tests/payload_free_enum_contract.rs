@@ -928,7 +928,10 @@ fn count_statement_calls(statement: &HIRStatement) -> usize {
     match statement {
         HIRStatement::Expression(statement) => count_expression_calls(statement.expression()),
         HIRStatement::Binding(statement) => count_expression_calls(statement.initializer()),
-        HIRStatement::Assignment(statement) => count_expression_calls(statement.value()),
+        HIRStatement::Assignment(statement) => {
+            count_place_preparation_calls(statement.destination())
+                + count_expression_calls(statement.value())
+        }
         HIRStatement::Conditional(statement) => {
             statement
                 .arms()
@@ -1004,12 +1007,7 @@ fn count_expression_calls(expression: &HIRExpression) -> usize {
             .map(count_expression_calls)
             .unwrap_or(0),
         HIRExpression::ArrayIndex(selection) => {
-            selection
-                .base()
-                .as_value()
-                .map(count_expression_calls)
-                .unwrap_or(0)
-                + count_expression_calls(selection.index())
+            count_expression_calls(selection.base()) + count_expression_calls(selection.index())
         }
         HIRExpression::Match(expression) => {
             count_expression_calls(expression.scrutinee())
@@ -1028,9 +1026,18 @@ fn count_expression_calls(expression: &HIRExpression) -> usize {
         | HIRExpression::Unit(_)
         | HIRExpression::BooleanLiteral(_)
         | HIRExpression::IntegerLiteral(_)
-        | HIRExpression::ParameterReference(_)
-        | HIRExpression::PlaceRead(_) => 0,
+        | HIRExpression::ParameterReference(_) => 0,
+        HIRExpression::PlaceRead(read) => count_place_preparation_calls(read.place()),
     }
+}
+
+fn count_place_preparation_calls(place: &lace_sema::HIRPlace) -> usize {
+    place
+        .projections()
+        .iter()
+        .filter_map(lace_sema::HIRPlaceProjection::as_array_element)
+        .map(|selection| count_expression_calls(selection.index()))
+        .sum()
 }
 
 fn check(source: &str) -> CheckedProgram {

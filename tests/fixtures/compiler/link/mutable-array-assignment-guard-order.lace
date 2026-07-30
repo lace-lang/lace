@@ -1,0 +1,32 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// RUN: trap -- %{artifact}
+
+// Destination preparation includes its dynamic bounds guard and precedes the
+// right-hand side. The C sidecar exits normally with status 41 if the right-
+// hand side runs, so only the required guard-first trap satisfies this fixture.
+
+foreign("C", symbol: "lace_fixture_forbidden_assignment_rhs")
+unsafe func forbidden_assignment_rhs();
+
+func replacement() -> Int32
+{
+    unsafe forbidden_assignment_rhs()
+    return 7
+}
+
+func overwrite(values: inout Array<2, Int32>, index: Int)
+{
+    values[index] = replacement()
+}
+
+func main() -> Int32
+{
+    var values: Array<2, Int32> = [0, 1]
+    overwrite(inout values, 2)
+    return 0
+}

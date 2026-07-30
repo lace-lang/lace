@@ -5,9 +5,10 @@
 //! nominal uses all converge on one compact `ArrayType { count, element }`
 //! term. Executable values retain ordered construction and type-derived count
 //! operations without inventing N fields. Element selection evaluates a value
-//! base before its one target-`Int` index; a place base is designated first and
-//! read after the index. Both forms retain checked bounds evidence for
-//! specialization instead of re-inferring it from runtime values.
+//! base before its one target-`Int` index, checks that index exactly once, and
+//! selects through the resulting SSA proof. The check retains bounds evidence
+//! for specialization instead of asking a later phase to infer it from runtime
+//! values.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -190,9 +191,9 @@ fn indexing_retains_exact_operands_normalization_and_bounds_evidence() {
          }\n",
     );
 
-    let known = only_array_selection(function_named(&program, "known"));
-    let GenericLIRInstructionKind::SelectArrayElement {
-        base,
+    let known_function = function_named(&program, "known");
+    let known = only_array_check(known_function);
+    let GenericLIRInstructionKind::CheckArrayIndex {
         index,
         index_span,
         array_type,
@@ -202,24 +203,16 @@ fn indexing_retains_exact_operands_normalization_and_bounds_evidence() {
     else {
         unreachable!()
     };
-    let known_instructions = function_named(&program, "known").blocks()[0].instructions();
-    assert_eq!(
-        *base,
-        known_instructions[0].result(),
-        "selection consumes the complete constructed base",
-    );
+    let known_instructions = known_function.blocks()[0].instructions();
     assert_eq!(
         *index,
         known_instructions[1].result(),
         "the index is evaluated after the complete base",
     );
     assert_eq!(*array_type, known_instructions[0].result_type());
-    assert!(
-        known.source_span().is_some_and(|span| {
-            span.source_id() == index_span.source_id()
-                && span.start() <= index_span.start()
-                && index_span.end() <= span.end()
-        }),
+    assert_eq!(
+        known.source_span(),
+        Some(*index_span),
         "the exact index range remains inside the complete selection range",
     );
     assert!(normalized_index.is_some());
@@ -227,9 +220,20 @@ fn indexing_retains_exact_operands_normalization_and_bounds_evidence() {
         *bounds_evidence,
         GenericLIRArrayBoundsEvidence::KnownInBounds,
     );
-
-    let runtime = only_array_selection(function_named(&program, "runtime"));
+    let selection = only_array_selection(known_function);
     let GenericLIRInstructionKind::SelectArrayElement {
+        base,
+        checked_index,
+        ..
+    } = selection.kind()
+    else {
+        unreachable!()
+    };
+    assert_eq!(*base, known_instructions[0].result());
+    assert_eq!(*checked_index, known.result());
+
+    let runtime = only_array_check(function_named(&program, "runtime"));
+    let GenericLIRInstructionKind::CheckArrayIndex {
         normalized_index,
         bounds_evidence,
         ..
@@ -243,8 +247,8 @@ fn indexing_retains_exact_operands_normalization_and_bounds_evidence() {
         GenericLIRArrayBoundsEvidence::RuntimeGuardRequired,
     );
 
-    let deferred = only_array_selection(function_named(&program, "deferred"));
-    let GenericLIRInstructionKind::SelectArrayElement {
+    let deferred = only_array_check(function_named(&program, "deferred"));
+    let GenericLIRInstructionKind::CheckArrayIndex {
         normalized_index,
         bounds_evidence,
         ..
@@ -281,7 +285,8 @@ fn a_divergent_index_emits_no_partial_selection() {
             .flat_map(|block| block.instructions())
             .all(|instruction| !matches!(
                 instruction.kind(),
-                GenericLIRInstructionKind::SelectArrayElement { .. }
+                GenericLIRInstructionKind::CheckArrayIndex { .. }
+                    | GenericLIRInstructionKind::SelectArrayElement { .. }
             )),
         "a selection exists only after both source operands continue",
     );
@@ -298,17 +303,26 @@ fn a_place_base_is_read_after_its_index_expression() {
     );
     let function = function_named(&program, "select");
     let instructions = function.blocks()[0].instructions();
-    let [index_call, selection] = instructions else {
-        panic!("a local place selection should emit its index then the selection")
+    let [index_call, check, selection] = instructions else {
+        panic!("a local place selection should emit its index, check, then selection")
     };
     assert!(
         matches!(index_call.kind(), GenericLIRInstructionKind::Call { .. },),
         "{instructions:#?}",
     );
-    let GenericLIRInstructionKind::SelectArrayElement { base, index, .. } = selection.kind() else {
-        panic!("the final instruction should publish the completed Array selection")
+    let GenericLIRInstructionKind::CheckArrayIndex { index, .. } = check.kind() else {
+        panic!("the second instruction should check the evaluated index")
     };
     assert_eq!(*index, index_call.result());
+    let GenericLIRInstructionKind::SelectArrayElement {
+        base,
+        checked_index,
+        ..
+    } = selection.kind()
+    else {
+        panic!("the final instruction should publish the completed Array selection")
+    };
+    assert_eq!(*checked_index, check.result());
     assert_eq!(
         *base,
         function.parameters()[0].value(),
@@ -346,6 +360,24 @@ fn only_array_count(function: &lace_ir::GenericLIRFunction) -> &lace_ir::Generic
         .collect::<Vec<_>>();
     let [instruction] = matching.as_slice() else {
         panic!("expected one Array count instruction")
+    };
+    instruction
+}
+
+fn only_array_check(function: &lace_ir::GenericLIRFunction) -> &lace_ir::GenericLIRInstruction {
+    let matching = function
+        .blocks()
+        .iter()
+        .flat_map(|block| block.instructions())
+        .filter(|instruction| {
+            matches!(
+                instruction.kind(),
+                GenericLIRInstructionKind::CheckArrayIndex { .. }
+            )
+        })
+        .collect::<Vec<_>>();
+    let [instruction] = matching.as_slice() else {
+        panic!("expected one Array index check instruction")
     };
     instruction
 }

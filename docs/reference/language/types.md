@@ -537,16 +537,20 @@ that an indexing expression must be out of range whenever execution reaches
 it, the program is statically invalid. A separately named fallible operation
 may be added in the future without changing ordinary indexing.
 
-For unequal indices, the projected element storage locations are guaranteed
-not to overlap. This remains true for `Array<N, Unit>`, but it does not require
-zero-sized elements to have distinct storage identities, bytes, addresses, or
-memory locations. The same zero-sized memory location may satisfy the
-non-overlap guarantee because it contains no byte offsets.
+The element places of an Array are pairwise logically disjoint: projections
+with unequal indices designate non-overlapping storage locations. This remains
+true for `Array<N, Unit>`, but it does not require zero-sized elements to have
+distinct storage identities, bytes, addresses, or memory locations. Unequal
+Unit elements may have the same address and zero-extent physical realization;
+their logical disjointness comes from the Array contract rather than address
+inequality. When realized as memory, an empty byte-offset set permits that same
+location and address to remain non-overlapping, including with itself.
 
 The physical array representation may be inline, indirect, shared, or selected
 from `N` and `T`. None of those choices is observable as pointer decay, a
 stable element address, a C array or aggregate ABI, or permission to expose
-Lace-owned storage to foreign code.
+Lace-owned storage to foreign code. The logical disjointness rule grants no
+additional pointer, address, layout, or calling-convention guarantee.
 
 #### Unknown-Count Arrays
 

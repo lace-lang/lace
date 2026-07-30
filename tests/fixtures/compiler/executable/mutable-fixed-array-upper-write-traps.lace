@@ -1,0 +1,19 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// A runtime index equal to the Array count traps before an assignment writes
+// any element. Passing the index through a function keeps this a dynamic guard
+// rather than a statically rejected constant selection.
+
+func overwrite(values: inout Array<2, Int32>, index: Int)
+{
+    values[index] = 7
+}
+
+func main() -> Int32
+{
+    var values: Array<2, Int32> = [0, 1]
+    overwrite(inout values, 2)
+    return 0
+}

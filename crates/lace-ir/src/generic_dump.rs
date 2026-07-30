@@ -676,8 +676,7 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     "{result} = array count {array_type} : {result_type}"
                 ));
             }
-            GenericLIRInstructionKind::SelectArrayElement {
-                base,
+            GenericLIRInstructionKind::CheckArrayIndex {
                 index,
                 index_span: _,
                 array_type,
@@ -694,9 +693,42 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     crate::GenericLIRArrayBoundsEvidence::DeferredToSpecialization => "deferred",
                 };
                 self.line(format_args!(
-                    "{result} = select array {}[{}] as {array_type} [normalized: {normalized_index}, bounds: {bounds}] : {result_type}",
-                    value_name(*base),
+                    "{result} = check array index {} for {array_type} [normalized: {normalized_index}, bounds: {bounds}] : {result_type}",
                     value_name(*index),
+                ));
+            }
+            GenericLIRInstructionKind::SelectArrayElement {
+                base,
+                checked_index,
+                array_type,
+            } => {
+                let array_type = self.render_type(*array_type);
+                self.line(format_args!(
+                    "{result} = select array {}[checked {}] as {array_type} : {result_type}",
+                    value_name(*base),
+                    value_name(*checked_index),
+                ));
+            }
+            GenericLIRInstructionKind::UpdateArrayElements {
+                array_type,
+                base,
+                updates,
+            } => {
+                let array_type = self.render_type(*array_type);
+                let updates = updates
+                    .iter()
+                    .map(|update| {
+                        format!(
+                            "checked {} = {}",
+                            value_name(update.checked_index()),
+                            value_name(update.value()),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.line(format_args!(
+                    "{result} = update array {} in {array_type} with [{updates}] : {result_type}",
+                    value_name(*base),
                 ));
             }
             GenericLIRInstructionKind::ProjectTupleElement { base, ordinal } => {

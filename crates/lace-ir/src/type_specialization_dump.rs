@@ -298,9 +298,8 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         writeln!(output, "    %{result} = array count {array_type} : {type_}")
                             .expect("writing to a string cannot fail");
                     }
-                    TypeSpecializedInstructionKind::SelectArrayElement {
+                    TypeSpecializedInstructionKind::CheckArrayIndex {
                         array_type,
-                        base,
                         index,
                         bounds_evidence,
                     } => {
@@ -315,9 +314,46 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         };
                         writeln!(
                             output,
-                            "    %{result} = select %{}[%{}] from {array_type} [{bounds}] : {type_}",
-                            base.index(),
+                            "    %{result} = check array index %{} for {array_type} [{bounds}] : {type_}",
                             index.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                    TypeSpecializedInstructionKind::SelectArrayElement {
+                        array_type,
+                        base,
+                        checked_index,
+                    } => {
+                        let array_type = format_term(draft.source, draft.plan, array_type.term());
+                        writeln!(
+                            output,
+                            "    %{result} = select %{}[checked %{}] from {array_type} : {type_}",
+                            base.index(),
+                            checked_index.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                    TypeSpecializedInstructionKind::UpdateArrayElements {
+                        array_type,
+                        base,
+                        updates,
+                    } => {
+                        let array_type = format_term(draft.source, draft.plan, array_type.term());
+                        let updates = updates
+                            .iter()
+                            .map(|update| {
+                                format!(
+                                    "checked %{} = %{}",
+                                    update.checked_index.index(),
+                                    update.value.index(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        writeln!(
+                            output,
+                            "    %{result} = update %{} in {array_type} with [{updates}] : {type_}",
+                            base.index(),
                         )
                         .expect("writing to a string cannot fail");
                     }

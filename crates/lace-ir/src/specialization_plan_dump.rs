@@ -133,8 +133,8 @@ pub fn dump_monomorphization_plan(
             writeln!(output, "  block @{}", block.source_block.index())
                 .expect("writing to a string cannot fail");
             for instruction in &block.instructions {
-                if let Some(selection) = instruction.array_selection {
-                    let bounds = match selection.bounds_evidence {
+                if let Some(check) = instruction.array_index_check {
+                    let bounds = match check.bounds_evidence {
                         PlannedArrayBoundsEvidence::KnownInBounds { index } => {
                             format!("known index {index}")
                         }
@@ -144,9 +144,18 @@ pub fn dump_monomorphization_plan(
                     };
                     writeln!(
                         output,
-                        "  select %{} -> {} [{bounds}]",
+                        "  check index %{} -> {} [{bounds}]",
                         instruction.source_result.index(),
-                        format_term(program, plan, selection.array_type),
+                        format_term(program, plan, check.array_type),
+                    )
+                    .expect("writing to a string cannot fail");
+                }
+                if let Some(array_type) = instruction.array_element_operation_type {
+                    writeln!(
+                        output,
+                        "  array element operation %{} -> {}",
+                        instruction.source_result.index(),
+                        format_term(program, plan, array_type),
                     )
                     .expect("writing to a string cannot fail");
                 }

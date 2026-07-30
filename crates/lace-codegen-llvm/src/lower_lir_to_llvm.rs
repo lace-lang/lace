@@ -35,14 +35,18 @@
 //! operations: construction and functional update produce fresh aggregate
 //! values, projection reads an exact ordinal, and Array count becomes a target
 //! `Int` constant after any value base has already been evaluated. A statically
-//! proven Array index uses direct aggregate extraction. A runtime index expands
-//! to signed lower and upper checks, a trap path, and a continuation-only
-//! backend scratch spill plus inbounds GEP and load. Those scratch slots are
-//! preallocated at function entry, so indexing inside a loop cannot grow the
-//! stack. Unit elements use zero-sized storage even though direct Unit values
-//! erase; dynamic Unit selection retains its guard while omitting all payload
-//! access. Nonempty structural values are always materialized, including
-//! all-Unit shapes whose target store size is zero.
+//! proven Array index uses direct aggregate extraction or insertion. A runtime
+//! check expands to signed lower and upper comparisons, a trap path, and one
+//! proven-valid continuation. Payload selection and functional update consume
+//! that checked-index SSA value without repeating the guard. LLVM cannot
+//! dynamically select or replace an aggregate element in SSA, so each runtime
+//! payload operation receives one backend-private scratch slot at function
+//! entry. A selection spills, addresses, and loads one element; an update
+//! spills once, stores all replacements, and reloads the complete Array once.
+//! Unit elements use zero-sized storage even though direct Unit values erase;
+//! their runtime checks remain executable while all payload work disappears.
+//! Nonempty structural values are always materialized, including all-Unit
+//! shapes whose target store size is zero.
 //!
 //! Enums cross as distinct identified LLVM structs whose backend-private
 //! sum-of-products layouts retain one packed tag and typed products for
@@ -91,13 +95,13 @@ use inkwell::values::{
     PointerValue,
 };
 use lace_ir::{
-    LIRKernelValueType, MonomorphicLIRArrayBoundsEvidence, MonomorphicLIRArrayID,
-    MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
-    MonomorphicLIRCallable, MonomorphicLIREnumCaseID, MonomorphicLIREnumPayloadInitializer,
-    MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID, MonomorphicLIRFunction,
-    MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction,
-    MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram,
-    MonomorphicLIRStructConstructorID, MonomorphicLIRStructFieldInitializer,
+    LIRKernelValueType, MonomorphicLIRArrayBoundsEvidence, MonomorphicLIRArrayElementUpdate,
+    MonomorphicLIRArrayID, MonomorphicLIRBlock, MonomorphicLIRBlockID,
+    MonomorphicLIRBranchDestination, MonomorphicLIRCallable, MonomorphicLIREnumCaseID,
+    MonomorphicLIREnumPayloadInitializer, MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID,
+    MonomorphicLIRFunction, MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand,
+    MonomorphicLIRInstruction, MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic,
+    MonomorphicLIRProgram, MonomorphicLIRStructConstructorID, MonomorphicLIRStructFieldInitializer,
     MonomorphicLIRTargetOperationID, MonomorphicLIRTargetOperationKind, MonomorphicLIRTerminator,
     MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
 };
@@ -203,6 +207,87 @@ enum PendingControlFlowOperand<'ctx> {
     },
 }
 
+/// The sealed proof source for one checked Array-index SSA value.
+///
+/// Selection and update instructions intentionally carry only the checked
+/// value. This function-local registry preserves the defining check's Array
+/// identity and executable evidence so each consumer can choose a payload
+/// strategy without rediscovering bounds or emitting another guard.
+#[derive(Clone, Copy)]
+struct LLVMCheckedArrayIndex {
+    array: MonomorphicLIRArrayID,
+    bounds_evidence: MonomorphicLIRArrayBoundsEvidence,
+}
+
+/// Entry-allocated storage needed by runtime Array payload operations.
+///
+/// Each exact LIR result owns at most one slot. Selection and update use
+/// separate maps because their scratch lifetimes and payload algorithms are
+/// independent even when both consume the same checked index.
+struct LLVMArrayScratchSlots<'ctx> {
+    selections: HashMap<MonomorphicLIRValueID, PointerValue<'ctx>>,
+    updates: HashMap<MonomorphicLIRValueID, PointerValue<'ctx>>,
+}
+
+/// Checked-index provenance and payload storage for one LLVM function.
+///
+/// Array instruction lowering consults this state after a stable prepass. The
+/// state makes the relationship between proof discovery and scratch allocation
+/// explicit without mixing either concern into the general SSA value ledger.
+struct LLVMArrayFunctionState<'ctx> {
+    checked_indices: HashMap<MonomorphicLIRValueID, LLVMCheckedArrayIndex>,
+    scratch_slots: LLVMArrayScratchSlots<'ctx>,
+}
+
+/// The payload operation whose exact result owns an Array scratch slot.
+#[derive(Clone, Copy)]
+enum LLVMArrayScratchPurpose {
+    Selection,
+    Update,
+}
+
+impl LLVMArrayScratchPurpose {
+    /// Returns the stable explanatory component used in LLVM value names.
+    ///
+    const fn name_component(self) -> &'static str {
+        match self {
+            Self::Selection => "selection",
+            Self::Update => "update",
+        }
+    }
+}
+
+impl LLVMArrayScratchSlots<'_> {
+    /// Starts an empty function-local scratch inventory.
+    ///
+    fn new() -> Self {
+        Self {
+            selections: HashMap::new(),
+            updates: HashMap::new(),
+        }
+    }
+}
+
+impl LLVMArrayFunctionState<'_> {
+    /// Starts an empty function-local Array inventory.
+    ///
+    fn new() -> Self {
+        Self {
+            checked_indices: HashMap::new(),
+            scratch_slots: LLVMArrayScratchSlots::new(),
+        }
+    }
+
+    /// Resolves the proof source for one checked Array-index SSA value.
+    ///
+    fn checked_index(&self, id: MonomorphicLIRValueID) -> LLVMCheckedArrayIndex {
+        *self
+            .checked_indices
+            .get(&id)
+            .expect("every consumed checked Array index has one defining check")
+    }
+}
+
 /// Exact identities and delayed work for lowering one function body.
 ///
 /// `block_layout` records the deterministic LLVM presentation order: exact
@@ -217,7 +302,7 @@ struct LLVMFunctionLoweringState<'lir, 'ctx> {
     blocks_by_id: HashMap<MonomorphicLIRBlockID, LoweredBasicBlock<'lir, 'ctx>>,
     values_by_id: HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     phis_by_parameter: HashMap<MonomorphicLIRValueID, PhiValue<'ctx>>,
-    array_selection_spills: HashMap<MonomorphicLIRValueID, PointerValue<'ctx>>,
+    arrays: LLVMArrayFunctionState<'ctx>,
     pending_edges: Vec<PendingControlFlowEdge<'ctx>>,
 }
 
@@ -231,7 +316,7 @@ impl<'lir, 'ctx> LLVMFunctionLoweringState<'lir, 'ctx> {
             blocks_by_id: HashMap::new(),
             values_by_id: HashMap::new(),
             phis_by_parameter: HashMap::new(),
-            array_selection_spills: HashMap::new(),
+            arrays: LLVMArrayFunctionState::new(),
             pending_edges: Vec::new(),
         }
     }
@@ -392,7 +477,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             self.precreate_basic_blocks(&mut state);
             self.seed_parameters(function, llvm_function, &mut state.values_by_id);
             self.precreate_block_parameters(&mut state);
-            self.precreate_array_selection_spills(&mut state);
+            self.precreate_array_operation_state(&mut state);
 
             for block in self.reverse_postorder(&state) {
                 self.lower_block(block, &mut state);
@@ -488,68 +573,159 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         }
     }
 
-    /// Allocates every dynamic materialized Array-selection scratch slot at entry.
+    /// Indexes checked-index proofs and allocates runtime payload scratches.
     ///
-    /// LLVM cannot dynamically `extractvalue` from an aggregate SSA value, so
-    /// a runtime index temporarily spills the complete Array before using a
-    /// checked inbounds GEP. Allocating lazily at the selection site would put
-    /// an `alloca` inside a source loop and grow the stack on every iteration.
-    /// This prepass instead creates one backend-private slot per exact LIR
-    /// result in deterministic block/instruction order. Unit selections need
-    /// no slot: their logical guard remains executable, but there is no payload
-    /// to address or load.
-    fn precreate_array_selection_spills(&self, state: &mut LLVMFunctionLoweringState<'_, 'ctx>) {
-        let entry = state.block(state.function.entry_block_id()).llvm;
-        self.builder.position_at_end(entry);
-
-        // Scratch identity follows LIR identity rather than source position.
-        // Iterating the stable CFG layout makes LLVM output reproducible while
-        // preserving one slot for each selection that may execute repeatedly.
-        //
-        let mut expected_spills = 0_usize;
+    /// The first pass turns every `CheckArrayIndex` result into the local
+    /// provenance consumed by selection and update. The second pass assigns
+    /// one backend-private slot to each runtime payload operation. Allocating
+    /// lazily at an operation site could put `alloca` inside a source loop and
+    /// grow the stack on every iteration, so all slots are created at entry in
+    /// stable block/instruction order. Known operations remain in aggregate
+    /// SSA, and Unit operations retain their checks without receiving storage.
+    ///
+    fn precreate_array_operation_state(&self, state: &mut LLVMFunctionLoweringState<'_, 'ctx>) {
         for block_id in &state.block_layout {
             for instruction in state.block(*block_id).lir.instructions() {
-                let MonomorphicLIRInstructionKind::SelectArrayElement {
+                let MonomorphicLIRInstructionKind::CheckArrayIndex {
                     array,
-                    bounds_evidence: MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired,
+                    bounds_evidence,
                     ..
                 } = instruction.kind()
                 else {
                     continue;
                 };
-                if instruction.result_type() == MonomorphicLIRType::Unit {
-                    continue;
-                }
-
-                let (count, _) = self.aggregates.array_layout_shape(*array);
-                assert!(
-                    count > 0,
-                    "a sealed dynamically indexed Array has at least one element",
-                );
-                let name = format!(
-                    "lace.array.selection.{}.spill",
-                    instruction.result().index()
-                );
-                let spill = expect_llvm_builder_result(
-                    "dynamic Array-selection entry allocation",
-                    self.builder
-                        .build_alloca(self.aggregates.array_type(*array), &name),
-                );
+                let checked_index = LLVMCheckedArrayIndex {
+                    array: *array,
+                    bounds_evidence: *bounds_evidence,
+                };
                 assert!(
                     state
-                        .array_selection_spills
-                        .insert(instruction.result(), spill)
+                        .arrays
+                        .checked_indices
+                        .insert(instruction.result(), checked_index)
                         .is_none(),
-                    "one dynamic materialized selection owns one private spill",
+                    "each sealed Array index check defines one exact SSA value",
                 );
-                expected_spills += 1;
+            }
+        }
+
+        let entry = state.block(state.function.entry_block_id()).llvm;
+        self.builder.position_at_end(entry);
+
+        // Scratch identity follows LIR identity rather than source position.
+        // The stable CFG layout keeps LLVM output reproducible while retaining
+        // an independent reusable slot for every repeated payload operation.
+        //
+        let mut expected_selection_slots = 0_usize;
+        let mut expected_update_slots = 0_usize;
+        for block_id in &state.block_layout {
+            for instruction in state.block(*block_id).lir.instructions() {
+                match instruction.kind() {
+                    MonomorphicLIRInstructionKind::SelectArrayElement {
+                        array,
+                        checked_index,
+                        ..
+                    } => {
+                        let checked = state.arrays.checked_index(*checked_index);
+                        assert_eq!(
+                            checked.array, *array,
+                            "a sealed Array selection consumes a same-Array check",
+                        );
+                        if checked.bounds_evidence
+                            != MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired
+                            || instruction.result_type() == MonomorphicLIRType::Unit
+                        {
+                            continue;
+                        }
+
+                        let scratch = self.create_array_scratch_slot(
+                            *array,
+                            instruction.result(),
+                            LLVMArrayScratchPurpose::Selection,
+                        );
+                        assert!(
+                            state
+                                .arrays
+                                .scratch_slots
+                                .selections
+                                .insert(instruction.result(), scratch)
+                                .is_none(),
+                            "one dynamic materialized selection owns one private scratch slot",
+                        );
+                        expected_selection_slots += 1;
+                    }
+                    MonomorphicLIRInstructionKind::UpdateArrayElements {
+                        array, updates, ..
+                    } => {
+                        let (_, element_type) = self.aggregates.array_layout_shape(*array);
+                        let requires_runtime_scratch = updates.iter().any(|update| {
+                            let checked = state.arrays.checked_index(update.checked_index());
+                            assert_eq!(
+                                checked.array, *array,
+                                "a sealed Array update consumes same-Array checks",
+                            );
+                            checked.bounds_evidence
+                                == MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired
+                        });
+                        if !requires_runtime_scratch || element_type == MonomorphicLIRType::Unit {
+                            continue;
+                        }
+
+                        let scratch = self.create_array_scratch_slot(
+                            *array,
+                            instruction.result(),
+                            LLVMArrayScratchPurpose::Update,
+                        );
+                        assert!(
+                            state
+                                .arrays
+                                .scratch_slots
+                                .updates
+                                .insert(instruction.result(), scratch)
+                                .is_none(),
+                            "one dynamic materialized update owns one private scratch slot",
+                        );
+                        expected_update_slots += 1;
+                    }
+                    _ => {}
+                }
             }
         }
         assert_eq!(
-            state.array_selection_spills.len(),
-            expected_spills,
-            "every dynamic materialized selection receives exactly one entry spill",
+            state.arrays.scratch_slots.selections.len(),
+            expected_selection_slots,
+            "every dynamic materialized selection receives exactly one entry scratch",
         );
+        assert_eq!(
+            state.arrays.scratch_slots.updates.len(),
+            expected_update_slots,
+            "every dynamic materialized update receives exactly one entry scratch",
+        );
+    }
+
+    /// Allocates one exact Array carrier in the current function entry.
+    ///
+    fn create_array_scratch_slot(
+        &self,
+        array: MonomorphicLIRArrayID,
+        result: MonomorphicLIRValueID,
+        purpose: LLVMArrayScratchPurpose,
+    ) -> PointerValue<'ctx> {
+        let (count, _) = self.aggregates.array_layout_shape(array);
+        assert!(
+            count > 0,
+            "a runtime Array payload operation has at least one possible valid index",
+        );
+        let name = format!(
+            "lace.array.{}.{}.scratch",
+            purpose.name_component(),
+            result.index()
+        );
+        expect_llvm_builder_result(
+            "runtime Array-payload entry allocation",
+            self.builder
+                .build_alloca(self.aggregates.array_type(array), &name),
+        )
     }
 
     /// Orders body emission so dominating ordinary definitions precede uses.
@@ -704,7 +880,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 instruction,
                 state.llvm_function,
                 &state.values_by_id,
-                &state.array_selection_spills,
+                &state.arrays,
             );
             assert!(
                 state
@@ -730,7 +906,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         instruction: &MonomorphicLIRInstruction,
         llvm_function: FunctionValue<'ctx>,
         values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
-        array_selection_spills: &HashMap<MonomorphicLIRValueID, PointerValue<'ctx>>,
+        arrays: &LLVMArrayFunctionState<'ctx>,
     ) -> LoweredRuntimeValue<'ctx> {
         match instruction.kind() {
             MonomorphicLIRInstructionKind::UnitConstant => LoweredRuntimeValue::ErasedUnit,
@@ -776,20 +952,41 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 array,
                 evaluated_base,
             } => self.lower_array_count(instruction, *array, *evaluated_base, values_by_id),
-            MonomorphicLIRInstructionKind::SelectArrayElement {
+            MonomorphicLIRInstructionKind::CheckArrayIndex {
                 array,
-                base,
                 index,
                 bounds_evidence,
-            } => self.lower_array_element_selection(
+            } => self.lower_array_index_check(
                 instruction,
                 llvm_function,
                 *array,
-                *base,
                 *index,
                 *bounds_evidence,
                 values_by_id,
-                array_selection_spills,
+            ),
+            MonomorphicLIRInstructionKind::SelectArrayElement {
+                array,
+                base,
+                checked_index,
+            } => self.lower_array_element_selection(
+                instruction,
+                *array,
+                *base,
+                *checked_index,
+                values_by_id,
+                arrays,
+            ),
+            MonomorphicLIRInstructionKind::UpdateArrayElements {
+                array,
+                base,
+                updates,
+            } => self.lower_array_element_updates(
+                instruction,
+                *array,
+                *base,
+                updates,
+                values_by_id,
+                arrays,
             ),
             MonomorphicLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
                 self.lower_tuple_projection(instruction, *base, *ordinal, values_by_id)
@@ -1004,26 +1201,91 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         )
     }
 
-    /// Selects one fixed-Array value without exposing its private storage.
+    /// Lowers the sole executable bounds proof for one Array index.
     ///
-    /// A compile-time proof permits direct aggregate extraction at one exact
-    /// ordinal. A runtime index first enters a checked continuation; only then
-    /// may the backend store its already-evaluated Array value into the
-    /// selection's entry-allocated scratch slot and form an inbounds address.
-    /// This ordering ensures an invalid source index traps before any payload
-    /// access. Unit retains both source operand evaluation and the dynamic
-    /// guard, but produces no extraction, spill, address, or load.
-    #[allow(clippy::too_many_arguments)]
-    fn lower_array_element_selection(
+    /// A known proof is an SSA identity: specialization has already established
+    /// the exact ordinal, so no machine instruction is required. A runtime
+    /// proof splits the current physical block and exposes only its valid
+    /// continuation. In both cases the fresh LIR result reuses the original
+    /// target-`Int` value; selection and update consume that identity later
+    /// without recreating the check.
+    ///
+    fn lower_array_index_check(
         &self,
         instruction: &MonomorphicLIRInstruction,
         llvm_function: FunctionValue<'ctx>,
         array: MonomorphicLIRArrayID,
-        base: MonomorphicLIRValueID,
         index: MonomorphicLIRValueID,
         bounds_evidence: MonomorphicLIRArrayBoundsEvidence,
         values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
-        array_selection_spills: &HashMap<MonomorphicLIRValueID, PointerValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        assert_eq!(
+            instruction.result_type(),
+            MonomorphicLIRType::Int,
+            "a sealed checked Array index has target-language Int type",
+        );
+        let LoweredRuntimeValue::Materialized(index) = values_by_id
+            .get(&index)
+            .copied()
+            .expect("a sealed Array index-check operand is already defined")
+        else {
+            panic!("a sealed Array index-check operand is materialized target Int")
+        };
+        let index = index.into_int_value();
+        assert_eq!(
+            index.get_type(),
+            self.backend_target.lace_int_type(),
+            "a sealed Array index check uses the selected Lace Int carrier",
+        );
+
+        let (count, _) = self.aggregates.array_layout_shape(array);
+        match bounds_evidence {
+            MonomorphicLIRArrayBoundsEvidence::KnownInBounds { index: ordinal } => {
+                assert!(
+                    0 <= ordinal && ordinal < i128::from(count),
+                    "a sealed known Array index lies within its backend-ready count",
+                );
+            }
+            MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired => {
+                assert!(
+                    count > 0,
+                    "a sealed runtime Array check has at least one possible valid index",
+                );
+                let continuation = checked_array_index::CheckedArrayIndexLowerer::new(
+                    self.context,
+                    self.module,
+                    self.builder,
+                    llvm_function,
+                )
+                .lower(
+                    index,
+                    self.backend_target.lace_int_constant(i128::from(count)),
+                    instruction.result(),
+                );
+                self.builder.position_at_end(continuation);
+            }
+        }
+
+        LoweredRuntimeValue::Materialized(index.as_basic_value_enum())
+    }
+
+    /// Selects one fixed-Array value through an already-checked index.
+    ///
+    /// A compile-time proof permits direct aggregate extraction at one exact
+    /// ordinal. A runtime proof permits the backend to spill the complete Array
+    /// into the selection's entry-allocated scratch, form an inbounds address,
+    /// and load one element. The check instruction has already positioned this
+    /// operation in its valid continuation. Unit therefore needs no payload
+    /// operation here even though its preceding runtime check remains present.
+    ///
+    fn lower_array_element_selection(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        array: MonomorphicLIRArrayID,
+        base: MonomorphicLIRValueID,
+        checked_index: MonomorphicLIRValueID,
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+        arrays: &LLVMArrayFunctionState<'ctx>,
     ) -> LoweredRuntimeValue<'ctx> {
         let LoweredRuntimeValue::Materialized(base) = values_by_id
             .get(&base)
@@ -1033,16 +1295,21 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             panic!("every sealed Array value has a materialized LLVM carrier")
         };
         let LoweredRuntimeValue::Materialized(index) = values_by_id
-            .get(&index)
+            .get(&checked_index)
             .copied()
-            .expect("a sealed Array selection index is already defined")
+            .expect("a sealed checked Array index is already defined")
         else {
-            panic!("a sealed Array index has materialized target Int type")
+            panic!("a sealed checked Array index has materialized target Int type")
         };
+        let checked = arrays.checked_index(checked_index);
+        assert_eq!(
+            checked.array, array,
+            "a sealed Array selection consumes a same-Array checked index",
+        );
 
-        // Sealing authenticates the logical descriptor and operand types. The
-        // backend checks that contract before relying on it to choose LLVM
-        // aggregate and integer operations.
+        // Sealing authenticates the descriptor and operand types. The backend
+        // confirms those structural invariants before choosing LLVM aggregate
+        // and integer operations.
         //
         let index = index.into_int_value();
         assert_eq!(
@@ -1063,17 +1330,20 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             "a sealed Array selection base has its descriptor's private carrier",
         );
 
-        // Bounds evidence determines whether payload access can occur directly
-        // or must be dominated by a fresh runtime proof.
+        // Bounds evidence chooses the payload mechanism only. The check itself
+        // has already run and remains the sole owner of runtime failure.
         //
-        match bounds_evidence {
+        match checked.bounds_evidence {
             MonomorphicLIRArrayBoundsEvidence::KnownInBounds { index } => {
                 assert!(
                     0 <= index && index < i128::from(count),
                     "a sealed known Array index lies within its backend-ready count",
                 );
                 assert!(
-                    !array_selection_spills.contains_key(&instruction.result()),
+                    !arrays
+                        .scratch_slots
+                        .selections
+                        .contains_key(&instruction.result()),
                     "a known Array selection needs no dynamic scratch slot",
                 );
                 if element_type == MonomorphicLIRType::Unit {
@@ -1094,27 +1364,15 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired => {
                 assert!(
                     count > 0,
-                    "a sealed runtime Array guard has at least one possible valid index",
+                    "a sealed runtime Array selection has at least one valid payload",
                 );
-                let count = self.backend_target.lace_int_constant(i128::from(count));
-
-                // The guard helper owns the control-flow proof but deliberately
-                // cannot access the Array representation. Positioning the
-                // builder at its continuation makes every following payload
-                // operation dominated by that proof.
-                //
-                let continuation = checked_array_index::CheckedArrayIndexLowerer::new(
-                    self.context,
-                    self.module,
-                    self.builder,
-                    llvm_function,
-                )
-                .lower(index, count, instruction.result());
-                self.builder.position_at_end(continuation);
 
                 if element_type == MonomorphicLIRType::Unit {
                     assert!(
-                        !array_selection_spills.contains_key(&instruction.result()),
+                        !arrays
+                            .scratch_slots
+                            .selections
+                            .contains_key(&instruction.result()),
                         "an erased Unit selection needs no payload scratch slot",
                     );
                     return LoweredRuntimeValue::ErasedUnit;
@@ -1124,12 +1382,14 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 // path therefore realizes the aggregate in its reusable
                 // entry-allocated slot, then addresses and loads one element.
                 //
-                let spill = *array_selection_spills
+                let scratch = *arrays
+                    .scratch_slots
+                    .selections
                     .get(&instruction.result())
                     .expect("a dynamic materialized selection owns one entry scratch slot");
                 expect_llvm_builder_result(
                     "dynamic Array-selection spill",
-                    self.builder.build_store(spill, base),
+                    self.builder.build_store(scratch, base),
                 );
                 let array_type = self.aggregates.array_type(array).into_array_type();
                 let zero = self.context.i32_type().const_zero();
@@ -1145,7 +1405,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                         "dynamic inbounds Array element address",
                         self.builder.build_in_bounds_gep(
                             array_type,
-                            spill,
+                            scratch,
                             &[zero, index],
                             &address_name,
                         ),
@@ -1163,6 +1423,215 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 LoweredRuntimeValue::Materialized(selected)
             }
         }
+    }
+
+    /// Returns a new Array with every checked replacement applied.
+    ///
+    /// Known indices remain entirely in aggregate SSA and chain `insertvalue`
+    /// operations in the sealed update order. If any index is runtime-checked,
+    /// one entry scratch realizes the base once, receives every replacement,
+    /// and yields one complete Array reload. The current LIR contract admits
+    /// only a singleton runtime update, but this lowering naturally preserves a
+    /// future already-checked disjoint batch without changing its storage
+    /// strategy. Unit replacement is the identity on the materialized Array
+    /// carrier; all checks have already executed, so no payload work remains.
+    ///
+    fn lower_array_element_updates(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        array: MonomorphicLIRArrayID,
+        base: MonomorphicLIRValueID,
+        updates: &[MonomorphicLIRArrayElementUpdate],
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+        arrays: &LLVMArrayFunctionState<'ctx>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        assert_eq!(
+            instruction.result_type(),
+            MonomorphicLIRType::Array(array),
+            "a sealed functional Array update preserves its exact base type",
+        );
+        assert!(
+            !updates.is_empty(),
+            "a sealed functional Array update has at least one replacement",
+        );
+        let LoweredRuntimeValue::Materialized(base) = values_by_id
+            .get(&base)
+            .copied()
+            .expect("a sealed Array update base is already defined")
+        else {
+            panic!("every sealed Array update base has a materialized LLVM carrier")
+        };
+        assert_eq!(
+            base.get_type(),
+            self.aggregates.array_type(array),
+            "a sealed Array update base has its descriptor's private carrier",
+        );
+        let (count, element_type) = self.aggregates.array_layout_shape(array);
+
+        let update_evidence = updates
+            .iter()
+            .map(|update| {
+                let checked = arrays.checked_index(update.checked_index());
+                assert_eq!(
+                    checked.array, array,
+                    "a sealed Array update consumes same-Array checked indices",
+                );
+                checked.bounds_evidence
+            })
+            .collect::<Vec<_>>();
+        let requires_runtime_scratch =
+            update_evidence.contains(&MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired);
+
+        if element_type == MonomorphicLIRType::Unit {
+            for update in updates {
+                assert!(
+                    matches!(
+                        values_by_id.get(&update.value()),
+                        Some(LoweredRuntimeValue::ErasedUnit)
+                    ),
+                    "a sealed Unit Array update replaces each element with erased Unit",
+                );
+            }
+            assert!(
+                !arrays
+                    .scratch_slots
+                    .updates
+                    .contains_key(&instruction.result()),
+                "an erased Unit Array update needs no payload scratch slot",
+            );
+            return LoweredRuntimeValue::Materialized(base);
+        }
+
+        if !requires_runtime_scratch {
+            assert!(
+                !arrays
+                    .scratch_slots
+                    .updates
+                    .contains_key(&instruction.result()),
+                "a known Array update needs no dynamic scratch slot",
+            );
+            let mut aggregate = base.into_array_value();
+            for (update_ordinal, (update, evidence)) in
+                updates.iter().zip(update_evidence).enumerate()
+            {
+                let MonomorphicLIRArrayBoundsEvidence::KnownInBounds { index } = evidence else {
+                    unreachable!("the known update path contains only proven ordinals")
+                };
+                assert!(
+                    0 <= index && index < i128::from(count),
+                    "a sealed known Array update index lies within its closed count",
+                );
+                let replacement = self.materialized_array_update_value(
+                    update.value(),
+                    element_type,
+                    values_by_id,
+                );
+                let ordinal = u32::try_from(index)
+                    .expect("an in-range Array update ordinal fits LLVM's aggregate width");
+                let name = format!(
+                    "lace.value.{}.update.{update_ordinal}",
+                    instruction.result().index()
+                );
+                aggregate = expect_llvm_builder_result(
+                    "known Array element update",
+                    self.builder
+                        .build_insert_value(aggregate, replacement, ordinal, &name),
+                )
+                .into_array_value();
+            }
+            return LoweredRuntimeValue::Materialized(aggregate.as_basic_value_enum());
+        }
+
+        // Runtime replacement happens only after its independent check has
+        // exposed a valid continuation. One complete spill and reload preserve
+        // source value semantics while the scratch performs private mutation.
+        //
+        let scratch = *arrays
+            .scratch_slots
+            .updates
+            .get(&instruction.result())
+            .expect("a dynamic materialized update owns one entry scratch slot");
+        expect_llvm_builder_result(
+            "dynamic Array-update base spill",
+            self.builder.build_store(scratch, base),
+        );
+        let array_type = self.aggregates.array_type(array).into_array_type();
+        let zero = self.context.i32_type().const_zero();
+        for (update_ordinal, update) in updates.iter().enumerate() {
+            let LoweredRuntimeValue::Materialized(index) = values_by_id
+                .get(&update.checked_index())
+                .copied()
+                .expect("a sealed checked Array update index is already defined")
+            else {
+                panic!("a sealed checked Array update index is materialized target Int")
+            };
+            let index = index.into_int_value();
+            assert_eq!(
+                index.get_type(),
+                self.backend_target.lace_int_type(),
+                "a sealed Array update index uses the selected Lace Int carrier",
+            );
+            let replacement =
+                self.materialized_array_update_value(update.value(), element_type, values_by_id);
+            let address_name = format!(
+                "lace.array.update.{}.address.{update_ordinal}",
+                instruction.result().index()
+            );
+            // SAFETY: every update consumes a dominating same-Array check. The
+            // first GEP index stays at the allocated Array object, and the
+            // checked element index lies in `0..count`.
+            let address = unsafe {
+                expect_llvm_builder_result(
+                    "dynamic inbounds Array element-update address",
+                    self.builder.build_in_bounds_gep(
+                        array_type,
+                        scratch,
+                        &[zero, index],
+                        &address_name,
+                    ),
+                )
+            };
+            expect_llvm_builder_result(
+                "dynamic Array element replacement",
+                self.builder.build_store(address, replacement),
+            );
+        }
+        let name = format!("lace.value.{}", instruction.result().index());
+        let updated = expect_llvm_builder_result(
+            "completed dynamic Array update",
+            self.builder
+                .build_load(self.aggregates.array_type(array), scratch, &name),
+        );
+        LoweredRuntimeValue::Materialized(updated)
+    }
+
+    /// Resolves one non-Unit replacement and verifies its physical type.
+    ///
+    fn materialized_array_update_value(
+        &self,
+        value: MonomorphicLIRValueID,
+        element_type: MonomorphicLIRType,
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> BasicValueEnum<'ctx> {
+        assert_ne!(
+            element_type,
+            MonomorphicLIRType::Unit,
+            "Unit Array updates erase before requesting a materialized replacement",
+        );
+        let LoweredRuntimeValue::Materialized(value) = values_by_id
+            .get(&value)
+            .copied()
+            .expect("a sealed Array update replacement is already defined")
+        else {
+            panic!("a non-Unit Array update replacement is materialized")
+        };
+        assert_eq!(
+            value.get_type(),
+            self.llvm_materialized_type(element_type)
+                .expect("every non-Unit Array element has a materialized LLVM type"),
+            "a sealed Array update replacement has its descriptor's element type",
+        );
+        value
     }
 
     /// Extracts one materialized tuple element or recreates erased Unit.

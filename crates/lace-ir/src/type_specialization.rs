@@ -40,10 +40,12 @@
 //! does not create a physical edge to its element. Materialization copies
 //! aggregate operations and the combined child-first structural ledger
 //! mechanically, leaving fresh program-owned identities to the sealing
-//! boundary. Array element selection additionally consumes the planner's
-//! specialization-complete bounds decision. Its private vocabulary has no
-//! deferred state: every selection either carries a concrete in-range index or
-//! explicitly requires a runtime guard.
+//! boundary. Array index checks additionally consume the planner's
+//! specialization-complete bounds decision. Their private vocabulary has no
+//! deferred state: every check either carries a concrete in-range index or
+//! explicitly requires a runtime guard. Element selection and functional
+//! update then reuse that checked SSA value instead of duplicating the bounds
+//! decision.
 //!
 //! Direct-`inout` state threading is equally mechanical here. Each specialized
 //! parameter retains its transfer mode, while a function carries both its
@@ -716,6 +718,13 @@ pub(crate) enum TypeSpecializedArrayBoundsEvidence {
     RuntimeGuardRequired,
 }
 
+/// One checked index and replacement value in a specialized Array update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TypeSpecializedArrayElementUpdate {
+    pub(crate) checked_index: TypeSpecializedValueID,
+    pub(crate) value: TypeSpecializedValueID,
+}
+
 /// One runtime operation with all compile-time types and values resolved.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum TypeSpecializedInstructionKind {
@@ -738,12 +747,23 @@ pub(crate) enum TypeSpecializedInstructionKind {
         array_type: TypeSpecializedType,
         evaluated_base: Option<TypeSpecializedValueID>,
     },
-    /// Selects one Array element under specialization-complete bounds evidence.
+    /// Checks one Array index under specialization-complete bounds evidence.
+    CheckArrayIndex {
+        array_type: TypeSpecializedType,
+        index: TypeSpecializedValueID,
+        bounds_evidence: TypeSpecializedArrayBoundsEvidence,
+    },
+    /// Selects one Array element through a same-Array checked index.
     SelectArrayElement {
         array_type: TypeSpecializedType,
         base: TypeSpecializedValueID,
-        index: TypeSpecializedValueID,
-        bounds_evidence: TypeSpecializedArrayBoundsEvidence,
+        checked_index: TypeSpecializedValueID,
+    },
+    /// Functionally replaces one or more disjoint Array elements.
+    UpdateArrayElements {
+        array_type: TypeSpecializedType,
+        base: TypeSpecializedValueID,
+        updates: Vec<TypeSpecializedArrayElementUpdate>,
     },
     /// Selects one logical element by its structural position.
     ProjectTupleElement {
@@ -1561,15 +1581,16 @@ fn materialize_instruction(
                 evaluated_base: evaluated_base.map(|base| identities.get_value(base)),
             }
         }
-        GenericLIRInstructionKind::SelectArrayElement { base, index, .. } => {
+        GenericLIRInstructionKind::CheckArrayIndex { index, .. } => {
             assert!(closed.materialization.is_none());
             assert!(closed.aggregate.is_none());
             assert!(closed.enum_case_construction.is_none());
             assert!(closed.array_count_type.is_none());
-            let selection = closed
-                .array_selection
-                .expect("a planned Array selection retains its closed bounds evidence");
-            let bounds_evidence = match selection.bounds_evidence {
+            assert!(closed.array_element_operation_type.is_none());
+            let check = closed
+                .array_index_check
+                .expect("a planned Array index check retains its closed bounds evidence");
+            let bounds_evidence = match check.bounds_evidence {
                 PlannedArrayBoundsEvidence::KnownInBounds { index } => {
                     TypeSpecializedArrayBoundsEvidence::KnownInBounds { index }
                 }
@@ -1577,11 +1598,52 @@ fn materialize_instruction(
                     TypeSpecializedArrayBoundsEvidence::RuntimeGuardRequired
                 }
             };
-            TypeSpecializedInstructionKind::SelectArrayElement {
-                array_type: TypeSpecializedType::new(selection.array_type),
-                base: identities.get_value(*base),
+            TypeSpecializedInstructionKind::CheckArrayIndex {
+                array_type: TypeSpecializedType::new(check.array_type),
                 index: identities.get_value(*index),
                 bounds_evidence,
+            }
+        }
+        GenericLIRInstructionKind::SelectArrayElement {
+            base,
+            checked_index,
+            ..
+        } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            assert!(closed.enum_case_construction.is_none());
+            assert!(closed.array_count_type.is_none());
+            assert!(closed.array_index_check.is_none());
+            TypeSpecializedInstructionKind::SelectArrayElement {
+                array_type: TypeSpecializedType::new(
+                    closed
+                        .array_element_operation_type
+                        .expect("a planned Array selection retains its closed Array type"),
+                ),
+                base: identities.get_value(*base),
+                checked_index: identities.get_value(*checked_index),
+            }
+        }
+        GenericLIRInstructionKind::UpdateArrayElements { base, updates, .. } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            assert!(closed.enum_case_construction.is_none());
+            assert!(closed.array_count_type.is_none());
+            assert!(closed.array_index_check.is_none());
+            TypeSpecializedInstructionKind::UpdateArrayElements {
+                array_type: TypeSpecializedType::new(
+                    closed
+                        .array_element_operation_type
+                        .expect("a planned Array update retains its closed Array type"),
+                ),
+                base: identities.get_value(*base),
+                updates: updates
+                    .iter()
+                    .map(|update| TypeSpecializedArrayElementUpdate {
+                        checked_index: identities.get_value(update.checked_index()),
+                        value: identities.get_value(update.value()),
+                    })
+                    .collect(),
             }
         }
         GenericLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
@@ -2817,29 +2879,26 @@ impl TypeSpecializationDraft<'_> {
                                 CanonicalSpecializationTermKind::ArrayType { .. }
                             ));
                         }
-                        TypeSpecializedInstructionKind::SelectArrayElement {
+                        TypeSpecializedInstructionKind::CheckArrayIndex {
                             array_type,
-                            base,
                             index,
                             bounds_evidence,
                         } => {
-                            let GenericLIRInstructionKind::SelectArrayElement {
-                                base: source_base,
+                            let GenericLIRInstructionKind::CheckArrayIndex {
                                 index: source_index,
                                 ..
                             } = source_instruction.kind()
                             else {
-                                panic!("a specialized Array selection retains its source operation")
+                                panic!("a specialized Array check retains its source operation")
                             };
-                            let selection = closed_instruction
-                                .array_selection
-                                .expect("a specialized Array selection has one planned closure");
-                            assert_eq!(array_type.term(), selection.array_type);
-                            assert_eq!(*base, identities.get_value(*source_base));
+                            let check = closed_instruction
+                                .array_index_check
+                                .expect("a specialized Array check has one planned closure");
+                            assert_eq!(array_type.term(), check.array_type);
                             assert_eq!(*index, identities.get_value(*source_index));
                             assert_eq!(
                                 *bounds_evidence,
-                                match selection.bounds_evidence {
+                                match check.bounds_evidence {
                                     PlannedArrayBoundsEvidence::KnownInBounds { index } =>
                                         TypeSpecializedArrayBoundsEvidence::KnownInBounds { index },
                                     PlannedArrayBoundsEvidence::RuntimeGuardRequired =>
@@ -2849,14 +2908,23 @@ impl TypeSpecializationDraft<'_> {
                             let CanonicalSpecializationTermKind::ArrayType { count, element } =
                                 self.plan
                                     .term(array_type.term())
-                                    .expect(
-                                        "a specialized Array selection type belongs to its plan",
-                                    )
+                                    .expect("a specialized Array check type belongs to its plan")
                                     .kind()
                             else {
-                                panic!("a specialized Array selection has structural Array type")
+                                panic!("a specialized Array check has structural Array type")
                             };
-                            assert_eq!(*element, instruction.result_type.term());
+                            let _ = element;
+                            assert!(matches!(
+                                self.plan
+                                    .term(instruction.result_type.term())
+                                    .expect("a specialized Array check result belongs to its plan")
+                                    .kind(),
+                                CanonicalSpecializationTermKind::Concrete(
+                                    CanonicalSpecializationValue::BuiltinType(
+                                        crate::GenericLIRBuiltinType::Int
+                                    )
+                                )
+                            ));
                             let CanonicalSpecializationTermKind::Concrete(
                                 CanonicalSpecializationValue::SignedInteger {
                                     value: count, ..
@@ -2867,7 +2935,7 @@ impl TypeSpecializationDraft<'_> {
                                 .expect("a specialized Array count belongs to its plan")
                                 .kind()
                             else {
-                                panic!("a specialized Array selection has concrete count")
+                                panic!("a specialized Array check has concrete count")
                             };
                             assert!(*count > 0);
                             if let TypeSpecializedArrayBoundsEvidence::KnownInBounds { index } =
@@ -2875,6 +2943,60 @@ impl TypeSpecializationDraft<'_> {
                             {
                                 assert!((0..*count).contains(index));
                             }
+                        }
+                        TypeSpecializedInstructionKind::SelectArrayElement {
+                            array_type,
+                            base,
+                            checked_index,
+                        } => {
+                            let GenericLIRInstructionKind::SelectArrayElement {
+                                base: source_base,
+                                checked_index: source_checked_index,
+                                ..
+                            } = source_instruction.kind()
+                            else {
+                                panic!("a specialized Array selection retains its source operation")
+                            };
+                            assert_eq!(
+                                Some(array_type.term()),
+                                closed_instruction.array_element_operation_type,
+                            );
+                            assert_eq!(*base, identities.get_value(*source_base));
+                            assert_eq!(*checked_index, identities.get_value(*source_checked_index),);
+                            let CanonicalSpecializationTermKind::ArrayType { element, .. } = self
+                                .plan
+                                .term(array_type.term())
+                                .expect("a specialized Array selection type belongs to its plan")
+                                .kind()
+                            else {
+                                panic!("a specialized Array selection has structural Array type")
+                            };
+                            assert_eq!(*element, instruction.result_type.term());
+                        }
+                        TypeSpecializedInstructionKind::UpdateArrayElements {
+                            array_type,
+                            base,
+                            updates,
+                        } => {
+                            let GenericLIRInstructionKind::UpdateArrayElements {
+                                base: source_base,
+                                updates: source_updates,
+                                ..
+                            } = source_instruction.kind()
+                            else {
+                                panic!("a specialized Array update retains its source operation")
+                            };
+                            assert_eq!(
+                                Some(array_type.term()),
+                                closed_instruction.array_element_operation_type,
+                            );
+                            assert_eq!(instruction.result_type, *array_type);
+                            assert_eq!(*base, identities.get_value(*source_base));
+                            assert_eq!(updates.len(), source_updates.len());
+                            assert!(updates.iter().zip(source_updates).all(|(update, source)| {
+                                update.checked_index == identities.get_value(source.checked_index())
+                                    && update.value == identities.get_value(source.value())
+                            }));
                         }
                         TypeSpecializedInstructionKind::ProjectTupleElement { base, ordinal } => {
                             let GenericLIRInstructionKind::ProjectTupleElement {

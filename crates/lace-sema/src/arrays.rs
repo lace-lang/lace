@@ -14,10 +14,11 @@
 //! Likewise, `.count` retains its evaluated base together with the normalized
 //! compile-time count; later lowering can produce the `Int` result without
 //! erasing side effects in an expression such as `make_array().count`.
-//! Indexing retains a value-versus-place base, one fully checked target-`Int`
-//! expression, and the exact compile-time evidence still needed to discharge
-//! bounds. The same selection recipe can later become a mutable place edge
-//! without reconstructing type or normalization decisions from source syntax.
+//! Indexing retains one fully checked target-`Int` expression and the exact
+//! compile-time evidence still needed to discharge bounds. A value base keeps
+//! that recipe in a value-selection expression. A place base moves the same
+//! recipe into its flattened projection path, so a later read, assignment, or
+//! mutable borrow cannot reconstruct or repeat index meaning from syntax.
 
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
@@ -198,73 +199,17 @@ pub enum HIRArrayBoundsEvidence {
     DeferredToSpecialization,
 }
 
-/// The Array selected before its index expression is evaluated.
-///
-/// A value base executes exactly once and remains an ordinary expression. A
-/// place-rooted base remains a designation rather than acquiring an eager
-/// aggregate read, whether its root is local storage or a direct `inout`
-/// parameter. Retaining that distinction gives later mutable-place elaboration
-/// one owned projection seam while ordinary indexing still produces a value.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum HIRArrayIndexBase {
-    /// One value-producing expression evaluated before the index.
-    Value(Box<HIRExpression>),
-    /// One storage designation retained without an eager aggregate read.
-    Place(HIRPlace),
-}
-
-impl HIRArrayIndexBase {
-    /// Returns the source extent that produces or designates the Array.
-    pub fn span(&self) -> Span {
-        match self {
-            Self::Value(expression) => expression.span(),
-            Self::Place(place) => place.span(),
-        }
-    }
-
-    /// Returns the exact authenticated fixed-Array type.
-    pub fn checked_type(&self) -> CheckedTypeTerm {
-        match self {
-            Self::Value(expression) => expression.checked_type(),
-            Self::Place(place) => place.stored_type(),
-        }
-    }
-
-    /// Returns the retained value expression, when the base produces a value.
-    pub fn as_value(&self) -> Option<&HIRExpression> {
-        match self {
-            Self::Value(expression) => Some(expression),
-            Self::Place(_) => None,
-        }
-    }
-
-    /// Returns the retained place, when the base designates storage.
-    pub fn as_place(&self) -> Option<&HIRPlace> {
-        match self {
-            Self::Value(_) => None,
-            Self::Place(place) => Some(place),
-        }
-    }
-
-    /// Reports recovery beneath the selected base.
-    pub(super) fn contains_error(&self) -> bool {
-        match self {
-            Self::Value(expression) => expression.contains_error(),
-            Self::Place(place) => place.stored_type().contains_error(),
-        }
-    }
-}
-
 /// Reusable checked meaning for selecting one fixed-Array element.
 ///
-/// This recipe owns every fact shared by a value read and future place
-/// projection: exact Array type, normalized count term, canonical element type,
-/// full target-`Int` index expression, an optional normalized compile-time
-/// index, and the current bounds proof. Mutable-place elaboration can move this
-/// same object into a writable projection path without reconstructing any
-/// decision from syntax.
+/// This recipe owns every fact shared by a value read and a place projection:
+/// exact Array type, normalized count term, canonical element type, full
+/// target-`Int` index expression, an optional normalized compile-time index,
+/// and the current bounds proof. It is intentionally not `Copy`; the checked
+/// index expression has one semantic evaluation site and moves with the
+/// selection that consumes it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRArrayElementSelection {
+    span: Span,
     array_type: CheckedTypeTerm,
     index: Box<HIRExpression>,
     count: CompileTimeNormalForm,
@@ -277,6 +222,7 @@ impl HIRArrayElementSelection {
     /// Forms one selection recipe from already validated source components.
     fn new(
         types: &TypeStore,
+        span: Span,
         array_type: CheckedTypeTerm,
         index: HIRExpression,
         normalized_known_index: Option<CompileTimeNormalForm>,
@@ -290,8 +236,18 @@ impl HIRArrayElementSelection {
             types.int(),
             "a checked Array index uses target-selected Int",
         );
+        assert_eq!(
+            span.source_id(),
+            index.span().source_id(),
+            "an Array element selection and its index belong to one source",
+        );
+        assert!(
+            span.start() <= index.span().start() && span.end() >= index.span().end(),
+            "an Array element selection covers its written index",
+        );
 
         Self {
+            span,
             array_type,
             index: Box::new(index),
             count: array.count().clone(),
@@ -299,6 +255,11 @@ impl HIRArrayElementSelection {
             normalized_known_index,
             bounds_evidence,
         }
+    }
+
+    /// Returns the complete source extent of `base[index]`.
+    pub fn span(&self) -> Span {
+        self.span
     }
 
     /// Returns the exact authenticated Array type consumed by this selection.
@@ -339,19 +300,20 @@ impl HIRArrayElementSelection {
 
 /// One checked value selection from an authenticated fixed Array.
 ///
-/// The base retains value-versus-place provenance and the owned selection
-/// recipe retains all index meaning. This node produces a value; it is not
-/// itself a writable place or a promise about physical addressing.
+/// This node is reserved for value-producing bases. Place-rooted indexing
+/// instead forms a [`super::HIRPlaceProjection::ArrayElement`] edge and becomes
+/// an ordinary place read only when its surrounding context requires a value.
+/// Neither representation promises physical addressing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRArrayIndexExpression {
     span: Span,
-    base: HIRArrayIndexBase,
+    base: Box<HIRExpression>,
     selection: HIRArrayElementSelection,
 }
 
 impl HIRArrayIndexExpression {
-    /// Forms a checked value selection from base and reusable index meaning.
-    fn new(span: Span, base: HIRArrayIndexBase, selection: HIRArrayElementSelection) -> Self {
+    /// Forms a checked value selection from one evaluated base.
+    fn new(span: Span, base: HIRExpression, selection: HIRArrayElementSelection) -> Self {
         assert_eq!(
             base.checked_type(),
             selection.array_type(),
@@ -373,7 +335,7 @@ impl HIRArrayIndexExpression {
         );
         Self {
             span,
-            base,
+            base: Box::new(base),
             selection,
         }
     }
@@ -383,8 +345,8 @@ impl HIRArrayIndexExpression {
         self.span
     }
 
-    /// Returns the value or place selected before index evaluation.
-    pub fn base(&self) -> &HIRArrayIndexBase {
+    /// Returns the Array value evaluated before the index expression.
+    pub fn base(&self) -> &HIRExpression {
         &self.base
     }
 
@@ -579,9 +541,10 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Checks one structural fixed-Array value selection.
     ///
     /// Base checking and materialization precede index checking, matching the
-    /// source evaluation contract. A place-rooted base remains a place in the
-    /// resulting HIR, but this operation still produces the selected element
-    /// value. Later place elaboration owns mutation through the retained seam.
+    /// source evaluation contract. A value-rooted base produces the selected
+    /// element value. A place-rooted base instead extends that designation, so
+    /// its eventual read, mutation, or exclusive borrow shares one owned index
+    /// evaluation rather than reconstructing a place from value HIR.
     pub(super) fn precheck_array_index_access(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -610,10 +573,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         if base.contains_error() {
             return self.error_array_index(expression.span());
         }
-        let (base, base_type) = match base {
+        let (place_base, value_base, base_type) = match base {
             PrecheckedExpression::Place(place) => {
                 let base_type = place.stored_type();
-                (HIRArrayIndexBase::Place(place), base_type)
+                (Some(place), None, base_type)
             }
             value => {
                 let value = self.synthesize_expression(inference_root, value);
@@ -625,9 +588,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                     return self.error_array_index(expression.span());
                 };
                 (
-                    HIRArrayIndexBase::Value(Box::new(
-                        value.into_subexpression(self, inference_root),
-                    )),
+                    None,
+                    Some(value.into_subexpression(self, inference_root)),
                     base_type,
                 )
             }
@@ -654,6 +616,21 @@ impl<'syntax> SemanticChecker<'syntax> {
             return self.error_array_index(expression.span());
         };
 
+        if let Some(passing_mode) = index_argument.passing_mode() {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "fixed Array indexing does not accept a parameter-passing marker",
+                    Label::new(
+                        passing_mode.span(),
+                        "the index is an ordinary target-`Int` value",
+                    ),
+                ),
+            );
+            return self.error_array_index(expression.span());
+        }
+
         if let Some(label) = index_argument.external_label() {
             self.emit_inference_diagnostic(
                 inference_root,
@@ -679,11 +656,16 @@ impl<'syntax> SemanticChecker<'syntax> {
             return self.error_array_index(expression.span());
         };
         let normalized_known_index = self.normalize_array_index(index_expression);
-        let base_continues = match &base {
-            HIRArrayIndexBase::Value(base) => self
+        let base_continues = match (&place_base, &value_base) {
+            (None, Some(base)) => self
                 .summarize_expression_control_flow(base)
                 .has_normal_continuation(),
-            HIRArrayIndexBase::Place(_) => true,
+            (Some(place), None) => self
+                .summarize_place_preparation_control_flow(place)
+                .has_normal_continuation(),
+            (None, None) | (Some(_), Some(_)) => {
+                unreachable!("an Array index has exactly one checked base category")
+            }
         };
         let index_continues = self
             .summarize_expression_control_flow(index_expression)
@@ -701,14 +683,25 @@ impl<'syntax> SemanticChecker<'syntax> {
         };
         let selection = HIRArrayElementSelection::new(
             &self.types,
+            expression.span(),
             base_type,
             index,
             normalized_known_index,
             bounds_evidence,
         );
-        PrecheckedExpression::Checked(HIRExpression::ArrayIndex(Box::new(
-            HIRArrayIndexExpression::new(expression.span(), base, selection),
-        )))
+        match (place_base, value_base) {
+            (Some(place), None) => {
+                PrecheckedExpression::Place(place.project_array_element(selection))
+            }
+            (None, Some(base)) => {
+                PrecheckedExpression::Checked(HIRExpression::ArrayIndex(Box::new(
+                    HIRArrayIndexExpression::new(expression.span(), base, selection),
+                )))
+            }
+            (None, None) | (Some(_), Some(_)) => {
+                unreachable!("an Array index has exactly one checked base category")
+            }
+        }
     }
 
     /// Normalizes a compile-time index without reclassifying runtime values.

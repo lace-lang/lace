@@ -9,12 +9,13 @@
 //! only after evaluation continues normally.
 //!
 //! The admitted destinations are an unprojected mutable local, a direct
-//! `inout` parameter, or an aggregate path rooted at either. Member elaboration
-//! retains exact nominal-field and structural-tuple edges instead of reading
-//! the place, and this checker verifies the root and every edge before
-//! supplying the terminal stored type to the right-hand side. Value
-//! parameters, calls, constructions, and other values never acquire place
-//! meaning merely because a component can be projected from their result.
+//! `inout` parameter, or an aggregate path rooted at either. Projection
+//! elaboration retains exact nominal-field, structural-tuple, and fixed-Array
+//! element edges instead of reading the place. Array edges own their checked
+//! index expressions and bounds obligations, so lowering prepares them once
+//! before evaluating the replacement. Value parameters, calls, constructions,
+//! and other values never acquire place meaning merely because a component can
+//! be projected from their result.
 //!
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
@@ -46,7 +47,9 @@ impl CheckedAssignmentStatementDraft {
     ) -> Result<HIRAssignmentStatement, SolverError> {
         checker.solver.validate_draft_owner(solved, self.owner)?;
         let value = self.value.zonk(checker, solved)?;
-        let control_flow_summary = checker.summarize_expression_control_flow(&value);
+        let control_flow_summary = checker
+            .summarize_place_preparation_control_flow(&self.destination)
+            .then(&checker.summarize_expression_control_flow(&value));
         Ok(HIRAssignmentStatement::new(
             self.span,
             self.destination,
@@ -214,6 +217,30 @@ impl<'syntax> SemanticChecker<'syntax> {
                     ),
                 }
             }
+            ExpressionSyntax::SubscriptAccess(expression) => {
+                let prechecked =
+                    self.precheck_array_index_access(inference_root, expression, environment);
+                if prechecked.contains_error() {
+                    return None;
+                }
+
+                match prechecked {
+                    PrecheckedExpression::Place(place) => {
+                        self.require_writable_assignment_place(inference_root, destination, place)
+                    }
+                    PrecheckedExpression::Checked(_) => {
+                        self.diagnose_non_place_assignment_destination(
+                            inference_root,
+                            destination,
+                            "this Array selection starts from a value rather than a place",
+                        );
+                        None
+                    }
+                    PrecheckedExpression::Deferred(_) => unreachable!(
+                        "fixed-Array elaboration resolves to a place, checked value, or checked error"
+                    ),
+                }
+            }
             ExpressionSyntax::Call(_) => {
                 self.diagnose_non_place_assignment_destination(
                     inference_root,
@@ -327,8 +354,12 @@ impl<'syntax> SemanticChecker<'syntax> {
     ///
     fn assignment_root_local_name(destination: &ExpressionSyntax) -> &str {
         let mut expression = destination.unparenthesized();
-        while let ExpressionSyntax::MemberAccess(member) = expression {
-            expression = member.base().unparenthesized();
+        loop {
+            expression = match expression {
+                ExpressionSyntax::MemberAccess(member) => member.base().unparenthesized(),
+                ExpressionSyntax::SubscriptAccess(subscript) => subscript.base().unparenthesized(),
+                _ => break,
+            };
         }
         let ExpressionSyntax::Identifier(identifier) = expression else {
             unreachable!(

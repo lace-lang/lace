@@ -144,7 +144,7 @@ mod while_checking;
 
 pub use arrays::{
     HIRArrayBoundsEvidence, HIRArrayCountBase, HIRArrayCountExpression, HIRArrayElementSelection,
-    HIRArrayExpression, HIRArrayIndexBase, HIRArrayIndexExpression,
+    HIRArrayExpression, HIRArrayIndexExpression,
 };
 pub use compile_time::{
     CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm, CompileTimeNormalizationError,
@@ -2362,89 +2362,122 @@ impl HIRExpression {
             Self::Unit(_)
             | Self::BooleanLiteral(_)
             | Self::IntegerLiteral(_)
-            | Self::ParameterReference(_)
-            | Self::PlaceRead(_) => false,
+            | Self::ParameterReference(_) => false,
+            Self::PlaceRead(expression) => expression
+                .place()
+                .projections()
+                .iter()
+                .filter_map(HIRPlaceProjection::as_array_element)
+                .any(|selection| selection.index().contains_error()),
         }
     }
 
-    /// Collects every storage-root access performed while evaluating this tree.
+    /// Collects every storage-place access performed while evaluating this tree.
     ///
     /// Direct-call argument checking uses this structural walk only for the
     /// narrow synchronous exclusivity interval established by later implementation: once an
-    /// earlier `inout` argument has prepared a root, a later argument may not
-    /// read or mutate that same root. General borrow liveness remains a later
-    /// analysis rather than being inferred from this local inventory.
-    fn collect_accessed_place_roots(&self, accesses: &mut Vec<(HIRPlaceRootIdentity, Span)>) {
-        fn collect_place(accesses: &mut Vec<(HIRPlaceRootIdentity, Span)>, place: &HIRPlace) {
-            accesses.push((place.root_identity(), place.span()));
-        }
-
+    /// earlier `inout` argument has prepared a place, a later argument may
+    /// access only a place proven spatially disjoint from it. General borrow
+    /// liveness remains a later analysis rather than being inferred from this
+    /// call-local inventory.
+    fn collect_accessed_places(&self, accesses: &mut Vec<HIRPlaceAccess>) {
         match self {
             Self::Error(_)
             | Self::Unit(_)
             | Self::BooleanLiteral(_)
             | Self::IntegerLiteral(_)
             | Self::ParameterReference(_) => {}
-            Self::Coercion(expression) => {
-                expression.operand().collect_accessed_place_roots(accesses)
+            Self::Coercion(expression) => expression.operand().collect_accessed_places(accesses),
+            Self::PlaceRead(expression) => {
+                expression.place().collect_preparation_accesses(accesses);
+                accesses.push(HIRPlaceAccess::new(expression.place().clone()));
             }
-            Self::PlaceRead(expression) => collect_place(accesses, expression.place()),
             Self::StoredFieldProjection(expression) => {
-                expression.base().collect_accessed_place_roots(accesses)
+                expression.base().collect_accessed_places(accesses)
             }
             Self::TupleElementProjection(expression) => {
-                expression.base().collect_accessed_place_roots(accesses)
+                expression.base().collect_accessed_places(accesses)
             }
             Self::Call(expression) => {
                 for argument in expression.arguments() {
                     match argument {
                         HIRCallArgument::Value(expression) => {
-                            expression.collect_accessed_place_roots(accesses)
+                            expression.collect_accessed_places(accesses)
                         }
                         HIRCallArgument::Inout(argument) => {
-                            collect_place(accesses, argument.place())
+                            argument.place().collect_preparation_accesses(accesses);
+                            accesses.push(HIRPlaceAccess::new(argument.place().clone()));
                         }
                     }
                 }
             }
             Self::StructConstruction(expression) => {
                 for initializer in expression.initializers() {
-                    initializer.value().collect_accessed_place_roots(accesses);
+                    initializer.value().collect_accessed_places(accesses);
                 }
             }
             Self::EnumCaseConstruction(expression) => {
                 for initializer in expression.initializers() {
-                    initializer.value().collect_accessed_place_roots(accesses);
+                    initializer.value().collect_accessed_places(accesses);
                 }
             }
             Self::Tuple(expression) => {
                 for element in expression.elements() {
-                    element.collect_accessed_place_roots(accesses);
+                    element.collect_accessed_places(accesses);
                 }
             }
             Self::Array(expression) => {
                 for element in expression.elements() {
-                    element.collect_accessed_place_roots(accesses);
+                    element.collect_accessed_places(accesses);
                 }
             }
             Self::ArrayCount(expression) => match expression.base() {
-                HIRArrayCountBase::Value(base) => base.collect_accessed_place_roots(accesses),
-                HIRArrayCountBase::Place(place) => collect_place(accesses, place),
+                HIRArrayCountBase::Value(base) => base.collect_accessed_places(accesses),
+                HIRArrayCountBase::Place(place) => place.collect_preparation_accesses(accesses),
             },
             Self::ArrayIndex(expression) => {
-                match expression.base() {
-                    HIRArrayIndexBase::Value(base) => base.collect_accessed_place_roots(accesses),
-                    HIRArrayIndexBase::Place(place) => collect_place(accesses, place),
-                }
-                expression.index().collect_accessed_place_roots(accesses);
+                expression.base().collect_accessed_places(accesses);
+                expression.index().collect_accessed_places(accesses);
             }
             Self::Match(expression) => {
-                expression
-                    .scrutinee()
-                    .collect_accessed_place_roots(accesses);
+                expression.scrutinee().collect_accessed_places(accesses);
                 for arm in expression.arms() {
-                    arm.expression().collect_accessed_place_roots(accesses);
+                    arm.expression().collect_accessed_places(accesses);
                 }
+            }
+        }
+    }
+}
+
+/// One complete place access nested in expression or place preparation.
+///
+/// The place supplies overlap evidence; the copied terminal span supplies the
+/// occurrence that should own any call-local exclusivity diagnostic.
+struct HIRPlaceAccess {
+    span: Span,
+    place: HIRPlace,
+}
+
+impl HIRPlaceAccess {
+    fn new(place: HIRPlace) -> Self {
+        Self {
+            span: place.span(),
+            place,
+        }
+    }
+}
+
+impl HIRPlace {
+    /// Collects accesses performed to prepare this designation.
+    ///
+    /// Root and field/tuple designation performs no storage access. Every Array
+    /// edge, however, evaluates its owned index expression before the next edge
+    /// or terminal read/borrow. Walking the flattened path therefore recovers
+    /// the exact left-to-right preparation sequence without reopening syntax.
+    fn collect_preparation_accesses(&self, accesses: &mut Vec<HIRPlaceAccess>) {
+        for projection in self.projections() {
+            if let Some(array) = projection.as_array_element() {
+                array.index().collect_accessed_places(accesses);
             }
         }
     }
@@ -2500,7 +2533,16 @@ fn summarize_hir_expression_control_flow(
                         semantic_database,
                         argument,
                     ),
-                    HIRCallArgument::Inout(_) => HIRControlFlowSummary::normal(),
+                    HIRCallArgument::Inout(argument) => {
+                        summarize_hir_place_preparation_control_flow(
+                            types,
+                            enums,
+                            structs,
+                            declarations,
+                            semantic_database,
+                            argument.place(),
+                        )
+                    }
                 };
                 summary.then(&argument_flow)
             })
@@ -2589,22 +2631,26 @@ fn summarize_hir_expression_control_flow(
                     semantic_database,
                     base,
                 ),
-                HIRArrayCountBase::Place(_) => HIRControlFlowSummary::normal(),
-            };
-            base_flow.then(&result_flow(expression.checked_type()))
-        }
-        HIRExpression::ArrayIndex(expression) => {
-            let base_flow = match expression.base() {
-                HIRArrayIndexBase::Value(base) => summarize_hir_expression_control_flow(
+                HIRArrayCountBase::Place(place) => summarize_hir_place_preparation_control_flow(
                     types,
                     enums,
                     structs,
                     declarations,
                     semantic_database,
-                    base,
+                    place,
                 ),
-                HIRArrayIndexBase::Place(_) => HIRControlFlowSummary::normal(),
             };
+            base_flow.then(&result_flow(expression.checked_type()))
+        }
+        HIRExpression::ArrayIndex(expression) => {
+            let base_flow = summarize_hir_expression_control_flow(
+                types,
+                enums,
+                structs,
+                declarations,
+                semantic_database,
+                expression.base(),
+            );
             base_flow
                 .then(&summarize_hir_expression_control_flow(
                     types,
@@ -2651,12 +2697,49 @@ fn summarize_hir_expression_control_flow(
             };
             match_flow.then(&result_flow(expression.checked_type()))
         }
+        HIRExpression::PlaceRead(expression) => summarize_hir_place_preparation_control_flow(
+            types,
+            enums,
+            structs,
+            declarations,
+            semantic_database,
+            expression.place(),
+        )
+        .then(&result_flow(expression.checked_type())),
         HIRExpression::Unit(_)
         | HIRExpression::BooleanLiteral(_)
         | HIRExpression::IntegerLiteral(_)
-        | HIRExpression::ParameterReference(_)
-        | HIRExpression::PlaceRead(_) => result_flow(expression.checked_type()),
+        | HIRExpression::ParameterReference(_) => result_flow(expression.checked_type()),
     }
+}
+
+/// Replays the source-order expression flow required to designate one place.
+///
+/// Only fixed-Array edges evaluate expressions. The flattened projection path
+/// makes their root-to-leaf order explicit, so all other edges contribute the
+/// identity flow and no later phase needs source syntax to recover sequencing.
+fn summarize_hir_place_preparation_control_flow(
+    types: &TypeStore,
+    enums: &EnumStore,
+    structs: &StructStore,
+    declarations: &DeclarationIndex,
+    semantic_database: &SemanticDatabase,
+    place: &HIRPlace,
+) -> HIRControlFlowSummary {
+    place
+        .projections()
+        .iter()
+        .filter_map(HIRPlaceProjection::as_array_element)
+        .fold(HIRControlFlowSummary::normal(), |summary, selection| {
+            summary.then(&summarize_hir_expression_control_flow(
+                types,
+                enums,
+                structs,
+                declarations,
+                semantic_database,
+                selection.index(),
+            ))
+        })
 }
 
 fn summarize_hir_expression_result_control_flow(
@@ -3034,16 +3117,31 @@ impl HIRCallSite {
     }
 }
 
-/// Checked evidence that one direct `inout` argument is spatially independent.
+/// Checked evidence that one direct `inout` argument is spatially independent
+/// from one earlier simultaneous mutable argument.
 ///
-/// The initial executable subset admits only roots whose language contract
-/// makes them unique within the function activation. Keeping that proof
-/// sum-typed gives fixed-array indexing a place to add unequal-index evidence
-/// without replacing call HIR or reducing exclusivity to an unchecked Boolean.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// A call argument retains one value of this sum for every earlier `inout`
+/// operand, in their preparation order. Distinct roots derive their proof from
+/// the activation's unique-root invariant. Same-root Array elements instead
+/// retain the exact common projection position and normalized unequal indices
+/// that established non-overlap. Bounds evidence remains on each Array
+/// projection; inequality never substitutes for proving an index valid.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HIRInoutDisjointnessEvidence {
-    /// A local or incoming `inout` root distinct from every earlier borrow root.
-    DistinctUniqueRoot { root: HIRPlaceRootIdentity },
+    /// Two different local or incoming-`inout` roots are unique.
+    DistinctUniqueRoots {
+        earlier_inout_ordinal: usize,
+        earlier_root: HIRPlaceRootIdentity,
+        current_root: HIRPlaceRootIdentity,
+    },
+    /// One common Array place selects two unequal compile-time indices.
+    UnequalArrayElementIndices {
+        earlier_inout_ordinal: usize,
+        projection_ordinal: usize,
+        array_type: CheckedTypeTerm,
+        earlier_index: CompileTimeNormalForm,
+        current_index: CompileTimeNormalForm,
+    },
 }
 
 /// One checked direct-call argument that preserves its transfer category.
@@ -3108,7 +3206,7 @@ pub struct HIRInoutCallArgument {
     span: Span,
     marker_span: Span,
     place: HIRPlace,
-    disjointness: HIRInoutDisjointnessEvidence,
+    disjointness: Box<[HIRInoutDisjointnessEvidence]>,
 }
 
 impl HIRInoutCallArgument {
@@ -3116,23 +3214,28 @@ impl HIRInoutCallArgument {
         span: Span,
         marker_span: Span,
         place: HIRPlace,
-        disjointness: HIRInoutDisjointnessEvidence,
+        disjointness: Vec<HIRInoutDisjointnessEvidence>,
     ) -> Self {
         assert!(
             place.capabilities().is_writable(),
             "checked inout call HIR retains a writable place"
         );
-        let HIRInoutDisjointnessEvidence::DistinctUniqueRoot { root } = disjointness;
-        assert_eq!(
-            root,
-            place.root_identity(),
-            "inout disjointness evidence names the retained place root"
+        let current_root = place.root_identity();
+        assert!(
+            disjointness.iter().all(|evidence| match evidence {
+                HIRInoutDisjointnessEvidence::DistinctUniqueRoots {
+                    current_root: proven_root,
+                    ..
+                } => *proven_root == current_root,
+                HIRInoutDisjointnessEvidence::UnequalArrayElementIndices { .. } => true,
+            }),
+            "each root-based proof names the retained current place"
         );
         Self {
             span,
             marker_span,
             place,
-            disjointness,
+            disjointness: disjointness.into_boxed_slice(),
         }
     }
 
@@ -3152,9 +3255,19 @@ impl HIRInoutCallArgument {
     }
 
     /// Returns the proof selected by call-local exclusivity checking.
-    pub fn disjointness(&self) -> HIRInoutDisjointnessEvidence {
-        self.disjointness
+    pub fn disjointness(&self) -> &[HIRInoutDisjointnessEvidence] {
+        &self.disjointness
     }
+}
+
+/// One already-prepared exclusive operand in a direct call.
+///
+/// Keeping the complete place, rather than only its root, lets later operands
+/// prove same-root Array elements disjoint and lets their index expressions be
+/// checked against the precise access interval already in progress.
+pub(crate) struct ActiveInoutArgument {
+    place: HIRPlace,
+    span: Span,
 }
 
 /// HIR for a direct call after one function declaration has been selected.
@@ -13259,6 +13372,25 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
     }
 
+    /// Computes source-order flow while designating a projected place.
+    ///
+    /// Roots and field/tuple edges do not evaluate values. Each fixed-Array
+    /// edge owns an index expression, and those expressions execute in
+    /// root-to-leaf order before a terminal read, borrow, or assignment value.
+    pub(crate) fn summarize_place_preparation_control_flow(
+        &self,
+        place: &HIRPlace,
+    ) -> HIRControlFlowSummary {
+        summarize_hir_place_preparation_control_flow(
+            &self.types,
+            &self.enums,
+            &self.structs,
+            &self.declarations,
+            &self.semantic_database,
+            place,
+        )
+    }
+
     /// Supplies the lexical view appropriate to one binding pattern.
     ///
     /// Every named leaf is held outside the active prefix while the complete
@@ -14698,7 +14830,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let mut positional_arguments = (0..signature.parameters().len())
             .map(|_| None)
             .collect::<Vec<Option<HIRCallArgument>>>();
-        let mut active_inout_roots = Vec::<(HIRPlaceRootIdentity, Span)>::new();
+        let mut active_inout_arguments = Vec::<ActiveInoutArgument>::new();
         for (argument, parameter_ordinal) in expression
             .arguments()
             .iter()
@@ -14709,7 +14841,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 inference_root,
                 argument,
                 parameter,
-                &mut active_inout_roots,
+                &mut active_inout_arguments,
                 environment,
             ) else {
                 return PrecheckedExpression::Checked(HIRExpression::Error(
@@ -14756,7 +14888,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         argument: &lace_syntax::CallArgumentSyntax,
         parameter: &CallableParameterSignature,
-        active_inout_roots: &mut Vec<(HIRPlaceRootIdentity, Span)>,
+        active_inout_arguments: &mut Vec<ActiveInoutArgument>,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<HIRCallArgument> {
         match parameter.passing_mode() {
@@ -14769,7 +14901,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         environment,
                     )
                     .into_subexpression(self, inference_root);
-                self.accept_value_call_argument(inference_root, checked, active_inout_roots)
+                self.accept_value_call_argument(inference_root, checked, active_inout_arguments)
             }
             ParameterPassingMode::Inout => {
                 let marker_span = argument
@@ -14810,7 +14942,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     marker_span,
                     place,
                     parameter.checked_type(),
-                    active_inout_roots,
+                    active_inout_arguments,
                 )
             }
         }
@@ -14826,18 +14958,18 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         inference_root: &ActiveInferenceRoot,
         checked: HIRExpression,
-        active_inout_roots: &[(HIRPlaceRootIdentity, Span)],
+        active_inout_arguments: &[ActiveInoutArgument],
     ) -> Option<HIRCallArgument> {
         let mut accesses = Vec::new();
-        checked.collect_accessed_place_roots(&mut accesses);
-        if let Some((access_span, earlier_span)) =
-            accesses.iter().find_map(|(root, access_span)| {
-                active_inout_roots
-                    .iter()
-                    .find(|(active, _)| active == root)
-                    .map(|(_, earlier_span)| (*access_span, *earlier_span))
-            })
-        {
+        checked.collect_accessed_places(&mut accesses);
+        if let Some((access_span, earlier_span)) = accesses.iter().find_map(|access| {
+            active_inout_arguments
+                .iter()
+                .find(|active| {
+                    Self::prove_places_spatially_disjoint(0, &active.place, &access.place).is_none()
+                })
+                .map(|earlier| (access.span, earlier.span))
+        }) {
             self.emit_inference_diagnostic(
                 inference_root,
                 Diagnostic::new(
@@ -14860,9 +14992,10 @@ impl<'syntax> SemanticChecker<'syntax> {
 
     /// Admits one exact writable place and extends the call-local borrow set.
     ///
-    /// The prototype proves spatial disjointness only from unique roots. This
-    /// deliberately rejects projections with a shared root even when a future
-    /// field- or constant-index analysis could prove them disjoint.
+    /// Place preparation executes any retained Array-index expressions before
+    /// the terminal exclusive access begins. Each such expression is checked
+    /// against earlier active places. The terminal place then needs one
+    /// pairwise spatial proof for every earlier `inout` operand.
     pub(crate) fn accept_inout_call_argument(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -14870,7 +15003,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         marker_span: Span,
         place: HIRPlace,
         expected_type: CheckedTypeTerm,
-        active_inout_roots: &mut Vec<(HIRPlaceRootIdentity, Span)>,
+        active_inout_arguments: &mut Vec<ActiveInoutArgument>,
     ) -> Option<HIRCallArgument> {
         if !place.capabilities().is_writable() {
             self.emit_inference_diagnostic(
@@ -14912,35 +15045,143 @@ impl<'syntax> SemanticChecker<'syntax> {
             return None;
         }
 
-        let root = place.root_identity();
-        if let Some((_, earlier_span)) = active_inout_roots
-            .iter()
-            .find(|(active, _)| *active == root)
-        {
+        let mut preparation_accesses = Vec::new();
+        place.collect_preparation_accesses(&mut preparation_accesses);
+        if let Some((access, earlier)) = preparation_accesses.iter().find_map(|access| {
+            active_inout_arguments
+                .iter()
+                .find(|active| {
+                    Self::prove_places_spatially_disjoint(0, &active.place, &access.place).is_none()
+                })
+                .map(|earlier| (access, earlier))
+        }) {
             self.emit_inference_diagnostic(
                 inference_root,
                 Diagnostic::new(
                     Severity::Error,
-                    "simultaneous `inout` arguments may not share a storage root",
+                    "later argument conflicts with an active `inout` argument",
                     Label::new(
-                        place.span(),
-                        "this place has the same root as an earlier argument",
+                        access.span,
+                        "this index expression accesses storage already borrowed exclusively",
                     ),
                 )
                 .with_secondary_label(Label::new(
-                    *earlier_span,
-                    "the first exclusive access began here",
+                    earlier.span,
+                    "exclusive access began while preparing this argument",
                 )),
             );
             return None;
         }
-        active_inout_roots.push((root, span));
+
+        let mut disjointness = Vec::with_capacity(active_inout_arguments.len());
+        for (earlier_inout_ordinal, earlier) in active_inout_arguments.iter().enumerate() {
+            let Some(evidence) = Self::prove_places_spatially_disjoint(
+                earlier_inout_ordinal,
+                &earlier.place,
+                &place,
+            ) else {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "simultaneous `inout` arguments are not proven disjoint",
+                        Label::new(
+                            place.span(),
+                            "this place may overlap an earlier exclusive argument",
+                        ),
+                    )
+                    .with_secondary_label(Label::new(
+                        earlier.span,
+                        "the earlier exclusive access began here",
+                    ))
+                    .with_note(
+                        "same-Array element places currently require unequal compile-time constant indices",
+                    ),
+                );
+                return None;
+            };
+            disjointness.push(evidence);
+        }
+
+        active_inout_arguments.push(ActiveInoutArgument {
+            place: place.clone(),
+            span,
+        });
         Some(HIRCallArgument::Inout(HIRInoutCallArgument::new(
             span,
             marker_span,
             place,
-            HIRInoutDisjointnessEvidence::DistinctUniqueRoot { root },
+            disjointness,
         )))
+    }
+
+    /// Proves the narrow spatial relationship admitted by direct calls.
+    ///
+    /// Different roots are disjoint by the language's activation invariants.
+    /// Same-root paths must remain identical until one common Array edge
+    /// selects two unequal concrete indices. Requiring an identical prefix
+    /// keeps this first proof surface deliberately conservative: distinct
+    /// fields, dynamic inequality, and richer path algebra remain valid future
+    /// extensions rather than assumptions hidden in this checker.
+    fn prove_places_spatially_disjoint(
+        earlier_inout_ordinal: usize,
+        earlier: &HIRPlace,
+        current: &HIRPlace,
+    ) -> Option<HIRInoutDisjointnessEvidence> {
+        let earlier_root = earlier.root_identity();
+        let current_root = current.root_identity();
+        if earlier_root != current_root {
+            return Some(HIRInoutDisjointnessEvidence::DistinctUniqueRoots {
+                earlier_inout_ordinal,
+                earlier_root,
+                current_root,
+            });
+        }
+
+        for (projection_ordinal, (earlier_projection, current_projection)) in earlier
+            .projections()
+            .iter()
+            .zip(current.projections())
+            .enumerate()
+        {
+            match (earlier_projection, current_projection) {
+                (
+                    HIRPlaceProjection::StoredField(earlier),
+                    HIRPlaceProjection::StoredField(current),
+                ) if earlier.field() == current.field() => {}
+                (
+                    HIRPlaceProjection::TupleElement(earlier),
+                    HIRPlaceProjection::TupleElement(current),
+                ) if earlier.ordinal() == current.ordinal() => {}
+                (
+                    HIRPlaceProjection::ArrayElement(earlier),
+                    HIRPlaceProjection::ArrayElement(current),
+                ) if earlier.array_type() == current.array_type() => {
+                    let (Some(earlier_index), Some(current_index)) = (
+                        earlier.normalized_known_index(),
+                        current.normalized_known_index(),
+                    ) else {
+                        return None;
+                    };
+                    let (CompileTimeNormalForm::Concrete(_), CompileTimeNormalForm::Concrete(_)) =
+                        (earlier_index, current_index)
+                    else {
+                        return None;
+                    };
+                    if earlier_index != current_index {
+                        return Some(HIRInoutDisjointnessEvidence::UnequalArrayElementIndices {
+                            earlier_inout_ordinal,
+                            projection_ordinal,
+                            array_type: earlier.array_type(),
+                            earlier_index: earlier_index.clone(),
+                            current_index: current_index.clone(),
+                        });
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Emits the one call-boundary diagnostic for a repeated written label.
@@ -16429,7 +16670,10 @@ impl<'program> HIRTreeDumper<'program> {
             self.format_place(destination),
             format_diagnostic_display(&self.types.display(destination.stored_type())),
         ));
-        self.indented(|dumper| dumper.dump_expression(statement.value()));
+        self.indented(|dumper| {
+            dumper.dump_place_preparation(destination);
+            dumper.dump_expression(statement.value());
+        });
     }
 
     fn dump_return_statement(&mut self, statement: &HIRReturnStatement) {
@@ -16479,6 +16723,7 @@ impl<'program> HIRTreeDumper<'program> {
                     self.format_place(expression.place()),
                     format_diagnostic_display(&self.types.display(expression.checked_type()))
                 ));
+                self.indented(|dumper| dumper.dump_place_preparation(expression.place()));
             }
             HIRExpression::StoredFieldProjection(expression) => {
                 let field = self
@@ -16522,9 +16767,13 @@ impl<'program> HIRTreeDumper<'program> {
                             HIRCallArgument::Value(argument) => dumper.dump_expression(argument),
                             HIRCallArgument::Inout(argument) => {
                                 dumper.line(format_args!(
-                                    "inout {}",
-                                    dumper.format_place(argument.place())
+                                    "inout {} pairwise {:?}",
+                                    dumper.format_place(argument.place()),
+                                    argument.disjointness(),
                                 ));
+                                dumper.indented(|dumper| {
+                                    dumper.dump_place_preparation(argument.place())
+                                });
                             }
                         }
                     }
@@ -16601,6 +16850,7 @@ impl<'program> HIRTreeDumper<'program> {
                     HIRArrayCountBase::Value(base) => dumper.dump_expression(base),
                     HIRArrayCountBase::Place(place) => {
                         dumper.line(format_args!("designate {}", dumper.format_place(place)));
+                        dumper.indented(|dumper| dumper.dump_place_preparation(place));
                     }
                 });
             }
@@ -16613,12 +16863,7 @@ impl<'program> HIRTreeDumper<'program> {
                     format_diagnostic_display(&self.types.display(expression.checked_type()))
                 ));
                 self.indented(|dumper| {
-                    match expression.base() {
-                        HIRArrayIndexBase::Value(base) => dumper.dump_expression(base),
-                        HIRArrayIndexBase::Place(place) => {
-                            dumper.line(format_args!("designate {}", dumper.format_place(place)));
-                        }
-                    }
+                    dumper.dump_expression(expression.base());
                     dumper.dump_expression(expression.index());
                 });
             }
@@ -16710,6 +16955,29 @@ impl<'program> HIRTreeDumper<'program> {
         }
     }
 
+    /// Exposes every effectful Array-index preparation retained by one place.
+    fn dump_place_preparation(&mut self, place: &HIRPlace) {
+        for (projection_ordinal, selection) in
+            place
+                .projections()
+                .iter()
+                .enumerate()
+                .filter_map(|(ordinal, projection)| {
+                    projection
+                        .as_array_element()
+                        .map(|selection| (ordinal, selection))
+                })
+        {
+            self.line(format_args!(
+                "prepare array projection {projection_ordinal} count {} known {:?} bounds {:?}",
+                self.format_compile_time_normal_form(selection.count()),
+                selection.normalized_known_index(),
+                selection.bounds_evidence(),
+            ));
+            self.indented(|dumper| dumper.dump_expression(selection.index()));
+        }
+    }
+
     /// Formats one local- or parameter-rooted place without discarding edges.
     fn format_place(&self, place: &HIRPlace) -> String {
         let mut rendered = match place.root_identity() {
@@ -16732,6 +17000,15 @@ impl<'program> HIRTreeDumper<'program> {
                     HIRPlaceProjection::TupleElement(projection) => {
                         rendered.push('.');
                         rendered.push_str(&projection.ordinal().to_string());
+                    }
+                    HIRPlaceProjection::ArrayElement(selection) => {
+                        rendered.push('[');
+                        if let Some(index) = selection.normalized_known_index() {
+                            rendered.push_str(&self.format_compile_time_normal_form(index));
+                        } else {
+                            rendered.push_str("dynamic");
+                        }
+                        rendered.push(']');
                     }
                 }
             }

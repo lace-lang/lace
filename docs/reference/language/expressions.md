@@ -697,7 +697,16 @@ Literals, call results, other temporary values, immutable places, and places tha
 The compiler prepares arguments from left to right exactly once.
 Preparing an `inout` place begins its exclusive access, which remains active while every later argument is evaluated and through the duration of the direct synchronous call.
 Consequently a later argument cannot read or write an earlier `inout` argument's place unless the accesses can be proven not to overlap.
-No two simultaneous mutable borrows are allowed unless their places can be proven not to overlap; sequential calls may reuse the same place after the earlier call returns.
+Two borrows, at least one of which is mutable, may coexist only when the compiler proves them disjoint in space or in time.
+Spatial disjointness means that the places designate non-overlapping storage locations.
+Temporal disjointness means that their access intervals cannot overlap in execution.
+Failure to prove either form of disjointness rejects the program; it does not introduce undefined behavior or a general runtime-exclusivity fallback.
+Sequential calls may reuse the same place after the earlier call returns because their access intervals are disjoint.
+
+Each local binding, by-value parameter, and `inout` parameter establishes a unique storage root: that root cannot overlap a place not derived from it.
+Projections retain their root and path evidence so that the compiler can prove finer-grained spatial relationships.
+For fixed arrays, unequal element indices prove the corresponding element places disjoint.
+The current fixed-array subset recognizes unequal compile-time constant indices; flow-sensitive inequality and more general borrow proofs remain deferred.
 
 The [direct `inout` function contract](./declarations.md#direct-inout-functions) defines the callable forms to which these rules apply and the forms deliberately excluded from this initial subset.
 
@@ -983,7 +992,18 @@ Element places for unequal indices are non-overlapping, which permits
 simultaneous mutable access when inequality can be proved and the other
 exclusivity rules are satisfied. This rule is logical rather than
 address-based: unequal elements of an `Array<N, Unit>` need not have distinct
-addresses or memory locations.
+addresses or memory locations. For example,
+`swap(inout units[0], inout units[1])` is valid for
+`units: Array<2, Unit>` even when both elements have the same zero-extent
+physical realization.
+
+When an Array element is used as an assignment destination or `inout`
+argument, the complete base place is designated first and the index is
+evaluated and bounds-checked exactly once before the element access begins.
+For assignment, this preparation precedes evaluation and conversion of the
+right-hand side. A dynamic bounds failure therefore occurs before any part of
+the write, and successful writeback updates the already-selected element
+without evaluating the base or index again.
 
 These rules are structural behavior of fixed arrays and do not depend on the
 future general property/subscript accessor-overload design.

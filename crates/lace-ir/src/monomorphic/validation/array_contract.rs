@@ -2,8 +2,8 @@
 //!
 //! These tests corrupt one source-derived monomorphic program at a time. The
 //! publication validator must independently prove canonical `(N, T)` identity,
-//! nonnegative cardinality, exact construction and selection operands,
-//! specialization-complete bounds evidence, type-derived count operations,
+//! nonnegative cardinality, exact construction and element-operation operands,
+//! specialization-complete index checks, type-derived count operations,
 //! owner isolation, and mixed structural dependency order before a backend can
 //! trust the compact descriptors.
 
@@ -18,10 +18,18 @@ const SOURCE: &str = "func make(first: Int32, second: Int32, marker: Unit) -> Ar
  func mixed(values: Array<2, Int32>) -> Tuple<Array<2, Int32>, Unit> {\n\
      return (values, ())\n\
  }\n\
- func dynamic(values: Array<2, Int32>, index: Int) -> Int32 {\n\
+ func dynamic(values: Array<2, Int32>, index: Int, replacement: Int32) -> Int32 {\n\
      return values[index]\n\
  }\n\
- func known(values: Array<2, Int32>) -> Int32 {\n\
+ func known(values: Array<2, Int32>, replacement: Int32) -> Int32 {\n\
+     return values[1]\n\
+ }\n\
+ func pair(values: Array<2, Int32>, first: Int32, second: Int32) -> Int32 {\n\
+     let _ = values[0]\n\
+     return values[1]\n\
+ }\n\
+ func unit_pair(values: Array<2, Unit>, first: Unit, second: Unit) -> Unit {\n\
+     let _ = values[0]\n\
      return values[1]\n\
  }\n\
  func empty(values: Array<0, Int32>) -> Array<0, Int32> {\n\
@@ -190,8 +198,8 @@ fn count_rejects_a_wrong_typed_evaluated_base() {
 }
 
 #[test]
-#[should_panic(expected = "a sealed Array selection has at least one logical element")]
-fn selection_rejects_a_zero_count_array_even_with_dynamic_evidence() {
+#[should_panic(expected = "a sealed Array index check has at least one logical element")]
+fn index_check_rejects_a_zero_count_array_even_with_dynamic_evidence() {
     let mut program = fixture();
     let empty = program
         .array_types
@@ -199,10 +207,10 @@ fn selection_rejects_a_zero_count_array_even_with_dynamic_evidence() {
         .find(|array| array.count == 0)
         .expect("the fixture retains one empty Array")
         .id;
-    let MonomorphicLIRInstructionKind::SelectArrayElement { array, .. } =
-        &mut array_instruction_mut(&mut program, "dynamic", ArrayCase::Select).kind
+    let MonomorphicLIRInstructionKind::CheckArrayIndex { array, .. } =
+        &mut array_instruction_mut(&mut program, "dynamic", ArrayCase::Check).kind
     else {
-        unreachable!("the helper selected an Array element selection")
+        unreachable!("the helper selected an Array index check")
     };
     *array = empty;
     program.assert_structural_invariants();
@@ -210,28 +218,38 @@ fn selection_rejects_a_zero_count_array_even_with_dynamic_evidence() {
 
 #[test]
 #[should_panic(expected = "a sealed known Array index lies within its closed count")]
-fn selection_rejects_out_of_range_known_evidence() {
+fn index_check_rejects_out_of_range_known_evidence() {
     let mut program = fixture();
-    let MonomorphicLIRInstructionKind::SelectArrayElement {
+    let MonomorphicLIRInstructionKind::CheckArrayIndex {
         bounds_evidence, ..
-    } = &mut array_instruction_mut(&mut program, "known", ArrayCase::Select).kind
+    } = &mut array_instruction_mut(&mut program, "known", ArrayCase::Check).kind
     else {
-        unreachable!("the helper selected an Array element selection")
+        unreachable!("the helper selected an Array index check")
     };
     *bounds_evidence = MonomorphicLIRArrayBoundsEvidence::KnownInBounds { index: 2 };
     program.assert_structural_invariants();
 }
 
 #[test]
-#[should_panic(expected = "an Array selection index has the canonical Lace Int type")]
-fn selection_rejects_a_wrong_typed_runtime_index() {
+#[should_panic(expected = "an Array index check operand has the canonical Lace Int type")]
+fn index_check_rejects_a_wrong_typed_runtime_index() {
     let mut program = fixture();
-    let MonomorphicLIRInstructionKind::SelectArrayElement { base, index, .. } =
-        &mut array_instruction_mut(&mut program, "dynamic", ArrayCase::Select).kind
+    let base = function_named(&program, "dynamic").parameters[0].value;
+    let MonomorphicLIRInstructionKind::CheckArrayIndex { index, .. } =
+        &mut array_instruction_mut(&mut program, "dynamic", ArrayCase::Check).kind
     else {
-        unreachable!("the helper selected an Array element selection")
+        unreachable!("the helper selected an Array index check")
     };
-    *index = *base;
+    *index = base;
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "an Array index check result has the canonical Lace Int type")]
+fn index_check_rejects_a_wrong_result_type() {
+    let mut program = fixture();
+    array_instruction_mut(&mut program, "dynamic", ArrayCase::Check).result_type =
+        MonomorphicLIRType::Unit;
     program.assert_structural_invariants();
 }
 
@@ -258,12 +276,34 @@ fn selection_rejects_an_array_identity_that_does_not_match_its_base() {
 #[should_panic(expected = "an Array selection base has its retained structural type")]
 fn selection_rejects_a_wrong_typed_runtime_base() {
     let mut program = fixture();
-    let MonomorphicLIRInstructionKind::SelectArrayElement { base, index, .. } =
+    let checked_index = {
+        let MonomorphicLIRInstructionKind::SelectArrayElement { checked_index, .. } =
+            &array_instruction_mut(&mut program, "dynamic", ArrayCase::Select).kind
+        else {
+            unreachable!("the helper selected an Array element selection")
+        };
+        *checked_index
+    };
+    let MonomorphicLIRInstructionKind::SelectArrayElement { base, .. } =
         &mut array_instruction_mut(&mut program, "dynamic", ArrayCase::Select).kind
     else {
         unreachable!("the helper selected an Array element selection")
     };
-    *base = *index;
+    *base = checked_index;
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "an Array element operation index is produced by an instruction")]
+fn selection_rejects_an_unchecked_index_parameter() {
+    let mut program = fixture();
+    let raw_index = function_named(&program, "dynamic").parameters[1].value;
+    let MonomorphicLIRInstructionKind::SelectArrayElement { checked_index, .. } =
+        &mut array_instruction_mut(&mut program, "dynamic", ArrayCase::Select).kind
+    else {
+        unreachable!("the helper selected an Array element selection")
+    };
+    *checked_index = raw_index;
     program.assert_structural_invariants();
 }
 
@@ -296,11 +336,156 @@ fn selection_rejects_a_foreign_program_array_identity() {
     program.assert_structural_invariants();
 }
 
+#[test]
+fn functional_updates_accept_one_dynamic_or_distinct_known_indices() {
+    let mut dynamic = fixture();
+    replace_final_selection_with_update(&mut dynamic, "dynamic", &[0], &[2]);
+    dynamic.assert_structural_invariants();
+
+    let mut pair = fixture();
+    replace_final_selection_with_update(&mut pair, "pair", &[0, 1], &[1, 2]);
+    pair.assert_structural_invariants();
+
+    let mut unit_pair = fixture();
+    replace_final_selection_with_update(&mut unit_pair, "unit_pair", &[0, 1], &[1, 2]);
+    unit_pair.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a sealed Array update contains at least one replacement")]
+fn functional_update_rejects_an_empty_batch() {
+    let mut program = fixture();
+    replace_final_selection_with_update(&mut program, "dynamic", &[], &[]);
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "an Array update replacement has the structural element type")]
+fn functional_update_rejects_a_wrong_typed_replacement() {
+    let mut program = fixture();
+    replace_final_selection_with_update(&mut program, "dynamic", &[0], &[1]);
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a batched sealed Array update uses only statically known indices")]
+fn functional_batch_rejects_dynamic_indices() {
+    let mut program = fixture();
+    replace_final_selection_with_update(&mut program, "dynamic", &[0, 0], &[2, 2]);
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a batched sealed Array update contains pairwise-distinct indices")]
+fn functional_batch_rejects_equal_known_indices() {
+    let mut program = fixture();
+    replace_final_selection_with_update(&mut program, "known", &[0, 0], &[1, 1]);
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "an Array element operation uses a same-Array checked index")]
+fn functional_update_rejects_a_check_for_another_array() {
+    let mut program = fixture();
+    replace_final_selection_with_update(&mut program, "known", &[0], &[1]);
+    let other = program
+        .array_types
+        .iter()
+        .find(|array| array.count == 3)
+        .expect("the fixture retains one distinct positive Array")
+        .id;
+    let MonomorphicLIRInstructionKind::CheckArrayIndex { array, .. } =
+        &mut array_instruction_mut(&mut program, "known", ArrayCase::Check).kind
+    else {
+        unreachable!("the helper selected an Array index check")
+    };
+    *array = other;
+    program.assert_structural_invariants();
+}
+
 #[derive(Clone, Copy)]
 enum ArrayCase {
     Construct,
     Count,
+    Check,
     Select,
+}
+
+/// Recasts one source-derived final selection as a typed functional update.
+///
+/// Semantic integration owns construction of these operations in production.
+/// The validator tests deliberately assemble them from already sealed,
+/// dominating checks so each malformed case can isolate one backend invariant.
+fn replace_final_selection_with_update(
+    program: &mut MonomorphicLIRProgram,
+    function_name: &str,
+    check_ordinals: &[usize],
+    replacement_parameter_ordinals: &[usize],
+) {
+    assert_eq!(check_ordinals.len(), replacement_parameter_ordinals.len());
+    let (array, base, result, checks, replacements) = {
+        let function = function_named(program, function_name);
+        let checks = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter_map(|instruction| {
+                matches!(
+                    instruction.kind,
+                    MonomorphicLIRInstructionKind::CheckArrayIndex { .. }
+                )
+                .then_some(instruction.result)
+            })
+            .collect::<Vec<_>>();
+        let selection = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .rev()
+            .find(|instruction| {
+                matches!(
+                    instruction.kind,
+                    MonomorphicLIRInstructionKind::SelectArrayElement { .. }
+                )
+            })
+            .expect("the fixture function ends in an Array selection");
+        let MonomorphicLIRInstructionKind::SelectArrayElement { array, base, .. } = selection.kind
+        else {
+            unreachable!("the search selected an Array element selection")
+        };
+        let checks = check_ordinals
+            .iter()
+            .map(|ordinal| checks[*ordinal])
+            .collect::<Vec<_>>();
+        let replacements = replacement_parameter_ordinals
+            .iter()
+            .map(|ordinal| function.parameters[*ordinal].value)
+            .collect::<Vec<_>>();
+        (array, base, selection.result, checks, replacements)
+    };
+
+    let function = function_named_mut(program, function_name);
+    let instruction = function
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+        .find(|instruction| instruction.result == result)
+        .expect("the selected SSA result remains in its function");
+    instruction.result_type = MonomorphicLIRType::Array(array);
+    instruction.kind = MonomorphicLIRInstructionKind::UpdateArrayElements {
+        array,
+        base,
+        updates: checks
+            .into_iter()
+            .zip(replacements)
+            .map(|(checked_index, value)| MonomorphicLIRArrayElementUpdate {
+                checked_index,
+                value,
+            })
+            .collect(),
+    };
+    function.logical_result_type = MonomorphicLIRType::Array(array);
+    function.return_type = MonomorphicLIRType::Array(array);
 }
 
 fn array_instruction_mut<'program>(
@@ -321,6 +506,9 @@ fn array_instruction_mut<'program>(
                 ) | (
                     MonomorphicLIRInstructionKind::ArrayCount { .. },
                     ArrayCase::Count
+                ) | (
+                    MonomorphicLIRInstructionKind::CheckArrayIndex { .. },
+                    ArrayCase::Check
                 ) | (
                     MonomorphicLIRInstructionKind::SelectArrayElement { .. },
                     ArrayCase::Select

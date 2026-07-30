@@ -26,10 +26,12 @@
 //! Separate runtime-layout evidence records whether a carrier is needed; a
 //! zero-count Array has no physical containment edge to its element. One
 //! child-first structural ledger orders mixed tuple/Array dependencies, while
-//! construction, projection, count, and element selection retain only their
-//! checked logical operands. Selection bounds evidence is executable and
-//! specialization-complete: a backend either receives one exact in-range index
-//! or an obligation to guard the runtime index. This representation gives
+//! construction, projection, count, index checking, element selection, and
+//! functional element update retain only their checked logical operands. Index
+//! bounds evidence is executable and specialization-complete: a backend either
+//! receives one exact in-range index or an obligation to guard the runtime
+//! index. Selection and update reuse the checked result, so bounds behavior
+//! cannot drift between a read and its writeback. This representation gives
 //! backends complete type structure while leaving physical aggregation and
 //! zero-sized layout open.
 //!
@@ -1790,17 +1792,36 @@ impl MonomorphicLIRInstruction {
     }
 }
 
-/// Executable bounds evidence for one fixed-Array element selection.
+/// Executable bounds evidence for one fixed-Array index check.
 ///
 /// There is deliberately no deferred state at this boundary. A native backend
 /// may omit a guard only for the exact compile-time index retained by
-/// `KnownInBounds`; every other valid selection must guard its runtime operand.
+/// `KnownInBounds`; every other valid check must guard its runtime operand.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MonomorphicLIRArrayBoundsEvidence {
     /// Specialization proved this exact index lies within the closed Array.
     KnownInBounds { index: i128 },
     /// Native lowering must trap unless the runtime index lies within bounds.
     RuntimeGuardRequired,
+}
+
+/// One checked index and replacement value in a functional Array update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MonomorphicLIRArrayElementUpdate {
+    checked_index: MonomorphicLIRValueID,
+    value: MonomorphicLIRValueID,
+}
+
+impl MonomorphicLIRArrayElementUpdate {
+    /// Returns the same-Array checked index that designates the replaced element.
+    pub const fn checked_index(&self) -> MonomorphicLIRValueID {
+        self.checked_index
+    }
+
+    /// Returns the new logical element value.
+    pub const fn value(&self) -> MonomorphicLIRValueID {
+        self.value
+    }
 }
 
 /// Executable operations only; generic materialization has no counterpart.
@@ -1825,12 +1846,28 @@ pub enum MonomorphicLIRInstructionKind {
         array: MonomorphicLIRArrayID,
         evaluated_base: Option<MonomorphicLIRValueID>,
     },
-    /// Selects one logical Array element under complete bounds evidence.
+    /// Checks one logical Array index under complete bounds evidence.
+    CheckArrayIndex {
+        array: MonomorphicLIRArrayID,
+        index: MonomorphicLIRValueID,
+        bounds_evidence: MonomorphicLIRArrayBoundsEvidence,
+    },
+    /// Selects one logical Array element through a same-Array checked index.
     SelectArrayElement {
         array: MonomorphicLIRArrayID,
         base: MonomorphicLIRValueID,
-        index: MonomorphicLIRValueID,
-        bounds_evidence: MonomorphicLIRArrayBoundsEvidence,
+        checked_index: MonomorphicLIRValueID,
+    },
+    /// Produces a copy of an Array with one or more elements replaced.
+    ///
+    /// The operation leaves `base` unchanged. A single update may carry a
+    /// runtime-checked index; a batch has pairwise-distinct statically known
+    /// indices and therefore represents disjoint logical element places even
+    /// when the element type has no physical payload.
+    UpdateArrayElements {
+        array: MonomorphicLIRArrayID,
+        base: MonomorphicLIRValueID,
+        updates: Vec<MonomorphicLIRArrayElementUpdate>,
     },
     /// Selects one logical tuple element by zero-based position.
     ProjectTupleElement {
@@ -2767,14 +2804,12 @@ fn seal_instruction(
             array: body_sealing.type_identities.get_array(array_type.term()),
             evaluated_base: evaluated_base.map(|base| identities.get_value(base)),
         },
-        TypeSpecializedInstructionKind::SelectArrayElement {
+        TypeSpecializedInstructionKind::CheckArrayIndex {
             array_type,
-            base,
             index,
             bounds_evidence,
-        } => MonomorphicLIRInstructionKind::SelectArrayElement {
+        } => MonomorphicLIRInstructionKind::CheckArrayIndex {
             array: body_sealing.type_identities.get_array(array_type.term()),
-            base: identities.get_value(*base),
             index: identities.get_value(*index),
             bounds_evidence: match bounds_evidence {
                 TypeSpecializedArrayBoundsEvidence::KnownInBounds { index } => {
@@ -2784,6 +2819,30 @@ fn seal_instruction(
                     MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired
                 }
             },
+        },
+        TypeSpecializedInstructionKind::SelectArrayElement {
+            array_type,
+            base,
+            checked_index,
+        } => MonomorphicLIRInstructionKind::SelectArrayElement {
+            array: body_sealing.type_identities.get_array(array_type.term()),
+            base: identities.get_value(*base),
+            checked_index: identities.get_value(*checked_index),
+        },
+        TypeSpecializedInstructionKind::UpdateArrayElements {
+            array_type,
+            base,
+            updates,
+        } => MonomorphicLIRInstructionKind::UpdateArrayElements {
+            array: body_sealing.type_identities.get_array(array_type.term()),
+            base: identities.get_value(*base),
+            updates: updates
+                .iter()
+                .map(|update| MonomorphicLIRArrayElementUpdate {
+                    checked_index: identities.get_value(update.checked_index),
+                    value: identities.get_value(update.value),
+                })
+                .collect(),
         },
         TypeSpecializedInstructionKind::ProjectTupleElement { base, ordinal } => {
             MonomorphicLIRInstructionKind::ProjectTupleElement {

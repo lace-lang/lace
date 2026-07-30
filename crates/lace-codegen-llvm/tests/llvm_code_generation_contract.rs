@@ -819,7 +819,9 @@ fn only_called_function<'program>(
             | MonomorphicLIRInstructionKind::ConstructTuple { .. }
             | MonomorphicLIRInstructionKind::ConstructArray { .. }
             | MonomorphicLIRInstructionKind::ArrayCount { .. }
+            | MonomorphicLIRInstructionKind::CheckArrayIndex { .. }
             | MonomorphicLIRInstructionKind::SelectArrayElement { .. }
+            | MonomorphicLIRInstructionKind::UpdateArrayElements { .. }
             | MonomorphicLIRInstructionKind::ProjectTupleElement { .. }
             | MonomorphicLIRInstructionKind::UpdateTupleElement { .. }
             | MonomorphicLIRInstructionKind::ConstructStruct { .. }

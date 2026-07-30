@@ -1,0 +1,38 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// RUN: trap -- %{artifact}
+
+// An inout argument prepares and bounds-checks its complete place before the
+// next argument is evaluated. The C sidecar exits normally with status 42 if
+// that later argument runs, distinguishing incorrect ordering from the
+// required Array-bounds trap.
+
+foreign("C", symbol: "lace_fixture_forbidden_later_argument")
+unsafe func forbidden_later_argument();
+
+func later_argument() -> Int32
+{
+    unsafe forbidden_later_argument()
+    return 7
+}
+
+func replace(value: inout Int32, replacement: Int32)
+{
+    value = replacement
+}
+
+func invoke(values: inout Array<2, Int32>, index: Int)
+{
+    replace(inout values[index], later_argument())
+}
+
+func main() -> Int32
+{
+    var values: Array<2, Int32> = [0, 1]
+    invoke(inout values, 2)
+    return 0
+}

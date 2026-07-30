@@ -12,8 +12,8 @@
 use std::collections::HashSet;
 
 use lace_sema::{
-    HIRArrayCountBase, HIRArrayIndexBase, HIRBlock, HIRCallArgument, HIRControlTransferTargetID,
-    HIRExpression, HIRPlaceRootIdentity, HIRStatement, HIRWhileStatement,
+    HIRArrayCountBase, HIRBlock, HIRCallArgument, HIRControlTransferTargetID, HIRExpression,
+    HIRPlace, HIRPlaceRootIdentity, HIRStatement, HIRWhileStatement,
 };
 
 use crate::{
@@ -265,6 +265,7 @@ fn collect_mutated_roots(body: &HIRBlock, mutated: &mut HashSet<HIRPlaceRootIden
                 collect_expression_mutations(binding.initializer(), mutated)
             }
             HIRStatement::Assignment(assignment) => {
+                collect_place_preparation_mutations(assignment.destination(), mutated);
                 mutated.insert(assignment.destination().root_identity());
                 collect_expression_mutations(assignment.value(), mutated);
             }
@@ -313,8 +314,10 @@ fn collect_expression_mutations(
         | HIRExpression::Unit(_)
         | HIRExpression::BooleanLiteral(_)
         | HIRExpression::IntegerLiteral(_)
-        | HIRExpression::ParameterReference(_)
-        | HIRExpression::PlaceRead(_) => {}
+        | HIRExpression::ParameterReference(_) => {}
+        HIRExpression::PlaceRead(read) => {
+            collect_place_preparation_mutations(read.place(), mutated);
+        }
         HIRExpression::Coercion(coercion) => {
             collect_expression_mutations(coercion.operand(), mutated)
         }
@@ -325,6 +328,7 @@ fn collect_expression_mutations(
                         collect_expression_mutations(expression, mutated)
                     }
                     HIRCallArgument::Inout(argument) => {
+                        collect_place_preparation_mutations(argument.place(), mutated);
                         mutated.insert(argument.place().root_identity());
                     }
                 }
@@ -356,15 +360,16 @@ fn collect_expression_mutations(
                 collect_expression_mutations(element, mutated);
             }
         }
-        HIRExpression::ArrayCount(count) => {
-            if let HIRArrayCountBase::Value(base) = count.base() {
+        HIRExpression::ArrayCount(count) => match count.base() {
+            HIRArrayCountBase::Value(base) => {
                 collect_expression_mutations(base, mutated);
             }
-        }
+            HIRArrayCountBase::Place(place) => {
+                collect_place_preparation_mutations(place, mutated);
+            }
+        },
         HIRExpression::ArrayIndex(index) => {
-            if let HIRArrayIndexBase::Value(base) = index.base() {
-                collect_expression_mutations(base, mutated);
-            }
+            collect_expression_mutations(index.base(), mutated);
             collect_expression_mutations(index.index(), mutated);
         }
         HIRExpression::Match(matched) => {
@@ -372,6 +377,22 @@ fn collect_expression_mutations(
             for arm in matched.arms() {
                 collect_expression_mutations(arm.expression(), mutated);
             }
+        }
+    }
+}
+
+/// Records mutations performed while evaluating one place's Array indices.
+///
+/// A place root and its field/tuple edges are pure designations. Every Array
+/// edge owns an ordinary expression, however, and that expression may contain
+/// direct `inout` calls whose writebacks must become loop-carried roots.
+fn collect_place_preparation_mutations(
+    place: &HIRPlace,
+    mutated: &mut HashSet<HIRPlaceRootIdentity>,
+) {
+    for projection in place.projections() {
+        if let Some(array) = projection.as_array_element() {
+            collect_expression_mutations(array.index(), mutated);
         }
     }
 }

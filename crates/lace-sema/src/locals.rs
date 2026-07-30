@@ -24,22 +24,22 @@
 //! without reconstructing it from source syntax or repeating type analysis.
 //!
 //! Aggregate places retain one flattened path rooted in either a local binding
-//! or a direct mutable-borrow parameter rather than collapsing member access
-//! into a value. Every root-to-leaf edge carries its exact nominal field or
-//! tuple ordinal, input and output types, and source evidence. Nominal edges
-//! additionally retain declared mutability. Applying access capabilities along
-//! that sequence makes a path writable only when its root and every traversed
-//! field are writable; tuple edges preserve the capabilities they receive.
-//! Projections from by-value parameters, calls, and other value bases remain
-//! expression nodes, because a data value does not acquire storage identity
-//! merely by containing an aggregate component.
+//! or a direct mutable-borrow parameter rather than collapsing projection into
+//! a value. Every root-to-leaf edge carries exact input and output types plus
+//! the checked evidence specific to its operation: a nominal field identity, a
+//! tuple ordinal, or one owned fixed-Array index and bounds proof. Applying
+//! access capabilities along that sequence makes a path writable only when its
+//! root and every traversed field are writable; tuple and Array edges preserve
+//! the capabilities they receive. Projections from by-value parameters, calls,
+//! and other value bases remain expression nodes, because a data value does not
+//! acquire storage identity merely by containing an aggregate component.
 
 use lace_source::Span;
 
 use super::{
     local_scope::ReservedLocalBinding, named_member_projection::CheckedStoredFieldSelection,
-    CheckedTypeTerm, DeclRef, FieldID, HIRControlFlowSummary, HIRExpression, StoredFieldMutability,
-    TypeStore,
+    CheckedTypeTerm, DeclRef, FieldID, HIRArrayElementSelection, HIRControlFlowSummary,
+    HIRExpression, StoredFieldMutability, TypeStore,
 };
 
 /// Stable identity of one local binding within one checked function.
@@ -541,6 +541,18 @@ impl HIRPlace {
         }
     }
 
+    /// Returns exact root-to-leaf projection edges.
+    ///
+    /// Unprojected roots return an empty path. Consumers can therefore walk
+    /// place preparation and overlap evidence without reopening this enum or
+    /// manufacturing a projected wrapper.
+    pub fn projections(&self) -> &[HIRPlaceProjection] {
+        match self {
+            Self::Local(_) | Self::InoutParameter(_) => &[],
+            Self::Projected(place) => place.projections(),
+        }
+    }
+
     /// Extends this place through one checked owner-qualified field.
     pub(super) fn project_stored_field(self, projection: HIRStoredFieldPlaceProjection) -> Self {
         self.project(HIRPlaceProjection::StoredField(projection))
@@ -549,6 +561,11 @@ impl HIRPlace {
     /// Extends this place through one checked structural tuple element.
     pub(super) fn project_tuple_element(self, projection: HIRTupleElementPlaceProjection) -> Self {
         self.project(HIRPlaceProjection::TupleElement(projection))
+    }
+
+    /// Extends this place through one checked fixed-Array element.
+    pub(super) fn project_array_element(self, selection: HIRArrayElementSelection) -> Self {
+        self.project(HIRPlaceProjection::ArrayElement(selection))
     }
 
     /// Extends this place through one exact aggregate edge.
@@ -577,60 +594,73 @@ impl HIRPlace {
 }
 
 /// One exact edge in an aggregate place path.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HIRPlaceProjection {
     /// An owner-qualified field of one nominal struct.
     StoredField(HIRStoredFieldPlaceProjection),
     /// A zero-based element of one structural tuple.
     TupleElement(HIRTupleElementPlaceProjection),
+    /// One bounds-checked element of an authenticated fixed Array.
+    ArrayElement(HIRArrayElementSelection),
 }
 
 impl HIRPlaceProjection {
     /// Returns the complete source extent of this aggregate edge.
-    pub fn span(self) -> Span {
+    pub fn span(&self) -> Span {
         match self {
             Self::StoredField(projection) => projection.span(),
             Self::TupleElement(projection) => projection.span(),
+            Self::ArrayElement(selection) => selection.span(),
         }
     }
 
     /// Returns the aggregate type consumed by this edge.
-    pub fn base_type(self) -> CheckedTypeTerm {
+    pub fn base_type(&self) -> CheckedTypeTerm {
         match self {
             Self::StoredField(projection) => projection.base_type(),
             Self::TupleElement(projection) => projection.base_type(),
+            Self::ArrayElement(selection) => selection.array_type(),
         }
     }
 
     /// Returns the data type stored after traversing this edge.
-    pub fn stored_type(self) -> CheckedTypeTerm {
+    pub fn stored_type(&self) -> CheckedTypeTerm {
         match self {
             Self::StoredField(projection) => projection.stored_type(),
             Self::TupleElement(projection) => projection.stored_type(),
+            Self::ArrayElement(selection) => selection.element_type(),
         }
     }
 
     /// Returns this edge's nominal field evidence when it has one.
-    pub fn as_stored_field(self) -> Option<HIRStoredFieldPlaceProjection> {
+    pub fn as_stored_field(&self) -> Option<HIRStoredFieldPlaceProjection> {
         match self {
-            Self::StoredField(projection) => Some(projection),
-            Self::TupleElement(_) => None,
+            Self::StoredField(projection) => Some(*projection),
+            Self::TupleElement(_) | Self::ArrayElement(_) => None,
         }
     }
 
     /// Returns this edge's structural tuple evidence when it has one.
-    pub fn as_tuple_element(self) -> Option<HIRTupleElementPlaceProjection> {
+    pub fn as_tuple_element(&self) -> Option<HIRTupleElementPlaceProjection> {
         match self {
-            Self::StoredField(_) => None,
-            Self::TupleElement(projection) => Some(projection),
+            Self::StoredField(_) | Self::ArrayElement(_) => None,
+            Self::TupleElement(projection) => Some(*projection),
+        }
+    }
+
+    /// Returns this edge's checked Array selection when it has one.
+    pub fn as_array_element(&self) -> Option<&HIRArrayElementSelection> {
+        match self {
+            Self::StoredField(_) | Self::TupleElement(_) => None,
+            Self::ArrayElement(selection) => Some(selection),
         }
     }
 
     /// Refines root capabilities according to this exact aggregate edge.
-    fn project_capabilities(self, base: HIRPlaceCapabilities) -> HIRPlaceCapabilities {
+    fn project_capabilities(&self, base: HIRPlaceCapabilities) -> HIRPlaceCapabilities {
         match self {
             Self::StoredField(projection) => base.projected_through(projection.mutability()),
-            Self::TupleElement(_) => base,
+            Self::TupleElement(_) | Self::ArrayElement(_) => base,
         }
     }
 }
@@ -779,10 +809,11 @@ impl HIRTupleElementPlaceProjection {
 
 /// A nonempty aggregate-projection path rooted in checked storage.
 ///
-/// Nominal-field and structural-tuple edges coexist in one flattened
-/// root-to-leaf sequence. Generic lowering consumes them forward to emit reads
-/// and in reverse to rebuild updated aggregates; both operations start from or
-/// publish only the selected local or `inout` parameter's current SSA version.
+/// Nominal-field, structural-tuple, and fixed-Array-element edges coexist in
+/// one flattened root-to-leaf sequence. Generic lowering consumes them forward
+/// to evaluate selections and emit reads, then in reverse to rebuild updated
+/// aggregates. Both operations start from or publish only the selected local
+/// or `inout` parameter's current SSA version.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRProjectedPlace {
     root: HIRPlaceRoot,

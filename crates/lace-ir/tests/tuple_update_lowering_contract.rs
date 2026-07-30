@@ -1,11 +1,12 @@
 //! Public contracts for functional tuple-element update in Generic LIR.
 //!
 //! Source assignment designates a local-rooted place, while Generic LIR keeps
-//! the local's current contents as an SSA value. Lowering therefore captures
-//! every containing aggregate before the replacement expression, then rebuilds
+//! the local's current contents as an SSA value. Lowering evaluates the
+//! replacement, reads every then-current containing aggregate, and rebuilds
 //! nominal fields and structural tuple elements from the leaf upward. An
-//! `UpdateTupleElement` is a pure value operation: it preserves the old tuple,
-//! retains Unit as a logical operand, and carries the exact structural ordinal.
+//! `UpdateTupleElement` is a pure value operation: it preserves unaffected tuple
+//! elements, retains Unit as a logical operand, and carries the exact
+//! structural ordinal.
 
 use lace_ir::{
     dump_lir_program, lower_checked_program, monomorphize_lir, GenericLIRDeclarationID,
@@ -107,7 +108,7 @@ fn a_mixed_path_captures_forward_and_rebuilds_in_exact_reverse_order() {
 }
 
 #[test]
-fn a_mixed_path_captures_before_evaluating_one_effectful_rhs() {
+fn a_mixed_path_reads_containers_after_evaluating_one_effectful_rhs() {
     let lir = lower(
         "struct Leaf { var value: Int32 }\n\
          struct Envelope { var payload: Tuple<Unit, Leaf> }\n\
@@ -122,21 +123,21 @@ fn a_mixed_path_captures_before_evaluating_one_effectful_rhs() {
     let [input, source] = replace.parameters() else {
         panic!("replace should retain its aggregate and replacement inputs");
     };
-    let [project_payload, project_leaf, call, update_value, update_leaf, update_payload] =
+    let [call, project_payload, project_leaf, update_value, update_leaf, update_payload] =
         replace.blocks()[0].instructions()
     else {
-        panic!("mixed assignment should capture twice, call once, and rebuild three edges");
+        panic!("mixed assignment should call once, read twice, and rebuild three edges");
     };
 
-    let GenericLIRInstructionKind::ProjectField { base, .. } = project_payload.kind() else {
-        panic!("the outer nominal field should be captured before the RHS call");
-    };
-    assert_eq!(*base, input.value());
-    assert_tuple_projection(project_leaf, project_payload.result(), 1);
     let GenericLIRInstructionKind::Call { arguments, .. } = call.kind() else {
         panic!("the replacement expression should be evaluated exactly once");
     };
     assert_eq!(arguments, &[source.value()]);
+    let GenericLIRInstructionKind::ProjectField { base, .. } = project_payload.kind() else {
+        panic!("the outer nominal field should be read after the RHS call");
+    };
+    assert_eq!(*base, input.value());
+    assert_tuple_projection(project_leaf, project_payload.result(), 1);
     let GenericLIRInstructionKind::UpdateField { base, value, .. } = update_value.kind() else {
         panic!("the terminal Leaf field should be rebuilt after the RHS call");
     };

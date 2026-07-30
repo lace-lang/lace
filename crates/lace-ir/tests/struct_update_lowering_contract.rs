@@ -1,10 +1,11 @@
 //! Public contracts for functional stored-field update in Generic LIR.
 //!
 //! Source assignment still names a writable place, but Generic LIR represents
-//! every local as its current SSA value. A field write therefore captures the
-//! current aggregate path, evaluates its replacement against the unchanged
-//! local environment, rebuilds containing aggregates from the leaf upward,
-//! and publishes only the rebuilt root as the local's next version.
+//! every local as its current SSA value. A projected write therefore evaluates
+//! its replacement, reads the then-current containing aggregates, rebuilds them
+//! from the leaf upward, and publishes only the rebuilt root as the local's next
+//! version. Reading after the replacement preserves its mutations to disjoint
+//! storage beneath the same root.
 //! `UpdateField` is a value-producing operation; it never mutates its base or
 //! introduces address-backed storage.
 
@@ -22,7 +23,7 @@ mod kernel_environment;
 use kernel_environment::StandardKernelModule;
 
 #[test]
-fn nested_update_captures_containers_before_one_rhs_call_and_rebuilds_bottom_up() {
+fn nested_update_reads_containers_after_one_rhs_call_and_rebuilds_bottom_up() {
     let lir = lower(
         "struct Inner { var value: Int32 }\n\
          struct Outer { var inner: Inner }\n\
@@ -39,21 +40,21 @@ fn nested_update_captures_containers_before_one_rhs_call_and_rebuilds_bottom_up(
     let [input, source] = replace.parameters() else {
         panic!("replace should retain its aggregate and replacement inputs");
     };
-    let [capture_inner, call, update_value, update_inner] = replace.blocks()[0].instructions()
+    let [call, capture_inner, update_value, update_inner] = replace.blocks()[0].instructions()
     else {
-        panic!("nested replacement should capture, evaluate, and rebuild in four steps");
+        panic!("nested replacement should evaluate, read, and rebuild in four steps");
     };
 
+    let GenericLIRInstructionKind::Call { arguments, .. } = call.kind() else {
+        panic!("the replacement expression should be evaluated exactly once");
+    };
+    assert_eq!(arguments, &[source.value()]);
     assert_projection(
         capture_inner,
         input.value(),
         outer.fields()[0].id(),
         inner.type_(),
     );
-    let GenericLIRInstructionKind::Call { arguments, .. } = call.kind() else {
-        panic!("the replacement expression should be evaluated exactly once");
-    };
-    assert_eq!(arguments, &[source.value()]);
     assert_update(
         update_value,
         capture_inner.result(),
@@ -72,7 +73,7 @@ fn nested_update_captures_containers_before_one_rhs_call_and_rebuilds_bottom_up(
 
     let dump = dump_lir_program(&lir);
     assert!(dump.contains("project Outer.inner from %0 : Inner"));
-    assert!(dump.contains("update Inner.value in %2 with %3 : Inner"));
+    assert!(dump.contains("update Inner.value in %3 with %2 : Inner"));
     assert!(dump.contains("update Outer.inner in %0 with %4 : Outer"));
 }
 
