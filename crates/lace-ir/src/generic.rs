@@ -45,6 +45,9 @@
 //! construction, field projection, and functional field update explicitly.
 //! Updates produce rebuilt aggregate SSA values rather than implying mutable
 //! storage; specialization and physical layout remain later-phase decisions.
+//! Nominal payload-free enums likewise retain complete ordered cases under an
+//! owner-qualified identity. Case construction names that exact logical
+//! identity without selecting a tag value, width, or storage representation.
 //!
 //! Program assembly is crate-private. Consumers receive immutable handles and
 //! resolve them through [`GenericLIRProgram`], which makes ownership checks a
@@ -61,6 +64,7 @@ use lace_source::Span;
 use lace_target::{ForeignCallingConvention, TargetDescription};
 
 use crate::{
+    GenericLIREnumCase, GenericLIREnumCaseID, GenericLIREnumDefinition, GenericLIREnumID,
     GenericLIRFieldID, GenericLIRStoredField, GenericLIRStructDefinition,
     GenericLIRStructFieldInitializer, GenericLIRStructID, LIRForeignABICompatibilitySignature,
     LIRForeignABILoweringSignature, LIRForeignABIParameterSlot, LIRForeignABIResult,
@@ -296,6 +300,7 @@ pub struct GenericLIRProgram {
     modules: Vec<GenericLIRModule>,
     bindings: Vec<GenericLIRBinding>,
     declarations: Vec<GenericLIRDeclaration>,
+    enum_definitions: Vec<GenericLIREnumDefinition>,
     struct_definitions: Vec<GenericLIRStructDefinition>,
     functions: Vec<GenericLIRFunction>,
     generics: Vec<GenericLIRGeneric>,
@@ -323,6 +328,7 @@ pub(crate) struct GenericLIRProgramParts {
     pub(crate) modules: Vec<GenericLIRModule>,
     pub(crate) bindings: Vec<GenericLIRBinding>,
     pub(crate) declarations: Vec<GenericLIRDeclaration>,
+    pub(crate) enum_definitions: Vec<GenericLIREnumDefinition>,
     pub(crate) struct_definitions: Vec<GenericLIRStructDefinition>,
     pub(crate) functions: Vec<GenericLIRFunction>,
     pub(crate) generics: Vec<GenericLIRGeneric>,
@@ -362,6 +368,7 @@ impl GenericLIRProgram {
             modules: parts.modules,
             bindings: parts.bindings,
             declarations: parts.declarations,
+            enum_definitions: parts.enum_definitions,
             struct_definitions: parts.struct_definitions,
             functions: parts.functions,
             generics: parts.generics,
@@ -468,6 +475,26 @@ impl GenericLIRProgram {
         self.struct_definitions[index] = definition;
     }
 
+    /// Replaces one enum definition without resealing it for validator tests.
+    ///
+    /// The production builder publishes enum identity, canonical type, and
+    /// complete case inventory atomically. This test-only hook exposes exactly
+    /// that redundant record so adversarial contracts can prove the
+    /// publication validator independently recomputes each relationship.
+    #[cfg(test)]
+    pub(crate) fn replace_test_enum_definition(&mut self, definition: GenericLIREnumDefinition) {
+        let index = definition.id().index();
+        assert_eq!(
+            self.enum_definitions
+                .get(index)
+                .expect("a replacement enum belongs to this program")
+                .id(),
+            definition.id(),
+            "a replacement enum preserves its exact program-owned identity",
+        );
+        self.enum_definitions[index] = definition;
+    }
+
     /// Replaces one foreign metadata record and repeats the publication seal.
     ///
     /// Production construction cannot mutate a published program. This hook
@@ -524,8 +551,17 @@ impl GenericLIRProgram {
         ));
 
         let mut top_level_bindings = HashSet::new();
+        let mut presented_enums = HashSet::new();
         let mut presented_structs = HashSet::new();
         for module in &self.modules {
+            for enumeration in module.enums() {
+                self.enum_definition(*enumeration)
+                    .expect("module enums belong to their generic LIR program");
+                assert!(
+                    presented_enums.insert(*enumeration),
+                    "one enum appears at most once in module presentation membership"
+                );
+            }
             for structure in module.structs() {
                 self.struct_definition(*structure)
                     .expect("module structs belong to their generic LIR program");
@@ -550,6 +586,7 @@ impl GenericLIRProgram {
         for declaration in &self.declarations {
             self.assert_declaration_invariants(declaration);
         }
+        crate::generic_validation::assert_enum_definitions_are_well_formed(self);
         crate::generic_validation::assert_struct_definitions_are_well_formed(self);
         for generic in &self.generics {
             self.assert_generic_invariants(generic);
@@ -652,6 +689,7 @@ impl GenericLIRProgram {
         );
         assert_arena_ids!(self.bindings, GenericLIRBindingID, "binding");
         assert_arena_ids!(self.declarations, GenericLIRDeclarationID, "declaration");
+        assert_arena_ids!(self.enum_definitions, GenericLIREnumID, "enum definition");
         assert_arena_ids!(
             self.struct_definitions,
             GenericLIRStructID,
@@ -1063,6 +1101,12 @@ impl GenericLIRProgram {
                     .expect("struct content resolves its generic LIR definition");
                 assert_eq!(definition.declaration(), declaration.id());
             }
+            GenericLIRDeclarationKind::Enum(id) => {
+                let definition = self
+                    .enum_definition(id)
+                    .expect("enum content resolves its generic LIR definition");
+                assert_eq!(definition.declaration(), declaration.id());
+            }
             GenericLIRDeclarationKind::Function(id) => {
                 let function = self
                     .function(id)
@@ -1377,6 +1421,10 @@ impl GenericLIRProgram {
                 GenericLIRConcreteValue::NominalStructType(structure) => {
                     self.struct_definition(*structure)
                         .expect("nominal struct types belong to their generic LIR program");
+                }
+                GenericLIRConcreteValue::NominalEnumType(enumeration) => {
+                    self.enum_definition(*enumeration)
+                        .expect("nominal enum types belong to their generic LIR program");
                 }
                 GenericLIRConcreteValue::BuiltinType(_)
                 | GenericLIRConcreteValue::TargetCarrierType(_)
@@ -1747,6 +1795,16 @@ impl GenericLIRProgram {
         self.resolve(id.owner, id.index, &self.declarations)
     }
 
+    /// Resolves a nominal enum definition owned by this program.
+    pub fn enum_definition(&self, id: GenericLIREnumID) -> Option<&GenericLIREnumDefinition> {
+        self.resolve(id.owner, id.index(), &self.enum_definitions)
+    }
+
+    /// Resolves a payload-free case through its nominal owner and ordinal.
+    pub fn enum_case(&self, id: GenericLIREnumCaseID) -> Option<&GenericLIREnumCase> {
+        self.enum_definition(id.enumeration())?.case(id)
+    }
+
     /// Resolves a nominal struct definition owned by this program.
     ///
     pub fn struct_definition(&self, id: GenericLIRStructID) -> Option<&GenericLIRStructDefinition> {
@@ -1879,6 +1937,11 @@ impl GenericLIRProgram {
     /// Returns all declaration-content layers in stable arena order.
     pub fn declarations(&self) -> &[GenericLIRDeclaration] {
         &self.declarations
+    }
+
+    /// Returns all nominal enum definitions in stable arena order.
+    pub fn enum_definitions(&self) -> &[GenericLIREnumDefinition] {
+        &self.enum_definitions
     }
 
     /// Returns all nominal struct definitions in stable arena order.
@@ -2050,6 +2113,7 @@ fn foreign_abi_value_type_for_logical_type(
 pub struct GenericLIRModule {
     pub(crate) id: GenericLIRModuleID,
     pub(crate) source_span: Option<Span>,
+    pub(crate) enums: Vec<GenericLIREnumID>,
     pub(crate) structs: Vec<GenericLIRStructID>,
     pub(crate) bindings: Vec<GenericLIRBindingID>,
 }
@@ -2065,6 +2129,11 @@ impl GenericLIRModule {
     ///
     pub fn source_span(&self) -> Option<Span> {
         self.source_span
+    }
+
+    /// Returns nominal enums owned by this source module in kind-local order.
+    pub fn enums(&self) -> &[GenericLIREnumID] {
+        &self.enums
     }
 
     /// Returns nominal structs owned by this source module in kind-local order.
@@ -2171,6 +2240,8 @@ impl GenericLIRBinding {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GenericLIRDeclarationKind {
     Alias,
+    /// A nominal sum definition with its separate enum-owned identity.
+    Enum(GenericLIREnumID),
     /// A nominal product definition with its separate struct-owned identity.
     ///
     Struct(GenericLIRStructID),
@@ -2470,6 +2541,8 @@ pub enum GenericLIRConcreteValue {
     /// The canonical compile-time value denoting one nominal runtime type.
     ///
     NominalStructType(GenericLIRStructID),
+    /// The canonical compile-time value denoting one nominal enum type.
+    NominalEnumType(GenericLIREnumID),
     Universe(u32),
     ProtocolConstructor(GenericLIRProtocolConstructorID),
     ProtocolProposition(GenericLIRProtocolPropositionID),
@@ -3675,6 +3748,11 @@ pub enum GenericLIRInstructionKind {
         ///
         initializers: Vec<GenericLIRStructFieldInitializer>,
     },
+    /// Produces one payload-free nominal enum case.
+    ///
+    /// The case identity includes its nominal owner and flattened source
+    /// ordinal. No physical tag or payload operand exists at this boundary.
+    ConstructEnumCase { case: GenericLIREnumCaseID },
     /// Selects one exact logical field from an aggregate SSA value.
     ProjectField {
         /// The already-evaluated aggregate value being projected.

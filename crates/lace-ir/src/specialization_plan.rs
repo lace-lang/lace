@@ -8,13 +8,14 @@
 //! Planning does not clone executable bodies. It discovers reachable
 //! template/environment pairs, normalizes the compile-time facts that make up
 //! their keys, and records exact call edges. Closing runtime types also reserves
-//! exact nominal instances. A separate worklist closes their ordered stored
-//! fields and transitively discovers every contained nominal type, without
-//! copying unused generic-LIR definitions. Generic nominal applications
-//! reconstruct their source telescope from the closed specialization key.
-//! Nominal keys contain the canonical closed type as well as the source
-//! definition, so equal applications share one instance while distinct
-//! applications of the same template remain separate.
+//! exact nominal instances. Payload-free enum instances retain their complete
+//! case set without choosing a tag representation. A separate worklist closes
+//! struct instances' ordered stored fields and transitively discovers every
+//! contained nominal type, without copying unused generic-LIR definitions.
+//! Generic nominal applications reconstruct their source telescope from the
+//! closed specialization key. Nominal keys contain the canonical closed type
+//! as well as the source definition, so equal applications share one instance
+//! while distinct applications of the same template remain separate.
 //!
 //! The plan closes the type of every runtime definition, including block
 //! parameters, while retaining the source block and value identities that
@@ -53,11 +54,12 @@ use crate::{
     GenericLIRCompileTimeIntrinsic, GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind,
     GenericLIRCompileTimeTermType, GenericLIRConcreteValue, GenericLIRConformanceRequirementID,
     GenericLIRConformanceWitnessID, GenericLIRDeclarationID, GenericLIRDeclarationKind,
-    GenericLIREvidence, GenericLIRFieldID, GenericLIRForeignFunctionDeclarationID,
-    GenericLIRFunctionID, GenericLIRGenericID, GenericLIRImplementationID,
-    GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
-    GenericLIRProtocolConstructorID, GenericLIRRequirementImplementationReference,
-    GenericLIRStructID, GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
+    GenericLIREnumCaseID, GenericLIREnumID, GenericLIREvidence, GenericLIRFieldID,
+    GenericLIRForeignFunctionDeclarationID, GenericLIRFunctionID, GenericLIRGenericID,
+    GenericLIRImplementationID, GenericLIRInstructionKind, GenericLIRKernelIntrinsic,
+    GenericLIRProgram, GenericLIRProtocolConstructorID,
+    GenericLIRRequirementImplementationReference, GenericLIRStructID,
+    GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
     GenericLIRTargetOperationDeclarationID, GenericLIRType, GenericLIRValueID, LIRCallableEffects,
     LIRForeignSymbolContract, MonomorphizationPlanningError,
 };
@@ -105,6 +107,10 @@ define_plan_id!(
 define_plan_id!(
     /// Identifies one canonical exact-symbol contract used by reachable declarations.
     PlannedForeignSymbolContractID
+);
+define_plan_id!(
+    /// Identifies one closed nominal enum instance required by reachable code.
+    PlannedEnumInstanceID
 );
 define_plan_id!(
     /// Identifies one closed nominal struct instance required by native code.
@@ -470,6 +476,14 @@ pub(crate) struct PlannedInstructionClosure {
     pub(crate) result_type: CanonicalSpecializationTermID,
     pub(crate) materialization: Option<PlannedRuntimeMaterialization>,
     pub(crate) aggregate: Option<PlannedAggregateOperation>,
+    pub(crate) enum_case_construction: Option<PlannedEnumCaseConstruction>,
+}
+
+/// Exact nominal meaning retained for one payload-free case construction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PlannedEnumCaseConstruction {
+    pub(crate) enumeration: PlannedEnumInstanceID,
+    pub(crate) case: GenericLIREnumCaseID,
 }
 
 /// Exact nominal meaning retained for one reachable aggregate instruction.
@@ -491,6 +505,63 @@ pub(crate) enum PlannedAggregateOperation {
         structure: PlannedStructInstanceID,
         field: GenericLIRFieldID,
     },
+}
+
+/// A canonical runtime enum type paired with its source definition.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PlannedEnumSpecializationKey {
+    source: GenericLIREnumID,
+    type_: CanonicalSpecializationTermID,
+}
+
+impl PlannedEnumSpecializationKey {
+    /// Returns the generic-LIR definition being specialized.
+    pub const fn source(self) -> GenericLIREnumID {
+        self.source
+    }
+
+    /// Returns the canonical closed term denoting this nominal instance.
+    pub const fn type_(self) -> CanonicalSpecializationTermID {
+        self.type_
+    }
+}
+
+/// One exact source case retained in a planned enum instance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlannedEnumCaseClosure {
+    source: GenericLIREnumCaseID,
+}
+
+impl PlannedEnumCaseClosure {
+    /// Returns the owner-qualified generic-LIR case identity.
+    pub const fn source(self) -> GenericLIREnumCaseID {
+        self.source
+    }
+}
+
+/// One reachable payload-free nominal enum and its complete case inventory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlannedEnumInstance {
+    id: PlannedEnumInstanceID,
+    key: PlannedEnumSpecializationKey,
+    cases: Vec<PlannedEnumCaseClosure>,
+}
+
+impl PlannedEnumInstance {
+    /// Returns this instance's identity in the owning plan.
+    pub const fn id(&self) -> PlannedEnumInstanceID {
+        self.id
+    }
+
+    /// Returns the source definition and canonical closed type.
+    pub const fn key(&self) -> PlannedEnumSpecializationKey {
+        self.key
+    }
+
+    /// Returns cases in source definition order.
+    pub fn cases(&self) -> &[PlannedEnumCaseClosure] {
+        &self.cases
+    }
 }
 
 /// A canonical runtime type paired with the source nominal definition it closes.
@@ -593,6 +664,8 @@ pub enum CanonicalSpecializationValue {
     BuiltinType(GenericLIRBuiltinType),
     /// One closed target-carrier type identity with no copied ABI layout.
     TargetCarrierType(crate::GenericLIRTargetCarrier),
+    /// A closed enum type retaining its nominal generic-LIR identity.
+    NominalEnumType(GenericLIREnumID),
     /// A closed nominal type that preserves its source generic-LIR identity.
     ///
     NominalStructType(crate::GenericLIRStructID),
@@ -851,6 +924,7 @@ pub struct MonomorphizationPlan {
     target_operations: Vec<PlannedTargetOperation>,
     foreign_symbol_contracts: Vec<PlannedForeignSymbolContract>,
     external_callables: Vec<PlannedExternalCallable>,
+    enums: Vec<PlannedEnumInstance>,
     structs: Vec<PlannedStructInstance>,
     runtime_tuple_types: Vec<CanonicalSpecializationTermID>,
     terms: Vec<CanonicalSpecializationTerm>,
@@ -931,6 +1005,30 @@ impl MonomorphizationPlan {
     /// Returns both external kinds in deterministic global discovery order.
     pub fn external_callables(&self) -> &[PlannedExternalCallable] {
         &self.external_callables
+    }
+
+    /// Returns reachable enum instances in stable reservation order.
+    pub fn enum_instances(&self) -> &[PlannedEnumInstance] {
+        &self.enums
+    }
+
+    /// Resolves an enum instance only within this exact plan.
+    pub fn enum_instance(&self, id: PlannedEnumInstanceID) -> Option<&PlannedEnumInstance> {
+        (id.owner == self.id)
+            .then(|| self.enums.get(id.index))
+            .flatten()
+            .filter(|enumeration| enumeration.id == id)
+    }
+
+    /// Resolves the enum instance denoted by one plan-owned closed type.
+    pub fn enum_instance_for_type(
+        &self,
+        type_: CanonicalSpecializationTermID,
+    ) -> Option<&PlannedEnumInstance> {
+        self.term(type_)?;
+        self.enums
+            .iter()
+            .find(|instance| instance.key.type_ == type_)
     }
 
     /// Returns reachable nominal instances in stable reservation order.
@@ -1051,6 +1149,8 @@ struct Planner<'program> {
     foreign_symbol_contracts: Vec<PlannedForeignSymbolContract>,
     foreign_symbol_keys: HashMap<Vec<u8>, PlannedForeignSymbolContractID>,
     external_callables: Vec<PlannedExternalCallable>,
+    enums: Vec<PlannedEnumInstance>,
+    enum_keys: HashMap<PlannedEnumSpecializationKey, PlannedEnumInstanceID>,
     structs: Vec<PlannedStructInstance>,
     struct_keys: HashMap<PlannedStructSpecializationKey, PlannedStructInstanceID>,
     runtime_tuple_types: Vec<CanonicalSpecializationTermID>,
@@ -1101,6 +1201,8 @@ impl<'program> Planner<'program> {
             foreign_symbol_contracts: Vec::new(),
             foreign_symbol_keys: HashMap::new(),
             external_callables: Vec::new(),
+            enums: Vec::new(),
+            enum_keys: HashMap::new(),
             structs: Vec::new(),
             struct_keys: HashMap::new(),
             runtime_tuple_types: Vec::new(),
@@ -1159,6 +1261,7 @@ impl<'program> Planner<'program> {
             target_operations: self.target_operations,
             foreign_symbol_contracts: self.foreign_symbol_contracts,
             external_callables: self.external_callables,
+            enums: self.enums,
             structs: self.structs,
             runtime_tuple_types: self.runtime_tuple_types,
             terms: self.terms,
@@ -1383,6 +1486,10 @@ impl<'program> Planner<'program> {
     /// This separate traversal applies only at runtime type sites and follows
     /// structural tuple elements until it reaches nominal leaves.
     fn reserve_runtime_type_reachability(&mut self, closed: CanonicalSpecializationTermID) {
+        if let Some(enumeration) = self.enum_source_for_closed_type(closed) {
+            self.reserve_enum_instance(enumeration, closed);
+            return;
+        }
         if let Some(structure) = self.struct_source_for_closed_type(closed) {
             self.reserve_struct_instance(structure, closed);
             return;
@@ -1395,6 +1502,42 @@ impl<'program> Planner<'program> {
             if self.runtime_tuple_type_set.insert(closed) {
                 self.runtime_tuple_types.push(closed);
             }
+        }
+    }
+
+    fn reserve_enum_instance(
+        &mut self,
+        source: GenericLIREnumID,
+        type_: CanonicalSpecializationTermID,
+    ) -> PlannedEnumInstanceID {
+        let key = PlannedEnumSpecializationKey { source, type_ };
+        if let Some(existing) = self.enum_keys.get(&key) {
+            return *existing;
+        }
+        let definition = self
+            .program
+            .enum_definition(source)
+            .expect("a reachable enum type names a local generic-LIR definition");
+        let id = PlannedEnumInstanceID::new(self.id, self.enums.len());
+        let cases = definition
+            .cases()
+            .iter()
+            .map(|case| PlannedEnumCaseClosure { source: case.id() })
+            .collect();
+        self.enums.push(PlannedEnumInstance { id, key, cases });
+        self.enum_keys.insert(key, id);
+        id
+    }
+
+    fn enum_source_for_closed_type(
+        &self,
+        type_: CanonicalSpecializationTermID,
+    ) -> Option<GenericLIREnumID> {
+        match &self.terms[type_.index].kind {
+            CanonicalSpecializationTermKind::Concrete(
+                CanonicalSpecializationValue::NominalEnumType(enumeration),
+            ) => Some(*enumeration),
+            _ => None,
         }
     }
 
@@ -1527,6 +1670,10 @@ impl<'program> Planner<'program> {
         span: Option<Span>,
         lineage: &mut Vec<GenericLIRStructID>,
     ) -> Result<(), MonomorphizationPlanningError> {
+        if let Some(source) = self.enum_source_for_closed_type(closed) {
+            self.reserve_enum_instance(source, closed);
+            return Ok(());
+        }
         if let Some(source) = self.struct_source_for_closed_type(closed) {
             if lineage.contains(&source) {
                 return Err(self.diagnostic(
@@ -1825,6 +1972,7 @@ impl<'program> Planner<'program> {
                 )?;
                 let mut materialization = None;
                 let mut aggregate = None;
+                let mut enum_case_construction = None;
                 match instruction.kind() {
                     GenericLIRInstructionKind::UnitConstant
                     | GenericLIRInstructionKind::BooleanConstant(_)
@@ -1843,6 +1991,14 @@ impl<'program> Planner<'program> {
                                 .iter()
                                 .map(|initializer| initializer.field())
                                 .collect(),
+                        });
+                    }
+                    GenericLIRInstructionKind::ConstructEnumCase { case } => {
+                        let source = case.enumeration();
+                        let enumeration = self.reserve_enum_instance(source, result_type);
+                        enum_case_construction = Some(PlannedEnumCaseConstruction {
+                            enumeration,
+                            case: *case,
                         });
                     }
                     GenericLIRInstructionKind::ProjectField { base, field } => {
@@ -1881,6 +2037,7 @@ impl<'program> Planner<'program> {
                     result_type,
                     materialization,
                     aggregate,
+                    enum_case_construction,
                 });
             }
             closed_blocks.push(PlannedBlockClosure {
@@ -2309,6 +2466,9 @@ impl<'program> Planner<'program> {
                         }
                         GenericLIRConcreteValue::NominalStructType(structure) => {
                             CanonicalSpecializationValue::NominalStructType(*structure)
+                        }
+                        GenericLIRConcreteValue::NominalEnumType(enumeration) => {
+                            CanonicalSpecializationValue::NominalEnumType(*enumeration)
                         }
                         GenericLIRConcreteValue::Universe(level) => {
                             CanonicalSpecializationValue::Universe(*level)
@@ -2833,6 +2993,30 @@ impl MonomorphizationPlan {
                         }
                         (_, None) => {}
                     }
+                    match (source.kind(), closed.enum_case_construction) {
+                        (GenericLIRInstructionKind::ConstructEnumCase { case }, Some(planned)) => {
+                            let enumeration = self
+                                .enum_instance(planned.enumeration)
+                                .expect("a planned case construction names a planned enum");
+                            assert_eq!(enumeration.key().source(), case.enumeration());
+                            assert_eq!(enumeration.key().type_(), closed.result_type);
+                            assert_eq!(planned.case, *case);
+                            assert!(
+                                enumeration
+                                    .cases()
+                                    .iter()
+                                    .any(|closed_case| closed_case.source() == *case),
+                                "a planned construction case belongs to its complete enum closure",
+                            );
+                        }
+                        (GenericLIRInstructionKind::ConstructEnumCase { .. }, None) => {
+                            panic!("every enum construction has one planned case closure")
+                        }
+                        (_, Some(_)) => {
+                            panic!("only enum constructions carry planned case closure")
+                        }
+                        (_, None) => {}
+                    }
                     if let Some(PlannedRuntimeMaterialization::Int32 { source_term, .. }) =
                         closed.materialization
                     {
@@ -2841,6 +3025,37 @@ impl MonomorphizationPlan {
                     }
                 }
             }
+        }
+        for (index, enumeration) in self.enums.iter().enumerate() {
+            assert_eq!(
+                enumeration.id,
+                PlannedEnumInstanceID::new(self.id, index),
+                "planned enum identity matches its arena slot",
+            );
+            let source = program
+                .enum_definition(enumeration.key.source)
+                .expect("a planned enum key names a generic-LIR definition");
+            let term = self
+                .term(enumeration.key.type_)
+                .expect("a planned enum key retains a plan-owned type term");
+            assert!(
+                matches!(
+                    term.kind(),
+                    CanonicalSpecializationTermKind::Concrete(
+                        CanonicalSpecializationValue::NominalEnumType(id)
+                    ) if *id == source.id()
+                ),
+                "a planned enum key denotes its exact source definition",
+            );
+            assert_eq!(enumeration.cases.len(), source.cases().len());
+            assert!(
+                enumeration
+                    .cases
+                    .iter()
+                    .zip(source.cases())
+                    .all(|(closed, source)| closed.source == source.id()),
+                "a planned enum retains every source case in declaration order",
+            );
         }
         for (index, structure) in self.structs.iter().enumerate() {
             assert_eq!(

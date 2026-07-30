@@ -2,14 +2,14 @@
 //!
 //! Generic lowering constructs arena records incrementally, but every client of
 //! [`GenericLIRProgram`] receives a sealed graph. Two independent proof families
-//! meet at that boundary. Nominal validation checks complete struct templates,
-//! exact declaration and field identities, parametric logical type structure,
-//! and direct non-generic by-value containment. Closed generic runtime
-//! readiness and finite instantiated containment belong to specialization
-//! planning. Function validation checks each typed SSA CFG, including aggregate
-//! operations instantiated against their exact applied nominal type. A
-//! violation in either family is a compiler bug in lowering, never a source
-//! diagnostic.
+//! meet at that boundary. Nominal validation checks complete enum case sets and
+//! struct templates, exact declarations and owner-local member identities,
+//! parametric logical type structure, and direct non-generic by-value
+//! containment. Closed generic runtime readiness and finite instantiated
+//! containment belong to specialization planning. Function validation checks
+//! each typed SSA CFG, including nominal construction and aggregate operations
+//! instantiated against their exact applied type. A violation in either family
+//! is a compiler bug in lowering, never a source diagnostic.
 //!
 //! CFG proof proceeds in dependency order. It first inventories every block and
 //! value definition so duplicates cannot make later ledgers ambiguous, then
@@ -34,8 +34,10 @@ use crate::{
     LIRCallableEffects, LIRKernelCallContract,
 };
 
+mod enum_definitions;
 mod struct_definitions;
 
+pub(crate) use enum_definitions::assert_enum_definitions_are_well_formed;
 pub(crate) use struct_definitions::assert_struct_definitions_are_well_formed;
 
 /// Proves that one function can be published as well-formed generic LIR.
@@ -378,6 +380,9 @@ impl<'program> FunctionValidator<'program> {
                 initializers,
                 use_location,
             ),
+            GenericLIRInstructionKind::ConstructEnumCase { case } => {
+                self.validate_enum_case_construction(instruction.result_type(), *case)
+            }
             GenericLIRInstructionKind::ProjectField { base, field } => self
                 .validate_field_projection(instruction.result_type(), *base, *field, use_location),
             GenericLIRInstructionKind::UpdateField { base, field, value } => self
@@ -537,6 +542,28 @@ impl<'program> FunctionValidator<'program> {
                 "a struct initializer value has its instantiated stored-field type",
             );
         }
+    }
+
+    /// Joins a payload-free case operation to its exact nominal result type.
+    fn validate_enum_case_construction(
+        &self,
+        result_type: GenericLIRType,
+        case: crate::GenericLIREnumCaseID,
+    ) {
+        let definition = self
+            .program
+            .enum_definition(case.enumeration())
+            .expect("a constructed enum belongs to its generic LIR program");
+        definition
+            .case(case)
+            .expect("an enum construction retains exact owner-qualified case identity");
+        assert_eq!(
+            self.type_shape(result_type),
+            RuntimeType(TermShape::Concrete(ConcreteShape::NominalEnumType(
+                definition.id(),
+            ))),
+            "an enum construction result has its case owner's exact nominal type",
+        );
     }
 
     /// Proves nominal ownership, exact field identity, and operand availability.
@@ -1251,6 +1278,7 @@ enum ConcreteShape {
     },
     BuiltinType(GenericLIRBuiltinType),
     TargetCarrierType(crate::GenericLIRTargetCarrier),
+    NominalEnumType(crate::GenericLIREnumID),
     NominalStructType(crate::GenericLIRStructID),
     Universe(u32),
     ProtocolConstructor(crate::GenericLIRProtocolConstructorID),
@@ -1464,6 +1492,9 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
             }
             GenericLIRConcreteValue::NominalStructType(structure) => {
                 ConcreteShape::NominalStructType(*structure)
+            }
+            GenericLIRConcreteValue::NominalEnumType(enumeration) => {
+                ConcreteShape::NominalEnumType(*enumeration)
             }
             GenericLIRConcreteValue::Universe(level) => ConcreteShape::Universe(*level),
             GenericLIRConcreteValue::ProtocolConstructor(constructor) => {
@@ -1851,6 +1882,53 @@ mod tests {
         let mut make = function_named(&program, "make").clone();
         let construction_result = make.blocks[0].instructions[0].result;
         construction_initializers_mut(&mut make)[0].value = construction_result;
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "an enum construction result has its case owner's exact nominal type"
+    )]
+    fn enum_construction_rejects_an_equal_spelled_case_from_another_enum() {
+        let program = lower(enum_construction_fixture());
+        let foreign_case = enum_named(&program, "Other").cases()[0].id();
+        let mut make = function_named(&program, "make").clone();
+        let GenericLIRInstructionKind::ConstructEnumCase { case } =
+            &mut make.blocks[0].instructions[0].kind
+        else {
+            panic!("the enum construction fixture should contain one enum instruction")
+        };
+        *case = foreign_case;
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(expected = "an enum construction retains exact owner-qualified case identity")]
+    fn enum_construction_rejects_an_unknown_case_ordinal() {
+        let program = lower(enum_construction_fixture());
+        let owner = enum_named(&program, "Choice").id();
+        let mut make = function_named(&program, "make").clone();
+        let GenericLIRInstructionKind::ConstructEnumCase { case } =
+            &mut make.blocks[0].instructions[0].kind
+        else {
+            panic!("the enum construction fixture should contain one enum instruction")
+        };
+        *case = crate::GenericLIREnumCaseID::new(owner, 99);
+
+        assert_function_is_well_formed(&program, &make);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "an enum construction result has its case owner's exact nominal type"
+    )]
+    fn enum_construction_rejects_the_wrong_nominal_result_type() {
+        let program = lower(enum_construction_fixture());
+        let foreign_type = enum_named(&program, "Other").type_();
+        let mut make = function_named(&program, "make").clone();
+        make.blocks[0].instructions[0].result_type = foreign_type;
 
         assert_function_is_well_formed(&program, &make);
     }
@@ -2309,6 +2387,23 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} should lower to a struct definition"))
     }
 
+    fn enum_named<'program>(
+        program: &'program GenericLIRProgram,
+        name: &str,
+    ) -> &'program crate::GenericLIREnumDefinition {
+        program
+            .enum_definitions()
+            .iter()
+            .find(|definition| {
+                program
+                    .declaration(definition.declaration())
+                    .and_then(|declaration| program.binding(declaration.binding()))
+                    .and_then(|binding| binding.name().text())
+                    == Some(name)
+            })
+            .unwrap_or_else(|| panic!("{name} should lower to an enum definition"))
+    }
+
     fn construction_initializers_mut(
         function: &mut GenericLIRFunction,
     ) -> &mut Vec<GenericLIRStructFieldInitializer> {
@@ -2386,6 +2481,12 @@ mod tests {
          func make(value: Int32, marker: Unit) -> Pair {\n\
              return Pair(value: value, marker: marker)\n\
          }\n"
+    }
+
+    fn enum_construction_fixture() -> &'static str {
+        "enum Choice { case Same }\n\
+         enum Other { case Same }\n\
+         func make() -> Choice { return Choice.Same() }\n"
     }
 
     fn tuple_validation_fixture() -> &'static str {

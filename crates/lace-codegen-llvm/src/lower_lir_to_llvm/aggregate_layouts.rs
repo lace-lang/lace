@@ -264,6 +264,9 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
             MonomorphicLIRType::TargetInteger(type_) => backend_target.integer_type(type_).into(),
             MonomorphicLIRType::TargetPointer(type_) => backend_target.pointer_type(type_).into(),
             MonomorphicLIRType::Tuple(tuple) => self.tuple_type(tuple).into(),
+            MonomorphicLIRType::Enum(_) => {
+                unreachable!("LLVM enum readiness rejects enum storage")
+            }
             MonomorphicLIRType::Struct(structure) => self.struct_type(structure).into(),
         }
     }

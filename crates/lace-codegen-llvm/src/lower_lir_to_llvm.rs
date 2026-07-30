@@ -489,6 +489,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 Some(self.backend_target.pointer_type(type_).into())
             }
             MonomorphicLIRType::Tuple(tuple) => Some(self.aggregates.tuple_type(tuple).into()),
+            MonomorphicLIRType::Enum(_) => {
+                unreachable!("LLVM enum readiness rejects reachable enum types")
+            }
             MonomorphicLIRType::Struct(structure) => {
                 Some(self.aggregates.struct_type(structure).into())
             }
@@ -606,6 +609,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     | MonomorphicLIRType::Bool
                     | MonomorphicLIRType::TargetPointer(_)
                     | MonomorphicLIRType::Tuple(_)
+                    | MonomorphicLIRType::Enum(_)
                     | MonomorphicLIRType::Struct(_) => {
                         panic!("a sealed integer constant has an integer result type")
                     }
@@ -632,6 +636,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 initializers,
                 values_by_id,
             ),
+            MonomorphicLIRInstructionKind::ConstructEnumCase { .. } => {
+                unreachable!("LLVM enum readiness rejects enum construction")
+            }
             MonomorphicLIRInstructionKind::ProjectField { base, field } => {
                 self.lower_field_projection(instruction, *base, *field, values_by_id)
             }
@@ -1001,6 +1008,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             | MonomorphicLIRType::TargetInteger(_)
             | MonomorphicLIRType::TargetPointer(_)
             | MonomorphicLIRType::Tuple(_)
+            | MonomorphicLIRType::Enum(_)
             | MonomorphicLIRType::Struct(_) => {
                 format!("lace.value.{}", instruction.result().index())
             }
@@ -1023,6 +1031,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             | MonomorphicLIRType::TargetInteger(_)
             | MonomorphicLIRType::TargetPointer(_)
             | MonomorphicLIRType::Tuple(_)
+            | MonomorphicLIRType::Enum(_)
             | MonomorphicLIRType::Struct(_) => LoweredRuntimeValue::Materialized(
                 call.try_as_basic_value()
                     .expect_basic("a materialized LIR call returns an LLVM value"),

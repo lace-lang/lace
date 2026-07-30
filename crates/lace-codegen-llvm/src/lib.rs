@@ -8,15 +8,17 @@
 //! This crate consumes one sealed, program-owned monomorphic LIR graph and
 //! produces target artifacts through LLVM. Generic readiness is established
 //! before this boundary, so backend code cannot observe or reinterpret symbolic
-//! substitutions, evidence, or compile-time materialization. The current sealed
-//! value vocabulary—Bool, Int32, erased direct Unit, closed nominal structs,
-//! target-owned C/POSIX integers, authenticated target operations, and scalar
-//! foreign functions—has a complete physical lowering here. Target integer
-//! widths and foreign calling conventions come only from the compiler-neutral
-//! target description retained by monomorphic LIR; neither Rust carrier sizes,
-//! LLVM defaults, nor unrelated Lace built-ins participate in those choices.
-//! Foreign declarations remain unresolved until an explicit later link request
-//! supplies their native implementations.
+//! substitutions, evidence, or compile-time materialization. The physically
+//! supported sealed vocabulary—Bool, Int32, erased direct Unit, tuples, closed
+//! nominal structs, target-owned C/POSIX integers and pointers, authenticated
+//! target operations, and scalar foreign functions—has a complete lowering
+//! here. Logical payload-free enums deliberately arrive without tag or storage
+//! choices and are refused by a preflight before any LLVM state is created.
+//! Target integer widths and foreign calling conventions come only from the
+//! compiler-neutral target description retained by monomorphic LIR; neither
+//! Rust carrier sizes, LLVM defaults, nor unrelated Lace built-ins participate
+//! in those choices. Foreign declarations remain unresolved until an explicit
+//! later link request supplies their native implementations.
 //!
 //! Compiler-neutral target identity comes from `lace-target`. The adapter in
 //! this crate owns the LLVM-specific mapping from that identity to a target
@@ -43,12 +45,15 @@
 
 /// Generates one target artifact from a sealed monomorphic LIR program.
 ///
-/// The backend lowers the whole sealed program to LLVM IR, then materializes
-/// that module in the requested target format.
+/// The backend first rejects sealed logical forms whose physical
+/// representation is not yet defined. It otherwise lowers the whole program
+/// to LLVM IR and materializes that module in the requested target format.
 pub fn generate_target_artifact_with_llvm(
     lir_program: &MonomorphicLIRProgram,
     target_artifact_format: TargetArtifactFormat,
 ) -> Result<TargetArtifact, LLVMCodeGenerationError> {
+    llvm_runtime_readiness::validate_llvm_runtime_readiness(lir_program)?;
+
     // First join the separately sealed Lace and foreign inventories under
     // LLVM's one global namespace. Failure here is a structured unsupported
     // request, never an assertion inside private declaration lowering.
@@ -83,6 +88,7 @@ pub fn generate_target_artifact_with_llvm(
 
 mod backend_target;
 mod llvm_global_namespace;
+mod llvm_runtime_readiness;
 mod lower_lir_to_llvm;
 mod target_artifact;
 pub use target_artifact::{TargetArtifact, TargetArtifactFormat};

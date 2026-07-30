@@ -819,6 +819,7 @@ fn only_called_function<'program>(
             | MonomorphicLIRInstructionKind::ProjectTupleElement { .. }
             | MonomorphicLIRInstructionKind::UpdateTupleElement { .. }
             | MonomorphicLIRInstructionKind::ConstructStruct { .. }
+            | MonomorphicLIRInstructionKind::ConstructEnumCase { .. }
             | MonomorphicLIRInstructionKind::ProjectField { .. }
             | MonomorphicLIRInstructionKind::UpdateField { .. }
             | MonomorphicLIRInstructionKind::Call {

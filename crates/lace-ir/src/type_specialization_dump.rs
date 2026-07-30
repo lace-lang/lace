@@ -1,7 +1,8 @@
 //! Deterministic observation surface for the private type-specialized draft.
 //!
-//! Reachable nominal definitions render before executable bodies so forward
-//! field references can be inspected independently from reservation order.
+//! Reachable enum and struct definitions render before executable bodies so
+//! case inventories and forward field references can be inspected independently
+//! from reservation order.
 //! Stable block identity is printed independently from presentation order,
 //! entry role, and optional display metadata. Branches name only that identity
 //! and carry their ordered block arguments explicitly, matching the semantics
@@ -89,6 +90,20 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                 .join(", ")
         )
         .expect("writing to a string cannot fail");
+    }
+    for enumeration in &draft.enums {
+        writeln!(
+            output,
+            "enum {}@enum<{}> [type: {}]",
+            enum_name(draft, enumeration.source),
+            enumeration.id.index(),
+            format_term(draft.source, draft.plan, enumeration.type_.term()),
+        )
+        .expect("writing to a string cannot fail");
+        for case in &enumeration.cases {
+            writeln!(output, "  case #{} {}", case.id.ordinal(), case.name,)
+                .expect("writing to a string cannot fail");
+        }
     }
     for structure in &draft.structs {
         writeln!(
@@ -267,6 +282,22 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         )
                         .expect("writing to a string cannot fail");
                     }
+                    TypeSpecializedInstructionKind::ConstructEnumCase { case } => {
+                        let definition = draft
+                            .enum_definition(case.enumeration())
+                            .expect("a rendered enum construction belongs to its draft");
+                        let case = draft
+                            .enum_case(*case)
+                            .expect("a rendered enum construction retains exact case identity");
+                        writeln!(
+                            output,
+                            "    %{result} = construct case {}@enum<{}>.{} : {type_}",
+                            enum_name(draft, definition.source),
+                            definition.id.index(),
+                            case.name,
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     TypeSpecializedInstructionKind::ProjectField { base, field } => {
                         let definition = draft
                             .struct_definition(field.structure())
@@ -424,6 +455,27 @@ fn struct_name<'source>(
         .source
         .binding(declaration.binding())
         .expect("a source nominal declaration retains its binding")
+        .name()
+        .text()
+        .unwrap_or("<anonymous>")
+}
+
+fn enum_name<'source>(
+    draft: &TypeSpecializationDraft<'source>,
+    id: crate::GenericLIREnumID,
+) -> &'source str {
+    let definition = draft
+        .source
+        .enum_definition(id)
+        .expect("a draft enum identity retains its source definition");
+    let declaration = draft
+        .source
+        .declaration(definition.declaration())
+        .expect("a source enum definition retains its declaration");
+    draft
+        .source
+        .binding(declaration.binding())
+        .expect("a source enum declaration retains its binding")
         .name()
         .text()
         .unwrap_or("<anonymous>")

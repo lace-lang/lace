@@ -5581,9 +5581,14 @@ mod tests {
         let CompileError::LowerGenericLIR { source, .. } = lir_failure.error() else {
             panic!("enum HIR should reach the explicit generic-LIR capability boundary");
         };
-        assert!(source.diagnostics().iter().all(
-            |diagnostic| diagnostic.message() == "generic LIR does not lower nominal enums yet"
-        ));
+        assert_eq!(
+            source.diagnostics().len(),
+            4,
+            "only the four enum matches should remain beyond generic LIR",
+        );
+        assert!(source.diagnostics().iter().all(|diagnostic| {
+            diagnostic.message() == "generic LIR does not lower enum matches yet"
+        }));
 
         let cases = [
             (

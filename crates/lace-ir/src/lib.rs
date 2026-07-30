@@ -8,7 +8,8 @@
 //! [`GenericLIRProgram`] is the first backend-independent lowering boundary. It
 //! owns every identity that survives semantic checking and preserves generic
 //! wrappers, typed compile-time binders, specialization environments, protocol
-//! evidence, nominal struct definitions, and executable function templates.
+//! evidence, nominal enum and struct definitions, and executable function
+//! templates.
 //! Nothing in the representation borrows semantic arenas or asks a later phase
 //! to repeat name lookup, inference, overload resolution, or conformance
 //! selection.
@@ -48,6 +49,7 @@ mod generic_cfg_builder;
 #[cfg(any(test, feature = "cfg-test-support"))]
 mod generic_cfg_test_support;
 mod generic_dump;
+mod generic_enums;
 mod generic_lowering;
 mod generic_lowering_error;
 mod generic_structs;
@@ -68,6 +70,7 @@ mod type_specialization_dump;
 pub use foreign_abi::*;
 pub use generic::*;
 pub use generic_dump::dump_lir_program;
+pub use generic_enums::*;
 pub use generic_lowering::lower_checked_program;
 pub use generic_lowering_error::GenericLIRLoweringError;
 pub use generic_structs::*;

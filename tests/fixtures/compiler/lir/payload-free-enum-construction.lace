@@ -1,0 +1,24 @@
+// PROFILE: minimal-host-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
+
+enum Direction
+{
+    case North
+    case South
+}
+
+enum Empty {}
+
+func north() -> Direction
+{
+    return Direction.North()
+}
+
+// CHECK-LABEL: module
+// CHECK: enum Direction
+// CHECK-NEXT: case North
+// CHECK-NEXT: case South
+// CHECK-NEXT: enum Empty
+// CHECK-LABEL: function north -> Direction
+// CHECK: construct case Direction.North : Direction
+// CHECK-NOT: tag

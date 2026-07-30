@@ -923,8 +923,15 @@ impl CheckedFunctionCFGLowerer {
                     },
                 )
             }
-            HIRExpression::EnumCaseConstruction(_) => {
-                unreachable!("enum construction stops at generic-LIR readiness preflight")
+            HIRExpression::EnumCaseConstruction(construction) => {
+                let result_type =
+                    lowerer.lower_checked_type(construction.checked_type(), &self.normalization);
+                let case = lowerer.lower_enum_case(construction.case());
+                self.emit_instruction(
+                    result_type,
+                    Some(construction.span()),
+                    GenericLIRInstructionKind::ConstructEnumCase { case },
+                )
             }
             HIRExpression::Match(_) => {
                 unreachable!("enum matches stop at generic-LIR readiness preflight")

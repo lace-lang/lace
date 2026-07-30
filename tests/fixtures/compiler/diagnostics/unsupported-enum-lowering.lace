@@ -6,5 +6,13 @@ enum Direction
     case North
 }
 
-// CHECK: error: generic LIR does not lower nominal enums yet
-// CHECK-NEXT: unsupported-enum-lowering.lace:4:6: this enum is valid checked source but is outside the current generic-LIR vocabulary
+func classify(value: Direction) -> Int32
+{
+    return match value
+    {
+        case .North: 1
+    }
+}
+
+// CHECK: error: generic LIR does not lower enum matches yet
+// CHECK-NEXT: unsupported-enum-lowering.lace:11:12: this match is valid checked source but requires enum-aware LIR control flow

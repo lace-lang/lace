@@ -838,6 +838,22 @@ impl CheckedProgram {
         function.as_ref()
     }
 
+    /// Iterates every completed healthy function body in declaration-content order.
+    ///
+    /// Module presentation intentionally excludes implementation members, but
+    /// downstream whole-program readiness checks must still inspect them.
+    /// Sorting program-owned content IDs makes that inventory deterministic
+    /// without exposing semantic-query map order or asking clients to rebuild
+    /// declaration ownership.
+    pub fn function_definitions(&self) -> impl Iterator<Item = (DeclContentID, &HIRFunction)> {
+        let mut contents = self.semantic_database.checked_function_contents();
+        contents.sort_by_key(|content| content.index());
+        contents.into_iter().filter_map(|content| {
+            self.function_definition(content)
+                .map(|function| (content, function))
+        })
+    }
+
     /// Returns the completed dependent signature for an exact generic reference.
     ///
     /// The declaration reference includes its enclosing substitution environment;

@@ -377,6 +377,8 @@ enum TemplateTypeCarrier {
     Int,
     /// A target-owned logical leaf with no nominal by-value containment edge.
     TargetOwned,
+    /// A payload-free nominal sum, whose physical layout remains a later decision.
+    DirectEnum(crate::GenericLIREnumID),
     DirectStruct(GenericLIRStructID),
     /// A binder whose runtime meaning is supplied by a closed application.
     Binder,
@@ -439,6 +441,9 @@ fn template_type_carrier(
         GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::NominalStructType(
             structure,
         )) => TemplateTypeCarrier::DirectStruct(*structure),
+        GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::NominalEnumType(
+            enumeration,
+        )) => TemplateTypeCarrier::DirectEnum(*enumeration),
         GenericLIRCompileTimeTermKind::Binder(_) => TemplateTypeCarrier::Binder,
         GenericLIRCompileTimeTermKind::Specialization { declaration, .. } => {
             TemplateTypeCarrier::SpecializedStruct(
@@ -490,6 +495,16 @@ fn assert_stored_type_is_well_formed(
     boundary: StoredTypeBoundary,
 ) {
     match template_type_carrier(program, type_) {
+        TemplateTypeCarrier::DirectEnum(enumeration) => {
+            let definition = program
+                .enum_definition(enumeration)
+                .expect("an enum-valued field names a local nominal definition");
+            assert_eq!(
+                type_,
+                definition.type_(),
+                "an enum-valued field uses its target's canonical nominal type",
+            );
+        }
         TemplateTypeCarrier::DirectStruct(child) => {
             let child_definition = program
                 .struct_definition(child)
@@ -676,6 +691,7 @@ fn assert_acyclic_type(
         | TemplateTypeCarrier::Bool
         | TemplateTypeCarrier::Int32
         | TemplateTypeCarrier::Int
+        | TemplateTypeCarrier::DirectEnum(_)
         | TemplateTypeCarrier::TargetOwned
         | TemplateTypeCarrier::Binder
         | TemplateTypeCarrier::SpecializedStruct(_) => {}

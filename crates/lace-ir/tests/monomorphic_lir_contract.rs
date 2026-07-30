@@ -75,6 +75,7 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                             .iter()
                             .all(|initializer| initializer.value().function() == function.id()));
                     }
+                    MonomorphicLIRInstructionKind::ConstructEnumCase { .. } => {}
                     MonomorphicLIRInstructionKind::ProjectField { base, .. } => {
                         assert_eq!(base.function(), function.id());
                     }
@@ -499,6 +500,7 @@ fn assert_runtime_type(type_: MonomorphicLIRType) {
         MonomorphicLIRType::TargetInteger(_) => {}
         MonomorphicLIRType::TargetPointer(_) => {}
         MonomorphicLIRType::Tuple(_) => {}
+        MonomorphicLIRType::Enum(_) => {}
         MonomorphicLIRType::Struct(_) => {}
     }
 }

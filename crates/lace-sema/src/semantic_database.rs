@@ -240,6 +240,19 @@ impl SemanticDatabase {
         self.records.get(&query)
     }
 
+    /// Returns completed healthy function-body keys without exposing query-map order.
+    pub(crate) fn checked_function_contents(&self) -> Vec<DeclContentID> {
+        self.records
+            .iter()
+            .filter_map(|(query, record)| {
+                let SemanticQuery::CheckedFunction(content) = query else {
+                    return None;
+                };
+                matches!(record.fact(), SemanticFact::CheckedFunction(Some(_))).then_some(*content)
+            })
+            .collect()
+    }
+
     pub(crate) fn begin(&mut self, query: SemanticQuery) -> SemanticQueryEvaluation {
         match self.runtime.begin(query) {
             QueryEvaluation::Cached(memo) => {

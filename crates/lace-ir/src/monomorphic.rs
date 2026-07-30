@@ -24,6 +24,12 @@
 //! logical ordinal. This representation gives backends complete checked type
 //! structure while leaving physical aggregation and zero-sized layout open.
 //!
+//! Reachable payload-free enums cross as complete nominal definitions with
+//! owner-qualified case identities. Case construction produces the owning
+//! enum type, but this logical boundary chooses no tag number, width, or
+//! storage. A native backend must make that later representation decision
+//! explicitly or refuse the program.
+//!
 //! A function's control flow is identified independently from how its blocks
 //! happen to be ordered for presentation. Each block identity combines the
 //! exact monomorphic function with the stable index of its specialized source
@@ -54,6 +60,7 @@ use crate::specialization_plan_dump::format_witness;
 use crate::type_specialization::{
     materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedBlock,
     TypeSpecializedBlockID, TypeSpecializedBranchDestination, TypeSpecializedCallable,
+    TypeSpecializedEnumCaseID, TypeSpecializedEnumDefinition, TypeSpecializedEnumID,
     TypeSpecializedExternalCallable, TypeSpecializedFieldID, TypeSpecializedForeignFunction,
     TypeSpecializedFunction, TypeSpecializedFunctionID, TypeSpecializedInstruction,
     TypeSpecializedInstructionKind, TypeSpecializedStructConstructorID,
@@ -126,6 +133,50 @@ pub struct MonomorphicLIRFunctionID {
 impl MonomorphicLIRFunctionID {
     const fn new(owner: MonomorphicLIRProgramID, index: usize) -> Self {
         Self { owner, index }
+    }
+}
+
+/// Identifies one reachable nominal enum in a sealed program.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MonomorphicLIREnumID {
+    owner: MonomorphicLIRProgramID,
+    index: usize,
+}
+
+impl MonomorphicLIREnumID {
+    const fn new(owner: MonomorphicLIRProgramID, index: usize) -> Self {
+        Self { owner, index }
+    }
+
+    /// Returns the stable enum arena position within the owning program.
+    pub const fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Identifies one payload-free case by nominal owner and source ordinal.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MonomorphicLIREnumCaseID {
+    enumeration: MonomorphicLIREnumID,
+    ordinal: usize,
+}
+
+impl MonomorphicLIREnumCaseID {
+    const fn new(enumeration: MonomorphicLIREnumID, ordinal: usize) -> Self {
+        Self {
+            enumeration,
+            ordinal,
+        }
+    }
+
+    /// Returns the exact nominal enum that owns this case.
+    pub const fn enumeration(self) -> MonomorphicLIREnumID {
+        self.enumeration
+    }
+
+    /// Returns the case's source declaration ordinal.
+    pub const fn ordinal(self) -> usize {
+        self.ordinal
     }
 }
 
@@ -630,6 +681,7 @@ pub struct MonomorphicLIRProgram {
     target_description: TargetDescription,
     roots: Vec<MonomorphicLIRFunctionID>,
     tuple_types: Vec<MonomorphicLIRTupleType>,
+    enum_definitions: Vec<MonomorphicLIREnumDefinition>,
     struct_definitions: Vec<MonomorphicLIRStructDefinition>,
     pub(crate) foreign_symbol_contracts: Vec<MonomorphicLIRForeignSymbolContract>,
     pub(crate) foreign_functions: Vec<MonomorphicLIRForeignFunction>,
@@ -758,6 +810,27 @@ impl MonomorphicLIRProgram {
             .then(|| self.tuple_types.get(id.index))
             .flatten()
             .filter(|tuple| tuple.id == id)
+    }
+
+    /// Returns reachable enums in deterministic specialization-plan order.
+    pub fn enum_definitions(&self) -> &[MonomorphicLIREnumDefinition] {
+        &self.enum_definitions
+    }
+
+    /// Resolves an enum identity only within this exact program.
+    pub fn enum_definition(
+        &self,
+        id: MonomorphicLIREnumID,
+    ) -> Option<&MonomorphicLIREnumDefinition> {
+        (id.owner == self.id)
+            .then(|| self.enum_definitions.get(id.index))
+            .flatten()
+            .filter(|definition| definition.id == id)
+    }
+
+    /// Resolves one owner-qualified enum case exactly.
+    pub fn enum_case(&self, id: MonomorphicLIREnumCaseID) -> Option<&MonomorphicLIREnumCase> {
+        self.enum_definition(id.enumeration())?.case(id)
     }
 
     /// Returns reachable nominal definitions in deterministic plan order.
@@ -894,6 +967,82 @@ impl MonomorphicLIRTupleType {
     /// Returns ordered logical element types without physical erasure.
     pub fn elements(&self) -> &[MonomorphicLIRType] {
         &self.elements
+    }
+}
+
+/// One reachable nominal payload-free enum with complete source cases.
+#[derive(Debug)]
+pub struct MonomorphicLIREnumDefinition {
+    id: MonomorphicLIREnumID,
+    display_name: String,
+    source_span: Span,
+    indexed_case_count: usize,
+    cases: Vec<MonomorphicLIREnumCase>,
+}
+
+impl MonomorphicLIREnumDefinition {
+    /// Returns this definition's program-owned nominal identity.
+    pub const fn id(&self) -> MonomorphicLIREnumID {
+        self.id
+    }
+
+    /// Returns the exact closed value type denoted by this definition.
+    pub const fn type_(&self) -> MonomorphicLIRType {
+        MonomorphicLIRType::Enum(self.id)
+    }
+
+    /// Returns the source-facing name, which is diagnostic rather than identity.
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    /// Returns the complete source extent of the enum declaration.
+    pub const fn source_span(&self) -> Span {
+        self.source_span
+    }
+
+    /// Returns cases in flattened source declaration order.
+    pub fn cases(&self) -> &[MonomorphicLIREnumCase] {
+        &self.cases
+    }
+
+    /// Resolves a case only when owner, ordinal, and stored identity agree.
+    pub fn case(&self, id: MonomorphicLIREnumCaseID) -> Option<&MonomorphicLIREnumCase> {
+        (id.enumeration() == self.id)
+            .then(|| self.cases.get(id.ordinal()))
+            .flatten()
+            .filter(|case| case.id == id)
+    }
+}
+
+/// One payload-free case in a sealed nominal enum definition.
+#[derive(Debug)]
+pub struct MonomorphicLIREnumCase {
+    id: MonomorphicLIREnumCaseID,
+    name: String,
+    source_span: Span,
+    name_span: Span,
+}
+
+impl MonomorphicLIREnumCase {
+    /// Returns this case's exact nominal owner and ordinal.
+    pub const fn id(&self) -> MonomorphicLIREnumCaseID {
+        self.id
+    }
+
+    /// Returns the owner-local case spelling.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the complete source extent of this case occurrence.
+    pub const fn source_span(&self) -> Span {
+        self.source_span
+    }
+
+    /// Returns the source extent of the case name.
+    pub const fn name_span(&self) -> Span {
+        self.name_span
     }
 }
 
@@ -1111,6 +1260,8 @@ pub enum MonomorphicLIRType {
     TargetPointer(MonomorphicLIRTargetPointerType),
     /// One canonical nonempty structural tuple shape.
     Tuple(MonomorphicLIRTupleID),
+    /// One exact program-owned nominal payload-free enum instance.
+    Enum(MonomorphicLIREnumID),
     /// One exact program-owned nominal product instance.
     Struct(MonomorphicLIRStructID),
 }
@@ -1398,6 +1549,8 @@ pub enum MonomorphicLIRInstructionKind {
         /// One owner-qualified operand for every logical field, in order.
         initializers: Vec<MonomorphicLIRStructFieldInitializer>,
     },
+    /// Produces one exact payload-free nominal case value.
+    ConstructEnumCase { case: MonomorphicLIREnumCaseID },
     /// Reads one exact logical field from an aggregate SSA value.
     ProjectField {
         /// The already-evaluated aggregate value being projected.
@@ -1582,8 +1735,8 @@ fn seal_monomorphic_lir(
         })
         .expect("monomorphic LIR program identity space exhausted");
     let program_id = MonomorphicLIRProgramID(raw);
-    let struct_identities = MonomorphicTypeIdentityMap::predeclare(draft, program_id);
-    let tuple_types = struct_identities.seal_tuple_types(draft)?;
+    let type_identities = MonomorphicTypeIdentityMap::predeclare(draft, program_id);
+    let tuple_types = type_identities.seal_tuple_types(draft)?;
     let function_ids = draft
         .functions
         .iter()
@@ -1632,7 +1785,7 @@ fn seal_monomorphic_lir(
             seal_foreign_function(
                 draft,
                 foreign,
-                &struct_identities,
+                &type_identities,
                 &foreign_function_ids,
                 &foreign_symbol_contract_ids,
             )
@@ -1642,7 +1795,7 @@ fn seal_monomorphic_lir(
         .target_operations
         .iter()
         .map(|operation| {
-            seal_target_operation(draft, operation, &struct_identities, &target_operation_ids)
+            seal_target_operation(draft, operation, &type_identities, &target_operation_ids)
         })
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
     let reachable_external_callables = draft
@@ -1658,10 +1811,15 @@ fn seal_monomorphic_lir(
         })
         .collect();
 
+    let enum_definitions = draft
+        .enums
+        .iter()
+        .map(|definition| seal_enum_definition(draft, definition, &type_identities))
+        .collect::<Vec<_>>();
     let struct_definitions = draft
         .structs
         .iter()
-        .map(|definition| seal_struct_definition(draft, definition, &struct_identities))
+        .map(|definition| seal_struct_definition(draft, definition, &type_identities))
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
     let roots = draft
         .roots
@@ -1680,7 +1838,7 @@ fn seal_monomorphic_lir(
             seal_function(
                 draft,
                 function,
-                &struct_identities,
+                &type_identities,
                 &function_ids,
                 &foreign_function_ids,
                 &target_operation_ids,
@@ -1693,6 +1851,7 @@ fn seal_monomorphic_lir(
         target_description: draft.target_description,
         roots,
         tuple_types,
+        enum_definitions,
         struct_definitions,
         foreign_symbol_contracts,
         foreign_functions,
@@ -1708,7 +1867,7 @@ fn seal_monomorphic_lir(
 fn seal_foreign_function(
     draft: &TypeSpecializationDraft<'_>,
     foreign: &TypeSpecializedForeignFunction,
-    struct_identities: &MonomorphicTypeIdentityMap,
+    type_identities: &MonomorphicTypeIdentityMap,
     foreign_ids: &[MonomorphicLIRForeignFunctionID],
     symbol_ids: &[MonomorphicLIRForeignSymbolContractID],
 ) -> Result<MonomorphicLIRForeignFunction, MonomorphizationError> {
@@ -1732,7 +1891,7 @@ fn seal_foreign_function(
     let logical_types = foreign
         .parameters
         .iter()
-        .map(|parameter| seal_type(draft, struct_identities, parameter.type_, span))
+        .map(|parameter| seal_type(draft, type_identities, parameter.type_, span))
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
     let parameters = source
         .parameters()
@@ -1762,7 +1921,7 @@ fn seal_foreign_function(
             },
         )
         .collect::<Vec<_>>();
-    let result_type = seal_type(draft, struct_identities, foreign.return_type, span)?;
+    let result_type = seal_type(draft, type_identities, foreign.return_type, span)?;
     let symbol = draft
         .foreign_symbol_contract(foreign.linkage.symbol_contract)
         .expect("a specialized foreign linkage retains its canonical symbol contract");
@@ -1795,7 +1954,7 @@ fn seal_foreign_function(
 fn seal_target_operation(
     draft: &TypeSpecializationDraft<'_>,
     operation: &TypeSpecializedTargetOperation,
-    struct_identities: &MonomorphicTypeIdentityMap,
+    type_identities: &MonomorphicTypeIdentityMap,
     target_ids: &[MonomorphicLIRTargetOperationID],
 ) -> Result<MonomorphicLIRTargetOperation, MonomorphizationError> {
     let source = draft
@@ -1819,7 +1978,7 @@ fn seal_target_operation(
         .map(|parameter| {
             Ok(MonomorphicLIRTargetOperationParameter {
                 external_label: parameter.external_label.clone(),
-                type_: seal_type(draft, struct_identities, parameter.type_, span)?,
+                type_: seal_type(draft, type_identities, parameter.type_, span)?,
             })
         })
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
@@ -1836,7 +1995,7 @@ fn seal_target_operation(
         signature_span: source.signature_span(),
         parameters,
         effects: operation.effects,
-        result_type: seal_type(draft, struct_identities, operation.return_type, span)?,
+        result_type: seal_type(draft, type_identities, operation.return_type, span)?,
     })
 }
 
@@ -1860,6 +2019,50 @@ fn seal_external_callable(
                 .expect("the external ledger retains its specialized target identity");
             MonomorphicLIRExternalCallable::TargetOperation(target_ids[operation.planned.index()])
         }
+    }
+}
+
+/// Seals one complete payload-free enum after all enum IDs are available.
+fn seal_enum_definition(
+    draft: &TypeSpecializationDraft<'_>,
+    definition: &TypeSpecializedEnumDefinition,
+    identities: &MonomorphicTypeIdentityMap,
+) -> MonomorphicLIREnumDefinition {
+    let source = draft
+        .source
+        .enum_definition(definition.source)
+        .expect("a specialized enum retains its generic-LIR source");
+    assert_eq!(
+        draft
+            .enum_definition_for_type(definition.type_)
+            .map(|resolved| resolved.id),
+        Some(definition.id),
+        "a specialized enum owns its exact closed type",
+    );
+    assert_eq!(definition.cases.len(), source.cases().len());
+    let id = identities.get_enum(definition.id);
+    let cases = definition
+        .cases
+        .iter()
+        .zip(source.cases())
+        .map(|(case, source_case)| {
+            assert_eq!(case.source, source_case.id());
+            MonomorphicLIREnumCase {
+                id: identities.get_enum_case(draft, case.id),
+                name: case.name.clone(),
+                source_span: case.source_span,
+                name_span: case.name_span,
+            }
+        })
+        .collect();
+    MonomorphicLIREnumDefinition {
+        id,
+        display_name: declaration_name(draft.source, source.declaration())
+            .unwrap_or("<anonymous>")
+            .to_owned(),
+        source_span: source.source_span(),
+        indexed_case_count: source.cases().len(),
+        cases,
     }
 }
 
@@ -1937,7 +2140,7 @@ fn seal_struct_definition(
 /// draft and predeclared program identities needed to seal types and calls.
 struct MonomorphicBodySealingContext<'a, 'input> {
     draft: &'a TypeSpecializationDraft<'input>,
-    struct_identities: &'a MonomorphicTypeIdentityMap,
+    type_identities: &'a MonomorphicTypeIdentityMap,
     function_ids: &'a [MonomorphicLIRFunctionID],
     foreign_ids: &'a [MonomorphicLIRForeignFunctionID],
     target_ids: &'a [MonomorphicLIRTargetOperationID],
@@ -1951,7 +2154,7 @@ struct MonomorphicBodySealingContext<'a, 'input> {
 fn seal_function(
     draft: &TypeSpecializationDraft<'_>,
     function: &TypeSpecializedFunction,
-    struct_identities: &MonomorphicTypeIdentityMap,
+    type_identities: &MonomorphicTypeIdentityMap,
     function_ids: &[MonomorphicLIRFunctionID],
     foreign_ids: &[MonomorphicLIRForeignFunctionID],
     target_ids: &[MonomorphicLIRTargetOperationID],
@@ -1984,7 +2187,7 @@ fn seal_function(
     let function_span = function.source_span;
     let body_sealing = MonomorphicBodySealingContext {
         draft,
-        struct_identities,
+        type_identities,
         function_ids,
         foreign_ids,
         target_ids,
@@ -2000,16 +2203,11 @@ fn seal_function(
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("argument{ordinal}")),
                 value: identities.get_value(parameter.value),
-                type_: seal_type(draft, struct_identities, parameter.type_, function_span)?,
+                type_: seal_type(draft, type_identities, parameter.type_, function_span)?,
             })
         })
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
-    let return_type = seal_type(
-        draft,
-        struct_identities,
-        function.return_type,
-        function_span,
-    )?;
+    let return_type = seal_type(draft, type_identities, function.return_type, function_span)?;
     let evidence = function
         .evidence
         .iter()
@@ -2069,7 +2267,7 @@ fn seal_block(
                 value: identities.get_value(parameter.value),
                 type_: seal_type(
                     body_sealing.draft,
-                    body_sealing.struct_identities,
+                    body_sealing.type_identities,
                     parameter.type_,
                     span,
                 )?,
@@ -2145,23 +2343,30 @@ fn seal_instruction(
             initializers,
         } => MonomorphicLIRInstructionKind::ConstructStruct {
             constructor: body_sealing
-                .struct_identities
+                .type_identities
                 .get_constructor(body_sealing.draft, *constructor),
             initializers: initializers
                 .iter()
                 .map(|initializer| MonomorphicLIRStructFieldInitializer {
                     field: body_sealing
-                        .struct_identities
+                        .type_identities
                         .get_field(body_sealing.draft, initializer.field),
                     value: identities.get_value(initializer.value),
                 })
                 .collect(),
         },
+        TypeSpecializedInstructionKind::ConstructEnumCase { case } => {
+            MonomorphicLIRInstructionKind::ConstructEnumCase {
+                case: body_sealing
+                    .type_identities
+                    .get_enum_case(body_sealing.draft, *case),
+            }
+        }
         TypeSpecializedInstructionKind::ProjectField { base, field } => {
             MonomorphicLIRInstructionKind::ProjectField {
                 base: identities.get_value(*base),
                 field: body_sealing
-                    .struct_identities
+                    .type_identities
                     .get_field(body_sealing.draft, *field),
             }
         }
@@ -2169,7 +2374,7 @@ fn seal_instruction(
             MonomorphicLIRInstructionKind::UpdateField {
                 base: identities.get_value(*base),
                 field: body_sealing
-                    .struct_identities
+                    .type_identities
                     .get_field(body_sealing.draft, *field),
                 value: identities.get_value(*value),
             }
@@ -2198,7 +2403,7 @@ fn seal_instruction(
         result: identities.get_value(instruction.result),
         result_type: seal_type(
             body_sealing.draft,
-            body_sealing.struct_identities,
+            body_sealing.type_identities,
             instruction.result_type,
             span,
         )?,
@@ -2277,6 +2482,7 @@ fn seal_terminator(
 // structural tuples resolve through their canonical closed term. Neither path
 // reconstructs identity from an equal-looking field or element sequence.
 struct MonomorphicTypeIdentityMap {
+    enums: HashMap<TypeSpecializedEnumID, MonomorphicLIREnumID>,
     structs: HashMap<TypeSpecializedStructID, MonomorphicLIRStructID>,
     tuples: HashMap<CanonicalSpecializationTermID, MonomorphicLIRTupleID>,
     tuple_terms: Vec<CanonicalSpecializationTermID>,
@@ -2288,6 +2494,19 @@ impl MonomorphicTypeIdentityMap {
         draft: &TypeSpecializationDraft<'_>,
         output_program: MonomorphicLIRProgramID,
     ) -> Self {
+        let mut enums = HashMap::new();
+        for (index, definition) in draft.enums.iter().enumerate() {
+            assert_eq!(
+                definition.planned_instance.index(),
+                index,
+                "type-specialized enum presentation follows planned arena order",
+            );
+            let output = MonomorphicLIREnumID::new(output_program, index);
+            assert!(
+                enums.insert(definition.id, output).is_none(),
+                "a type-specialized enum identity is declared once",
+            );
+        }
         let mut structs = HashMap::new();
         for (index, definition) in draft.structs.iter().enumerate() {
             assert_eq!(
@@ -2338,6 +2557,7 @@ impl MonomorphicTypeIdentityMap {
             tuple_terms.push(term.id());
         }
         Self {
+            enums,
             structs,
             tuples,
             tuple_terms,
@@ -2370,6 +2590,33 @@ impl MonomorphicTypeIdentityMap {
                 })
             })
             .collect()
+    }
+
+    fn get_enum(&self, source: TypeSpecializedEnumID) -> MonomorphicLIREnumID {
+        *self
+            .enums
+            .get(&source)
+            .expect("every specialized enum reference names a declared enum")
+    }
+
+    fn find_enum_for_type(
+        &self,
+        draft: &TypeSpecializationDraft<'_>,
+        type_: TypeSpecializedType,
+    ) -> Option<MonomorphicLIREnumID> {
+        let definition = draft.enum_definition_for_type(type_)?;
+        Some(self.get_enum(definition.id))
+    }
+
+    fn get_enum_case(
+        &self,
+        draft: &TypeSpecializationDraft<'_>,
+        source: TypeSpecializedEnumCaseID,
+    ) -> MonomorphicLIREnumCaseID {
+        draft
+            .enum_case(source)
+            .expect("a specialized enum case names one exact case");
+        MonomorphicLIREnumCaseID::new(self.get_enum(source.enumeration()), source.ordinal())
     }
 
     /// Resolves one predeclared specialized nominal identity exactly.
@@ -2585,7 +2832,7 @@ fn seal_origin(
 ///
 fn seal_type(
     draft: &TypeSpecializationDraft<'_>,
-    struct_identities: &MonomorphicTypeIdentityMap,
+    type_identities: &MonomorphicTypeIdentityMap,
     type_: TypeSpecializedType,
     span: Option<Span>,
 ) -> Result<MonomorphicLIRType, MonomorphizationError> {
@@ -2598,7 +2845,10 @@ fn seal_type(
     // or by a closed generic application. Resolve both through the exact plan
     // key before interpreting the remaining structural runtime vocabulary.
     //
-    if let Some(structure) = struct_identities.find_struct_for_type(draft, type_) {
+    if let Some(enumeration) = type_identities.find_enum_for_type(draft, type_) {
+        return Ok(MonomorphicLIRType::Enum(enumeration));
+    }
+    if let Some(structure) = type_identities.find_struct_for_type(draft, type_) {
         return Ok(MonomorphicLIRType::Struct(structure));
     }
 
@@ -2646,12 +2896,15 @@ fn seal_type(
                 "the empty structural product seals as canonical Unit"
             );
             Ok(MonomorphicLIRType::Tuple(
-                struct_identities.get_tuple(type_.term()),
+                type_identities.get_tuple(type_.term()),
             ))
         }
         CanonicalSpecializationTermKind::Concrete(
             CanonicalSpecializationValue::NominalStructType(_),
         ) => panic!("a reachable direct nominal type has one exact planned instance"),
+        CanonicalSpecializationTermKind::Concrete(
+            CanonicalSpecializationValue::NominalEnumType(_),
+        ) => panic!("a reachable direct enum type has one exact planned instance"),
         CanonicalSpecializationTermKind::FunctionType { .. } => Err(readiness_error(
             "monomorphic LIR does not support first-class function values yet",
             "this runtime use of a function type requires function-value representation and ABI lowering",

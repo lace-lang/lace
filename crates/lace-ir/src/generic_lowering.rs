@@ -21,8 +21,9 @@
 //! # Approach
 //!
 //! [`lower_checked_program`] first consults semantic runtime readiness for
-//! concrete non-generic structs and rejects nominal enums until generic LIR has
-//! independent enum/case identities. Generic structs instead cross this
+//! concrete non-generic structs and rejects enum matches until generic LIR has
+//! sum-aware control flow. Enum definitions and construction cross this
+//! boundary through owner-qualified nominal identities. Generic structs cross
 //! boundary as binder-bearing templates: their eventual runtime shape depends
 //! on the closed application selected by a reachable use, so the specialization
 //! planner owns that later readiness judgment. Target carriers and pointers
@@ -65,15 +66,15 @@ use lace_sema::{
     BuiltinType, CallableEffects, CheckedModuleProvenance, CheckedProgram, CheckedTypeTerm,
     CompileTimeIntrinsic, CompileTimeNormalForm, ConcreteValue, ConformanceEvidence,
     ConformanceWitnessID, DeclBindingID, DeclContentID, DeclContentKind, DeclName, DeclOrigin,
-    DeclRef, EnvironmentModuleRole, FieldID, ForeignABIResult, ForeignABIValueType,
-    ForeignFunctionID, GenericConformanceRequirement, GenericParameterSignature, HIRBlock,
-    HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace, HIRStatement,
-    ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment,
-    ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature, SemanticFact, SemanticQuery,
-    StoredFieldMutability, StructDefinition, StructID, StructRuntimeReadiness, StructSignature,
-    SubstitutionEnvironment, SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier,
-    TargetOperation, TargetOperationID, TargetPointerConstructorID, TypeConvertibilityWitness,
-    TypeData, TypeID,
+    DeclRef, EnumCaseID, EnumDefinition, EnumID, EnvironmentModuleRole, FieldID, ForeignABIResult,
+    ForeignABIValueType, ForeignFunctionID, GenericConformanceRequirement,
+    GenericParameterSignature, HIRBlock, HIRDeclaration, HIRExpression, HIRFunction,
+    HIRFunctionCompletion, HIRPlace, HIRStatement, ImplementationKind, KernelIntrinsic,
+    NeutralCompileTimeTerm, NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID,
+    ProtocolSignature, SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition,
+    StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
+    SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier, TargetOperation,
+    TargetOperationID, TargetPointerConstructorID, TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -125,19 +126,16 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
     let mut diagnosed_terminal_fields = HashSet::new();
     let mut diagnostics = Vec::new();
 
-    // Semantic HIR owns payload-free enum meaning before the generic-LIR
-    // vocabulary owns stable enum and case identities. Reject that complete
-    // inventory here so later lowering never silently erases a nominal sum or
-    // mistakes its eventual physical tag for semantic identity.
-    for definition in program.enums().definitions() {
-        diagnostics.push(Diagnostic::new(
-            Severity::Error,
-            "generic LIR does not lower nominal enums yet",
-            Label::new(
-                definition.name_span(),
-                "this enum is valid checked source but is outside the current generic-LIR vocabulary",
-            ),
-        ));
+    // Definitions and payload-free construction are ordinary generic-LIR
+    // values. Match control flow remains outside this checkpoint, so inspect
+    // every completed function fact—including implementation members absent
+    // from module presentation—before the lowerer's internal match barriers
+    // can become reachable.
+    for (_, function) in program.function_definitions() {
+        collect_unsupported_matches(function.body(), &mut diagnostics);
+        if let HIRFunctionCompletion::ImplicitUnitReturn(completion) = function.completion() {
+            collect_unsupported_matches_in_expression(completion.expression(), &mut diagnostics);
+        }
     }
 
     for definition in program.structs().definitions() {
@@ -220,6 +218,119 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
     diagnostics
 }
 
+/// Finds every match in one source-ordered HIR block and its scrap expansions.
+///
+/// Each match node emits exactly one diagnostic before its scrutinee and arms
+/// are searched for nested matches. Recursive statement bodies and every
+/// ordered scrap definition follow the same rule, giving readiness a complete,
+/// deterministic traversal without treating the containing function twice.
+fn collect_unsupported_matches(block: &HIRBlock, diagnostics: &mut Vec<Diagnostic>) {
+    for statement in block.statements() {
+        match statement {
+            HIRStatement::Expression(statement) => {
+                collect_unsupported_matches_in_expression(statement.expression(), diagnostics)
+            }
+            HIRStatement::Binding(binding) => {
+                collect_unsupported_matches_in_expression(binding.initializer(), diagnostics)
+            }
+            HIRStatement::Assignment(assignment) => {
+                collect_unsupported_matches_in_expression(assignment.value(), diagnostics)
+            }
+            HIRStatement::Conditional(conditional) => {
+                for arm in conditional.arms() {
+                    collect_unsupported_matches_in_expression(arm.condition(), diagnostics);
+                    collect_unsupported_matches(arm.body(), diagnostics);
+                }
+                if let Some(block) = conditional.else_block() {
+                    collect_unsupported_matches(block, diagnostics);
+                }
+            }
+            HIRStatement::Match(matched) => {
+                diagnostics.push(unsupported_match_diagnostic(matched.span()));
+                collect_unsupported_matches_in_expression(matched.scrutinee(), diagnostics);
+                for arm in matched.arms() {
+                    collect_unsupported_matches(arm.body(), diagnostics);
+                }
+            }
+            HIRStatement::While(loop_statement) => {
+                collect_unsupported_matches_in_expression(loop_statement.condition(), diagnostics);
+                collect_unsupported_matches(loop_statement.body(), diagnostics);
+            }
+            HIRStatement::Return(returned) => {
+                collect_unsupported_matches_in_expression(returned.expression(), diagnostics)
+            }
+            HIRStatement::ScrapReference(scrap) => {
+                for body in scrap.definition_bodies() {
+                    collect_unsupported_matches(body, diagnostics);
+                }
+            }
+        }
+    }
+}
+
+/// Finds matches nested anywhere inside one already-checked expression.
+///
+/// Match arms recurse after their owning match is diagnosed. All other
+/// expression forms visit their ordered child expressions exactly once; leaf
+/// values, case construction, parameter references, and place reads contain no
+/// nested expression-owned control flow.
+fn collect_unsupported_matches_in_expression(
+    expression: &HIRExpression,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match expression {
+        HIRExpression::Error(_)
+        | HIRExpression::Unit(_)
+        | HIRExpression::BooleanLiteral(_)
+        | HIRExpression::IntegerLiteral(_)
+        | HIRExpression::ParameterReference(_)
+        | HIRExpression::EnumCaseConstruction(_) => {}
+        HIRExpression::Coercion(coercion) => {
+            collect_unsupported_matches_in_expression(coercion.operand(), diagnostics)
+        }
+        HIRExpression::PlaceRead(_) => {}
+        HIRExpression::StoredFieldProjection(projection) => {
+            collect_unsupported_matches_in_expression(projection.base(), diagnostics)
+        }
+        HIRExpression::TupleElementProjection(projection) => {
+            collect_unsupported_matches_in_expression(projection.base(), diagnostics)
+        }
+        HIRExpression::Call(call) => {
+            for argument in call.arguments() {
+                collect_unsupported_matches_in_expression(argument, diagnostics);
+            }
+        }
+        HIRExpression::StructConstruction(construction) => {
+            for initializer in construction.initializers() {
+                collect_unsupported_matches_in_expression(initializer.value(), diagnostics);
+            }
+        }
+        HIRExpression::Tuple(tuple) => {
+            for element in tuple.elements() {
+                collect_unsupported_matches_in_expression(element, diagnostics);
+            }
+        }
+        HIRExpression::Match(matched) => {
+            diagnostics.push(unsupported_match_diagnostic(matched.span()));
+            collect_unsupported_matches_in_expression(matched.scrutinee(), diagnostics);
+            for arm in matched.arms() {
+                collect_unsupported_matches_in_expression(arm.expression(), diagnostics);
+            }
+        }
+    }
+}
+
+fn unsupported_match_diagnostic(span: Span) -> Diagnostic {
+    Diagnostic::new(
+        Severity::Error,
+        "generic LIR does not lower enum matches yet",
+        Label::new(
+            span,
+            "this match is valid checked source but requires enum-aware LIR control flow",
+        ),
+    )
+}
+
 type RequirementKey = (DeclContentID, usize);
 type TermKey = (GenericLIRCompileTimeTermType, GenericLIRCompileTimeTermKind);
 type PropositionKey = (
@@ -272,6 +383,7 @@ struct Lowerer<'program> {
     modules: Vec<GenericLIRModule>,
     bindings: Vec<Option<GenericLIRBinding>>,
     declarations: Vec<Option<GenericLIRDeclaration>>,
+    enum_definitions: Vec<Option<GenericLIREnumDefinition>>,
     struct_definitions: Vec<Option<GenericLIRStructDefinition>>,
     functions: Vec<Option<GenericLIRFunction>>,
     generics: Vec<Option<GenericLIRGeneric>>,
@@ -296,6 +408,8 @@ struct Lowerer<'program> {
     binding_keys: Vec<DeclBindingID>,
     declaration_ids: HashMap<DeclContentID, GenericLIRDeclarationID>,
     declaration_keys: Vec<DeclContentID>,
+    enum_ids: HashMap<EnumID, GenericLIREnumID>,
+    enum_keys: Vec<EnumID>,
     struct_ids: HashMap<StructID, GenericLIRStructID>,
     struct_keys: Vec<StructID>,
     function_ids: HashMap<DeclContentID, GenericLIRFunctionID>,
@@ -366,6 +480,7 @@ impl<'program> Lowerer<'program> {
             modules: Vec::new(),
             bindings: Vec::new(),
             declarations: Vec::new(),
+            enum_definitions: Vec::new(),
             struct_definitions: Vec::new(),
             functions: Vec::new(),
             generics: Vec::new(),
@@ -386,6 +501,8 @@ impl<'program> Lowerer<'program> {
             binding_keys: Vec::new(),
             declaration_ids: HashMap::new(),
             declaration_keys: Vec::new(),
+            enum_ids: HashMap::new(),
+            enum_keys: Vec::new(),
             struct_ids: HashMap::new(),
             struct_keys: Vec::new(),
             function_ids: HashMap::new(),
@@ -453,6 +570,7 @@ impl<'program> Lowerer<'program> {
                 modules: self.modules,
                 bindings: complete(self.bindings, "binding"),
                 declarations: complete(self.declarations, "declaration"),
+                enum_definitions: complete(self.enum_definitions, "enum definition"),
                 struct_definitions: complete(self.struct_definitions, "struct definition"),
                 functions: complete(self.functions, "function"),
                 generics: complete(self.generics, "generic"),
@@ -820,19 +938,29 @@ impl<'program> Lowerer<'program> {
     /// Preindexes nominal and declaration identities with exact module membership.
     ///
     /// Hidden and dependency declarations enter the same arenas only when
-    /// checked identities reach them. Struct membership comes from semantic
-    /// placement rather than source spans so literate definition blocks cannot
-    /// steal ownership from their referencing module.
+    /// checked identities reach them. Enum and struct membership comes from
+    /// semantic placement rather than source spans so literate definition
+    /// blocks cannot steal ownership from their referencing module.
     ///
     fn preindex(&mut self) {
         self.reserve_target_metadata();
         self.reserve_foreign_function_declarations();
         self.populate_target_metadata();
 
-        // Nominal identities precede every declaration and type traversal.
-        // Forward field containment then resolves an already reserved target
-        // without recursively demanding the target's definition.
+        // Enum and struct identities precede every declaration and type
+        // traversal. Forward nominal references and field containment then
+        // resolve an already reserved target without recursively demanding its
+        // definition.
         //
+        let enum_ids = self
+            .program
+            .enums()
+            .definitions()
+            .map(|definition| definition.id())
+            .collect::<Vec<_>>();
+        for enumeration in enum_ids {
+            self.ensure_enum(enumeration);
+        }
         let struct_ids = self
             .program
             .structs()
@@ -845,6 +973,18 @@ impl<'program> Lowerer<'program> {
 
         let module = self.program.primary_hir_module();
         let id = GenericLIRModuleID::new(self.owner, self.modules.len());
+        let semantic_enums = module.nominal_enums().to_vec();
+        let mut enums = Vec::with_capacity(semantic_enums.len());
+        for enumeration in semantic_enums {
+            let lowered = self.ensure_enum(enumeration);
+            let declaration = self
+                .program
+                .enum_signature(enumeration)
+                .expect("a presented enum retains its checked signature")
+                .declaration();
+            self.ensure_reference(declaration);
+            enums.push(lowered);
+        }
         let semantic_structs = module.nominal_structs().to_vec();
         let mut structs = Vec::with_capacity(semantic_structs.len());
         for structure in semantic_structs {
@@ -880,6 +1020,7 @@ impl<'program> Lowerer<'program> {
                 [chunk] => Some(chunk.span()),
                 _ => None,
             },
+            enums,
             structs,
             bindings,
         });
@@ -890,6 +1031,13 @@ impl<'program> Lowerer<'program> {
             let Some(dependency_hir) = dependency.hir() else {
                 continue;
             };
+            for enumeration in dependency_hir.nominal_enums() {
+                let signature = self
+                    .program
+                    .enum_signature(*enumeration)
+                    .expect("a dependency enum retains its checked signature");
+                self.ensure_reference(signature.declaration());
+            }
             for structure in dependency_hir.nominal_structs() {
                 let signature = self
                     .program
@@ -982,8 +1130,8 @@ impl<'program> Lowerer<'program> {
             DeclContentKind::Struct(structure) => {
                 self.ensure_struct(structure.struct_id());
             }
-            DeclContentKind::Enum(_) => {
-                unreachable!("enum declarations stop at generic-LIR readiness preflight")
+            DeclContentKind::Enum(enumeration) => {
+                self.ensure_enum(enumeration.enum_id());
             }
             DeclContentKind::Function(function) => {
                 self.ensure_function(key);
@@ -1046,6 +1194,33 @@ impl<'program> Lowerer<'program> {
         self.struct_keys.push(key);
         self.struct_definitions.push(None);
         id
+    }
+
+    /// Reserves one nominal enum without demanding its canonical type.
+    fn ensure_enum(&mut self, key: EnumID) -> GenericLIREnumID {
+        if let Some(id) = self.enum_ids.get(&key).copied() {
+            return id;
+        }
+        let id = GenericLIREnumID::new(self.owner, self.enum_definitions.len());
+        self.enum_ids.insert(key, id);
+        self.enum_keys.push(key);
+        self.enum_definitions.push(None);
+        id
+    }
+
+    /// Rehomes one semantic case after exact owner-local resolution.
+    fn lower_enum_case(&mut self, case: EnumCaseID) -> GenericLIREnumCaseID {
+        let stored = self
+            .program
+            .enums()
+            .case(case)
+            .expect("checked enum construction cases resolve in the semantic enum store");
+        assert_eq!(
+            stored.id(),
+            case,
+            "semantic case lookup preserves exact owner-qualified identity",
+        );
+        GenericLIREnumCaseID::new(self.ensure_enum(case.owner()), case.ordinal())
     }
 
     /// Translates one semantic aggregate field after proving its exact owner.
@@ -1254,6 +1429,7 @@ impl<'program> Lowerer<'program> {
         loop {
             self.populate_bindings();
             self.populate_declarations();
+            self.populate_enum_definitions();
             self.populate_struct_definitions();
             self.populate_generics();
             self.populate_binders();
@@ -1273,6 +1449,7 @@ impl<'program> Lowerer<'program> {
         }
         missing(&self.bindings)
             + missing(&self.declarations)
+            + missing(&self.enum_definitions)
             + missing(&self.struct_definitions)
             + missing(&self.generics)
             + missing(&self.binders)
@@ -1365,8 +1542,8 @@ impl<'program> Lowerer<'program> {
                 DeclContentKind::Struct(structure) => {
                     GenericLIRDeclarationKind::Struct(self.ensure_struct(structure.struct_id()))
                 }
-                DeclContentKind::Enum(_) => {
-                    unreachable!("enum declarations stop at generic-LIR readiness preflight")
+                DeclContentKind::Enum(enumeration) => {
+                    GenericLIRDeclarationKind::Enum(self.ensure_enum(enumeration.enum_id()))
                 }
                 DeclContentKind::Function(_) => {
                     GenericLIRDeclarationKind::Function(self.ensure_function(key))
@@ -1451,6 +1628,66 @@ impl<'program> Lowerer<'program> {
             let definition = self.lower_struct_definition(key);
             self.struct_definitions[index] = Some(definition);
         }
+    }
+
+    /// Populates complete ordered payload-free cases after identity reservation.
+    fn populate_enum_definitions(&mut self) {
+        for (index, key) in self.enum_keys.clone().into_iter().enumerate() {
+            if self.enum_definitions[index].is_some() {
+                continue;
+            }
+            let definition = self.lower_enum_definition(key);
+            self.enum_definitions[index] = Some(definition);
+        }
+    }
+
+    /// Joins indexed enum provenance to its checked declaration and type fact.
+    fn lower_enum_definition(&mut self, key: EnumID) -> GenericLIREnumDefinition {
+        let definition = self
+            .program
+            .enums()
+            .definition(key)
+            .expect("a reserved enum identity has a complete checked definition")
+            .clone();
+        let signature = self
+            .program
+            .enum_signature(key)
+            .expect("a reserved enum identity has a healthy checked signature")
+            .clone();
+        let normalization = self.normalization(signature.declaration().substitutions());
+        let enumeration = self.ensure_enum(key);
+        let cases = self.lower_enum_cases(&definition, enumeration);
+        GenericLIREnumDefinition {
+            id: enumeration,
+            declaration: self.ensure_reference(signature.declaration()),
+            type_: self.lower_checked_type(signature.checked_type(), &normalization),
+            source_span: definition.span(),
+            name_span: definition.name_span(),
+            indexed_case_count: definition.cases().len(),
+            cases,
+        }
+    }
+
+    fn lower_enum_cases(
+        &self,
+        definition: &EnumDefinition,
+        enumeration: GenericLIREnumID,
+    ) -> Vec<GenericLIREnumCase> {
+        definition
+            .cases()
+            .iter()
+            .enumerate()
+            .map(|(ordinal, case)| {
+                assert_eq!(case.id().owner(), definition.id());
+                assert_eq!(case.id().ordinal(), ordinal);
+                GenericLIREnumCase {
+                    id: GenericLIREnumCaseID::new(enumeration, ordinal),
+                    name: case.name().to_owned(),
+                    source_span: case.span(),
+                    name_span: case.name_span(),
+                }
+            })
+            .collect()
     }
 
     /// Joins one indexed definition with its independently checked type facts.
@@ -2069,8 +2306,17 @@ impl<'program> Lowerer<'program> {
                     ),
                 )
             }
-            TypeData::Enum(_) => {
-                unreachable!("enum types stop at generic-LIR readiness preflight")
+            TypeData::Enum(enumeration) => {
+                let enumeration = self.ensure_enum(enumeration.enum_id());
+                let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
+                    self.builtin_term(GenericLIRBuiltinType::Type),
+                ));
+                self.intern_term(
+                    descriptor,
+                    GenericLIRCompileTimeTermKind::Concrete(
+                        GenericLIRConcreteValue::NominalEnumType(enumeration),
+                    ),
+                )
             }
             TypeData::TargetCarrier(carrier) => {
                 let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
@@ -2691,8 +2937,8 @@ impl<'program> Lowerer<'program> {
                     self.discover_expression(initializer.value());
                 }
             }
-            HIRExpression::EnumCaseConstruction(_) => {
-                unreachable!("enum construction stops at generic-LIR readiness preflight")
+            HIRExpression::EnumCaseConstruction(construction) => {
+                self.lower_enum_case(construction.case());
             }
             HIRExpression::Match(_) => {
                 unreachable!("enum matches stop at generic-LIR readiness preflight")

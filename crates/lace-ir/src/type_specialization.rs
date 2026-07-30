@@ -14,9 +14,10 @@
 //!
 //! Nominal translation cannot define identities as it encounters fields: a
 //! field type can name a definition that appears later. Materialization first
-//! predeclares every planned struct identity, then fills their ordered fields.
-//! The same rule applies recursively inside functions. Control-flow
-//! translation cannot define identities as it encounters blocks:
+//! predeclares every planned enum and struct identity, then fills complete case
+//! inventories and ordered fields. The same rule applies recursively inside
+//! functions. Control-flow translation cannot define identities as it
+//! encounters blocks:
 //! a forward edge names a block that appears later, while a backedge may carry
 //! a value defined in a later-presented block. Materialization therefore
 //! predeclares the complete block and value identity map for each function
@@ -47,11 +48,11 @@ use crate::{
     GenericLIRStructID, GenericLIRTargetOperationDeclarationID, GenericLIRTargetOperationKind,
     GenericLIRTerminatorKind, GenericLIRValueID, LIRCallAuthorization, LIRCallableEffects,
     LIRForeignABILoweringSignature, LIRForeignSymbolContract, MonomorphizationPlan,
-    PlannedAggregateOperation, PlannedBlockClosure, PlannedCallable, PlannedExternalCallable,
-    PlannedExternalCallableOrigin, PlannedForeignFunctionID, PlannedForeignSymbolContractID,
-    PlannedFunctionInstance, PlannedFunctionInstanceID, PlannedFunctionOrigin,
-    PlannedInstructionClosure, PlannedRuntimeMaterialization, PlannedStructInstanceID,
-    PlannedTargetOperationID,
+    PlannedAggregateOperation, PlannedBlockClosure, PlannedCallable, PlannedEnumInstanceID,
+    PlannedExternalCallable, PlannedExternalCallableOrigin, PlannedForeignFunctionID,
+    PlannedForeignSymbolContractID, PlannedFunctionInstance, PlannedFunctionInstanceID,
+    PlannedFunctionOrigin, PlannedInstructionClosure, PlannedRuntimeMaterialization,
+    PlannedStructInstanceID, PlannedTargetOperationID,
 };
 
 #[cfg(test)]
@@ -62,6 +63,50 @@ static NEXT_TYPE_SPECIALIZATION_DRAFT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct TypeSpecializationDraftID(u64);
+
+/// Identifies one closed nominal enum definition in a specialization draft.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct TypeSpecializedEnumID {
+    owner: TypeSpecializationDraftID,
+    index: usize,
+}
+
+impl TypeSpecializedEnumID {
+    const fn new(owner: TypeSpecializationDraftID, index: usize) -> Self {
+        Self { owner, index }
+    }
+
+    /// Returns the stable enum arena position within this exact draft.
+    pub(crate) const fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Identifies one payload-free case by draft-owned enum and source ordinal.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct TypeSpecializedEnumCaseID {
+    enumeration: TypeSpecializedEnumID,
+    ordinal: usize,
+}
+
+impl TypeSpecializedEnumCaseID {
+    const fn new(enumeration: TypeSpecializedEnumID, ordinal: usize) -> Self {
+        Self {
+            enumeration,
+            ordinal,
+        }
+    }
+
+    /// Returns the draft-owned nominal enum that owns this case.
+    pub(crate) const fn enumeration(self) -> TypeSpecializedEnumID {
+        self.enumeration
+    }
+
+    /// Returns the flattened source declaration position within the owner.
+    pub(crate) const fn ordinal(self) -> usize {
+        self.ordinal
+    }
+}
 
 /// Identifies one reachable function instance in a specialization draft.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -257,6 +302,7 @@ pub(crate) struct TypeSpecializationDraft<'input> {
     pub(crate) target_operations: Vec<TypeSpecializedTargetOperation>,
     pub(crate) foreign_symbol_contracts: Vec<TypeSpecializedForeignSymbolContract>,
     pub(crate) external_callables: Vec<TypeSpecializedExternalCallable>,
+    pub(crate) enums: Vec<TypeSpecializedEnumDefinition>,
     pub(crate) structs: Vec<TypeSpecializedStructDefinition>,
     pub(crate) functions: Vec<TypeSpecializedFunction>,
 }
@@ -313,6 +359,37 @@ impl TypeSpecializationDraft<'_> {
         (id.owner == self.id)
             .then(|| self.structs.get(id.index))
             .flatten()
+    }
+
+    /// Resolves an enum identity only within this exact specialization draft.
+    pub(crate) fn enum_definition(
+        &self,
+        id: TypeSpecializedEnumID,
+    ) -> Option<&TypeSpecializedEnumDefinition> {
+        (id.owner == self.id)
+            .then(|| self.enums.get(id.index))
+            .flatten()
+            .filter(|enumeration| enumeration.id == id)
+    }
+
+    /// Resolves the planned enum instance denoted by one closed draft type.
+    ///
+    /// A closed nominal type is first authenticated through the plan; its
+    /// planned arena position then selects the exact rehomed definition.
+    pub(crate) fn enum_definition_for_type(
+        &self,
+        type_: TypeSpecializedType,
+    ) -> Option<&TypeSpecializedEnumDefinition> {
+        let planned = self.plan.enum_instance_for_type(type_.term())?;
+        self.enums.get(planned.id().index())
+    }
+
+    /// Resolves one owner-qualified case through its exact draft enum.
+    pub(crate) fn enum_case(
+        &self,
+        id: TypeSpecializedEnumCaseID,
+    ) -> Option<&TypeSpecializedEnumCase> {
+        self.enum_definition(id.enumeration())?.case(id)
     }
 
     /// Resolves the materialized nominal definition for one closed type.
@@ -401,6 +478,52 @@ pub(crate) struct TypeSpecializedForeignSymbolContract {
     pub(crate) planned: PlannedForeignSymbolContractID,
     pub(crate) contract: LIRForeignSymbolContract,
     pub(crate) first_declaration: TypeSpecializedForeignFunctionID,
+}
+
+/// One reachable, closed nominal payload-free enum definition.
+///
+/// The record joins the source definition, canonical planned type, and
+/// complete ordered case inventory under one draft-owned identity. It remains
+/// logical: neither this record nor its cases choose physical tag values,
+/// widths, or storage.
+pub(crate) struct TypeSpecializedEnumDefinition {
+    /// Fresh identity owned by this specialization draft.
+    pub(crate) id: TypeSpecializedEnumID,
+    /// Exact reachable instance that authorized materialization.
+    pub(crate) planned_instance: PlannedEnumInstanceID,
+    /// Generic-LIR definition from which cases and provenance were copied.
+    pub(crate) source: crate::GenericLIREnumID,
+    /// Canonical closed nominal runtime type in the owning plan.
+    pub(crate) type_: TypeSpecializedType,
+    /// Complete cases in flattened source declaration order.
+    pub(crate) cases: Vec<TypeSpecializedEnumCase>,
+}
+
+impl TypeSpecializedEnumDefinition {
+    /// Resolves a case only when owner, ordinal, and stored identity agree.
+    fn case(&self, id: TypeSpecializedEnumCaseID) -> Option<&TypeSpecializedEnumCase> {
+        (id.enumeration() == self.id)
+            .then(|| self.cases.get(id.ordinal()))
+            .flatten()
+            .filter(|case| case.id == id)
+    }
+}
+
+/// One payload-free case rehomed into the specialization draft.
+///
+/// Source identity and spans remain diagnostic evidence; `id` is the only
+/// runtime-semantic case identity at this phase.
+pub(crate) struct TypeSpecializedEnumCase {
+    /// Draft-owned nominal owner and ordinal.
+    pub(crate) id: TypeSpecializedEnumCaseID,
+    /// Exact generic-LIR case from which this record was materialized.
+    pub(crate) source: crate::GenericLIREnumCaseID,
+    /// Source spelling retained for dumps and future diagnostics.
+    pub(crate) name: String,
+    /// Complete declaration extent, possibly in a distant scrap definition.
+    pub(crate) source_span: Span,
+    /// Exact written-name extent inside the case declaration.
+    pub(crate) name_span: Span,
 }
 
 /// One reachable, closed nominal product definition.
@@ -528,6 +651,8 @@ pub(crate) enum TypeSpecializedInstructionKind {
         constructor: TypeSpecializedStructConstructorID,
         initializers: Vec<TypeSpecializedStructFieldInitializer>,
     },
+    /// Creates one exact payload-free nominal case.
+    ConstructEnumCase { case: TypeSpecializedEnumCaseID },
     /// Reads one exact owner-qualified field from an aggregate value.
     ProjectField {
         base: TypeSpecializedValueID,
@@ -632,6 +757,7 @@ struct TypeSpecializedExternalIdentityMap {
 /// explicit: local block/value identity comes from an `InstanceIdentityMap`,
 /// while nominal and callable identity comes from this shared context.
 struct TypeSpecializationMaterializationContext<'a> {
+    enum_ids: &'a [TypeSpecializedEnumID],
     struct_ids: &'a [TypeSpecializedStructID],
     function_ids: &'a [TypeSpecializedFunctionID],
     plan: &'a MonomorphizationPlan,
@@ -769,6 +895,17 @@ pub(crate) fn materialize_type_specializations<'input>(
         .iter()
         .map(|callable| external_identities.external_callable(plan, *callable))
         .collect();
+    let enum_ids = plan
+        .enum_instances()
+        .iter()
+        .enumerate()
+        .map(|(index, _)| TypeSpecializedEnumID::new(id, index))
+        .collect::<Vec<_>>();
+    let enums = plan
+        .enum_instances()
+        .iter()
+        .map(|instance| materialize_enum_definition(source, instance, &enum_ids))
+        .collect();
     let struct_ids = plan
         .struct_instances()
         .iter()
@@ -787,6 +924,7 @@ pub(crate) fn materialize_type_specializations<'input>(
         .collect();
     let mut linkage_names = HashSet::new();
     let materialization = TypeSpecializationMaterializationContext {
+        enum_ids: &enum_ids,
         struct_ids: &struct_ids,
         function_ids: &function_ids,
         plan,
@@ -809,6 +947,7 @@ pub(crate) fn materialize_type_specializations<'input>(
         target_operations,
         foreign_symbol_contracts,
         external_callables,
+        enums,
         structs,
         functions,
     };
@@ -816,6 +955,41 @@ pub(crate) fn materialize_type_specializations<'input>(
     draft.assert_external_call_contracts();
     draft.assert_kernel_call_contracts();
     draft
+}
+
+/// Fills one payload-free enum after all draft-owned enum IDs exist.
+fn materialize_enum_definition(
+    source: &GenericLIRProgram,
+    instance: &crate::PlannedEnumInstance,
+    enum_ids: &[TypeSpecializedEnumID],
+) -> TypeSpecializedEnumDefinition {
+    let id = enum_ids[instance.id().index()];
+    let source_definition = source
+        .enum_definition(instance.key().source())
+        .expect("a planned enum instance retains its generic-LIR definition");
+    assert_eq!(source_definition.cases().len(), instance.cases().len());
+    let cases = source_definition
+        .cases()
+        .iter()
+        .zip(instance.cases())
+        .map(|(case, closed)| {
+            assert_eq!(closed.source(), case.id());
+            TypeSpecializedEnumCase {
+                id: TypeSpecializedEnumCaseID::new(id, case.id().ordinal()),
+                source: case.id(),
+                name: case.name().to_owned(),
+                source_span: case.source_span(),
+                name_span: case.name_span(),
+            }
+        })
+        .collect();
+    TypeSpecializedEnumDefinition {
+        id,
+        planned_instance: instance.id(),
+        source: source_definition.id(),
+        type_: TypeSpecializedType(instance.key().type_()),
+        cases,
+    }
 }
 
 /// Copies reachable foreign declarations under their plan-closed signatures.
@@ -1218,6 +1392,18 @@ fn materialize_instruction(
                         }
                     })
                     .collect(),
+            }
+        }
+        GenericLIRInstructionKind::ConstructEnumCase { case } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            let planned = closed
+                .enum_case_construction
+                .expect("planned enum construction retains exact case closure");
+            assert_eq!(planned.case, *case);
+            let enumeration = materialization.enum_ids[planned.enumeration.index()];
+            TypeSpecializedInstructionKind::ConstructEnumCase {
+                case: TypeSpecializedEnumCaseID::new(enumeration, case.ordinal()),
             }
         }
         GenericLIRInstructionKind::ProjectField { base, field } => {
@@ -1771,6 +1957,7 @@ impl TypeSpecializationDraft<'_> {
             "a type-specialization draft retains its plan's selected target"
         );
         assert_eq!(self.plan.instances().len(), self.functions.len());
+        assert_eq!(self.plan.enum_instances().len(), self.enums.len());
         assert_eq!(self.plan.struct_instances().len(), self.structs.len());
         assert_eq!(
             self.plan.foreign_functions().len(),
@@ -1852,6 +2039,43 @@ impl TypeSpecializationDraft<'_> {
             .zip(self.plan.external_callables())
         {
             self.assert_callable_matches_planned(actual.as_callable(), planned.as_callable());
+        }
+
+        for (index, enumeration) in self.enums.iter().enumerate() {
+            assert_eq!(enumeration.id, TypeSpecializedEnumID::new(self.id, index));
+            assert_eq!(enumeration.planned_instance.index(), index);
+            let planned = self
+                .plan
+                .enum_instance(enumeration.planned_instance)
+                .expect("a draft enum retains its planned instance");
+            let source = self
+                .source
+                .enum_definition(enumeration.source)
+                .expect("a draft enum retains its generic-LIR source");
+            assert_eq!(planned.key().source(), source.id());
+            assert_eq!(enumeration.type_.term(), planned.key().type_());
+            assert_eq!(
+                self.enum_definition_for_type(enumeration.type_)
+                    .map(|definition| definition.id),
+                Some(enumeration.id),
+            );
+            assert_eq!(enumeration.cases.len(), source.cases().len());
+            assert_eq!(enumeration.cases.len(), planned.cases().len());
+            for ((case, source_case), closed_case) in enumeration
+                .cases
+                .iter()
+                .zip(source.cases())
+                .zip(planned.cases())
+            {
+                assert_eq!(case.id.enumeration(), enumeration.id);
+                assert_eq!(case.id.ordinal(), source_case.id().ordinal());
+                assert_eq!(case.source, source_case.id());
+                assert_eq!(case.source, closed_case.source());
+                assert_eq!(case.name, source_case.name());
+                assert_eq!(case.source_span, source_case.source_span());
+                assert_eq!(case.name_span, source_case.name_span());
+                assert_eq!(self.enum_case(case.id).map(|case| case.id), Some(case.id));
+            }
         }
 
         // Nominal definitions are complete before any function body can name
@@ -2125,6 +2349,27 @@ impl TypeSpecializationDraft<'_> {
                                 );
                             }
                         }
+                        TypeSpecializedInstructionKind::ConstructEnumCase { case } => {
+                            let GenericLIRInstructionKind::ConstructEnumCase { case: source_case } =
+                                source_instruction.kind()
+                            else {
+                                panic!(
+                                    "a specialized enum construction retains its source operation"
+                                )
+                            };
+                            let planned = closed_instruction
+                                .enum_case_construction
+                                .expect("a specialized enum construction retains planned evidence");
+                            assert_eq!(planned.case, *source_case);
+                            let enumeration = &self.enums[planned.enumeration.index()];
+                            assert_eq!(case.enumeration(), enumeration.id);
+                            assert_eq!(case.ordinal(), source_case.ordinal());
+                            assert_eq!(
+                                self.enum_case(*case).map(|case| case.source),
+                                Some(*source_case),
+                            );
+                            assert_eq!(instruction.result_type, enumeration.type_);
+                        }
                         TypeSpecializedInstructionKind::ProjectField { base, field } => {
                             let GenericLIRInstructionKind::ProjectField {
                                 base: source_base,
@@ -2322,6 +2567,9 @@ impl LinkageEncoder<'_> {
                 }
                 CanonicalSpecializationValue::NominalStructType(structure) => {
                     fields("n", [self.nominal_struct_identity(*structure)])
+                }
+                CanonicalSpecializationValue::NominalEnumType(enumeration) => {
+                    fields("n", [self.nominal_enum_identity(*enumeration)])
                 }
                 CanonicalSpecializationValue::Universe(level) => fields("v", [level.to_string()]),
                 CanonicalSpecializationValue::ProtocolConstructor(constructor) => {
@@ -2657,6 +2905,9 @@ impl LinkageEncoder<'_> {
             crate::GenericLIRDeclarationKind::Struct(structure) => {
                 fields("struct", [self.nominal_struct_identity(structure)])
             }
+            crate::GenericLIRDeclarationKind::Enum(enumeration) => {
+                fields("enum", [self.nominal_enum_identity(enumeration)])
+            }
             crate::GenericLIRDeclarationKind::Function(function) => {
                 self.function_identity(function)
             }
@@ -2749,9 +3000,21 @@ impl LinkageEncoder<'_> {
             .source
             .struct_definition(structure)
             .expect("a mangled nominal type belongs to its generic LIR program");
+        self.nominal_declaration_identity(definition.declaration())
+    }
+
+    fn nominal_enum_identity(&self, enumeration: crate::GenericLIREnumID) -> String {
+        let definition = self
+            .source
+            .enum_definition(enumeration)
+            .expect("a mangled nominal enum belongs to its generic LIR program");
+        self.nominal_declaration_identity(definition.declaration())
+    }
+
+    fn nominal_declaration_identity(&self, declaration: GenericLIRDeclarationID) -> String {
         let declaration = self
             .source
-            .declaration(definition.declaration())
+            .declaration(declaration)
             .expect("a mangled nominal definition resolves its declaration");
         let binding = self
             .source
@@ -2770,10 +3033,7 @@ impl LinkageEncoder<'_> {
         };
         fields(
             "nominal",
-            [
-                domain.to_owned(),
-                self.binding_identity(definition.declaration()),
-            ],
+            [domain.to_owned(), self.binding_identity(declaration.id())],
         )
     }
 

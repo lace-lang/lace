@@ -3,10 +3,10 @@
 //! A dump must expose the identities that backend consumers actually use
 //! without leaking process-global program-owner numbers. Nominal definitions
 //! and references therefore pair their source-facing names with stable
-//! program-local `struct<N>` identities. Blocks similarly render by stable
-//! function-local indices rather than presentation position. Entry status and
-//! optional display names appear separately because neither identifies a
-//! branch target.
+//! program-local `enum<N>` or `struct<N>` identities. Blocks similarly render
+//! by stable function-local indices rather than presentation position. Entry
+//! status and optional display names appear separately because neither
+//! identifies a branch target.
 
 use std::fmt::Write;
 
@@ -90,6 +90,19 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
             format_type(program, operation.result_type()),
         )
         .expect("writing to a string cannot fail");
+    }
+    for definition in program.enum_definitions() {
+        writeln!(output, "enum {}", format_enum_reference(definition),)
+            .expect("writing to a string cannot fail");
+        for case in definition.cases() {
+            writeln!(
+                output,
+                "  case {}@case<{}>",
+                case.name(),
+                case.id().ordinal(),
+            )
+            .expect("writing to a string cannot fail");
+        }
     }
     for definition in program.struct_definitions() {
         writeln!(
@@ -268,6 +281,21 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         )
                         .expect("writing to a string cannot fail");
                     }
+                    MonomorphicLIRInstructionKind::ConstructEnumCase { case } => {
+                        let definition = program
+                            .enum_definition(case.enumeration())
+                            .expect("a rendered enum construction belongs to its program");
+                        let case = definition
+                            .case(*case)
+                            .expect("a rendered construction retains exact case identity");
+                        writeln!(
+                            output,
+                            "    %{result} = construct case {}.{} : {type_}",
+                            format_enum_reference(definition),
+                            case.name(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     MonomorphicLIRInstructionKind::ProjectField { base, field } => {
                         let (definition, stored) = resolve_field(program, *field);
                         writeln!(
@@ -385,7 +413,21 @@ fn format_type(program: &MonomorphicLIRProgram, type_: MonomorphicLIRType) -> St
                 .expect("a rendered nominal type belongs to its monomorphic program");
             format_struct_reference(definition)
         }
+        MonomorphicLIRType::Enum(enumeration) => {
+            let definition = program
+                .enum_definition(enumeration)
+                .expect("a rendered nominal enum belongs to its monomorphic program");
+            format_enum_reference(definition)
+        }
     }
+}
+
+fn format_enum_reference(definition: &crate::MonomorphicLIREnumDefinition) -> String {
+    format!(
+        "{}@enum<{}>",
+        definition.display_name(),
+        definition.id().index(),
+    )
 }
 
 fn format_struct_reference(definition: &crate::MonomorphicLIRStructDefinition) -> String {

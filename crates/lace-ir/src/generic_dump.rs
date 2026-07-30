@@ -232,6 +232,13 @@ impl<'program> GenericLIRTreeDumper<'program> {
     fn dump_module(&mut self, module: &GenericLIRModule) {
         self.line("module");
         self.indented(|dumper| {
+            for enumeration in module.enums() {
+                let definition = dumper
+                    .program
+                    .enum_definition(*enumeration)
+                    .expect("module enums belong to their generic LIR program");
+                dumper.dump_enum_definition(definition);
+            }
             for structure in module.structs() {
                 let definition = dumper
                     .program
@@ -258,6 +265,13 @@ impl<'program> GenericLIRTreeDumper<'program> {
         match declaration.kind() {
             GenericLIRDeclarationKind::Alias => {
                 self.line(format_args!("alias {}", self.declaration_name(id)));
+            }
+            GenericLIRDeclarationKind::Enum(enumeration) => {
+                let definition = self
+                    .program
+                    .enum_definition(enumeration)
+                    .expect("enum declaration content resolves its definition");
+                self.dump_enum_definition(definition);
             }
             GenericLIRDeclarationKind::Struct(structure) => {
                 let definition = self
@@ -338,6 +352,19 @@ impl<'program> GenericLIRTreeDumper<'program> {
                 self.line(format_args!("binder {}", self.render_binder(binder)));
             }
         }
+    }
+
+    /// Writes one nominal enum and its cases in flattened declaration order.
+    fn dump_enum_definition(&mut self, definition: &crate::GenericLIREnumDefinition) {
+        self.line(format_args!(
+            "enum {}",
+            self.declaration_name(definition.declaration())
+        ));
+        self.indented(|dumper| {
+            for case in definition.cases() {
+                dumper.line(format_args!("case {}", case.name()));
+            }
+        });
     }
 
     /// Writes one nominal definition and its logical fields in declaration order.
@@ -592,6 +619,20 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     self.declaration_name(definition.declaration()),
                 ));
             }
+            GenericLIRInstructionKind::ConstructEnumCase { case } => {
+                let definition = self
+                    .program
+                    .enum_definition(case.enumeration())
+                    .expect("an enum construction's owner belongs to its LIR program");
+                let case = definition
+                    .case(*case)
+                    .expect("a validated construction retains exact case identity");
+                self.line(format_args!(
+                    "{result} = construct case {}.{} : {result_type}",
+                    self.declaration_name(definition.declaration()),
+                    case.name(),
+                ));
+            }
             GenericLIRInstructionKind::ProjectField { base, field } => {
                 let definition = self
                     .program
@@ -811,6 +852,11 @@ impl<'program> GenericLIRTreeDumper<'program> {
                 .struct_definition(*structure)
                 .map(|definition| self.declaration_name(definition.declaration()))
                 .unwrap_or_else(|| format!("struct#{}", structure.index())),
+            GenericLIRConcreteValue::NominalEnumType(enumeration) => self
+                .program
+                .enum_definition(*enumeration)
+                .map(|definition| self.declaration_name(definition.declaration()))
+                .unwrap_or_else(|| format!("enum#{}", enumeration.index())),
             GenericLIRConcreteValue::Universe(level) => format!("Universe({level})"),
             GenericLIRConcreteValue::ProtocolConstructor(constructor) => self
                 .program

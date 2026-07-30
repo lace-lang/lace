@@ -1,9 +1,9 @@
 //! Deterministic text rendering for monomorphization plans.
 //!
 //! The dump is deliberately structural rather than backend-oriented.  It lets
-//! tests and developers inspect which generic templates became reachable and
-//! which canonical argument/evidence frames distinguish their instances before
-//! any executable body is cloned.
+//! tests and developers inspect which generic templates and nominal enum
+//! instances became reachable, and which canonical argument/evidence frames
+//! distinguish function instances before any executable body is cloned.
 
 use std::fmt::Write;
 
@@ -45,6 +45,23 @@ pub fn dump_monomorphization_plan(
             format_external_callable(program, plan, *callable)
         )
         .expect("writing to a string cannot fail");
+    }
+    for enumeration in plan.enum_instances() {
+        let source = program
+            .enum_definition(enumeration.key().source())
+            .expect("a planned enum belongs to the rendered program");
+        writeln!(
+            output,
+            "enum {}@enum<{}> [type: {}]",
+            declaration_name(program, source.declaration()),
+            enumeration.id().index(),
+            format_term(program, plan, enumeration.key().type_()),
+        )
+        .expect("writing to a string cannot fail");
+        for case in source.cases() {
+            writeln!(output, "  case #{} {}", case.id().ordinal(), case.name())
+                .expect("writing to a string cannot fail");
+        }
     }
     for instance in plan.instances() {
         writeln!(
@@ -106,6 +123,31 @@ pub fn dump_monomorphization_plan(
                     )
                     .expect("writing to a string cannot fail");
                 }
+            }
+        }
+        for block in &instance.closure().blocks {
+            for instruction in &block.instructions {
+                let Some(construction) = instruction.enum_case_construction else {
+                    continue;
+                };
+                let enumeration = plan
+                    .enum_instance(construction.enumeration)
+                    .expect("a rendered enum construction belongs to the plan");
+                let source = program
+                    .enum_definition(enumeration.key().source())
+                    .expect("a rendered planned enum belongs to the source program");
+                let case = source
+                    .case(construction.case)
+                    .expect("a rendered construction retains exact source case identity");
+                writeln!(
+                    output,
+                    "  construct %{} -> {}@enum<{}>.{}",
+                    instruction.source_result.index(),
+                    declaration_name(program, source.declaration()),
+                    enumeration.id().index(),
+                    case.name(),
+                )
+                .expect("writing to a string cannot fail");
             }
         }
     }
@@ -257,6 +299,13 @@ pub(crate) fn format_term(
                 .and_then(|declaration| program.binding(declaration.binding()))
                 .and_then(|binding| binding.name().text())
                 .unwrap_or("<struct>")
+                .to_owned(),
+            CanonicalSpecializationValue::NominalEnumType(enumeration) => program
+                .enum_definition(*enumeration)
+                .and_then(|definition| program.declaration(definition.declaration()))
+                .and_then(|declaration| program.binding(declaration.binding()))
+                .and_then(|binding| binding.name().text())
+                .unwrap_or("<enum>")
                 .to_owned(),
             CanonicalSpecializationValue::Universe(level) => format!("Universe({level})"),
             CanonicalSpecializationValue::ProtocolConstructor(constructor) => program

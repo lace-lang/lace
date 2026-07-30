@@ -19,13 +19,23 @@ use crate::cfg_validation::Dominance;
 
 use super::{
     MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
-    MonomorphicLIRCallable, MonomorphicLIRExternalCallable, MonomorphicLIRForeignFunctionID,
-    MonomorphicLIRForeignSymbolContractID, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
-    MonomorphicLIRInstruction, MonomorphicLIRInstructionKind, MonomorphicLIRProgram,
-    MonomorphicLIRStructID, MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetOperationKind,
-    MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
+    MonomorphicLIRCallable, MonomorphicLIREnumID, MonomorphicLIRExternalCallable,
+    MonomorphicLIRForeignFunctionID, MonomorphicLIRForeignSymbolContractID, MonomorphicLIRFunction,
+    MonomorphicLIRFunctionID, MonomorphicLIRInstruction, MonomorphicLIRInstructionKind,
+    MonomorphicLIRProgram, MonomorphicLIRStructID, MonomorphicLIRTargetIntegerType,
+    MonomorphicLIRTargetOperationKind, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
+    MonomorphicLIRValueID,
 };
 use crate::{LIRForeignABIResult, LIRForeignABIValueType};
+
+fn assert_contains_span(outer: lace_source::Span, inner: lace_source::Span, message: &str) {
+    assert!(
+        outer.source_id() == inner.source_id()
+            && outer.start() <= inner.start()
+            && inner.end() <= outer.end(),
+        "{message}",
+    );
+}
 
 /// Common logical-type view used to validate both bodyless callable kinds.
 trait ExternalParameter {
@@ -92,6 +102,46 @@ impl MonomorphicLIRProgram {
                         "a nested tuple descriptor precedes its parent shape"
                     );
                 }
+            }
+        }
+
+        for (index, definition) in self.enum_definitions.iter().enumerate() {
+            assert_eq!(
+                definition.id,
+                MonomorphicLIREnumID::new(self.id, index),
+                "a sealed enum occupies its program-owned arena position",
+            );
+            assert!(
+                !definition.display_name.is_empty(),
+                "a sealed enum has nonempty diagnostic spelling",
+            );
+            assert_eq!(
+                definition.cases.len(),
+                definition.indexed_case_count,
+                "a sealed enum retains every indexed case",
+            );
+            let mut names = HashSet::new();
+            for (ordinal, case) in definition.cases.iter().enumerate() {
+                assert_eq!(
+                    case.id.enumeration(),
+                    definition.id,
+                    "a sealed enum case retains its exact nominal owner",
+                );
+                assert_eq!(
+                    case.id.ordinal(),
+                    ordinal,
+                    "sealed enum cases preserve flattened declaration order",
+                );
+                assert!(!case.name.is_empty(), "a sealed enum case has a name");
+                assert!(
+                    names.insert(case.name.as_str()),
+                    "sealed enum case names are unique within one owner",
+                );
+                assert_contains_span(
+                    case.source_span,
+                    case.name_span,
+                    "a sealed enum case span contains its written name",
+                );
             }
         }
 
@@ -344,6 +394,7 @@ impl MonomorphicLIRProgram {
             MonomorphicLIRType::Bool
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::Tuple(_)
+            | MonomorphicLIRType::Enum(_)
             | MonomorphicLIRType::Struct(_) => {
                 panic!("a sealed foreign signature contains only admitted ABI carriers and Unit")
             }
@@ -364,6 +415,10 @@ impl MonomorphicLIRProgram {
             MonomorphicLIRType::Struct(structure) => {
                 self.struct_definition(structure)
                     .expect("a sealed nominal type belongs to its monomorphic program");
+            }
+            MonomorphicLIRType::Enum(enumeration) => {
+                self.enum_definition(enumeration)
+                    .expect("a sealed enum type belongs to its monomorphic program");
             }
             MonomorphicLIRType::Tuple(tuple) => {
                 self.tuple_type(tuple)
@@ -438,7 +493,8 @@ fn visit_contained_type(
         | MonomorphicLIRType::Unit
         | MonomorphicLIRType::Int32
         | MonomorphicLIRType::TargetInteger(_)
-        | MonomorphicLIRType::TargetPointer(_) => {}
+        | MonomorphicLIRType::TargetPointer(_)
+        | MonomorphicLIRType::Enum(_) => {}
     }
 }
 
@@ -741,6 +797,7 @@ impl<'program> FunctionValidator<'program> {
                     | MonomorphicLIRType::Unit
                     | MonomorphicLIRType::TargetPointer(_)
                     | MonomorphicLIRType::Tuple(_)
+                    | MonomorphicLIRType::Enum(_)
                     | MonomorphicLIRType::Struct(_) => {
                         panic!("a sealed integer constant has an integer result type")
                     }
@@ -844,6 +901,20 @@ impl<'program> FunctionValidator<'program> {
                         "a sealed construction operand has its exact field type"
                     );
                 }
+            }
+            MonomorphicLIRInstructionKind::ConstructEnumCase { case } => {
+                let definition = self
+                    .program
+                    .enum_definition(case.enumeration())
+                    .expect("a sealed enum construction names a local nominal definition");
+                definition
+                    .case(*case)
+                    .expect("a sealed enum construction retains exact case identity");
+                assert_eq!(
+                    instruction.result_type,
+                    MonomorphicLIRType::Enum(definition.id),
+                    "a sealed enum construction has its case owner's exact nominal type",
+                );
             }
             MonomorphicLIRInstructionKind::ProjectField { base, field } => {
                 let stored = self
@@ -1200,6 +1271,8 @@ fn branch_destinations(
 
 #[cfg(test)]
 mod cfg_contract;
+#[cfg(test)]
+mod enum_contract;
 #[cfg(test)]
 mod external_callable_contract;
 #[cfg(test)]
