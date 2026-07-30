@@ -1,0 +1,92 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// `Core.Result` is ordinary nominal sum data. This proof constructs and
+// observes both alternatives, and propagates either one by matching and
+// constructing explicitly. No control-flow effect is hidden behind the type.
+//
+// The generic `success_value` retains a Failure arm in source. Its only closed
+// use supplies an uninhabited error type, so specialization can remove that arm
+// and its helper call before native reachability. The separate `absurd`
+// function proves the fully uninhabited application without pretending that
+// such a value can be constructed or passed at runtime.
+
+enum Impossible {}
+
+func observe(
+    result: Core.Result<Int32, Int32>,
+    failure_value: Int32
+) -> Int32
+{
+    return match result
+    {
+    case .Success(let value): value
+    case .Failure(_): failure_value
+    }
+}
+
+func explicitly_propagate(
+    result: Core.Result<Int32, Int32>
+) -> Core.Result<Int32, Int32>
+{
+    return match result
+    {
+    case .Success(let value):
+        Core.Result<Int32, Int32>.Success(value)
+    case .Failure(let error):
+        Core.Result<Int32, Int32>.Failure(error)
+    }
+}
+
+func discard_failure<Error>(error: Error) -> Int32
+{
+    return 99
+}
+
+func success_value<Error>(
+    result: Core.Result<Int32, Error>
+) -> Int32
+{
+    return match result
+    {
+    case .Success(let value): value
+    case .Failure(let error): discard_failure<Error>(error)
+    }
+}
+
+func classify_impossible_failure(
+    result: Core.Result<Int32, Impossible>
+) -> Int32
+{
+    return success_value<Impossible>(result)
+}
+
+func absurd(
+    result: Core.Result<Impossible, Impossible>
+) -> Int32
+{
+    return match result {}
+}
+
+func equal(left: Int32, right: Int32) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func main() -> Int32
+{
+    let success = Core.Result<Int32, Int32>.Success(7)
+    let failure = Core.Result<Int32, Int32>.Failure(13)
+
+    if equal(observe(success, 31), 7) {} else { return 1 }
+    if equal(observe(failure, 31), 31) {} else { return 2 }
+
+    let propagated_success = explicitly_propagate(success)
+    let propagated_failure = explicitly_propagate(failure)
+    if equal(observe(propagated_success, 41), 7) {} else { return 3 }
+    if equal(observe(propagated_failure, 41), 41) {} else { return 4 }
+    return 0
+}

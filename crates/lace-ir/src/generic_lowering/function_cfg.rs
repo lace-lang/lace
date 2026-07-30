@@ -524,10 +524,10 @@ impl CheckedFunctionCFGLowerer {
             );
             return;
         };
-        assert!(
-            !matched.arms().is_empty(),
-            "an inhabited exhaustive match selects at least one source arm"
-        );
+        if matched.arms().is_empty() {
+            self.terminate_statically_empty_match(scrutinee, matched.span(), outer_local_values);
+            return;
+        }
 
         let ordinal = self.next_match_ordinal;
         self.next_match_ordinal += 1;
@@ -618,10 +618,10 @@ impl CheckedFunctionCFGLowerer {
         else {
             return LoweredExpression::DoesNotContinue;
         };
-        assert!(
-            !matched.arms().is_empty(),
-            "an inhabited exhaustive match expression selects at least one source arm"
-        );
+        if matched.arms().is_empty() {
+            self.terminate_statically_empty_match(scrutinee, matched.span(), outer_local_values);
+            return LoweredExpression::DoesNotContinue;
+        }
 
         let ordinal = self.next_match_ordinal;
         self.next_match_ordinal += 1;
@@ -690,6 +690,27 @@ impl CheckedFunctionCFGLowerer {
             .expect("a match-expression join publishes one result parameter");
         self.activate_block(join);
         LoweredExpression::Continues(result)
+    }
+
+    /// Ends a match whose exact generic enum application has no possible case.
+    ///
+    /// Semantic checking proves that no source arm can be selected, while the
+    /// scrutinee's ordinary SSA definition gives Generic LIR concrete evidence
+    /// for the terminating path. The generic validator independently rechecks
+    /// that this exact application has an empty runtime-case inventory. No arm
+    /// or join block is therefore needed, and no value is fabricated for an
+    /// enclosing expression.
+    fn terminate_statically_empty_match(
+        &mut self,
+        scrutinee: GenericLIRValueID,
+        span: Span,
+        outer_local_values: CurrentLocalValues,
+    ) {
+        self.terminate_active(
+            Some(span),
+            GenericLIRTerminatorKind::Unreachable { source: scrutinee },
+        );
+        self.local_values = outer_local_values;
     }
 
     /// Predeclares one arm's edge-produced values and checked local bindings.

@@ -1,0 +1,20 @@
+// PROFILE: minimal-host-test
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
+
+enum Impossible {}
+
+// A Result with one possible case still has its declared nominal type. It
+// cannot be supplied where code requires the payload type directly.
+
+func require_int32(value: Int32) -> Int32
+{
+    return value
+}
+
+func invalid(result: Core.Result<Int32, Impossible>) -> Int32
+{
+    return require_int32(result)
+}
+
+// CHECK: error: expected `Int32`, found `Core.Result<Int32, Impossible>`
+// CHECK: expression has the wrong type

@@ -143,6 +143,39 @@ fn generic_enum_templates_and_exact_applications_publish_once() {
 }
 
 #[test]
+fn fully_impossible_applications_end_statement_and_expression_matches() {
+    let lir = lower(
+        "enum Result<Value, Error> {\n\
+             case Success(Value)\n\
+             case Failure(Error)\n\
+         }\n\
+         enum Impossible {}\n\
+         func absurd_statement(value: Result<Impossible, Impossible>) -> Int32 {\n\
+             match value {}\n\
+         }\n\
+         func absurd_expression(value: Result<Impossible, Impossible>) -> Int32 {\n\
+             return match value {}\n\
+         }\n",
+    );
+
+    for name in ["absurd_statement", "absurd_expression"] {
+        let function = function_named(&lir, name);
+        let [entry] = function.blocks() else {
+            panic!("an empty match needs only the entry block");
+        };
+        assert_eq!(entry.id(), function.entry_block_id());
+        assert!(
+            matches!(
+                entry.terminator().kind(),
+                GenericLIRTerminatorKind::Unreachable { source }
+                    if *source == function.parameters()[0].value()
+            ),
+            "the exact generic enum parameter is the uninhabited evidence for `{name}`",
+        );
+    }
+}
+
+#[test]
 fn expanding_recursive_applications_terminate_at_a_conservative_publication_boundary() {
     let lir = lower(EXPANDING_RECURSION_SOURCE);
     let make = function_named(&lir, "make");
