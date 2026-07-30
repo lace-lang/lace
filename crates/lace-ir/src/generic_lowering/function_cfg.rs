@@ -1220,7 +1220,7 @@ impl CheckedFunctionCFGLowerer {
             )
             .expect("checked generic parameter reference normalizes");
         let result_type = lowerer.lower_checked_type(reference.checked_type(), &self.normalization);
-        let term = lowerer.lower_normal(&normal, result_type);
+        let term = lowerer.lower_normal(&normal, result_type, &self.normalization);
         self.emit_instruction(
             result_type,
             Some(reference.span()),

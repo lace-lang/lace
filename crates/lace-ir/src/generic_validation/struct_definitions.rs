@@ -3,24 +3,26 @@
 //! Semantic checking establishes source validity and runtime readiness, but
 //! generic lowering constructs new owner-qualified identities and terms. This
 //! validator independently seals that translated graph: declarations and type
-//! terms must point back to their exact nominal definition, fields must match
-//! their owner-local positions, and every logical layout path must end in an
-//! admitted logical leaf without a by-value containment cycle. Structural
-//! tuples recurse through their elements in order while retaining no nominal
-//! identity of their own. `Unit`, `Bool`, `Int32`, authenticated target
-//! integers, and opaque raw or recursively typed target pointers can enter
-//! sealed monomorphic LIR. Pointer pointees are not by-value containment edges:
-//! this validator preserves their authenticated recursive type terms without
-//! treating them as stored nominal children.
+//! terms must point back to their exact nominal template, fields must match
+//! their owner-local positions, and every field type must remain a parametric
+//! type expression that later specialization can close. Structural tuples
+//! recurse through their elements in order while retaining no nominal identity
+//! of their own. Opaque target-pointer pointees remain type structure but are
+//! not by-value containment edges.
 //!
-//! Readiness is proved from the retained definitions rather than copied as a
-//! boolean. That keeps this boundary capable of detecting a lowering bug that
-//! omitted a field, retained an alias-shaped term, or connected a field to the
-//! wrong nominal owner.
+//! A generic template is not a closed runtime layout. Binder-bearing and
+//! specialized nominal field terms are therefore valid here, and dormant
+//! recursive templates do not fail publication. The specialization planner
+//! proves runtime readiness and finite by-value containment for the exact
+//! closed instances reached by native roots. This boundary retains a narrower
+//! acyclicity check for direct non-generic nominal edges, which protects the
+//! already-established semantic invariant without treating a symbolic
+//! specialization as a source-keyed layout.
 //!
 
 use std::collections::HashSet;
 
+use super::{ConcreteShape, SubstitutionMap, TermInstantiator, TermShape};
 use crate::{
     GenericLIRBindingOrigin, GenericLIRBuiltinType, GenericLIRCompileTimeTermKind,
     GenericLIRCompileTimeTermType, GenericLIRConcreteValue, GenericLIRDeclarationKind,
@@ -28,7 +30,7 @@ use crate::{
     GenericLIRType,
 };
 
-/// Proves that every nominal definition has one closed, finite runtime shape.
+/// Proves that every nominal definition has one complete parametric template.
 ///
 pub(crate) fn assert_struct_definitions_are_well_formed(program: &GenericLIRProgram) {
     let mut nominal_coordinates = HashSet::new();
@@ -41,7 +43,7 @@ pub(crate) fn assert_struct_definitions_are_well_formed(program: &GenericLIRProg
         assert_complete_stored_fields(program, definition);
     }
 
-    assert_acyclic_struct_graph(program);
+    assert_acyclic_direct_struct_graph(program);
 }
 
 /// Checks one definition's declaration, presentation, spans, and nominal type.
@@ -63,10 +65,7 @@ fn assert_definition_identity(
         GenericLIRDeclarationKind::Struct(definition.id()),
         "a struct definition's declaration resolves back to its nominal identity"
     );
-    assert!(
-        declaration.outer_content().is_none(),
-        "the initial non-generic struct subset has no enclosing declaration layer"
-    );
+    assert_definition_declaration_chain(program, definition, declaration);
     let binding = program
         .binding(declaration.binding())
         .expect("struct bindings belong to their generic LIR program");
@@ -129,11 +128,98 @@ fn assert_definition_identity(
         definition.name_span(),
         "a struct declaration span contains its written name",
     );
+    assert_definition_type(program, definition, declaration.outer_content());
+}
+
+/// Proves that a source struct is either direct or wrapped by one Generic layer.
+///
+fn assert_definition_declaration_chain(
+    program: &GenericLIRProgram,
+    definition: &GenericLIRStructDefinition,
+    declaration: &crate::GenericLIRDeclaration,
+) {
+    let Some(outer_id) = declaration.outer_content() else {
+        return;
+    };
+    let outer = program
+        .declaration(outer_id)
+        .expect("a generic struct's enclosing declaration belongs to its program");
+    let GenericLIRDeclarationKind::Generic(generic_id) = outer.kind() else {
+        panic!("a struct definition's enclosing declaration is Generic")
+    };
+    let generic = program
+        .generic(generic_id)
+        .expect("a generic struct's enclosing telescope belongs to its program");
     assert_eq!(
-        runtime_carrier(program, definition.type_()),
-        RuntimeCarrier::Struct(definition.id()),
-        "a struct definition retains its exact canonical nominal type"
+        generic.declaration(),
+        outer.id(),
+        "a generic struct's telescope resolves through its enclosing declaration",
     );
+    assert_eq!(
+        generic.inner_declaration(),
+        definition.declaration(),
+        "a generic struct's telescope wraps its exact inner Struct layer",
+    );
+}
+
+/// Proves the canonical type term for a direct definition or generic template.
+///
+fn assert_definition_type(
+    program: &GenericLIRProgram,
+    definition: &GenericLIRStructDefinition,
+    outer_content: Option<crate::GenericLIRDeclarationID>,
+) {
+    match outer_content {
+        None => assert_eq!(
+            template_type_carrier(program, definition.type_()),
+            TemplateTypeCarrier::DirectStruct(definition.id()),
+            "a direct struct definition retains its exact canonical nominal type",
+        ),
+        Some(generic_declaration) => {
+            let term = program
+                .term(definition.type_().term())
+                .expect("a generic struct template type belongs to its program");
+            let GenericLIRCompileTimeTermKind::Specialization {
+                declaration,
+                arguments,
+            } = term.kind()
+            else {
+                panic!("a generic struct definition retains its canonical applied template type")
+            };
+            assert_eq!(
+                declaration.declaration(),
+                generic_declaration,
+                "a generic struct template applies its exact enclosing Generic layer",
+            );
+            let outer = program
+                .declaration(generic_declaration)
+                .expect("a generic struct's enclosing declaration resolves");
+            let GenericLIRDeclarationKind::Generic(generic_id) = outer.kind() else {
+                unreachable!("the declaration-chain proof established a Generic layer")
+            };
+            let generic = program
+                .generic(generic_id)
+                .expect("a generic struct's telescope resolves");
+            assert_eq!(
+                arguments.len(),
+                generic.binders().len(),
+                "a generic struct template supplies one rigid argument per binder",
+            );
+            for (argument, binder) in arguments.iter().zip(generic.binders()) {
+                let argument = program
+                    .term(*argument)
+                    .expect("a generic struct template argument belongs to its program");
+                assert!(
+                    matches!(
+                        argument.kind(),
+                        GenericLIRCompileTimeTermKind::Binder(reference)
+                            if reference.binder() == *binder
+                    ),
+                    "a generic struct template applies each binder to itself",
+                );
+            }
+        }
+    }
 }
 
 /// A stable lookup domain used to disambiguate nominal source spellings.
@@ -186,7 +272,7 @@ fn nominal_declaration_coordinate<'program>(
 /// `indexed_field_count` was copied before the indexed and checked sequences
 /// were joined, so this proof detects truncation independently of the assembled
 /// vector. Owner-and-ordinal identities then prove exact local order, while the
-/// runtime carrier check rejects aliases or unsupported residual type forms.
+/// parametric type check rejects aliases or non-type residual forms.
 ///
 fn assert_complete_stored_fields(
     program: &GenericLIRProgram,
@@ -197,9 +283,24 @@ fn assert_complete_stored_fields(
         definition.indexed_field_count,
         "a struct definition retains every indexed stored field"
     );
+    let declaration = program
+        .declaration(definition.declaration())
+        .expect("a struct definition's declaration belongs to its program");
+    let boundary = if declaration.outer_content().is_some() {
+        StoredTypeBoundary::ParametricTemplate
+    } else {
+        StoredTypeBoundary::DirectRuntime
+    };
     let mut field_names = HashSet::new();
     for (ordinal, field) in definition.fields().iter().enumerate() {
-        assert_stored_field(program, definition, field, ordinal, &mut field_names);
+        assert_stored_field(
+            program,
+            definition,
+            field,
+            ordinal,
+            boundary,
+            &mut field_names,
+        );
     }
 }
 
@@ -210,6 +311,7 @@ fn assert_stored_field<'name>(
     definition: &GenericLIRStructDefinition,
     field: &'name GenericLIRStoredField,
     ordinal: usize,
+    boundary: StoredTypeBoundary,
     field_names: &mut HashSet<&'name str>,
 ) {
     assert_eq!(
@@ -236,16 +338,16 @@ fn assert_stored_field<'name>(
         field.annotation_span(),
         "a stored-field declaration span contains its type annotation",
     );
-    assert_runtime_type_is_well_formed(program, field.declared_type());
+    assert_stored_type_is_well_formed(program, field.declared_type(), boundary);
 }
 
-/// Recomputes and proves the complete by-value containment graph acyclic.
+/// Recomputes and proves the direct non-generic containment graph acyclic.
 ///
-fn assert_acyclic_struct_graph(program: &GenericLIRProgram) {
-    // The semantic layer has already diagnosed source cycles. Recomputing the
-    // graph from lowered field terms proves that identity translation neither
-    // introduced a cycle nor replaced an alias-normalized edge with a
-    // different target.
+fn assert_acyclic_direct_struct_graph(program: &GenericLIRProgram) {
+    // Symbolic nominal applications deliberately stop this traversal. Their
+    // finite shape depends on closed arguments and belongs to reachable
+    // instance planning. Direct nominal terms carry no such context, so the
+    // original source-level acyclicity invariant remains checkable here.
     //
     let mut states = vec![TraversalState::Unvisited; program.struct_definitions().len()];
     for definition in program.struct_definitions() {
@@ -264,23 +366,44 @@ fn assert_contains_span(outer: lace_source::Span, inner: lace_source::Span, mess
     );
 }
 
-/// One alias-normalized runtime carrier admitted by the struct-definition boundary.
+/// One alias-normalized type form admitted by the template boundary.
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RuntimeCarrier {
+enum TemplateTypeCarrier {
     Unit,
     Bool,
     Int32,
+    /// The logical integer type is preserved but remains outside native runtime readiness.
+    Int,
     /// A target-owned logical leaf with no nominal by-value containment edge.
     TargetOwned,
-    Struct(GenericLIRStructID),
+    DirectStruct(GenericLIRStructID),
+    /// A binder whose runtime meaning is supplied by a closed application.
+    Binder,
+    /// An applied generic nominal type whose fields close during planning.
+    SpecializedStruct(GenericLIRStructID),
     /// A structural product whose elements require recursive validation.
     Tuple,
 }
 
-/// Classifies one retained type term or rejects a residual unsupported shape.
+/// Selects the publication contract owned by one source definition.
 ///
-fn runtime_carrier(program: &GenericLIRProgram, type_: GenericLIRType) -> RuntimeCarrier {
+/// Direct definitions have already passed semantic runtime readiness and must
+/// independently retain that strict carrier set. Generic definitions have no
+/// single layout yet, so their template may retain binders, logical `Int`, and
+/// applied generic nominals for reachable planning to close.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StoredTypeBoundary {
+    DirectRuntime,
+    ParametricTemplate,
+}
+
+/// Classifies one retained parametric type or rejects a non-type shape.
+///
+fn template_type_carrier(
+    program: &GenericLIRProgram,
+    type_: GenericLIRType,
+) -> TemplateTypeCarrier {
     let term = program
         .term(type_.term())
         .expect("stored-field types belong to their generic LIR program");
@@ -303,37 +426,71 @@ fn runtime_carrier(program: &GenericLIRProgram, type_: GenericLIRType) -> Runtim
     match term.kind() {
         GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(
             GenericLIRBuiltinType::Unit,
-        )) => RuntimeCarrier::Unit,
+        )) => TemplateTypeCarrier::Unit,
         GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(
             GenericLIRBuiltinType::Bool,
-        )) => RuntimeCarrier::Bool,
+        )) => TemplateTypeCarrier::Bool,
         GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(
             GenericLIRBuiltinType::Int32,
-        )) => RuntimeCarrier::Int32,
+        )) => TemplateTypeCarrier::Int32,
+        GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(
+            GenericLIRBuiltinType::Int,
+        )) => TemplateTypeCarrier::Int,
         GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::NominalStructType(
             structure,
-        )) => RuntimeCarrier::Struct(*structure),
-        GenericLIRCompileTimeTermKind::TupleType { .. } => RuntimeCarrier::Tuple,
+        )) => TemplateTypeCarrier::DirectStruct(*structure),
+        GenericLIRCompileTimeTermKind::Binder(_) => TemplateTypeCarrier::Binder,
+        GenericLIRCompileTimeTermKind::Specialization { declaration, .. } => {
+            TemplateTypeCarrier::SpecializedStruct(
+                struct_source_for_generic_declaration(program, declaration.declaration())
+                    .expect("a stored specialized type applies a generic nominal struct"),
+            )
+        }
+        GenericLIRCompileTimeTermKind::TupleType { .. } => TemplateTypeCarrier::Tuple,
         GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::TargetCarrierType(_))
-        | GenericLIRCompileTimeTermKind::TargetPointerType { .. } => RuntimeCarrier::TargetOwned,
+        | GenericLIRCompileTimeTermKind::TargetPointerType { .. } => {
+            TemplateTypeCarrier::TargetOwned
+        }
         _ => {
             panic!(
-                "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, nominal structs, or structural tuples over those types"
+                "stored-field types are parametric data-type terms over built-ins, binders, authenticated target carriers or pointers, nominal structs, and structural tuples"
             )
         }
     }
 }
 
-/// Proves one complete stored type tree belongs to the admitted runtime subset.
+/// Resolves the Struct layer wrapped by one generic declaration, if present.
+///
+fn struct_source_for_generic_declaration(
+    program: &GenericLIRProgram,
+    declaration: crate::GenericLIRDeclarationID,
+) -> Option<GenericLIRStructID> {
+    let declaration = program.declaration(declaration)?;
+    let GenericLIRDeclarationKind::Generic(generic_id) = declaration.kind() else {
+        return None;
+    };
+    let generic = program.generic(generic_id)?;
+    let inner = program.declaration(generic.inner_declaration())?;
+    let GenericLIRDeclarationKind::Struct(structure) = inner.kind() else {
+        return None;
+    };
+    Some(structure)
+}
+
+/// Proves one complete stored type tree is a parametric data-type expression.
 ///
 /// Nominal leaves must be the exact canonical type of a retained definition.
 /// Tuple nodes recursively validate every ordered child. Pointer nodes close
 /// without visiting their pointee because pointee structure is not stored by
 /// value in the enclosing aggregate.
 ///
-fn assert_runtime_type_is_well_formed(program: &GenericLIRProgram, type_: GenericLIRType) {
-    match runtime_carrier(program, type_) {
-        RuntimeCarrier::Struct(child) => {
+fn assert_stored_type_is_well_formed(
+    program: &GenericLIRProgram,
+    type_: GenericLIRType,
+    boundary: StoredTypeBoundary,
+) {
+    match template_type_carrier(program, type_) {
+        TemplateTypeCarrier::DirectStruct(child) => {
             let child_definition = program
                 .struct_definition(child)
                 .expect("a struct-valued field names a local nominal definition");
@@ -343,7 +500,15 @@ fn assert_runtime_type_is_well_formed(program: &GenericLIRProgram, type_: Generi
                 "a struct-valued field uses its target's canonical nominal type"
             );
         }
-        RuntimeCarrier::Tuple => {
+        TemplateTypeCarrier::SpecializedStruct(child) => {
+            assert_eq!(
+                boundary,
+                StoredTypeBoundary::ParametricTemplate,
+                "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, nominal structs, or structural tuples over those types",
+            );
+            assert_specialized_struct_application(program, type_, child);
+        }
+        TemplateTypeCarrier::Tuple => {
             let term = program
                 .term(type_.term())
                 .expect("a tuple-valued field type belongs to its generic LIR program");
@@ -355,13 +520,99 @@ fn assert_runtime_type_is_well_formed(program: &GenericLIRProgram, type_: Generi
                 "Unit is the only generic-LIR representation of the empty tuple type"
             );
             for element in elements {
-                assert_runtime_type_is_well_formed(program, *element);
+                assert_stored_type_is_well_formed(program, *element, boundary);
             }
         }
-        RuntimeCarrier::Unit
-        | RuntimeCarrier::Bool
-        | RuntimeCarrier::Int32
-        | RuntimeCarrier::TargetOwned => {}
+        TemplateTypeCarrier::Int | TemplateTypeCarrier::Binder => assert_eq!(
+            boundary,
+            StoredTypeBoundary::ParametricTemplate,
+            "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, nominal structs, or structural tuples over those types",
+        ),
+        TemplateTypeCarrier::Unit
+        | TemplateTypeCarrier::Bool
+        | TemplateTypeCarrier::Int32
+        | TemplateTypeCarrier::TargetOwned => {}
+    }
+}
+
+/// Proves one stored specialization is a complete, well-typed nominal application.
+///
+/// The carrier classifier established that this term's Generic layer wraps
+/// `source`. This stronger proof checks the exact declaration chain, arity, and
+/// each argument classifier under the preceding dependent substitutions.
+/// Planning may then reconstruct the same telescope from a closed application
+/// without encountering malformed Generic LIR through an assertion-only path.
+fn assert_specialized_struct_application(
+    program: &GenericLIRProgram,
+    type_: GenericLIRType,
+    source: GenericLIRStructID,
+) {
+    let term = program
+        .term(type_.term())
+        .expect("an applied struct-valued field type belongs to its program");
+    let GenericLIRCompileTimeTermKind::Specialization {
+        declaration,
+        arguments,
+    } = term.kind()
+    else {
+        unreachable!("template carrier classification identified a specialization")
+    };
+    let declaration_record = program
+        .declaration(declaration.declaration())
+        .expect("a stored specialization's declaration belongs to its program");
+    let GenericLIRDeclarationKind::Generic(generic_id) = declaration_record.kind() else {
+        panic!("an applied struct-valued field targets a Generic declaration")
+    };
+    let generic = program
+        .generic(generic_id)
+        .expect("an applied struct-valued field retains its source telescope");
+    let inner = program
+        .declaration(generic.inner_declaration())
+        .expect("a stored specialization's inner declaration belongs to its program");
+    assert_eq!(
+        inner.kind(),
+        GenericLIRDeclarationKind::Struct(source),
+        "an applied struct-valued field targets the wrapper of its exact source struct",
+    );
+    assert_eq!(
+        arguments.len(),
+        generic.binders().len(),
+        "an applied struct-valued field supplies one argument per template binder",
+    );
+
+    let mut substitutions = SubstitutionMap::from_environment(program, declaration.environment());
+    for (binder_id, argument_id) in generic.binders().iter().zip(arguments) {
+        let binder = program
+            .binder(*binder_id)
+            .expect("a stored specialization's binders belong to its program");
+        let expected_classifier = TermInstantiator::new(program, &substitutions)
+            .instantiate(binder.parameter_type().term());
+        let argument = program
+            .term(*argument_id)
+            .expect("a stored specialization's arguments belong to its program");
+        let actual_classifier = match argument.type_descriptor() {
+            GenericLIRCompileTimeTermType::Known(classifier) => {
+                TermInstantiator::new(program, &substitutions).instantiate(classifier.term())
+            }
+            GenericLIRCompileTimeTermType::UniverseSuccessor(level) => {
+                TermShape::Concrete(ConcreteShape::Universe(
+                    level
+                        .checked_add(1)
+                        .expect("a retained universe level has a representable successor"),
+                ))
+            }
+        };
+        assert_eq!(
+            actual_classifier, expected_classifier,
+            "an applied struct-valued field argument has its binder's instantiated classifier",
+        );
+        assert!(
+            substitutions
+                .arguments
+                .insert(*binder_id, *argument_id)
+                .is_none(),
+            "a stored specialization binds each template parameter once",
+        );
     }
 }
 
@@ -403,14 +654,14 @@ fn assert_acyclic_type(
     type_: GenericLIRType,
     states: &mut [TraversalState],
 ) {
-    match runtime_carrier(program, type_) {
-        RuntimeCarrier::Struct(child) => {
+    match template_type_carrier(program, type_) {
+        TemplateTypeCarrier::DirectStruct(child) => {
             program
                 .struct_definition(child)
                 .expect("layout containment edges resolve local nominal definitions");
             assert_acyclic_layout(program, child, states);
         }
-        RuntimeCarrier::Tuple => {
+        TemplateTypeCarrier::Tuple => {
             let term = program
                 .term(type_.term())
                 .expect("layout traversal follows program-owned tuple structure");
@@ -421,10 +672,13 @@ fn assert_acyclic_type(
                 assert_acyclic_type(program, *element, states);
             }
         }
-        RuntimeCarrier::Unit
-        | RuntimeCarrier::Bool
-        | RuntimeCarrier::Int32
-        | RuntimeCarrier::TargetOwned => {}
+        TemplateTypeCarrier::Unit
+        | TemplateTypeCarrier::Bool
+        | TemplateTypeCarrier::Int32
+        | TemplateTypeCarrier::Int
+        | TemplateTypeCarrier::TargetOwned
+        | TemplateTypeCarrier::Binder
+        | TemplateTypeCarrier::SpecializedStruct(_) => {}
     }
 }
 
@@ -490,7 +744,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a struct definition retains its exact canonical nominal type")]
+    #[should_panic(
+        expected = "a direct struct definition retains its exact canonical nominal type"
+    )]
     fn publication_rejects_a_definition_with_another_structs_type_term() {
         let mut program = lower(
             "struct Left { let item: Int32 }\n\

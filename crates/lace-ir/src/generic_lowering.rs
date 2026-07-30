@@ -20,14 +20,15 @@
 //!
 //! # Approach
 //!
-//! [`lower_checked_program`] first rejects generic struct templates because
-//! this representation cannot retain their applied declaration environments,
-//! then consults semantic struct readiness for other logical leaves still
-//! outside the representation. Target carriers and pointers instead enter
-//! generic LIR losslessly so monomorphic publication can close them without
-//! consulting semantic arenas. Admitted structs then enter a two-phase
-//! translation: every nominal identity is reserved before any checked field
-//! type is lowered, and complete definitions are populated afterward.
+//! [`lower_checked_program`] first consults semantic runtime readiness for
+//! concrete non-generic structs. Generic structs instead cross this boundary as
+//! binder-bearing templates: their eventual runtime shape depends on the closed
+//! application selected by a reachable use, so the specialization planner owns
+//! that later readiness judgment. Target carriers and pointers likewise enter
+//! generic LIR losslessly so planning can close them without consulting
+//! semantic arenas. Admitted structs then enter a two-phase translation: every
+//! nominal identity is reserved before any checked field type is lowered, and
+//! complete definitions are populated afterward.
 //!
 //! Once preflight succeeds, [`Lowerer::lower`] makes inventory and graph
 //! dependencies explicit as an atomic sequence:
@@ -131,24 +132,18 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
             .declarations()
             .content(signature.declaration().content())
             .expect("a checked struct signature selects indexed inner content");
-        if content
+        let is_generic = content
             .outer_content()
             .and_then(|outer| program.declarations().content(outer))
-            .is_some_and(|outer| matches!(outer.kind(), DeclContentKind::Generic(_)))
-        {
-            diagnostics.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    "generic LIR cannot represent generic struct templates yet",
-                    Label::new(
-                        definition.name_span(),
-                        "this struct's applied type arguments would be erased during lowering",
-                    ),
-                )
-                .with_note(
-                    "semantic checking accepted this template; this is a compiler capability limitation",
-                ),
-            );
+            .is_some_and(|outer| matches!(outer.kind(), DeclContentKind::Generic(_)));
+        if is_generic {
+            // A rigid template is not itself a runtime layout. Its fields may
+            // contain binders, unsupported leaves, or source recursion that
+            // becomes finite or inert depending on reachable applications.
+            // Generic-LIR validation proves the parametric shape; planning
+            // later diagnoses only the closed instances that native execution
+            // actually requests.
+            //
             continue;
         }
 
@@ -160,7 +155,7 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
             StructRuntimeReadiness::Ready => {}
             StructRuntimeReadiness::DeferredGeneric => {
                 unreachable!(
-                    "generic struct templates stop at the explicit preflight diagnostic above"
+                    "generic struct templates were already deferred to specialization planning"
                 )
             }
             StructRuntimeReadiness::Unsupported(gap) => {
@@ -571,7 +566,7 @@ impl<'program> Lowerer<'program> {
                 carrier: carrier_kind,
                 declaration_span,
                 name_span,
-                declared_type: GenericLIRType::new(self.lower_type_value(checked_type.type_id())),
+                declared_type: self.lower_closed_checked_type(checked_type),
             });
         }
 
@@ -605,9 +600,7 @@ impl<'program> Lowerer<'program> {
                     parameter_name: constructor.parameter_name().to_owned(),
                     parameter_span: constructor.parameter_span(),
                     annotation_span: constructor.annotation_span(),
-                    parameter_type: GenericLIRType::new(
-                        self.lower_type_value(parameter_type.type_id()),
-                    ),
+                    parameter_type: self.lower_closed_checked_type(parameter_type),
                 });
         }
 
@@ -630,14 +623,10 @@ impl<'program> Lowerer<'program> {
                 .iter()
                 .map(|parameter| GenericLIRTargetOperationParameter {
                     external_label: parameter.external_label().map(str::to_owned),
-                    type_: GenericLIRType::new(
-                        self.lower_type_value(parameter.checked_type().type_id()),
-                    ),
+                    type_: self.lower_closed_checked_type(parameter.checked_type()),
                 })
                 .collect();
-            let result_type = GenericLIRType::new(
-                self.lower_type_value(operation.signature().return_type().type_id()),
-            );
+            let result_type = self.lower_closed_checked_type(operation.signature().return_type());
             self.target_operation_declarations[index] =
                 Some(GenericLIRTargetOperationDeclaration {
                     id,
@@ -730,9 +719,7 @@ impl<'program> Lowerer<'program> {
                 .iter()
                 .map(|parameter| GenericLIRForeignFunctionSignatureParameter {
                     external_label: parameter.external_label().map(str::to_owned),
-                    type_: GenericLIRType::new(
-                        self.lower_type_value(parameter.checked_type().type_id()),
-                    ),
+                    type_: self.lower_closed_checked_type(parameter.checked_type()),
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
@@ -747,18 +734,14 @@ impl<'program> Lowerer<'program> {
                     external_label_span: parameter.external_label_span(),
                     internal_name_span: parameter.internal_name_span(),
                     type_span: parameter.type_span(),
-                    type_: GenericLIRType::new(
-                        self.lower_type_value(parameter.checked_type().type_id()),
-                    ),
+                    type_: self.lower_closed_checked_type(parameter.checked_type()),
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
             let signature = GenericLIRForeignFunctionSignature {
                 parameters: logical_parameters,
                 effects: lower_callable_effects(checked.signature().effects()),
-                result_type: GenericLIRType::new(
-                    self.lower_type_value(checked.signature().return_type().type_id()),
-                ),
+                result_type: self.lower_closed_checked_type(checked.signature().return_type()),
             };
             let abi_lowering_signature = LIRForeignABILoweringSignature {
                 parameters: checked
@@ -1864,7 +1847,7 @@ impl<'program> Lowerer<'program> {
     ) -> GenericLIRType {
         if let CompileTimeNormalForm::Concrete(value) = normal {
             if let Some(type_id) = value.as_type_value() {
-                return GenericLIRType::new(self.lower_type_value(type_id));
+                return GenericLIRType::new(self.lower_type_value(type_id, environment));
             }
         }
         let classifier = self
@@ -1878,10 +1861,38 @@ impl<'program> Lowerer<'program> {
             .normalize(classifier.as_compile_time_term(), environment)
             .expect("checked type classifier normalizes");
         let classifier = self.lower_normalized_type(&normal_classifier, classifier, environment);
-        GenericLIRType::new(self.lower_normal(normal, classifier))
+        GenericLIRType::new(self.lower_normal(normal, classifier, environment))
     }
 
-    fn lower_type_value(&mut self, id: TypeID) -> GenericLIRCompileTimeTermID {
+    /// Rehomes a checked type whose meaning requires no enclosing substitutions.
+    ///
+    /// Target and foreign inventories use this path because their authenticated
+    /// contracts are closed before Generic LIR is constructed. Keeping the
+    /// helper in terms of a complete [`CheckedTypeTerm`] also preserves any
+    /// canonical compound structure rather than reconstructing meaning from a
+    /// bare semantic type identity.
+    fn lower_closed_checked_type(&mut self, checked: CheckedTypeTerm) -> GenericLIRType {
+        let empty = self
+            .program
+            .compile_time_normalizer()
+            .empty_environment()
+            .base();
+        let normalization = self.normalization(empty);
+        self.lower_checked_type(checked, &normalization)
+    }
+
+    /// Rehomes one concrete semantic type identity under the active context.
+    ///
+    /// Structural semantic descriptors retain complete checked children.
+    /// Lowering those children through [`Self::lower_checked_type`] is
+    /// essential: an applied nominal child carries its canonical
+    /// specialization term there, while its compact `TypeID` records only the
+    /// resulting semantic identity.
+    fn lower_type_value(
+        &mut self,
+        id: TypeID,
+        environment: &NormalizationEnvironment,
+    ) -> GenericLIRCompileTimeTermID {
         match self
             .program
             .types()
@@ -1941,14 +1952,10 @@ impl<'program> Lowerer<'program> {
                     .iter()
                     .map(|parameter| GenericLIRFunctionTypeParameter {
                         external_label: parameter.external_label().map(str::to_owned),
-                        type_: GenericLIRType::new(
-                            self.lower_type_value(parameter.checked_type().type_id()),
-                        ),
+                        type_: self.lower_checked_type(parameter.checked_type(), environment),
                     })
                     .collect();
-                let result_type = GenericLIRType::new(
-                    self.lower_type_value(function_type.result_type().type_id()),
-                );
+                let result_type = self.lower_checked_type(function_type.result_type(), environment);
                 let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
                     self.builtin_term(GenericLIRBuiltinType::Type),
                 ));
@@ -1975,7 +1982,7 @@ impl<'program> Lowerer<'program> {
                 let elements = tuple_type
                     .elements()
                     .iter()
-                    .map(|element| GenericLIRType::new(self.lower_type_value(element.type_id())))
+                    .map(|element| self.lower_checked_type(*element, environment))
                     .collect();
                 let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
                     self.builtin_term(GenericLIRBuiltinType::Type),
@@ -1990,7 +1997,8 @@ impl<'program> Lowerer<'program> {
                     .target_pointer_constructor_ids
                     .get(&pointer.constructor())
                     .expect("target pointer types retain authenticated generic-LIR metadata");
-                let pointee = GenericLIRType::new(self.lower_type_value(pointer.pointee()));
+                let pointee =
+                    GenericLIRType::new(self.lower_type_value(pointer.pointee(), environment));
                 let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
                     self.builtin_term(GenericLIRBuiltinType::Type),
                 ));
@@ -2010,13 +2018,24 @@ impl<'program> Lowerer<'program> {
                 self.intern_term(descriptor, GenericLIRCompileTimeTermKind::Binder(reference))
             }
             TypeData::Struct(application) => {
-                debug_assert!(
-                    self.program
-                        .declarations()
-                        .substitution_environment(application.declaration().substitutions())
-                        .is_some_and(lace_sema::SubstitutionEnvironment::is_empty),
-                    "generic struct applications stop at the preflight boundary",
-                );
+                if !self
+                    .program
+                    .declarations()
+                    .substitution_environment(application.declaration().substitutions())
+                    .is_some_and(lace_sema::SubstitutionEnvironment::is_empty)
+                {
+                    let checked = self
+                        .program
+                        .types()
+                        .struct_type_for_declaration(
+                            application.structure(),
+                            application.declaration(),
+                        )
+                        .expect(
+                            "an applied nominal semantic type retains its canonical checked term",
+                        );
+                    return self.lower_checked_type(checked, environment).term();
+                }
                 let structure = self.ensure_struct(application.structure());
                 let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
                     self.builtin_term(GenericLIRBuiltinType::Type),
@@ -2058,7 +2077,7 @@ impl<'program> Lowerer<'program> {
             GenericLIRBuiltinType::Int => self.program.types().int(),
             GenericLIRBuiltinType::Int32 => self.program.types().int32(),
         };
-        self.lower_type_value(checked.type_id())
+        self.lower_closed_checked_type(checked).term()
     }
 
     fn builtin_from_checked(&self, checked: CheckedTypeTerm) -> GenericLIRBuiltinType {
@@ -2077,16 +2096,17 @@ impl<'program> Lowerer<'program> {
         &mut self,
         normal: &CompileTimeNormalForm,
         expected_type: GenericLIRType,
+        environment: &NormalizationEnvironment,
     ) -> GenericLIRCompileTimeTermID {
         if let CompileTimeNormalForm::Concrete(value) = normal {
             if let Some(type_id) = value.as_type_value() {
-                return self.lower_type_value(type_id);
+                return self.lower_type_value(type_id, environment);
             }
         }
         let kind = match normal {
-            CompileTimeNormalForm::Concrete(value) => {
-                GenericLIRCompileTimeTermKind::Concrete(self.lower_concrete(*value, expected_type))
-            }
+            CompileTimeNormalForm::Concrete(value) => GenericLIRCompileTimeTermKind::Concrete(
+                self.lower_concrete(*value, expected_type, environment),
+            ),
             CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(reference)) => {
                 GenericLIRCompileTimeTermKind::Binder(self.lower_binder_reference(*reference))
             }
@@ -2099,7 +2119,7 @@ impl<'program> Lowerer<'program> {
                 },
                 arguments: arguments
                     .iter()
-                    .map(|argument| self.lower_normal(argument, expected_type))
+                    .map(|argument| self.lower_normal(argument, expected_type, environment))
                     .collect(),
             },
             CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
@@ -2120,13 +2140,15 @@ impl<'program> Lowerer<'program> {
         &mut self,
         value: ConcreteValue,
         expected_type: GenericLIRType,
+        environment: &NormalizationEnvironment,
     ) -> GenericLIRConcreteValue {
         assert!(
             value.as_type_value().is_none(),
             "concrete type values use the type lowering path"
         );
         if let Some((logical_type, bit_width, value)) = value.as_signed_integer() {
-            let logical_type = GenericLIRType::new(self.lower_type_value(logical_type));
+            let logical_type =
+                GenericLIRType::new(self.lower_type_value(logical_type, environment));
             assert_eq!(
                 logical_type, expected_type,
                 "a normalized signed integer retains its exact logical checked type",
@@ -2189,7 +2211,7 @@ impl<'program> Lowerer<'program> {
         let mut lowered = Vec::with_capacity(arguments.len());
         for (parameter, argument) in parameters.iter().zip(arguments) {
             let expected = self.lower_checked_type(parameter.declared_type(), &normalization);
-            lowered.push(self.lower_normal(argument, expected));
+            lowered.push(self.lower_normal(argument, expected, &normalization));
             normalization =
                 normalization.with_substitution(parameter.declaration(), argument.clone());
         }

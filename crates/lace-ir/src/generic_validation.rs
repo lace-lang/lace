@@ -2,10 +2,13 @@
 //!
 //! Generic lowering constructs arena records incrementally, but every client of
 //! [`GenericLIRProgram`] receives a sealed graph. Two independent proof families
-//! meet at that boundary. Nominal validation checks complete struct definitions,
-//! exact declaration and field identities, supported logical carriers, and
-//! acyclic by-value containment. Function validation checks each typed SSA CFG.
-//! A violation in either family is a compiler bug in lowering, never a source
+//! meet at that boundary. Nominal validation checks complete struct templates,
+//! exact declaration and field identities, parametric logical type structure,
+//! and direct non-generic by-value containment. Closed generic runtime
+//! readiness and finite instantiated containment belong to specialization
+//! planning. Function validation checks each typed SSA CFG, including aggregate
+//! operations instantiated against their exact applied nominal type. A
+//! violation in either family is a compiler bug in lowering, never a source
 //! diagnostic.
 //!
 //! CFG proof proceeds in dependency order. It first inventories every block and
@@ -510,10 +513,11 @@ impl<'program> FunctionValidator<'program> {
             .program
             .struct_definition(structure)
             .expect("a constructed struct belongs to its generic LIR program");
-        self.assert_same_type(
-            result_type,
-            definition.type_(),
-            "a struct construction result has its exact nominal type",
+        let substitutions = self.struct_application_substitutions(definition, result_type);
+        assert_eq!(
+            self.type_shape(result_type),
+            self.type_shape_under(definition.type_(), &substitutions),
+            "a struct construction result instantiates its exact nominal template",
         );
         assert_eq!(
             initializers.len(),
@@ -527,10 +531,10 @@ impl<'program> FunctionValidator<'program> {
                 "a struct construction preserves exact field identity and declaration order",
             );
             let value_type = self.require_available_value(initializer.value(), use_location);
-            self.assert_same_type(
-                value_type,
-                field.declared_type(),
-                "a struct initializer value has its stored field's declared type",
+            assert_eq!(
+                self.type_shape(value_type),
+                self.type_shape_under(field.declared_type(), &substitutions),
+                "a struct initializer value has its instantiated stored-field type",
             );
         }
     }
@@ -556,15 +560,16 @@ impl<'program> FunctionValidator<'program> {
             .field(field)
             .expect("a projection retains exact field identity and a valid owner-local ordinal");
         let base_type = self.require_available_value(base, use_location);
-        self.assert_same_type(
-            base_type,
-            definition.type_(),
-            "a field projection base has its field owner's exact nominal type",
+        let substitutions = self.struct_application_substitutions(definition, base_type);
+        assert_eq!(
+            self.type_shape(base_type),
+            self.type_shape_under(definition.type_(), &substitutions),
+            "a field projection base instantiates its field owner's nominal template",
         );
-        self.assert_same_type(
-            result_type,
-            stored.declared_type(),
-            "a field projection result has its stored field's declared type",
+        assert_eq!(
+            self.type_shape(result_type),
+            self.type_shape_under(stored.declared_type(), &substitutions),
+            "a field projection result has its instantiated stored-field type",
         );
     }
 
@@ -596,22 +601,95 @@ impl<'program> FunctionValidator<'program> {
         );
 
         let base_type = self.require_available_value(base, use_location);
-        self.assert_same_type(
-            base_type,
-            definition.type_(),
-            "a field update base has its field owner's exact nominal type",
+        let substitutions = self.struct_application_substitutions(definition, base_type);
+        assert_eq!(
+            self.type_shape(base_type),
+            self.type_shape_under(definition.type_(), &substitutions),
+            "a field update base instantiates its field owner's nominal template",
         );
         let replacement_type = self.require_available_value(value, use_location);
-        self.assert_same_type(
-            replacement_type,
-            stored.declared_type(),
-            "a field update replacement has the field's declared type",
+        assert_eq!(
+            self.type_shape(replacement_type),
+            self.type_shape_under(stored.declared_type(), &substitutions),
+            "a field update replacement has the instantiated stored-field type",
         );
-        self.assert_same_type(
-            result_type,
-            definition.type_(),
-            "a field update result has its field owner's exact nominal type",
+        assert_eq!(
+            self.type_shape(result_type),
+            self.type_shape_under(definition.type_(), &substitutions),
+            "a field update result preserves the exact applied nominal type",
         );
+    }
+
+    /// Reconstructs one template's binder map from an exact applied nominal type.
+    ///
+    /// Aggregate instructions retain source-owned struct and field identities,
+    /// but their SSA types name a particular nominal application. A direct
+    /// definition needs no substitutions. A generic definition instead applies
+    /// its enclosing Generic layer to one argument per binder; those arguments
+    /// may themselves retain binders from an enclosing function. Expanding only
+    /// the struct telescope therefore yields the parametric operation contract
+    /// without requiring a closed monomorphic context.
+    fn struct_application_substitutions(
+        &self,
+        definition: &crate::GenericLIRStructDefinition,
+        applied_type: GenericLIRType,
+    ) -> SubstitutionMap {
+        let declaration = self
+            .program
+            .declaration(definition.declaration())
+            .expect("an aggregate definition's declaration belongs to its program");
+        let Some(outer_id) = declaration.outer_content() else {
+            return SubstitutionMap::default();
+        };
+        let outer = self
+            .program
+            .declaration(outer_id)
+            .expect("a generic aggregate's enclosing declaration belongs to its program");
+        let GenericLIRDeclarationKind::Generic(generic_id) = outer.kind() else {
+            panic!("a generic aggregate definition is enclosed by a Generic layer")
+        };
+        let generic = self
+            .program
+            .generic(generic_id)
+            .expect("a generic aggregate's telescope belongs to its program");
+        assert_eq!(
+            generic.inner_declaration(),
+            definition.declaration(),
+            "a generic aggregate telescope wraps its exact Struct layer",
+        );
+
+        let term = self
+            .program
+            .term(applied_type.term())
+            .expect("an aggregate operation's applied type belongs to its program");
+        let GenericLIRCompileTimeTermKind::Specialization {
+            declaration,
+            arguments,
+        } = term.kind()
+        else {
+            panic!("a generic aggregate operation retains an applied nominal type")
+        };
+        assert_eq!(
+            declaration.declaration(),
+            outer.id(),
+            "a generic aggregate operation applies its source template",
+        );
+        assert_eq!(
+            arguments.len(),
+            generic.binders().len(),
+            "a generic aggregate application supplies every template binder",
+        );
+
+        let mut substitutions =
+            SubstitutionMap::from_environment(self.program, declaration.environment());
+        substitutions.frame_generics.push(generic.id());
+        for (binder, argument) in generic.binders().iter().zip(arguments) {
+            assert!(
+                substitutions.arguments.insert(*binder, *argument).is_none(),
+                "a generic aggregate application binds each template parameter once",
+            );
+        }
+        substitutions
     }
 
     fn validate_call(
@@ -1744,7 +1822,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a struct initializer value has its stored field's declared type")]
+    #[should_panic(expected = "a struct initializer value has its instantiated stored-field type")]
     fn struct_construction_rejects_an_operand_with_the_wrong_type() {
         let program = lower(struct_construction_fixture());
         let mut make = function_named(&program, "make").clone();
@@ -1754,7 +1832,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a struct construction result has its exact nominal type")]
+    #[should_panic(
+        expected = "a struct construction result instantiates its exact nominal template"
+    )]
     fn struct_construction_rejects_the_wrong_nominal_result_type() {
         let program = lower(struct_construction_fixture());
         let foreign_type = struct_named(&program, "Other").type_();
@@ -1804,7 +1884,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a field projection base has its field owner's exact nominal type")]
+    #[should_panic(
+        expected = "a field projection base instantiates its field owner's nominal template"
+    )]
     fn field_projection_rejects_an_equal_shaped_foreign_owner() {
         let program = lower(field_projection_fixture());
         let other_field = struct_named(&program, "Other").fields()[0].id();
@@ -1815,7 +1897,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a field projection base has its field owner's exact nominal type")]
+    #[should_panic(
+        expected = "a field projection base instantiates its field owner's nominal template"
+    )]
     fn field_projection_rejects_a_non_struct_base_operand() {
         let program = lower(field_projection_fixture());
         let mut read = function_named(&program, "read").clone();
@@ -1826,7 +1910,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a field projection result has its stored field's declared type")]
+    #[should_panic(expected = "a field projection result has its instantiated stored-field type")]
     fn field_projection_rejects_the_wrong_result_type() {
         let program = lower(field_projection_fixture());
         let wrong_type = struct_named(&program, "Other").type_();
@@ -1887,7 +1971,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a field update base has its field owner's exact nominal type")]
+    #[should_panic(
+        expected = "a field update base instantiates its field owner's nominal template"
+    )]
     fn field_update_rejects_an_equal_shaped_foreign_owner() {
         let program = lower(field_update_fixture());
         let other_field = struct_named(&program, "Other").fields()[0].id();
@@ -1898,7 +1984,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a field update base has its field owner's exact nominal type")]
+    #[should_panic(
+        expected = "a field update base instantiates its field owner's nominal template"
+    )]
     fn field_update_rejects_a_non_struct_base_operand() {
         let program = lower(field_update_fixture());
         let mut replace = function_named(&program, "replace").clone();
@@ -1909,7 +1997,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a field update replacement has the field's declared type")]
+    #[should_panic(expected = "a field update replacement has the instantiated stored-field type")]
     fn field_update_rejects_a_replacement_with_the_wrong_type() {
         let program = lower(field_update_fixture());
         let mut replace = function_named(&program, "replace").clone();
@@ -1920,7 +2008,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a field update result has its field owner's exact nominal type")]
+    #[should_panic(expected = "a field update result preserves the exact applied nominal type")]
     fn field_update_rejects_the_wrong_nominal_result_type() {
         let program = lower(field_update_fixture());
         let wrong_type = struct_named(&program, "Other").type_();
