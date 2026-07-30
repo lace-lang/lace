@@ -90,6 +90,7 @@
 mod argument_matching;
 mod assignment_checking;
 mod binding_checking;
+mod callable_instantiation;
 mod compile_time;
 mod conformance_resolution;
 mod control_flow;
@@ -11808,17 +11809,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                         );
                     }
                 }
-                let Some(resolved) = self.resolve_unique_explicit_generic_callee(
+                return self.diagnose_invalid_explicit_generic_callee(
                     inference_root,
+                    expression,
                     application,
                     environment,
-                ) else {
-                    return PrecheckedExpression::Checked(HIRExpression::Error(
-                        HIRErrorExpression::new(expression.span(), self.types.error()),
-                    ));
-                };
-
-                resolved
+                );
             }
             ExpressionSyntax::MemberAccess(member) => {
                 return self.precheck_qualified_module_call(
@@ -12048,6 +12044,64 @@ impl<'syntax> SemanticChecker<'syntax> {
                 _ => None,
             })
             .is_some_and(|inner| matches!(inner.kind(), DeclContentKind::Function(_)))
+    }
+
+    /// Diagnoses the residual explicit-generic callee forms.
+    ///
+    /// Every valid direct identifier generic function has already entered the
+    /// deferred candidate pipeline before this seam. Keeping only diagnostics
+    /// here preserves wrong-kind, unresolved-name, and unsupported-base
+    /// behavior without reviving a second unique-callee specialization path.
+    fn diagnose_invalid_explicit_generic_callee(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &CallExpressionSyntax,
+        application: &GenericApplicationExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> PrecheckedExpression {
+        if let ExpressionSyntax::Identifier(base) = application.base().unparenthesized() {
+            match self
+                .declarations
+                .lookup(environment.body_scope, base.name().text())
+            {
+                NameLookup::NotFound => {
+                    self.diagnose_unresolved_body_name(inference_root, base, environment);
+                }
+                NameLookup::Overloaded(_) => unreachable!(
+                    "overloaded explicit generic callees enter deferred selection before diagnosis"
+                ),
+                NameLookup::Unique(_) => {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            format!("`{}` is not a generic function", base.name().text()),
+                            Label::new(
+                                base.span(),
+                                "generic call arguments require callable generic content",
+                            ),
+                        ),
+                    );
+                }
+            }
+        } else {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "this generic-application base is not implemented yet",
+                    Label::new(
+                        application.base().span(),
+                        "the prototype currently requires a direct identifier generic base",
+                    ),
+                ),
+            );
+        }
+
+        PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+            expression.span(),
+            self.types.error(),
+        )))
     }
 
     /// Rejects a call whose callee is neither an identifier nor a module member.
@@ -12410,170 +12464,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.provider_visibility_context(environment.body_scope),
             environment.generic_requirements.to_vec(),
         ))))
-    }
-
-    /// Resolves one uniquely named, explicitly specialized identifier callee.
-    ///
-    /// The generic signature and inner callable fact are demanded before any
-    /// argument is interpreted, so source expressions cross the compile-time
-    /// boundary against one complete telescope. Pure preparation instantiates
-    /// the callable fact, and the uniquely named declaration then consumes that
-    /// plan to intern one environment frame. No generic body is demanded here:
-    /// the selected inner declaration reuses the body checked parametrically at
-    /// its definition.
-    fn resolve_unique_explicit_generic_callee(
-        &mut self,
-        inference_root: &ActiveInferenceRoot,
-        application: &GenericApplicationExpressionSyntax,
-        environment: &FunctionBodyEnvironment<'_>,
-    ) -> Option<ResolvedDirectCallee> {
-        let ExpressionSyntax::Identifier(base) = application.base().unparenthesized() else {
-            self.emit_inference_diagnostic(
-                inference_root,
-                Diagnostic::new(
-                    Severity::Error,
-                    "this generic-application base is not implemented yet",
-                    Label::new(
-                        application.base().span(),
-                        "the prototype currently requires a direct identifier generic base",
-                    ),
-                ),
-            );
-
-            return None;
-        };
-        let generic_name = base.name().text();
-        let generic = match self
-            .declarations
-            .lookup(environment.body_scope, generic_name)
-        {
-            NameLookup::NotFound => {
-                self.diagnose_unresolved_body_name(inference_root, base, environment);
-
-                return None;
-            }
-            NameLookup::Overloaded(_) => unreachable!(
-                "overloaded explicit generic callees are deferred before unique resolution"
-            ),
-            NameLookup::Unique(candidate) => candidate.declaration(),
-        };
-        let content = self
-            .declarations
-            .content(generic.content())
-            .expect("a lookup candidate should resolve in the declaration index");
-        let is_generic_function = match content.kind() {
-            DeclContentKind::Generic(generic) => self
-                .declarations
-                .content(generic.inner_content())
-                .is_some_and(|inner| matches!(inner.kind(), DeclContentKind::Function(_))),
-            _ => false,
-        };
-        if !is_generic_function {
-            self.emit_inference_diagnostic(
-                inference_root,
-                Diagnostic::new(
-                    Severity::Error,
-                    format!("`{generic_name}` is not a generic function"),
-                    Label::new(
-                        base.span(),
-                        "generic call arguments require callable generic content",
-                    ),
-                ),
-            );
-
-            return None;
-        }
-
-        let template_signature = self.query_generic_signature(Some(inference_root), generic);
-        if template_signature.contains_error() {
-            return None;
-        }
-        let template_callable = self
-            .query_callable_signature(Some(inference_root), template_signature.inner_declaration());
-        if template_callable.contains_error() {
-            return None;
-        }
-        if application.arguments().len() != template_signature.parameters().len() {
-            self.diagnose_wrong_generic_argument_count(
-                inference_root,
-                application,
-                generic_name,
-                template_signature.parameters().len(),
-            );
-
-            return None;
-        }
-
-        let mut arguments = Vec::with_capacity(application.arguments().len());
-        for argument in application.arguments() {
-            arguments.push(self.pre_check_compile_time_argument(
-                inference_root,
-                argument,
-                environment,
-            )?);
-        }
-
-        let prepared_generic = match specialization::prepare_generic_specialization_with_signature(
-            self.specialization_context(),
-            generic,
-            &template_signature,
-            arguments,
-        ) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.diagnose_generic_specialization_error(
-                    inference_root,
-                    application,
-                    generic_name,
-                    &template_signature,
-                    error,
-                );
-
-                return None;
-            }
-        };
-        let prepared = match prepared_generic
-            .instantiate_callable(self.specialization_context(), &template_callable)
-        {
-            Ok(prepared) => prepared,
-            Err(specialization::CallableSpecializationInstantiationError::Capability(error)) => {
-                self.diagnose_generic_specialization_error(
-                    inference_root,
-                    application,
-                    generic_name,
-                    &template_signature,
-                    *error,
-                );
-                return None;
-            }
-            Err(
-                error @ specialization::CallableSpecializationInstantiationError::Invariant {
-                    ..
-                },
-            ) => {
-                panic!(
-                    "explicit generic call instantiation violated checked structural knowledge: {error}"
-                )
-            }
-        };
-        let prepared_inner = prepared.inner_content();
-        let prepared_signature = prepared.callable_signature().clone();
-        let specialized = prepared
-            .commit(&mut self.declarations)
-            .expect("a sealed direct specialization plan remains committable");
-        assert_eq!(specialized.content(), prepared_inner);
-        let signature = self.query_callable_signature(Some(inference_root), specialized);
-        assert_eq!(
-            signature, prepared_signature,
-            "the durable direct specialization fact agrees with pure preparation",
-        );
-
-        Some(ResolvedDirectCallee {
-            spelling: generic_name.to_owned(),
-            source_span: base.span(),
-            declaration: specialized,
-            signature,
-        })
     }
 
     /// Crosses one ordinary source expression into the compile-time category.

@@ -564,6 +564,11 @@ pub enum TrueSubtypeRelation {
 /// does not mutate source declarations or publish semantic facts, and every
 /// inserted entry is fully immutable once constructed.
 ///
+/// Speculative clients must nevertheless use the read-only `find_*` operations:
+/// even cache-only insertion gives a rejected candidate observable canonical
+/// identity. The interning operations are reserved for durable checking and
+/// the selected-candidate materialization seam.
+///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TypeStore {
     program: SemanticProgramID,
@@ -769,6 +774,25 @@ impl TypeStore {
         Ok(self.checked_type(type_id))
     }
 
+    /// Finds an already-canonical function type without extending the interner.
+    ///
+    /// Speculative callable preparation uses this projection after recursively
+    /// normalizing a generic signature. A miss is a healthy pending structural
+    /// type, not permission to populate the interior-mutable cache before
+    /// overload selection.
+    pub(crate) fn find_function_type(
+        &self,
+        parameters: impl Into<Box<[CallableParameterSignature]>>,
+        effects: CallableEffects,
+        result_type: CheckedTypeTerm,
+    ) -> Option<CheckedTypeTerm> {
+        let data = FunctionTypeData::new(parameters, effects, result_type);
+        let interner = self.interner.borrow();
+        let function_type = *interner.function_type_addresses.get(&data)?;
+        let index = *interner.addresses.get(&TypeData::Function(function_type))?;
+        Some(self.checked_type(self.type_id(TypeAddress::Interned(index))))
+    }
+
     /// Canonicalizes one structural tuple from its ordered element types.
     ///
     /// Empty input returns the exact built-in Unit type instead of allocating a
@@ -821,6 +845,27 @@ impl TypeStore {
         let type_id = self.intern(TypeData::Tuple(tuple_type));
 
         Ok(self.checked_type(type_id))
+    }
+
+    /// Finds an already-canonical tuple type without extending the interner.
+    ///
+    /// Unit is the canonical empty tuple and therefore succeeds without an
+    /// interner lookup. Nonempty misses remain pending until the selected
+    /// callable crosses its commit boundary.
+    pub(crate) fn find_tuple_type(
+        &self,
+        elements: impl Into<Box<[CheckedTypeTerm]>>,
+    ) -> Option<CheckedTypeTerm> {
+        let elements = elements.into();
+        if elements.is_empty() {
+            return Some(self.unit());
+        }
+
+        let data = TupleTypeData::new(elements);
+        let interner = self.interner.borrow();
+        let tuple_type = *interner.tuple_type_addresses.get(&data)?;
+        let index = *interner.addresses.get(&TypeData::Tuple(tuple_type))?;
+        Some(self.checked_type(self.type_id(TypeAddress::Interned(index))))
     }
 
     /// Canonicalizes one selected type of a nominal struct declaration.

@@ -285,6 +285,15 @@ impl CompileTimeTermStore {
         }
     }
 
+    /// Returns the number of canonical compound nodes owned by this store.
+    ///
+    /// Candidate-preparation tests observe this count to prove that speculative
+    /// normalization did not intern a compound term before selection.
+    #[cfg(test)]
+    pub(crate) fn compound_term_count(&self) -> usize {
+        self.compounds.len()
+    }
+
     /// Allocates a compiler-known intrinsic application.
     pub fn intrinsic_application(
         &mut self,

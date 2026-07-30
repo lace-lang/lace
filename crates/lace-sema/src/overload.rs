@@ -50,6 +50,10 @@ use super::{
         match_arguments, ArgumentMatch, ArgumentMatchFailure, ArgumentNotation, MatchableParameter,
         ParameterProvision, UnexpectedLabelContext, ValidatedWrittenArguments, WrittenArgument,
     },
+    callable_instantiation::{
+        CallableSpecializationInstantiationError, PreparedCallableSignature,
+        PreparedCallableSpecialization,
+    },
     compile_time::CompileTimeNormalizer,
     conformance_resolution::{
         PreparedGroundConformanceResolution, PreparedGroundConformanceWitness,
@@ -64,8 +68,7 @@ use super::{
         InferenceOrigin, SolutionPreference,
     },
     specialization::{
-        CallableSpecializationInstantiationError, GenericSpecializationError,
-        PreparedCallableSpecialization, PreparedGenericArgumentPrefix, SpecializationArgument,
+        GenericSpecializationError, PreparedGenericArgumentPrefix, SpecializationArgument,
     },
     CallableEffects, CallableParameterSignature, CallableSignature, CheckedTypeTerm,
     ConformanceEvidence, ConformanceResolutionError, DeclContent, DeclContentKind, DeclOrigin,
@@ -732,7 +735,7 @@ fn universal_dominator_index(evidence: &[&CandidateEvidence]) -> Option<usize> {
 struct PreparedCandidate {
     source_declaration: DeclRef,
     callee: PreparedCallee,
-    signature: CallableSignature,
+    signature: PreparedCallableSignature,
     argument_match: ArgumentMatch,
     argument_plans: Box<[PreparedCoercion]>,
     result_plan: Option<PreparedCoercion>,
@@ -790,8 +793,8 @@ struct InferredGenericCandidateContext<'call> {
 /// One generic callable imported into its candidate-local inference world.
 ///
 struct CandidateCallablePattern {
-    parameter_types: Box<[CandidateImportedTypeValue]>,
-    return_type: CandidateImportedTypeValue,
+    parameter_types: Box<[Option<CandidateImportedTypeValue>]>,
+    return_type: Option<CandidateImportedTypeValue>,
 }
 
 enum InferredGenericPreparation {
@@ -1579,7 +1582,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 (
                     GroundCandidateInferenceWorld::open(candidate),
                     PreparedCallee::Ordinary(declaration),
-                    signature,
+                    PreparedCallableSignature::existing(&signature),
                 )
             }
             CandidateShape::Generic {
@@ -1635,15 +1638,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                         .instantiate_callable(self.specialization_context(), &callable_signature)
                     {
                         Ok(prepared) => prepared,
-                        Err(CallableSpecializationInstantiationError::Capability(error)) => {
+                        Err(CallableSpecializationInstantiationError::Capability(_)) => {
                             self.close_unselected_candidate(candidate);
-                            return CandidateDisposition::Refuted(Box::new(CandidateRejection {
-                                declaration,
-                                reason: CandidateRejectionReason::GenericSpecialization {
-                                    error,
-                                    argument_span: None,
-                                },
-                            }));
+                            return CandidateDisposition::Indeterminate;
                         }
                         Err(error @ CallableSpecializationInstantiationError::Invariant { .. }) => {
                             panic!(
@@ -1816,7 +1813,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             .zip(argument_match.parameter_ordinals())
             .enumerate()
         {
-            let parameter_type = signature.parameters()[*parameter_ordinal].checked_type();
+            let Some(parameter_type) = signature.parameters()[*parameter_ordinal]
+                .checked_type()
+                .find_existing(&self.types)
+            else {
+                self.close_unselected_ground_candidate(candidate);
+                return CandidateDisposition::Indeterminate;
+            };
             let preparation = self
                 .prepare_candidate_coercion(
                     inference_root,
@@ -1911,11 +1914,15 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         let result_plan = if let Some(expected_result) = expected_result {
+            let Some(return_type) = signature.return_type().find_existing(&self.types) else {
+                self.close_unselected_ground_candidate(candidate);
+                return CandidateDisposition::Indeterminate;
+            };
             let preparation = self
                 .prepare_candidate_checked_type_coercion(
                     inference_root,
                     &candidate,
-                    signature.return_type(),
+                    return_type,
                     expected_result,
                     visibility,
                 )
@@ -1936,7 +1943,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             AmbiguousUserConversionRejection {
                                 site: ConversionSite::Result,
                                 span: call_span,
-                                source: signature.return_type(),
+                                source: return_type,
                                 destination: expected_result,
                                 implementations,
                             },
@@ -1951,7 +1958,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             MissingDirectUserConversionRejection {
                                 site: ConversionSite::Result,
                                 span: call_span,
-                                source: signature.return_type(),
+                                source: return_type,
                                 destination: expected_result,
                                 path,
                             },
@@ -1966,7 +1973,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             RecursiveUserConversionRejection {
                                 site: ConversionSite::Result,
                                 span: call_span,
-                                source: signature.return_type(),
+                                source: return_type,
                                 destination: expected_result,
                                 provider,
                             },
@@ -1978,7 +1985,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     return CandidateDisposition::Refuted(Box::new(CandidateRejection {
                         declaration,
                         reason: CandidateRejectionReason::Result {
-                            actual: signature.return_type(),
+                            actual: return_type,
                             expected: expected_result,
                         },
                     }));
@@ -2277,15 +2284,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 &overlay,
                 parameter_type,
             ) {
-                Ok(parameter_type) => parameter_types.push(parameter_type),
+                Ok(parameter_type) => parameter_types.push(Some(parameter_type)),
                 Err(CandidateTypeImportFailure::Unsupported) => {
-                    self.close_unselected_candidate(candidate);
-                    return InferredGenericPreparation::Refuted(
-                        CandidateRejectionReason::GenericInferenceCapability {
-                            detail:
-                                "candidate callable uses an unsupported compound inference shape",
-                        },
-                    );
+                    parameter_types.push(None);
                 }
                 Err(CandidateTypeImportFailure::Poisoned) => {
                     self.close_unselected_candidate(candidate);
@@ -2304,15 +2305,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             &overlay,
             callable_signature.return_type(),
         ) {
-            Ok(return_type) => return_type,
-            Err(CandidateTypeImportFailure::Unsupported) => {
-                self.close_unselected_candidate(candidate);
-                return InferredGenericPreparation::Refuted(
-                    CandidateRejectionReason::GenericInferenceCapability {
-                        detail: "candidate result uses an unsupported compound inference shape",
-                    },
-                );
-            }
+            Ok(return_type) => Some(return_type),
+            Err(CandidateTypeImportFailure::Unsupported) => None,
             Err(CandidateTypeImportFailure::Poisoned) => {
                 self.close_unselected_candidate(candidate);
                 return InferredGenericPreparation::Poisoned;
@@ -2330,7 +2324,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         for (argument, parameter_ordinal) in
             arguments.iter().zip(argument_match.parameter_ordinals())
         {
-            let parameter_type = &pattern.parameter_types[*parameter_ordinal];
+            let Some(parameter_type) = &pattern.parameter_types[*parameter_ordinal] else {
+                // Compound nominal patterns do not decompose to infer their
+                // arguments. Another direct site may still solve the generic;
+                // the ground pass then checks this complete parameter type.
+                continue;
+            };
             if !parameter_type.flexible {
                 continue;
             }
@@ -2375,34 +2374,36 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         }
 
-        if pattern.return_type.flexible {
-            if let Some(expected_result) = expected_result {
-                let destination = candidate
-                    .import_type_value(&self.types, expected_result)
-                    .expect("an expected result belongs to this semantic program");
-                match candidate
-                    .enforce_type_convertibility(
-                        &self.types,
-                        pattern.return_type.term,
-                        destination,
-                        InferenceOrigin::candidate(None),
-                    )
-                    .expect("candidate result constraints preserve solver ownership")
-                {
-                    CandidateConstraintOutcome::Accepted => {}
-                    CandidateConstraintOutcome::Refuted => {
-                        self.close_unselected_candidate(candidate);
-                        return InferredGenericPreparation::Refuted(
-                            CandidateRejectionReason::ContradictoryRequirements,
-                        );
-                    }
-                    CandidateConstraintOutcome::Indeterminate => {
-                        self.close_unselected_candidate(candidate);
-                        return InferredGenericPreparation::Indeterminate;
-                    }
-                    CandidateConstraintOutcome::Poisoned => {
-                        self.close_unselected_candidate(candidate);
-                        return InferredGenericPreparation::Poisoned;
+        if let Some(return_type) = &pattern.return_type {
+            if return_type.flexible {
+                if let Some(expected_result) = expected_result {
+                    let destination = candidate
+                        .import_type_value(&self.types, expected_result)
+                        .expect("an expected result belongs to this semantic program");
+                    match candidate
+                        .enforce_type_convertibility(
+                            &self.types,
+                            return_type.term,
+                            destination,
+                            InferenceOrigin::candidate(None),
+                        )
+                        .expect("candidate result constraints preserve solver ownership")
+                    {
+                        CandidateConstraintOutcome::Accepted => {}
+                        CandidateConstraintOutcome::Refuted => {
+                            self.close_unselected_candidate(candidate);
+                            return InferredGenericPreparation::Refuted(
+                                CandidateRejectionReason::ContradictoryRequirements,
+                            );
+                        }
+                        CandidateConstraintOutcome::Indeterminate => {
+                            self.close_unselected_candidate(candidate);
+                            return InferredGenericPreparation::Indeterminate;
+                        }
+                        CandidateConstraintOutcome::Poisoned => {
+                            self.close_unselected_candidate(candidate);
+                            return InferredGenericPreparation::Poisoned;
+                        }
                     }
                 }
             }
@@ -2470,13 +2471,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             .instantiate_callable(self.specialization_context(), callable_signature)
         {
             Ok(specialization) => specialization,
-            Err(CallableSpecializationInstantiationError::Capability(error)) => {
-                return InferredGenericPreparation::Refuted(
-                    CandidateRejectionReason::GenericSpecialization {
-                        error,
-                        argument_span: None,
-                    },
-                );
+            Err(CallableSpecializationInstantiationError::Capability(_)) => {
+                return InferredGenericPreparation::Indeterminate;
             }
             Err(error @ CallableSpecializationInstantiationError::Invariant { .. }) => {
                 panic!(
@@ -2535,8 +2531,18 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.solver
             .commit_candidate_world(&self.types, inference_root, &mut selected.transaction)
             .expect("the selected candidate still targets the unchanged statement root");
-        let (selected_declaration, evidence_arguments) = match selected.callee {
-            PreparedCallee::Ordinary(declaration) => (declaration, Vec::new()),
+        let (selected_declaration, selected_signature, evidence_arguments) = match selected.callee {
+            PreparedCallee::Ordinary(declaration) => {
+                let signature = selected
+                    .signature
+                    .materialize(
+                        &mut self.types,
+                        &mut self.declarations,
+                        &mut self.compile_time_terms,
+                    )
+                    .expect("an ordinary callable signature is already durable");
+                (declaration, signature, Vec::new())
+            }
             PreparedCallee::Generic {
                 specialization,
                 evidence,
@@ -2571,8 +2577,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                         evidence_arguments.clone().into_boxed_slice(),
                     )
                     .expect("selected conformance evidence proves the prepared requirements");
-                let declaration = specialization
-                    .commit(&mut self.declarations)
+                let (declaration, materialized_signature) = specialization
+                    .commit(
+                        &mut self.types,
+                        &mut self.declarations,
+                        &mut self.compile_time_terms,
+                    )
                     .expect("a selected sealed specialization plan remains committable");
                 let durable_frame = self
                     .declarations
@@ -2591,14 +2601,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                 let durable_signature =
                     self.query_callable_signature(Some(inference_root), declaration);
                 assert_eq!(
-                    durable_signature, selected.signature,
-                    "the durable specialized fact agrees with pure candidate preparation",
+                    durable_signature, materialized_signature,
+                    "the durable specialized fact agrees with selected type materialization",
                 );
 
-                (declaration, evidence_arguments)
+                (declaration, durable_signature, evidence_arguments)
             }
         };
-        let mut positional_arguments = (0..selected.signature.parameters().len())
+        let mut positional_arguments = (0..selected_signature.parameters().len())
             .map(|_| None)
             .collect::<Vec<Option<HIRExpression>>>();
         for ((argument, plan), parameter_ordinal) in arguments
@@ -2630,7 +2640,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             callee: selected_declaration,
             arguments,
             evidence_arguments,
-            checked_type: selected.signature.return_type(),
+            checked_type: selected_signature.return_type(),
         }));
         let Some(result_plan) = selected.result_plan else {
             return call;

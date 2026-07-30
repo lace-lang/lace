@@ -22,7 +22,7 @@ use kernel_environment::StandardKernelModule;
 use lace_diagnostics::Diagnostic;
 use lace_sema::{
     check_module, CheckedProgram, DeclContentKind, HIRDeclaration, HIRExpression, HIRFunction,
-    HIRStatement, NameLookup, SemanticError, SemanticFact, SemanticQuery,
+    HIRStatement, NameLookup, NeutralCompileTimeTerm, SemanticError, SemanticFact, SemanticQuery,
     StructCopyableClosureMembership, StructID, StructRuntimeReadiness, TypeConvertibilityWitness,
     TypeData,
 };
@@ -354,24 +354,210 @@ fn generic_deferral_preserves_non_generic_closure_authority() {
 }
 
 #[test]
-fn result_only_applied_struct_specialization_is_a_typed_capability_boundary() {
-    let error = check_error(
+fn explicit_and_inferred_calls_materialize_a_previously_unseen_nominal_result() {
+    for call in ["wrap<Int32>(value)", "wrap(value)"] {
+        let checked = check(&format!(
+            "struct Box<Value> {{ let value: Value }}\n\
+             func wrap<Value>(value: Value) -> Box<Value> {{\n\
+                 return Box<Value>(value: value)\n\
+             }}\n\
+             func use(value: Int32) -> Unit {{\n\
+                 let box = {call}\n\
+                 return ()\n\
+             }}\n",
+        ));
+        let result_type = binding_initializer(function_named(&checked, "use"), 0).checked_type();
+        let (_, structure) = generic_struct_named(&checked, "Box");
+        let TypeData::Struct(application) = checked
+            .types()
+            .data(result_type.type_id())
+            .expect("the selected call result should have canonical type data")
+        else {
+            panic!("the selected call should materialize an applied nominal result");
+        };
+
+        assert_eq!(application.structure(), structure);
+        let frame = checked
+            .declarations()
+            .substitution_environment(application.declaration().substitutions())
+            .expect("the applied result should retain its exact specialization frame");
+        let [lace_sema::CompileTimeNormalForm::Concrete(argument)] = frame.arguments() else {
+            panic!("the applied result should retain one concrete type argument");
+        };
+        assert_eq!(
+            argument.as_type_value(),
+            Some(checked.types().int32().type_id())
+        );
+    }
+}
+
+#[test]
+fn nested_nominal_results_materialize_dependency_first() {
+    let checked = check(
+        "struct Box<Value> { let value: Value }\n\
+         struct Envelope<Value> { let value: Value }\n\
+         func package<Value>(value: Value) -> Envelope<Box<Value>> {\n\
+             return Envelope<Box<Value>>(value: Box<Value>(value: value))\n\
+         }\n\
+         func use(value: Int32) -> Unit {\n\
+             let packaged = package(value)\n\
+             return ()\n\
+         }\n",
+    );
+    let result_type = binding_initializer(function_named(&checked, "use"), 0).checked_type();
+    let (_, envelope) = generic_struct_named(&checked, "Envelope");
+    let (_, box_type) = generic_struct_named(&checked, "Box");
+    let TypeData::Struct(envelope_application) =
+        checked.types().data(result_type.type_id()).unwrap()
+    else {
+        panic!("the outer result should be a nominal application");
+    };
+    assert_eq!(envelope_application.structure(), envelope);
+    let frame = checked
+        .declarations()
+        .substitution_environment(envelope_application.declaration().substitutions())
+        .expect("the outer result should retain one canonical argument");
+    let [lace_sema::CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+        arguments,
+        ..
+    })] = frame.arguments()
+    else {
+        panic!("the outer argument should retain the nested nominal application");
+    };
+    let [lace_sema::CompileTimeNormalForm::Concrete(value)] = arguments.as_ref() else {
+        panic!("the nested Box argument should close over Int32");
+    };
+    assert_eq!(
+        value.as_type_value(),
+        Some(checked.types().int32().type_id())
+    );
+    let nested_generic = match frame.arguments().first().unwrap() {
+        lace_sema::CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+            declaration,
+            ..
+        }) => *declaration,
+        _ => unreachable!("the preceding pattern established the nested specialization"),
+    };
+    let DeclContentKind::Generic(nested_content) = checked
+        .declarations()
+        .content(nested_generic.content())
+        .expect("the nested generic reference should resolve")
+        .kind()
+    else {
+        panic!("the nested application should retain generic declaration identity");
+    };
+    let DeclContentKind::Struct(nested_structure) = checked
+        .declarations()
+        .content(nested_content.inner_content())
+        .expect("the nested generic should retain its inner struct")
+        .kind()
+    else {
+        panic!("the nested generic should select struct content");
+    };
+    assert_eq!(nested_structure.struct_id(), box_type);
+}
+
+#[test]
+fn compound_parameter_and_result_sites_reuse_one_prepared_nominal_identity() {
+    let checked = check(
+        "struct Box<Value> { let value: Value }\n\
+         func relay<Value>(seed: Value, box: Box<Value>) -> Box<Value> {\n\
+             return box\n\
+         }\n\
+         func use(seed: Int32, box: Box<Int32>) -> Unit {\n\
+             let explicit = relay<Int32>(seed, box)\n\
+             let inferred = relay(seed, box)\n\
+             return ()\n\
+         }\n",
+    );
+    let use_function = function_named(&checked, "use");
+    let explicit = binding_initializer(use_function, 0).checked_type();
+    let inferred = binding_initializer(use_function, 1).checked_type();
+
+    assert_eq!(explicit, use_function.parameters()[1].checked_type());
+    assert_eq!(inferred, explicit);
+}
+
+#[test]
+fn nominal_result_identity_is_independent_of_annotation_and_declaration_order() {
+    for source in [
+        "struct Box<Value> { let value: Value }\n\
+         func wrap<Value>(value: Value) -> Box<Value> { return Box<Value>(value: value) }\n\
+         func use(value: Int32) -> Unit {\n\
+             let called = wrap(value)\n\
+             let annotated: Box<Int32> = Box<Int32>(value: value)\n\
+             return ()\n\
+         }\n",
+        "func use(value: Int32) -> Unit {\n\
+             let annotated: Box<Int32> = Box<Int32>(value: value)\n\
+             let called = wrap(value)\n\
+             return ()\n\
+         }\n\
+         func wrap<Value>(value: Value) -> Box<Value> { return Box<Value>(value: value) }\n\
+         struct Box<Value> { let value: Value }\n",
+    ] {
+        let checked = check(source);
+        let use_function = function_named(&checked, "use");
+        let first = binding_initializer(use_function, 0).checked_type();
+        let second = binding_initializer(use_function, 1).checked_type();
+
+        assert_eq!(
+            first, second,
+            "call and annotation must select one canonical nominal application in either demand order",
+        );
+    }
+}
+
+#[test]
+fn rejected_pending_nominal_candidates_publish_no_specialization() {
+    let checked = check(
+        "struct Box<Value> { let value: Value }\n\
+         func choose<Value>(priority: Int, value: Value) -> Box<Value> {\n\
+             return Box<Value>(value: value)\n\
+         }\n\
+         func choose<Value>(priority: Int32, value: Value) -> Value { return value }\n\
+         func use(priority: Int32, value: Int32) -> Int32 {\n\
+             return choose(priority, value)\n\
+         }\n",
+    );
+    let returned = returned_expression(function_named(&checked, "use"));
+
+    assert_eq!(returned.checked_type(), checked.types().int32());
+    assert_eq!(
+        checked.declarations().substitution_environment_count(),
+        4,
+        "only the generic Box template, the selected choose frame, and existing bootstrap frames may persist",
+    );
+}
+
+#[test]
+fn repeated_selected_calls_commit_nominal_results_idempotently() {
+    let checked = check(
         "struct Box<Value> { let value: Value }\n\
          func wrap<Value>(value: Value) -> Box<Value> {\n\
              return Box<Value>(value: value)\n\
          }\n\
-         func use() -> Unit {\n\
-             let box = wrap<Int32>(1)\n\
+         func use(value: Int32) -> Unit {\n\
+             let first = wrap(value)\n\
+             let second = wrap<Int32>(value)\n\
              return ()\n\
          }\n",
     );
+    let use_function = function_named(&checked, "use");
+    let first = binding_initializer(use_function, 0);
+    let second = binding_initializer(use_function, 1);
 
-    let diagnostic = only_diagnostic(&error);
-    assert_eq!(diagnostic.message(), "could not specialize generic `wrap`",);
+    assert_eq!(first.checked_type(), second.checked_type());
+    let (HIRExpression::Call(first), HIRExpression::Call(second)) = (
+        strip_identity_coercions(first),
+        strip_identity_coercions(second),
+    ) else {
+        panic!("both initializers should retain selected generic calls");
+    };
     assert_eq!(
-        diagnostic.primary().message(),
-        "specializing this callable would require a new applied nominal type before candidate selection",
-        "materializing a new applied nominal result must diagnose rather than panic or depend on an unrelated annotation",
+        first.callee(),
+        second.callee(),
+        "equivalent inferred and explicit selections should share one durable callee frame",
     );
 }
 
@@ -505,6 +691,14 @@ fn returned_expression(function: &HIRFunction) -> &HIRExpression {
         panic!("the fixture function should contain one return statement");
     };
     strip_identity_coercions(statement.expression())
+}
+
+fn binding_initializer(function: &HIRFunction, statement_index: usize) -> &HIRExpression {
+    let Some(HIRStatement::Binding(binding)) = function.body().statements().get(statement_index)
+    else {
+        panic!("statement {statement_index} should be a checked local binding");
+    };
+    strip_identity_coercions(binding.initializer())
 }
 
 fn strip_identity_coercions(mut expression: &HIRExpression) -> &HIRExpression {

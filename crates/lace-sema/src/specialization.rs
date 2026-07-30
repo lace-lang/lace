@@ -16,14 +16,16 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::compile_time::CheckedTypeNormalizationError;
+use crate::callable_instantiation::{
+    CallableSpecializationInstantiationError, PreparedCallableSpecialization,
+};
 use crate::{
-    CallableParameterSignature, CallableSignature, CheckedProgram, CheckedTypeTerm,
-    CompileTimeNormalForm, CompileTimeNormalizationError, CompileTimeNormalizer, CompileTimeTerm,
-    CompileTimeTermStore, ConformanceEvidence, DeclContentID, DeclContentKind, DeclRef,
-    DeclarationIndex, GenericSignature, NormalizationEnvironment, ProtocolStore, SemanticDatabase,
-    SemanticFact, SemanticQuery, SubstitutionEnvironmentError, TrueSubtypeRelation, TypeID,
-    TypeStore, TypeStoreError,
+    CallableSignature, CheckedProgram, CheckedTypeTerm, CompileTimeNormalForm,
+    CompileTimeNormalizationError, CompileTimeNormalizer, CompileTimeTerm, CompileTimeTermStore,
+    ConformanceEvidence, DeclContentID, DeclContentKind, DeclRef, DeclarationIndex,
+    GenericSignature, NormalizationEnvironment, ProtocolStore, SemanticDatabase, SemanticFact,
+    SemanticQuery, SubstitutionEnvironmentError, TrueSubtypeRelation, TypeID, TypeStore,
+    TypeStoreError,
 };
 
 /// Read-only semantic services needed to prepare one generic specialization.
@@ -57,7 +59,7 @@ impl<'a> SpecializationContext<'a> {
         }
     }
 
-    fn normalizer(self) -> CompileTimeNormalizer<'a> {
+    pub(crate) fn normalizer(self) -> CompileTimeNormalizer<'a> {
         CompileTimeNormalizer::new(
             self.types,
             self.declarations,
@@ -65,6 +67,18 @@ impl<'a> SpecializationContext<'a> {
             self.semantic_database,
             self.terms,
         )
+    }
+
+    pub(crate) fn types(self) -> &'a TypeStore {
+        self.types
+    }
+
+    pub(crate) fn declarations(self) -> &'a DeclarationIndex {
+        self.declarations
+    }
+
+    pub(crate) fn semantic_database(self) -> &'a SemanticDatabase {
+        self.semantic_database
     }
 }
 
@@ -96,6 +110,7 @@ pub enum SpecializationArgument {
 /// overload resolution discard any number of prepared plans without rollback
 /// or semantic-state leakage, while protocol and later declaration kinds use
 /// the same specialization core without pretending to be callable.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PreparedGenericSpecialization {
     generic: DeclRef,
     inner_content: DeclContentID,
@@ -154,6 +169,33 @@ impl PreparedGenericSpecialization {
     /// identities aligned without re-normalizing source expressions.
     pub(crate) fn canonical_arguments(&self) -> &[CompileTimeNormalForm] {
         &self.canonical_arguments
+    }
+
+    /// Returns the normalization environment established by this telescope.
+    pub(crate) fn telescope_environment(&self) -> &NormalizationEnvironment {
+        &self.telescope_environment
+    }
+
+    /// Builds a specialization proven by an already-checked nominal type.
+    ///
+    /// Callable type preparation reaches this constructor only after validating
+    /// the source generic-to-Struct chain, exact arity, and absence of concrete
+    /// requirements. It reuses the ordinary specialization commit operation so
+    /// nominal type materialization cannot acquire a parallel frame interner.
+    pub(crate) fn from_validated_nominal_application(
+        generic: DeclRef,
+        inner_content: DeclContentID,
+        canonical_arguments: Box<[CompileTimeNormalForm]>,
+        telescope_environment: NormalizationEnvironment,
+    ) -> Self {
+        Self {
+            generic,
+            inner_content,
+            canonical_arguments,
+            telescope_environment,
+            requirements: Box::new([]),
+            evidence: Box::new([]),
+        }
     }
 
     /// Instantiates canonical requirement knowledge through this uncommitted
@@ -310,60 +352,16 @@ impl PreparedGenericSpecialization {
     /// Instantiates a separately checked callable fact under this telescope.
     ///
     /// Consuming the generic plan makes the resulting wrapper the sole owner
-    /// of the eventual commit. Candidate ranking can inspect the instantiated
-    /// signature while the declaration inventory remains unchanged. External
-    /// labels copy exactly because only checked types depend on the telescope.
-    /// A nominal application that has no existing canonical identity is
-    /// reported as a capability boundary: materializing it here would leak
-    /// declaration state from a candidate that may later be rejected.
+    /// of the eventual commit. Candidate ranking can inspect existing checked
+    /// endpoints while pending structural and nominal types remain immutable
+    /// recipes. External labels copy exactly because only checked types depend
+    /// on the telescope.
     pub(crate) fn instantiate_callable(
         self,
         context: SpecializationContext<'_>,
         template: &CallableSignature,
     ) -> Result<PreparedCallableSpecialization, CallableSpecializationInstantiationError> {
-        let normalizer = context.normalizer();
-        let instantiate = |checked_type| {
-            normalizer
-                .normalize_checked_type(checked_type, &self.telescope_environment)
-                .map_err(|source| match source {
-                    CheckedTypeNormalizationError::UnsupportedNormalForm { normal } => {
-                        CallableSpecializationInstantiationError::Capability(Box::new(
-                            GenericSpecializationError::CallableTypeInstantiation {
-                                generic: self.generic,
-                                normal,
-                            },
-                        ))
-                    }
-                    source @ (CheckedTypeNormalizationError::Normalization(_)
-                    | CheckedTypeNormalizationError::TypeProjection { .. }
-                    | CheckedTypeNormalizationError::TypeConstruction { .. }) => {
-                        CallableSpecializationInstantiationError::Invariant {
-                            generic: self.generic,
-                            source: Box::new(source),
-                        }
-                    }
-                })
-        };
-        let callable_signature = CallableSignature {
-            parameters: template
-                .parameters()
-                .iter()
-                .map(|parameter| {
-                    Ok(CallableParameterSignature::new(
-                        parameter.external_label().map(str::to_owned),
-                        instantiate(parameter.checked_type())?,
-                    ))
-                })
-                .collect::<Result<Vec<_>, CallableSpecializationInstantiationError>>()?,
-            effects: template.effects(),
-            return_type: instantiate(template.return_type())?,
-            poisoned: template.contains_error(),
-        };
-
-        Ok(PreparedCallableSpecialization {
-            specialization: self,
-            callable_signature,
-        })
+        PreparedCallableSpecialization::prepare(self, context, template)
     }
 
     /// Consumes this proof and interns its one canonical substitution frame.
@@ -397,94 +395,6 @@ impl PreparedGenericSpecialization {
             )?;
 
         Ok(DeclRef::new(self.inner_content, substitutions))
-    }
-}
-
-/// Failure to instantiate a callable fact under a validated generic telescope.
-///
-/// A missing canonical applied nominal type is a deliberate speculative
-/// capability boundary and may refute an overload candidate. Every other
-/// normalization failure violates checked structural knowledge and must not be
-/// hidden by selecting another candidate.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum CallableSpecializationInstantiationError {
-    /// Healthy normalized structure cannot be published during speculation.
-    Capability(Box<GenericSpecializationError>),
-    /// Canonical normalization or projection violated checked-program facts.
-    Invariant {
-        generic: DeclRef,
-        source: Box<CheckedTypeNormalizationError>,
-    },
-}
-
-impl fmt::Display for CallableSpecializationInstantiationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Capability(error) => error.fmt(formatter),
-            Self::Invariant { generic, source } => write!(
-                formatter,
-                "callable specialization for {generic:?} violated checked-type normalization invariants: {source}"
-            ),
-        }
-    }
-}
-
-/// A callable fact instantiated by one still-uncommitted generic application.
-///
-/// This is deliberately a composition rather than a field on
-/// [`PreparedGenericSpecialization`]. It records that the selected inner
-/// declaration happens to be callable while preserving the content-neutral
-/// specialization boundary.
-pub(crate) struct PreparedCallableSpecialization {
-    specialization: PreparedGenericSpecialization,
-    callable_signature: CallableSignature,
-}
-
-impl PreparedCallableSpecialization {
-    pub(crate) fn generic(&self) -> DeclRef {
-        self.specialization.generic()
-    }
-
-    pub(crate) fn inner_content(&self) -> DeclContentID {
-        self.specialization.inner_content()
-    }
-
-    pub(crate) fn callable_signature(&self) -> &CallableSignature {
-        &self.callable_signature
-    }
-
-    pub(crate) fn instantiate_normal_form(
-        &self,
-        context: SpecializationContext<'_>,
-        normal: &CompileTimeNormalForm,
-    ) -> Result<CompileTimeNormalForm, CompileTimeNormalizationError> {
-        self.specialization.instantiate_normal_form(context, normal)
-    }
-
-    #[allow(
-        clippy::result_large_err,
-        reason = "the public specialization error retains normalized dependent types for diagnostics"
-    )]
-    pub(crate) fn with_evidence(
-        self,
-        context: SpecializationContext<'_>,
-        evidence: Box<[ConformanceEvidence]>,
-    ) -> Result<Self, GenericSpecializationError> {
-        Ok(Self {
-            specialization: self.specialization.with_evidence(context, evidence)?,
-            callable_signature: self.callable_signature,
-        })
-    }
-
-    #[allow(
-        clippy::result_large_err,
-        reason = "the public specialization error retains normalized dependent types for diagnostics"
-    )]
-    pub(crate) fn commit(
-        self,
-        declarations: &mut DeclarationIndex,
-    ) -> Result<DeclRef, GenericSpecializationError> {
-        self.specialization.commit(declarations)
     }
 }
 
@@ -616,9 +526,8 @@ pub enum GenericSpecializationError {
         argument_index: usize,
         source: TypeStoreError,
     },
-    /// A callable type normalized to semantic structure that cannot yet be
-    /// projected without publishing a new nominal application during
-    /// speculative candidate checking.
+    /// A callable type normalized to semantic structure for which the compiler
+    /// cannot yet build a complete immutable materialization recipe.
     CallableTypeInstantiation {
         generic: DeclRef,
         normal: CompileTimeNormalForm,
@@ -780,7 +689,7 @@ impl fmt::Display for GenericSpecializationError {
                 argument_index + 1
             ),
             Self::CallableTypeInstantiation { .. } => formatter.write_str(
-                "specializing this callable would require a new applied nominal type before candidate selection",
+                "specializing this callable requires unsupported prepared type structure",
             ),
             Self::InvalidSpecializationEnvironment { .. } => formatter.write_str(
                 "checked generic arguments do not form a valid substitution environment",
