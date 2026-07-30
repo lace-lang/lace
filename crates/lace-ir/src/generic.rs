@@ -48,15 +48,18 @@
 //! Updates produce rebuilt aggregate SSA values rather than implying mutable
 //! storage; specialization and physical layout remain later-phase decisions.
 //! Nominal enums likewise retain complete ordered cases and ordered payload
-//! products under owner-qualified identities. A separate source-ordered subset
-//! records which cases can occur at runtime without renumbering source cases.
-//! Construction retains exact slot/value pairs without selecting a tag value,
-//! width, or payload storage. Exhaustive selection is an explicit logical
-//! switch whose case groups form a complete disjoint partition of the
-//! runtime-possible subset. Payload-binding patterns stop at this boundary
-//! until Generic LIR can represent extracted values. Empty nominal enums
-//! instead support an evidence-bearing unreachable terminator, so lowering
-//! never fabricates a value or destination for an impossible path.
+//! products under owner-qualified identities. A direct definition records its
+//! exact source-ordered possible-case subset; a generic template records every
+//! case as a conservative upper bound while preserving rigid payload types.
+//! Construction and switching carry exact applied enum types, so publication
+//! can instantiate those payload equations and refine availability at each SSA
+//! occurrence. Construction retains exact slot/value pairs without selecting
+//! a tag value, width, or payload storage. Exhaustive selection is an explicit
+//! logical switch whose case groups form a complete disjoint partition of the
+//! exact occurrence's possible cases. Payload-binding patterns stop at this
+//! boundary until Generic LIR can represent extracted values. Empty nominal
+//! enums instead support an evidence-bearing unreachable terminator, so
+//! lowering never fabricates a value or destination for an impossible path.
 //!
 //! Program assembly is crate-private. Consumers receive immutable handles and
 //! resolve them through [`GenericLIRProgram`], which makes ownership checks a
@@ -503,6 +506,28 @@ impl GenericLIRProgram {
             "a replacement enum preserves its exact program-owned identity",
         );
         self.enum_definitions[index] = definition;
+    }
+
+    /// Replaces one structural term without resealing it for validator tests.
+    ///
+    /// Generic-template authentication is deliberately redundant with term
+    /// interning: a declaration wrapper, binder order, arity, and classifier
+    /// must all agree before a nominal template can be published. This
+    /// test-only hook corrupts one term axis at a time so mutation contracts can
+    /// prove the publication validator does not merely trust canonical IDs.
+    ///
+    #[cfg(test)]
+    pub(crate) fn replace_test_term(&mut self, term: GenericLIRCompileTimeTerm) {
+        let index = term.id().index();
+        assert_eq!(
+            self.terms
+                .get(index)
+                .expect("a replacement term belongs to this program")
+                .id(),
+            term.id(),
+            "a replacement term preserves its exact program-owned identity",
+        );
+        self.terms[index] = term;
     }
 
     /// Replaces one foreign metadata record and repeats the publication seal.

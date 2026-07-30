@@ -29,8 +29,23 @@ const PAYLOAD_SOURCE: &str = "enum Choice {\n\
         }\n\
     }\n";
 
+const APPLIED_SOURCE: &str = "enum Impossible {}\n\
+    enum Result<Value, Error> {\n\
+        case Success(Value)\n\
+        case Failure(Error)\n\
+    }\n\
+    func inspect(\n\
+        value: Result<Int32, Impossible>,\n\
+        inhabited: Result<Int32, Bool>,\n\
+        wrong: Bool\n\
+    ) -> Int32 {\n\
+        return match value { case .Success(let result): result }\n\
+    }\n";
+
 #[test]
-#[should_panic(expected = "an enum switch covers every runtime-possible case exactly once")]
+#[should_panic(
+    expected = "an enum switch covers every case possible for the exact scrutinee application exactly once"
+)]
 fn a_switch_missing_one_private_case_is_rejected() {
     let (program, mut function) = fixture();
     switch_groups_mut(&mut function)[1].cases.pop();
@@ -113,7 +128,9 @@ fn a_switch_edge_with_extra_arguments_is_rejected() {
 }
 
 #[test]
-#[should_panic(expected = "an unreachable terminator consumes a statically uninhabited enum value")]
+#[should_panic(
+    expected = "an unreachable terminator consumes a statically uninhabited exact enum application"
+)]
 fn unreachable_cannot_claim_an_inhabited_enum_value() {
     let (program, mut function) = fixture();
     function.blocks[0].terminator.kind = GenericLIRTerminatorKind::Unreachable {
@@ -234,6 +251,55 @@ fn a_switch_value_operand_must_exist_before_the_edge() {
     assert_function_is_well_formed(&program, &function);
 }
 
+#[test]
+#[should_panic(
+    expected = "an enum switch covers every case possible for the exact scrutinee application exactly once"
+)]
+fn an_applied_switch_cannot_silently_change_its_scrutinee_application() {
+    let (program, mut function) = applied_fixture();
+    let inhabited = function.parameters()[1].value();
+    let GenericLIRTerminatorKind::SwitchEnum { scrutinee, .. } =
+        &mut function.blocks[0].terminator.kind
+    else {
+        panic!("the entry terminator is the fixture switch")
+    };
+    *scrutinee = inhabited;
+
+    assert_function_is_well_formed(&program, &function);
+}
+
+#[test]
+#[should_panic(expected = "every enum switch case is possible for the exact scrutinee application")]
+fn an_applied_switch_cannot_inject_a_case_with_an_impossible_substituted_payload() {
+    let (program, mut function) = applied_fixture();
+    let failure = enum_named(&program, "Result")
+        .cases()
+        .iter()
+        .find(|case| case.name() == "Failure")
+        .expect("the fixture contains Result.Failure")
+        .id();
+    payload_group_mut(&mut function).cases.push(failure);
+
+    assert_function_is_well_formed(&program, &function);
+}
+
+#[test]
+#[should_panic(expected = "an enum-switch incoming operand has its target parameter's exact type")]
+fn an_applied_switch_payload_must_match_its_substituted_block_parameter_type() {
+    let (program, mut function) = applied_fixture();
+    let wrong_type = function.parameters()[2].type_();
+    let target = payload_group_mut(&mut function).destination.target;
+    function
+        .blocks
+        .iter_mut()
+        .find(|block| block.id == target)
+        .expect("the Success arm target belongs to inspect")
+        .parameters[0]
+        .type_ = wrong_type;
+
+    assert_function_is_well_formed(&program, &function);
+}
+
 fn switch_groups_mut(function: &mut GenericLIRFunction) -> &mut Vec<GenericLIREnumSwitchCaseGroup> {
     let GenericLIRTerminatorKind::SwitchEnum { case_groups, .. } =
         &mut function.blocks[0].terminator.kind
@@ -275,6 +341,24 @@ fn payload_fixture() -> (GenericLIRProgram, GenericLIRFunction) {
         .iter()
         .find(|function| declaration_name(&program, function.declaration()) == "read")
         .expect("the fixture contains read")
+        .clone();
+    (program, function)
+}
+
+fn applied_fixture() -> (GenericLIRProgram, GenericLIRFunction) {
+    let fixture = crate::semantic_test_support::StandardKernelModule::parse(
+        "generic-enum-applied-switch-validation.lace",
+        APPLIED_SOURCE,
+    );
+    let checked = lace_sema::check_module(fixture.kernel_input(), fixture.module())
+        .expect("the applied enum switch fixture should pass semantic checking");
+    let program =
+        crate::lower_checked_program(&checked).expect("the fixture should reach generic LIR");
+    let function = program
+        .functions()
+        .iter()
+        .find(|function| declaration_name(&program, function.declaration()) == "inspect")
+        .expect("the fixture contains inspect")
         .clone();
     (program, function)
 }

@@ -5522,7 +5522,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_hir_accepts_payload_free_enums_and_reports_later_capability_boundaries() {
+    fn compile_hir_and_lir_accept_payload_free_and_generic_enum_meaning() {
         let enum_path = temporary_path("lace");
         fs::write(
             &enum_path,
@@ -5599,29 +5599,15 @@ mod tests {
         fs::write(&generic_path, "enum Generic<T> { case Empty }\n").unwrap();
         compile_source_files_for_hosted_test(vec![generic_path.clone()], EmitKind::HIR)
             .expect("generic enum templates are valid checked HIR");
-        let generic_lir_failure =
+        let generic_lir =
             compile_source_files_for_hosted_test(vec![generic_path.clone()], EmitKind::LIR)
-                .expect_err("generic enum templates remain outside Generic LIR");
+                .expect("generic enum templates should publish as Generic LIR");
         fs::remove_file(&generic_path).unwrap();
-
-        assert_eq!(
-            generic_lir_failure.class(),
-            CompileFailureClass::Unsupported
-        );
-        assert_eq!(
-            generic_lir_failure.domain(),
-            CompileFailureDomain::GenericLIRLowering,
-        );
-        let CompileError::LowerGenericLIR { source, .. } = generic_lir_failure.error() else {
-            panic!("generic enum templates should stop at the checked-to-LIR boundary");
-        };
-        let [diagnostic] = source.diagnostics() else {
-            panic!("one generic enum template should produce one focused LIR diagnostic");
-        };
-        assert_eq!(
-            diagnostic.message(),
-            "generic LIR cannot represent a generic enum template",
-        );
+        let generic_lir = generic_lir
+            .lir_dump()
+            .expect("LIR emission retains the published generic enum template");
+        assert!(generic_lir.contains("enum Generic<T: Type> [type: Generic<T>]"));
+        assert!(generic_lir.contains("case Empty [runtime: conservatively possible]"));
 
         let cases = [
             (

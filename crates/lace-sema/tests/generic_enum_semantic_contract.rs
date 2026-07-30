@@ -261,6 +261,26 @@ fn generic_callable_specialization_materializes_applied_enum_results() {
 }
 
 #[test]
+fn generic_callable_specialization_substitutes_compound_nominal_arguments() {
+    let checked = check(
+        "enum Expand<Value> { case Next(Expand<(Value, Unit)>) }\n\
+         func advance<Value>(value: Expand<(Value, Unit)>) -> Expand<Value> {\n\
+             return Expand<Value>.Next(value)\n\
+         }\n\
+         func use(value: Expand<(Int32, Unit)>) -> Expand<Int32> {\n\
+             return advance<Int32>(value)\n\
+         }\n",
+    );
+    let use_function = function_named(&checked, "use");
+
+    assert_eq!(
+        strip_identity_coercions(returned_expression(use_function)).checked_type(),
+        use_function.return_type(),
+        "callable selection substitutes through compound nominal arguments before publication",
+    );
+}
+
+#[test]
 fn nested_payload_types_are_substituted_from_the_selected_application() {
     let checked = check(
         "struct Box<Value> { let value: Value }\n\
@@ -304,6 +324,30 @@ fn nested_payload_types_are_substituted_from_the_selected_application() {
             .display(optional.initializers()[0].value().checked_type())
             .to_string(),
         "Optional<Int32>",
+    );
+}
+
+#[test]
+fn recursive_payload_applications_substitute_compound_generic_arguments() {
+    let checked = check(
+        "enum Expand<Value> { case Next(Expand<(Value, Unit)>) }\n\
+         func make(value: Expand<(Int32, Unit)>) -> Expand<Int32> {\n\
+             return Expand<Int32>.Next(value)\n\
+         }\n",
+    );
+    let make = returned_construction(function_named(&checked, "make"));
+
+    assert_eq!(
+        make.initializers()[0].value().checked_type(),
+        function_named(&checked, "make").parameters()[0].checked_type(),
+        "recursive applications substitute through a tuple-valued generic argument",
+    );
+    assert_eq!(
+        checked
+            .types()
+            .display(make.initializers()[0].value().checked_type())
+            .to_string(),
+        "Expand<Tuple<Int32, Unit>>",
     );
 }
 
@@ -595,6 +639,51 @@ fn recursive_applications_follow_the_finite_construction_fixed_point() {
         .decision()
         .exact_decisions()
         .is_empty(),);
+}
+
+#[test]
+fn changing_recursive_applications_terminate_without_masking_impossible_cases() {
+    let checked = check(
+        "enum Impossible {}\n\
+         enum Expand<Value> {\n\
+             case Stop\n\
+             case Next(Expand<(Value, Unit)>)\n\
+             case Never(Impossible)\n\
+         }\n\
+         func classify(value: Expand<Int32>) -> Int32 {\n\
+             return match value {\n\
+             case .Stop: 0\n\
+             case .Next(_): 1\n\
+             }\n\
+         }\n",
+    );
+    let classify = function_named(&checked, "classify");
+    let matched = returned_match_expression(classify);
+    let (_, enumeration) = generic_enum_named(&checked, "Expand");
+    let definition = checked
+        .enums()
+        .definition(enumeration)
+        .expect("Expand should retain its source cases");
+    let [stop, next, never] = definition.cases() else {
+        panic!("Expand should retain Stop, Next, and Never");
+    };
+    let expand_type = classify.parameters()[0].checked_type();
+
+    assert_eq!(matched.decision().exact_decisions().len(), 2);
+    assert_eq!(
+        checked.enum_case_may_be_inhabited_for_type(expand_type, stop.id()),
+        Some(true),
+    );
+    assert_eq!(
+        checked.enum_case_may_be_inhabited_for_type(expand_type, next.id()),
+        Some(true),
+        "a changing recursive branch remains conservatively possible",
+    );
+    assert_eq!(
+        checked.enum_case_may_be_inhabited_for_type(expand_type, never.id()),
+        Some(false),
+        "the recursive cutoff must not mask an independently impossible case",
+    );
 }
 
 #[test]

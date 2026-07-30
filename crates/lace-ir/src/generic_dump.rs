@@ -9,6 +9,10 @@
 //! Control flow prints each stable block identity independently from its entry
 //! role and optional display name. Branch destinations use only that identity
 //! and print each ordered existing-value or edge-produced payload operand.
+//! Generic enum definitions print both their telescope and rigid applied
+//! template type. Every template case is marked conservatively possible so the
+//! definition view cannot be mistaken for the refined inventory of one exact
+//! SSA application.
 
 use std::collections::HashSet;
 use std::fmt::{self, Write};
@@ -356,10 +360,43 @@ impl<'program> GenericLIRTreeDumper<'program> {
 
     /// Writes one nominal enum and its cases in flattened declaration order.
     fn dump_enum_definition(&mut self, definition: &crate::GenericLIREnumDefinition) {
-        self.line(format_args!(
-            "enum {}",
-            self.declaration_name(definition.declaration())
-        ));
+        let name = self.declaration_name(definition.declaration());
+        let declaration = self
+            .program
+            .declaration(definition.declaration())
+            .expect("a dumped enum declaration belongs to its program");
+        let is_generic_template = declaration.outer_content().is_some();
+        if let Some(outer_id) = declaration.outer_content() {
+            let outer = self
+                .program
+                .declaration(outer_id)
+                .expect("a dumped generic enum's enclosing declaration resolves");
+            let GenericLIRDeclarationKind::Generic(generic_id) = outer.kind() else {
+                panic!("a dumped generic enum is enclosed by a Generic declaration")
+            };
+            let generic = self
+                .program
+                .generic(generic_id)
+                .expect("a dumped generic enum's telescope resolves");
+            let binders = generic
+                .binders()
+                .iter()
+                .map(|binder| {
+                    self.render_binder(
+                        self.program
+                            .binder(*binder)
+                            .expect("a dumped generic enum binder resolves"),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.line(format_args!(
+                "enum {name}<{binders}> [type: {}]",
+                self.render_type(definition.type_()),
+            ));
+        } else {
+            self.line(format_args!("enum {name}"));
+        }
         self.indented(|dumper| {
             let has_payloads = definition
                 .cases()
@@ -377,13 +414,23 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let payload = (!payload.is_empty()).then(|| format!("({payload})"));
-                let runtime = has_payloads.then(|| {
-                    if definition.runtime_possible_cases().contains(&case.id()) {
-                        " [runtime: possible]"
-                    } else {
-                        " [runtime: impossible]"
-                    }
-                });
+                // A template inventory deliberately cannot claim that one case
+                // is possible for every exact application. Make that
+                // uncertainty visible even for payload-free templates, whose
+                // lack of payload text would otherwise suppress the existing
+                // direct-enum availability annotation.
+                //
+                let runtime = if is_generic_template {
+                    Some(" [runtime: conservatively possible]")
+                } else {
+                    has_payloads.then(|| {
+                        if definition.runtime_possible_cases().contains(&case.id()) {
+                            " [runtime: possible]"
+                        } else {
+                            " [runtime: impossible]"
+                        }
+                    })
+                };
                 dumper.line(format_args!(
                     "case {}{}{}",
                     case.name(),

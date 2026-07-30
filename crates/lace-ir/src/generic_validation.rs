@@ -3,11 +3,14 @@
 //! Generic lowering constructs arena records incrementally, but every client of
 //! [`GenericLIRProgram`] receives a sealed graph. Two independent proof families
 //! meet at that boundary. Nominal validation checks complete enum payloads,
-//! their distinct runtime-possible case subsets, struct templates, exact
-//! declarations and owner-local member identities, parametric logical type
-//! structure, and direct non-generic struct containment. Closed aggregate
-//! runtime readiness and finite instantiated enum/struct containment belong to
-//! specialization planning. Function validation checks each typed SSA CFG,
+//! direct-enum possible-case subsets, conservative generic-enum template
+//! inventories, struct templates, exact declarations and owner-local member
+//! identities, parametric logical type structure, and direct non-generic
+//! struct containment. Function validation instantiates generic enum payload
+//! equations at exact SSA applications and proves their logical finite-value
+//! availability. Physical runtime readiness and finite instantiated
+//! enum/struct layout containment remain specialization-planning
+//! responsibilities. Function validation also checks every typed SSA CFG,
 //! including exact enum payload construction and aggregate operations
 //! instantiated against their exact applied type. A violation in either family
 //! is a compiler bug in lowering, never a source diagnostic.
@@ -271,10 +274,7 @@ impl<'program> FunctionValidator<'program> {
                 } => {
                     let scrutinee_type = self.get_definition(*scrutinee).type_;
                     let enumeration = self.enum_for_runtime_type(scrutinee_type);
-                    let definition = self
-                        .program
-                        .enum_definition(enumeration)
-                        .expect("a switch scrutinee names one local enum definition");
+                    let runtime_possible_cases = self.runtime_possible_enum_cases(scrutinee_type);
                     let mut seen_cases = HashSet::new();
                     let mut seen_targets = HashSet::new();
                     let mut previous_group_ordinal = None;
@@ -304,8 +304,8 @@ impl<'program> FunctionValidator<'program> {
                                 .enum_case(*case)
                                 .expect("every switch case resolves in its enum definition");
                             assert!(
-                                definition.runtime_possible_cases().contains(case),
-                                "every enum switch case is runtime-possible",
+                                runtime_possible_cases.contains(case),
+                                "every enum switch case is possible for the exact scrutinee application",
                             );
                             assert!(
                                 previous_ordinal.is_none_or(|ordinal| ordinal < case.ordinal()),
@@ -317,30 +317,26 @@ impl<'program> FunctionValidator<'program> {
                             );
                             previous_ordinal = Some(case.ordinal());
                         }
-                        self.validate_enum_switch_destination(group);
+                        self.validate_enum_switch_destination(group, scrutinee_type);
                     }
                     assert_eq!(
                         seen_cases.len(),
-                        definition.runtime_possible_cases().len(),
-                        "an enum switch covers every runtime-possible case exactly once"
+                        runtime_possible_cases.len(),
+                        "an enum switch covers every case possible for the exact scrutinee application exactly once"
                     );
-                    for case in definition.runtime_possible_cases() {
+                    for case in &runtime_possible_cases {
                         assert!(
                             seen_cases.contains(case),
-                            "an enum switch exhausts the runtime-possible case inventory"
+                            "an enum switch exhausts the exact application's possible case inventory"
                         );
                     }
                 }
                 GenericLIRTerminatorKind::Unreachable { source } => {
                     let source_type = self.get_definition(*source).type_;
-                    let enumeration = self.enum_for_runtime_type(source_type);
-                    let definition = self
-                        .program
-                        .enum_definition(enumeration)
-                        .expect("an unreachable source names one local enum definition");
+                    self.enum_for_runtime_type(source_type);
                     assert!(
-                        definition.runtime_possible_cases().is_empty(),
-                        "an unreachable terminator consumes a statically uninhabited enum value"
+                        self.runtime_possible_enum_cases(source_type).is_empty(),
+                        "an unreachable terminator consumes a statically uninhabited exact enum application"
                     );
                 }
             }
@@ -372,7 +368,11 @@ impl<'program> FunctionValidator<'program> {
     }
 
     /// Checks an enum-switch edge whose exact selection may produce payload values.
-    fn validate_enum_switch_destination(&self, group: &crate::GenericLIREnumSwitchCaseGroup) {
+    fn validate_enum_switch_destination(
+        &self,
+        group: &crate::GenericLIREnumSwitchCaseGroup,
+        scrutinee_type: GenericLIRType,
+    ) {
         let destination = group.destination();
         let target = self
             .blocks
@@ -385,10 +385,23 @@ impl<'program> FunctionValidator<'program> {
         );
 
         let exact_case = (group.cases().len() == 1).then(|| group.cases()[0]);
+        let definition = self
+            .program
+            .enum_definition(
+                group
+                    .cases()
+                    .first()
+                    .expect("an enum-switch group is nonempty")
+                    .enumeration(),
+            )
+            .expect("an enum-switch group belongs to one local enum");
+        let substitutions = self.enum_application_substitutions(definition, scrutinee_type);
         let mut previous_payload_ordinal = None;
         for (incoming, parameter) in destination.incoming().iter().zip(target.parameters()) {
-            let incoming_type = match incoming {
-                GenericLIRIncomingOperand::Value(value) => self.get_definition(*value).type_,
+            let incoming_shape = match incoming {
+                GenericLIRIncomingOperand::Value(value) => {
+                    self.type_shape(self.get_definition(*value).type_)
+                }
                 GenericLIRIncomingOperand::Payload(slot_id) => {
                     let case = exact_case.expect(
                         "only a singleton exact-case enum-switch edge may produce payload values",
@@ -403,14 +416,16 @@ impl<'program> FunctionValidator<'program> {
                         "enum-switch payload operands retain declaration-slot order",
                     );
                     previous_payload_ordinal = Some(slot_id.ordinal());
-                    self.program
+                    let declared_type = self
+                        .program
                         .enum_payload_slot(*slot_id)
                         .expect("an enum-switch payload operand names one exact local slot")
-                        .declared_type()
+                        .declared_type();
+                    self.type_shape_under(declared_type, &substitutions)
                 }
             };
             assert_eq!(
-                self.type_shape(incoming_type),
+                incoming_shape,
                 self.type_shape(parameter.type_()),
                 "an enum-switch incoming operand has its target parameter's exact type",
             );
@@ -706,16 +721,15 @@ impl<'program> FunctionValidator<'program> {
         let stored_case = definition
             .case(case)
             .expect("an enum construction retains exact owner-qualified case identity");
+        let substitutions = self.enum_application_substitutions(definition, result_type);
         assert!(
-            definition.runtime_possible_cases().contains(&case),
-            "an enum construction selects a runtime-possible case",
+            self.enum_case_may_be_inhabited(result_type, case),
+            "an enum construction selects a case possible for its exact application",
         );
         assert_eq!(
             self.type_shape(result_type),
-            RuntimeType(TermShape::Concrete(ConcreteShape::NominalEnumType(
-                definition.id(),
-            ))),
-            "an enum construction result has its case owner's exact nominal type",
+            self.type_shape_under(definition.type_(), &substitutions),
+            "an enum construction result instantiates its case owner's exact nominal template",
         );
         assert_eq!(
             initializers.len(),
@@ -729,10 +743,10 @@ impl<'program> FunctionValidator<'program> {
                 "an enum construction preserves exact slot identity and declaration order",
             );
             let value_type = self.require_available_value(initializer.value(), use_location);
-            self.assert_same_type(
-                value_type,
-                slot.declared_type(),
-                "an enum payload initializer has its exact slot type",
+            assert_eq!(
+                self.type_shape(value_type),
+                self.type_shape_under(slot.declared_type(), &substitutions),
+                "an enum payload initializer has its instantiated slot type",
             );
         }
     }
@@ -888,6 +902,122 @@ impl<'program> FunctionValidator<'program> {
             );
         }
         substitutions
+    }
+
+    /// Reconstructs one enum template's binder map from an exact applied type.
+    ///
+    /// Cases and payload slots keep their source-template identities in every
+    /// application. The SSA type is therefore the authority that turns a rigid
+    /// slot type into the concrete or still-parametric type required at one
+    /// construction or switch occurrence. Direct enums contribute an empty
+    /// map; generic enums must apply their exact one enclosing telescope.
+    fn enum_application_substitutions(
+        &self,
+        definition: &crate::GenericLIREnumDefinition,
+        applied_type: GenericLIRType,
+    ) -> SubstitutionMap {
+        let declaration = self
+            .program
+            .declaration(definition.declaration())
+            .expect("an enum definition's declaration belongs to its program");
+        let Some(outer_id) = declaration.outer_content() else {
+            assert_eq!(
+                self.type_shape(applied_type),
+                RuntimeType(TermShape::Concrete(ConcreteShape::NominalEnumType(
+                    definition.id(),
+                ))),
+                "a direct enum occurrence retains its exact nominal type",
+            );
+            return SubstitutionMap::default();
+        };
+
+        struct_definitions::assert_applied_nominal_type(
+            self.program,
+            applied_type,
+            struct_definitions::NominalTemplateSource::Enum(definition.id()),
+        );
+        let outer = self
+            .program
+            .declaration(outer_id)
+            .expect("a generic enum's enclosing declaration belongs to its program");
+        let GenericLIRDeclarationKind::Generic(generic_id) = outer.kind() else {
+            panic!("a generic enum definition is enclosed by a Generic layer")
+        };
+        let generic = self
+            .program
+            .generic(generic_id)
+            .expect("a generic enum's telescope belongs to its program");
+        assert_eq!(
+            generic.inner_declaration(),
+            definition.declaration(),
+            "a generic enum telescope wraps its exact Enum layer",
+        );
+
+        let term = self
+            .program
+            .term(applied_type.term())
+            .expect("an enum occurrence's applied type belongs to its program");
+        let GenericLIRCompileTimeTermKind::Specialization {
+            declaration,
+            arguments,
+        } = term.kind()
+        else {
+            panic!("a generic enum occurrence retains an applied nominal type")
+        };
+        assert_eq!(
+            declaration.declaration(),
+            outer.id(),
+            "a generic enum occurrence applies its source template",
+        );
+        assert_eq!(
+            arguments.len(),
+            generic.binders().len(),
+            "a generic enum application supplies every template binder",
+        );
+
+        let mut substitutions =
+            SubstitutionMap::from_environment(self.program, declaration.environment());
+        substitutions.frame_generics.push(generic.id());
+        for (binder, argument) in generic.binders().iter().zip(arguments) {
+            assert!(
+                substitutions.arguments.insert(*binder, *argument).is_none(),
+                "a generic enum application binds each template parameter once",
+            );
+        }
+        substitutions
+    }
+
+    /// Reports whether one source case can occur in one exact enum application.
+    ///
+    /// The source template's runtime inventory is only an upper bound for a
+    /// generic enum. Recomputing the finite-value equation from the exact SSA
+    /// type prevents construction and control flow from silently treating that
+    /// upper bound as application-final.
+    fn enum_case_may_be_inhabited(
+        &self,
+        applied_type: GenericLIRType,
+        case: crate::GenericLIREnumCaseID,
+    ) -> bool {
+        let shape = self.type_shape(applied_type).0;
+        GenericLIRInhabitationAnalysis::new(self.program).enum_case_may_be_inhabited(&shape, case)
+    }
+
+    /// Returns possible cases for one exact enum application in source order.
+    fn runtime_possible_enum_cases(
+        &self,
+        applied_type: GenericLIRType,
+    ) -> Vec<crate::GenericLIREnumCaseID> {
+        let shape = self.type_shape(applied_type).0;
+        let analysis = GenericLIRInhabitationAnalysis::new(self.program);
+        let definition = analysis
+            .enum_definition_for_shape(&shape)
+            .expect("a logical enum control-flow operand has a nominal enum type");
+        definition
+            .cases()
+            .iter()
+            .filter(|case| analysis.enum_case_may_be_inhabited(&shape, case.id()))
+            .map(crate::GenericLIREnumCase::id)
+            .collect()
     }
 
     fn validate_call(
@@ -1315,12 +1445,13 @@ impl<'program> FunctionValidator<'program> {
 
     /// Resolves the exact nominal enum denoted by one instantiated runtime type.
     fn enum_for_runtime_type(&self, type_: GenericLIRType) -> GenericLIREnumID {
-        let RuntimeType(TermShape::Concrete(ConcreteShape::NominalEnumType(enumeration))) =
-            self.type_shape(type_)
-        else {
-            panic!("a logical enum control-flow operand has a nominal enum type")
-        };
-        enumeration
+        let shape = self.type_shape(type_).0;
+        let analysis = GenericLIRInhabitationAnalysis::new(self.program);
+        let definition = analysis
+            .enum_definition_for_shape(&shape)
+            .expect("a logical enum control-flow operand has a nominal enum type");
+        self.enum_application_substitutions(definition, type_);
+        definition.id()
     }
 
     fn type_shape_under(
@@ -1425,7 +1556,7 @@ struct PhaseOwnedCallableContract {
 /// Canonical term IDs are an interning optimization, not the definition of
 /// type equality at a call occurrence. Structural shapes make `identity<Unit>`
 /// compare as `Unit -> Unit` while a generic template still stores `T -> T`.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct RuntimeType(TermShape);
 
 impl RuntimeType {
@@ -1448,7 +1579,7 @@ impl RuntimeType {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum TermShape {
     Concrete(ConcreteShape),
     Binder(GenericLIRBinderID),
@@ -1481,22 +1612,22 @@ enum TermShape {
 /// call validation never equates labeled and unlabeled function types merely
 /// because their component types happen to match.
 ///
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct FunctionTypeParameterShape {
     external_label: Option<String>,
     type_: TermShape,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct EnvironmentShape(Vec<EnvironmentFrameShape>);
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct EnvironmentFrameShape {
     generic: GenericLIRGenericID,
     arguments: Vec<TermShape>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum ConcreteShape {
     SignedInteger {
         type_: Box<TermShape>,
@@ -1511,6 +1642,367 @@ enum ConcreteShape {
     ProtocolConstructor(crate::GenericLIRProtocolConstructorID),
     ProtocolProposition(crate::GenericLIRProtocolPropositionID),
     ConformanceWitness(crate::GenericLIRConformanceWitnessID),
+}
+
+/// Static finite-value analysis over exact Generic-LIR type shapes.
+///
+/// Generic enum templates preserve rigid payload equations rather than one
+/// physical layout. At an SSA occurrence those equations become concrete
+/// enough to prune cases, but recursive sums still require a least fixed point:
+/// a recursive case alone is not a finite construction, while one finite base
+/// case makes the surrounding enum inhabited. Same-source recursion that
+/// changes the enum application is cut off conservatively because otherwise it
+/// can generate an unbounded family of structural shapes. Unknown carriers,
+/// unresolved binders, and those changing recurrence branches remain
+/// conservatively possible.
+struct GenericLIRInhabitationAnalysis<'program> {
+    program: &'program GenericLIRProgram,
+}
+
+impl<'program> GenericLIRInhabitationAnalysis<'program> {
+    fn new(program: &'program GenericLIRProgram) -> Self {
+        Self { program }
+    }
+
+    fn enum_definition_for_shape(
+        &self,
+        shape: &TermShape,
+    ) -> Option<&'program crate::GenericLIREnumDefinition> {
+        let enumeration = self.enum_application(shape)?.0;
+        self.program.enum_definition(enumeration)
+    }
+
+    fn enum_case_may_be_inhabited(
+        &self,
+        enumeration_shape: &TermShape,
+        case: crate::GenericLIREnumCaseID,
+    ) -> bool {
+        let Some((enumeration, substitutions)) = self.enum_application(enumeration_shape) else {
+            return true;
+        };
+        if enumeration != case.enumeration() {
+            return true;
+        }
+        let Some(definition) = self.program.enum_definition(enumeration) else {
+            return true;
+        };
+        let Some(stored_case) = definition.case(case) else {
+            return true;
+        };
+        stored_case.payload().iter().all(|slot| {
+            let rigid_shape = self.shape_for_type(slot.declared_type());
+            let applied_shape = substitute_term_shape(&rigid_shape, &substitutions);
+            self.type_may_be_inhabited(applied_shape)
+        })
+    }
+
+    /// Computes a least fixed point for every bounded type reachable from one root.
+    ///
+    /// An exact recursive application reuses its already-inventoried shape and
+    /// therefore forms an ordinary finite equation cycle. A changing
+    /// recurrence such as `Expand<T> -> Expand<(T, Unit)>` can instead generate
+    /// infinitely many distinct shapes. A dependency path that reaches the
+    /// same nominal enum through a different application detects the boundary;
+    /// the repeated equation node is then published as a conservative leaf
+    /// rather than expanded again. Because rules are shared by shape, another
+    /// occurrence of that same node shares the conservative result. Distinct
+    /// sibling equations remain exact, so one growing recurrence does not mask
+    /// an independently impossible payload.
+    fn type_may_be_inhabited(&self, root: TermShape) -> bool {
+        let mut rules = HashMap::new();
+        self.collect_reachable_rules(root.clone(), &mut rules);
+        let mut potentially_inhabited = HashSet::new();
+
+        loop {
+            let newly_possible = rules
+                .iter()
+                .filter(|(shape, rule)| {
+                    !potentially_inhabited.contains(*shape)
+                        && rule.may_have_construction(&potentially_inhabited)
+                })
+                .map(|(shape, _)| shape.clone())
+                .collect::<Vec<_>>();
+            if newly_possible.is_empty() {
+                break;
+            }
+            potentially_inhabited.extend(newly_possible);
+        }
+
+        potentially_inhabited.contains(&root)
+    }
+
+    fn collect_reachable_rules(
+        &self,
+        root: TermShape,
+        rules: &mut HashMap<TermShape, GenericLIRInhabitationRule>,
+    ) {
+        let mut pending = vec![(root, Vec::new())];
+        while let Some((shape, mut enum_expansion_path)) = pending.pop() {
+            if rules.contains_key(&shape) {
+                continue;
+            }
+            if let Some((enumeration, _)) = self.enum_application(&shape) {
+                let changes_a_repeated_application =
+                    enum_expansion_path
+                        .iter()
+                        .any(|(ancestor_enum, ancestor_shape)| {
+                            *ancestor_enum == enumeration && ancestor_shape != &shape
+                        });
+                if changes_a_repeated_application {
+                    rules.insert(shape, GenericLIRInhabitationRule::ConservativePossibility);
+                    continue;
+                }
+                enum_expansion_path.push((enumeration, shape.clone()));
+            }
+
+            let rule = self.rule_for_shape(&shape);
+            pending.extend(
+                rule.dependencies()
+                    .cloned()
+                    .map(|dependency| (dependency, enum_expansion_path.clone())),
+            );
+            rules.insert(shape, rule);
+        }
+    }
+
+    fn rule_for_shape(&self, shape: &TermShape) -> GenericLIRInhabitationRule {
+        match shape {
+            TermShape::TupleType { elements } => {
+                GenericLIRInhabitationRule::Product(elements.clone())
+            }
+            TermShape::Concrete(ConcreteShape::NominalStructType(structure)) => {
+                let Some(definition) = self.program.struct_definition(*structure) else {
+                    return GenericLIRInhabitationRule::ConservativePossibility;
+                };
+                GenericLIRInhabitationRule::Product(
+                    definition
+                        .fields()
+                        .iter()
+                        .map(|field| self.shape_for_type(field.declared_type()))
+                        .collect(),
+                )
+            }
+            TermShape::Concrete(ConcreteShape::NominalEnumType(_))
+            | TermShape::Specialization { .. } => {
+                let Some((enumeration, substitutions)) = self.enum_application(shape) else {
+                    return GenericLIRInhabitationRule::ConservativePossibility;
+                };
+                let Some(definition) = self.program.enum_definition(enumeration) else {
+                    return GenericLIRInhabitationRule::ConservativePossibility;
+                };
+                let cases = definition
+                    .cases()
+                    .iter()
+                    .map(|case| {
+                        case.payload()
+                            .iter()
+                            .map(|slot| {
+                                let rigid_shape = self.shape_for_type(slot.declared_type());
+                                substitute_term_shape(&rigid_shape, &substitutions)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                GenericLIRInhabitationRule::Sum(cases)
+            }
+            // Generic structs do not yet publish application-indexed field
+            // equations. All other healthy runtime forms have potential values
+            // or intentionally remain conservative at this boundary.
+            //
+            TermShape::Binder(_)
+            | TermShape::Concrete(_)
+            | TermShape::TargetPointerType { .. }
+            | TermShape::IntrinsicApplication { .. }
+            | TermShape::FunctionType { .. } => GenericLIRInhabitationRule::ConservativePossibility,
+        }
+    }
+
+    fn shape_for_type(&self, type_: GenericLIRType) -> TermShape {
+        TermInstantiator::new(self.program, &SubstitutionMap::default()).instantiate(type_.term())
+    }
+
+    /// Resolves one direct or applied enum and its shape-level substitutions.
+    fn enum_application(
+        &self,
+        shape: &TermShape,
+    ) -> Option<(
+        crate::GenericLIREnumID,
+        HashMap<GenericLIRBinderID, TermShape>,
+    )> {
+        match shape {
+            TermShape::Concrete(ConcreteShape::NominalEnumType(enumeration)) => {
+                Some((*enumeration, HashMap::new()))
+            }
+            TermShape::Specialization {
+                declaration,
+                environment,
+                arguments,
+            } => {
+                let declaration = self.program.declaration(*declaration)?;
+                let GenericLIRDeclarationKind::Generic(generic_id) = declaration.kind() else {
+                    return None;
+                };
+                let generic = self.program.generic(generic_id)?;
+                let inner = self.program.declaration(generic.inner_declaration())?;
+                let GenericLIRDeclarationKind::Enum(enumeration) = inner.kind() else {
+                    return None;
+                };
+                if arguments.len() != generic.binders().len() {
+                    return None;
+                }
+
+                let mut substitutions = HashMap::new();
+                for frame in &environment.0 {
+                    let frame_generic = self.program.generic(frame.generic)?;
+                    if frame.arguments.len() != frame_generic.binders().len() {
+                        return None;
+                    }
+                    for (binder, argument) in frame_generic.binders().iter().zip(&frame.arguments) {
+                        substitutions.insert(*binder, argument.clone());
+                    }
+                }
+                for (binder, argument) in generic.binders().iter().zip(arguments) {
+                    substitutions.insert(*binder, argument.clone());
+                }
+                Some((enumeration, substitutions))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// One monotone finite-construction equation.
+enum GenericLIRInhabitationRule {
+    ConservativePossibility,
+    Product(Vec<TermShape>),
+    Sum(Vec<Vec<TermShape>>),
+}
+
+impl GenericLIRInhabitationRule {
+    fn dependencies(&self) -> impl Iterator<Item = &TermShape> {
+        let mut dependencies = Vec::new();
+        match self {
+            Self::ConservativePossibility => {}
+            Self::Product(elements) => dependencies.extend(elements),
+            Self::Sum(cases) => {
+                for case in cases {
+                    dependencies.extend(case);
+                }
+            }
+        }
+        dependencies.into_iter()
+    }
+
+    fn may_have_construction(&self, inhabited: &HashSet<TermShape>) -> bool {
+        match self {
+            Self::ConservativePossibility => true,
+            Self::Product(elements) => elements.iter().all(|element| inhabited.contains(element)),
+            Self::Sum(cases) => cases
+                .iter()
+                .any(|case| case.iter().all(|element| inhabited.contains(element))),
+        }
+    }
+}
+
+/// Applies an enum application's rigid arguments to one retained type shape.
+fn substitute_term_shape(
+    shape: &TermShape,
+    substitutions: &HashMap<GenericLIRBinderID, TermShape>,
+) -> TermShape {
+    fn substitute(
+        shape: &TermShape,
+        substitutions: &HashMap<GenericLIRBinderID, TermShape>,
+        resolving: &mut HashSet<GenericLIRBinderID>,
+    ) -> TermShape {
+        match shape {
+            TermShape::Binder(binder) => {
+                let Some(argument) = substitutions.get(binder) else {
+                    return shape.clone();
+                };
+                if !resolving.insert(*binder) {
+                    return shape.clone();
+                }
+                let result = substitute(argument, substitutions, resolving);
+                resolving.remove(binder);
+                result
+            }
+            TermShape::Concrete(ConcreteShape::SignedInteger {
+                type_,
+                bit_width,
+                value,
+            }) => TermShape::Concrete(ConcreteShape::SignedInteger {
+                type_: Box::new(substitute(type_, substitutions, resolving)),
+                bit_width: *bit_width,
+                value: *value,
+            }),
+            TermShape::Concrete(_) => shape.clone(),
+            TermShape::TupleType { elements } => TermShape::TupleType {
+                elements: elements
+                    .iter()
+                    .map(|element| substitute(element, substitutions, resolving))
+                    .collect(),
+            },
+            TermShape::TargetPointerType {
+                constructor,
+                pointee,
+            } => TermShape::TargetPointerType {
+                constructor: *constructor,
+                pointee: Box::new(substitute(pointee, substitutions, resolving)),
+            },
+            TermShape::IntrinsicApplication {
+                intrinsic,
+                arguments,
+            } => TermShape::IntrinsicApplication {
+                intrinsic: *intrinsic,
+                arguments: arguments
+                    .iter()
+                    .map(|argument| substitute(argument, substitutions, resolving))
+                    .collect(),
+            },
+            TermShape::FunctionType {
+                parameters,
+                effects,
+                result_type,
+            } => TermShape::FunctionType {
+                parameters: parameters
+                    .iter()
+                    .map(|parameter| FunctionTypeParameterShape {
+                        external_label: parameter.external_label.clone(),
+                        type_: substitute(&parameter.type_, substitutions, resolving),
+                    })
+                    .collect(),
+                effects: *effects,
+                result_type: Box::new(substitute(result_type, substitutions, resolving)),
+            },
+            TermShape::Specialization {
+                declaration,
+                environment,
+                arguments,
+            } => TermShape::Specialization {
+                declaration: *declaration,
+                environment: EnvironmentShape(
+                    environment
+                        .0
+                        .iter()
+                        .map(|frame| EnvironmentFrameShape {
+                            generic: frame.generic,
+                            arguments: frame
+                                .arguments
+                                .iter()
+                                .map(|argument| substitute(argument, substitutions, resolving))
+                                .collect(),
+                        })
+                        .collect(),
+                ),
+                arguments: arguments
+                    .iter()
+                    .map(|argument| substitute(argument, substitutions, resolving))
+                    .collect(),
+            },
+        }
+    }
+
+    substitute(shape, substitutions, &mut HashSet::new())
 }
 
 /// Binder arguments visible at one callable occurrence.
@@ -2116,9 +2608,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(
-        expected = "an enum construction result has its case owner's exact nominal type"
-    )]
+    #[should_panic(expected = "a direct enum occurrence retains its exact nominal type")]
     fn enum_construction_rejects_an_equal_spelled_case_from_another_enum() {
         let program = lower(enum_construction_fixture());
         let foreign_case = enum_named(&program, "Other").cases()[0].id();
@@ -2150,9 +2640,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(
-        expected = "an enum construction result has its case owner's exact nominal type"
-    )]
+    #[should_panic(expected = "a direct enum occurrence retains its exact nominal type")]
     fn enum_construction_rejects_the_wrong_nominal_result_type() {
         let program = lower(enum_construction_fixture());
         let foreign_type = enum_named(&program, "Other").type_();
@@ -2185,7 +2673,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "an enum payload initializer has its exact slot type")]
+    #[should_panic(expected = "an enum payload initializer has its instantiated slot type")]
     fn enum_construction_rejects_a_wrong_typed_payload_operand() {
         let program = lower(payload_enum_construction_fixture());
         let mut make = function_named(&program, "make").clone();

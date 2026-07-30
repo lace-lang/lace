@@ -14,10 +14,14 @@
 //!
 //! This representation is deliberately logical. It neither chooses a tag
 //! width nor promises that a native backend can represent the enum. The
-//! complete source cases remain separate from `runtime_possible_cases`, which
-//! is a source-ordered subset justified by checked inhabitation analysis. An
-//! item's position in that subset is not a tag value; source case identity
-//! always retains the original declaration ordinal.
+//! complete source cases remain separate from `runtime_possible_cases`. For a
+//! direct enum that source-ordered subset records checked inhabitation; for a
+//! generic template it conservatively retains every source case because the
+//! template's rigid payload types do not yet select one application. Exact SSA
+//! occurrences are re-evaluated against their applied type before
+//! construction or control flow relies on availability. An item's position in
+//! either inventory is not a tag value; source case identity always retains
+//! the original declaration ordinal.
 
 use lace_source::Span;
 
@@ -206,8 +210,10 @@ impl GenericLIREnumCase {
 /// `declaration` and `type_` join semantic declaration and canonical type
 /// meaning to the enum-owned case inventory. The separately retained indexed
 /// count lets publication validation detect a dropped case suffix.
-/// `runtime_possible_cases` is an ordered subset of `cases`; it records static
-/// availability without assigning physical tags or changing source identity.
+/// `runtime_possible_cases` is an ordered subset of `cases`; it records exact
+/// static availability for a direct enum and a conservative upper bound for a
+/// generic template. Exact generic applications refine that upper bound at
+/// each SSA use without assigning physical tags or changing source identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GenericLIREnumDefinition {
     pub(crate) id: GenericLIREnumID,
@@ -251,10 +257,12 @@ impl GenericLIREnumDefinition {
         &self.cases
     }
 
-    /// Returns source-ordered cases not proven statically uninhabited.
+    /// Returns the definition-level source-ordered availability inventory.
     ///
-    /// Positions in this slice have no tag or ABI meaning. Each element keeps
-    /// its ordinal from the complete source sequence.
+    /// A direct enum excludes statically uninhabited cases. A generic template
+    /// retains every source case because only an exact application can prove
+    /// one impossible. Positions in this slice have no tag or ABI meaning;
+    /// each element keeps its ordinal from the complete source sequence.
     pub fn runtime_possible_cases(&self) -> &[GenericLIREnumCaseID] {
         &self.runtime_possible_cases
     }

@@ -21,15 +21,16 @@
 //! # Approach
 //!
 //! [`lower_checked_program`] first consults semantic runtime readiness for
-//! concrete non-generic structs and rejects generic enum templates at the
-//! current representation boundary. Direct enum definitions, construction,
-//! and exact-case payload bindings cross through owner-qualified case and slot
-//! identities; switch edges distinguish existing SSA values from payload
-//! values produced by selecting one exact case. Generic structs cross as
-//! binder-bearing templates:
-//! their eventual runtime shape depends
-//! on the closed application selected by a reachable use, so the specialization
-//! planner owns that later readiness judgment. Target carriers and pointers
+//! concrete non-generic structs. Nominal definitions then cross as one source
+//! inventory each. Direct definitions retain a closed canonical type; generic
+//! structs and enums retain one binder-bearing template whose eventual runtime
+//! shape depends on the exact application selected by a reachable use.
+//! Enum construction and exact-case payload bindings cross through
+//! owner-qualified case and slot identities, while every SSA value preserves
+//! the direct or applied enum type needed to interpret those source identities.
+//! Switch edges distinguish existing SSA values from payload values produced by
+//! selecting one exact case. The specialization planner owns later closed-shape
+//! and physical-readiness judgments. Target carriers and pointers
 //! likewise enter generic LIR losslessly so planning can close them without
 //! consulting semantic arenas. Admitted structs then enter a two-phase
 //! translation: every nominal identity is reserved before any checked field
@@ -118,10 +119,8 @@ pub fn lower_checked_program(
 
 /// Returns diagnostics for checked constructs generic LIR cannot represent.
 ///
-/// Generic enums are rejected once per source template before translation can
-/// erase their rigid binders or an applied substitution. Struct readiness
-/// remains transitive: several enclosing structs may report the same
-/// unsupported type contained by one terminal field. Tuple layers are
+/// Struct readiness remains transitive: several enclosing structs may report
+/// the same unsupported type contained by one terminal field. Tuple layers are
 /// transparent in the retained nominal field path, so the leaf need not be the
 /// field's exact declared type. The terminal [`lace_sema::FieldID`] is still
 /// the source fact that needs a remedy; deduplicating that identity produces
@@ -130,42 +129,6 @@ pub fn lower_checked_program(
 fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
     let mut diagnosed_terminal_fields = HashSet::new();
     let mut diagnostics = Vec::new();
-
-    // Semantic checking deliberately admits generic enum templates before
-    // Generic LIR has binder-bearing enum definitions or applied enum terms.
-    // Reject the complete checked program here so translation cannot erase the
-    // selected substitution by lowering the rigid template as one concrete
-    // enum. A later increment removes this boundary together with the
-    // corresponding LIR and planning representation.
-    //
-    for definition in program.enums().definitions() {
-        let signature = program
-            .enum_signature(definition.id())
-            .expect("every checked enum retains one rigid source signature");
-        let content = program
-            .declarations()
-            .content(signature.declaration().content())
-            .expect("a checked enum signature selects indexed inner content");
-        let is_generic = content
-            .outer_content()
-            .and_then(|outer| program.declarations().content(outer))
-            .is_some_and(|outer| matches!(outer.kind(), DeclContentKind::Generic(_)));
-        if is_generic {
-            diagnostics.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    "generic LIR cannot represent a generic enum template",
-                    Label::new(
-                        definition.name_span(),
-                        "this enum and its applied values remain valid checked semantic meaning",
-                    ),
-                )
-                .with_note(
-                    "generic enum lowering and reachable-instance planning are not implemented yet",
-                ),
-            );
-        }
-    }
 
     for definition in program.structs().definitions() {
         let signature = program
@@ -1600,13 +1563,19 @@ impl<'program> Lowerer<'program> {
         let normalization = self.normalization(signature.declaration().substitutions());
         let enumeration = self.ensure_enum(key);
         let cases = self.lower_enum_cases(&definition, &signature, enumeration, &normalization);
+        // A source template cannot select one application, so a rigid generic
+        // case remains conservatively possible even when some closed
+        // applications later disprove it. Direct enums retain the stronger
+        // checked result. Exact SSA types supply the missing application at
+        // construction and switch occurrences.
+        //
         let runtime_possible_cases = definition
             .cases()
             .iter()
             .filter(|case| {
                 self.program
                     .enum_case_may_be_inhabited(case.id())
-                    .expect("an enum definition contains only local checked cases")
+                    .unwrap_or(true)
             })
             .map(|case| GenericLIREnumCaseID::new(enumeration, case.id().ordinal()))
             .collect();

@@ -19,6 +19,12 @@
 //! already-established semantic invariant without treating a symbolic
 //! specialization as a source-keyed layout.
 //!
+//! The aggregate-type classifier and applied-nominal authenticator are shared
+//! with enum publication. Struct fields and enum payload slots admit the same
+//! recursive data-type vocabulary, while their boundary selectors keep direct
+//! runtime layout, closed payload, and binder-bearing template obligations
+//! distinct.
+//!
 
 use std::collections::HashSet;
 
@@ -382,10 +388,22 @@ enum TemplateTypeCarrier {
     DirectStruct(GenericLIRStructID),
     /// A binder whose runtime meaning is supplied by a closed application.
     Binder,
-    /// An applied generic nominal type whose fields close during planning.
-    SpecializedStruct(GenericLIRStructID),
+    /// An applied generic nominal type whose contents close during planning.
+    AppliedNominal(NominalTemplateSource),
     /// A structural product whose elements require recursive validation.
     Tuple,
+}
+
+/// The source-owned nominal definition wrapped by one Generic declaration.
+///
+/// Struct and enum applications share the same telescope mechanics, but their
+/// distinct identities remain part of the authenticated application. Keeping
+/// the kind beside the identity prevents an equal-arity wrapper for one nominal
+/// category from being accepted as the other.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum NominalTemplateSource {
+    Struct(GenericLIRStructID),
+    Enum(crate::GenericLIREnumID),
 }
 
 /// Selects the publication contract owned by one source definition.
@@ -399,6 +417,7 @@ pub(super) enum AggregateTypeBoundary {
     DirectStructRuntime,
     ClosedEnumPayload,
     ParametricStructTemplate,
+    ParametricEnumTemplate,
 }
 
 /// Classifies one retained parametric type or rejects a non-type shape.
@@ -447,9 +466,9 @@ fn template_type_carrier(
         )) => TemplateTypeCarrier::DirectEnum(*enumeration),
         GenericLIRCompileTimeTermKind::Binder(_) => TemplateTypeCarrier::Binder,
         GenericLIRCompileTimeTermKind::Specialization { declaration, .. } => {
-            TemplateTypeCarrier::SpecializedStruct(
-                struct_source_for_generic_declaration(program, declaration.declaration())
-                    .expect("a stored specialized type applies a generic nominal struct"),
+            TemplateTypeCarrier::AppliedNominal(
+                nominal_source_for_generic_declaration(program, declaration.declaration())
+                    .expect("an applied aggregate type targets a generic nominal definition"),
             )
         }
         GenericLIRCompileTimeTermKind::TupleType { .. } => TemplateTypeCarrier::Tuple,
@@ -470,22 +489,27 @@ fn template_type_carrier(
     }
 }
 
-/// Resolves the Struct layer wrapped by one generic declaration, if present.
+/// Resolves the nominal layer wrapped by one generic declaration, if present.
 ///
-fn struct_source_for_generic_declaration(
+pub(super) fn nominal_source_for_generic_declaration(
     program: &GenericLIRProgram,
     declaration: crate::GenericLIRDeclarationID,
-) -> Option<GenericLIRStructID> {
+) -> Option<NominalTemplateSource> {
     let declaration = program.declaration(declaration)?;
     let GenericLIRDeclarationKind::Generic(generic_id) = declaration.kind() else {
         return None;
     };
     let generic = program.generic(generic_id)?;
     let inner = program.declaration(generic.inner_declaration())?;
-    let GenericLIRDeclarationKind::Struct(structure) = inner.kind() else {
-        return None;
-    };
-    Some(structure)
+    match inner.kind() {
+        GenericLIRDeclarationKind::Struct(structure) => {
+            Some(NominalTemplateSource::Struct(structure))
+        }
+        GenericLIRDeclarationKind::Enum(enumeration) => {
+            Some(NominalTemplateSource::Enum(enumeration))
+        }
+        _ => None,
+    }
 }
 
 /// Proves one complete aggregate type tree is a data-type expression.
@@ -495,7 +519,7 @@ fn struct_source_for_generic_declaration(
 /// without visiting their pointee because pointee structure is not contained by
 /// value in the enclosing aggregate. The boundary distinguishes a direct
 /// runtime-ready struct, a closed enum payload preserved ahead of native
-/// readiness, and a binder-bearing generic struct template.
+/// readiness, and binder-bearing generic struct or enum templates.
 ///
 pub(super) fn assert_aggregate_data_type_is_well_formed(
     program: &GenericLIRProgram,
@@ -523,9 +547,13 @@ pub(super) fn assert_aggregate_data_type_is_well_formed(
                 "a struct-valued aggregate component uses its target's canonical nominal type"
             );
         }
-        TemplateTypeCarrier::SpecializedStruct(child) => {
-            assert_specialized_struct_application(program, type_, child);
-            if boundary != AggregateTypeBoundary::ParametricStructTemplate {
+        TemplateTypeCarrier::AppliedNominal(source) => {
+            assert_applied_nominal_type(program, type_, source);
+            if !matches!(
+                boundary,
+                AggregateTypeBoundary::ParametricStructTemplate
+                    | AggregateTypeBoundary::ParametricEnumTemplate
+            ) {
                 let substitutions = SubstitutionMap::default();
                 let shape =
                     TermInstantiator::new(program, &substitutions).instantiate(type_.term());
@@ -555,9 +583,12 @@ pub(super) fn assert_aggregate_data_type_is_well_formed(
             AggregateTypeBoundary::DirectStructRuntime,
             "stored-field types are alias-normalized Unit, Bool, Int32, authenticated target carriers or pointers, nominal structs, or structural tuples over those types",
         ),
-        TemplateTypeCarrier::Binder => assert_eq!(
-            boundary,
-            AggregateTypeBoundary::ParametricStructTemplate,
+        TemplateTypeCarrier::Binder => assert!(
+            matches!(
+                boundary,
+                AggregateTypeBoundary::ParametricStructTemplate
+                    | AggregateTypeBoundary::ParametricEnumTemplate
+            ),
             "a closed aggregate data type contains no unresolved generic binder",
         ),
         TemplateTypeCarrier::Unit
@@ -616,54 +647,58 @@ fn term_shape_contains_binder(shape: &TermShape) -> bool {
 /// each argument classifier under the preceding dependent substitutions.
 /// Planning may then reconstruct the same telescope from a closed application
 /// without encountering malformed Generic LIR through an assertion-only path.
-fn assert_specialized_struct_application(
+pub(super) fn assert_applied_nominal_type(
     program: &GenericLIRProgram,
     type_: GenericLIRType,
-    source: GenericLIRStructID,
+    source: NominalTemplateSource,
 ) {
     let term = program
         .term(type_.term())
-        .expect("an applied struct-valued field type belongs to its program");
+        .expect("an applied nominal type belongs to its program");
     let GenericLIRCompileTimeTermKind::Specialization {
         declaration,
         arguments,
     } = term.kind()
     else {
-        unreachable!("template carrier classification identified a specialization")
+        unreachable!("aggregate carrier classification identified an application")
     };
     let declaration_record = program
         .declaration(declaration.declaration())
-        .expect("a stored specialization's declaration belongs to its program");
+        .expect("an applied nominal declaration belongs to its program");
     let GenericLIRDeclarationKind::Generic(generic_id) = declaration_record.kind() else {
-        panic!("an applied struct-valued field targets a Generic declaration")
+        panic!("an applied nominal type targets a Generic declaration")
     };
     let generic = program
         .generic(generic_id)
-        .expect("an applied struct-valued field retains its source telescope");
+        .expect("an applied nominal type retains its source telescope");
     let inner = program
         .declaration(generic.inner_declaration())
-        .expect("a stored specialization's inner declaration belongs to its program");
+        .expect("an applied nominal inner declaration belongs to its program");
+    let actual_source = match inner.kind() {
+        GenericLIRDeclarationKind::Struct(structure) => NominalTemplateSource::Struct(structure),
+        GenericLIRDeclarationKind::Enum(enumeration) => NominalTemplateSource::Enum(enumeration),
+        _ => panic!("an applied nominal type targets a generic nominal definition"),
+    };
     assert_eq!(
-        inner.kind(),
-        GenericLIRDeclarationKind::Struct(source),
-        "an applied struct-valued field targets the wrapper of its exact source struct",
+        actual_source, source,
+        "an applied nominal type targets the wrapper of its exact source definition",
     );
     assert_eq!(
         arguments.len(),
         generic.binders().len(),
-        "an applied struct-valued field supplies one argument per template binder",
+        "an applied nominal type supplies one argument per template binder",
     );
 
     let mut substitutions = SubstitutionMap::from_environment(program, declaration.environment());
     for (binder_id, argument_id) in generic.binders().iter().zip(arguments) {
         let binder = program
             .binder(*binder_id)
-            .expect("a stored specialization's binders belong to its program");
+            .expect("an applied nominal type's binders belong to its program");
         let expected_classifier = TermInstantiator::new(program, &substitutions)
             .instantiate(binder.parameter_type().term());
         let argument = program
             .term(*argument_id)
-            .expect("a stored specialization's arguments belong to its program");
+            .expect("an applied nominal type's arguments belong to its program");
         let actual_classifier = match argument.type_descriptor() {
             GenericLIRCompileTimeTermType::Known(classifier) => {
                 TermInstantiator::new(program, &substitutions).instantiate(classifier.term())
@@ -678,14 +713,14 @@ fn assert_specialized_struct_application(
         };
         assert_eq!(
             actual_classifier, expected_classifier,
-            "an applied struct-valued field argument has its binder's instantiated classifier",
+            "an applied nominal argument has its binder's instantiated classifier",
         );
         assert!(
             substitutions
                 .arguments
                 .insert(*binder_id, *argument_id)
                 .is_none(),
-            "a stored specialization binds each template parameter once",
+            "an applied nominal type binds each template parameter once",
         );
     }
 }
@@ -753,7 +788,7 @@ fn assert_acyclic_type(
         | TemplateTypeCarrier::DirectEnum(_)
         | TemplateTypeCarrier::TargetOwned
         | TemplateTypeCarrier::Binder
-        | TemplateTypeCarrier::SpecializedStruct(_) => {}
+        | TemplateTypeCarrier::AppliedNominal(_) => {}
     }
 }
 

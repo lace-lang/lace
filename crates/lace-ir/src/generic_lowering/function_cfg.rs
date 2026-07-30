@@ -48,7 +48,7 @@
 //! locals through memory.
 //!
 //! A checked enum match evaluates its scrutinee exactly once, expands the sparse
-//! best-match decision against the semantic definition's runtime-possible case
+//! best-match decision against the exact scrutinee application's possible case
 //! inventory, and emits one logical switch group per selected source arm.
 //! Named payload patterns become arm-block parameters whose incoming operands
 //! retain their exact case-owned slots; wildcard positions create nothing.
@@ -756,12 +756,13 @@ impl CheckedFunctionCFGLowerer {
             .enums()
             .definition(decision.enum_id())
             .expect("a checked match decision retains its complete local enum");
+        let scrutinee_type = decision.scrutinee_type();
         assert!(
             definition.cases().iter().any(|case| {
                 lowerer
                     .program
-                    .enum_case_may_be_inhabited(case.id())
-                    .expect("a matched enum retains only local checked cases")
+                    .enum_case_may_be_inhabited_for_type(scrutinee_type, case.id())
+                    .expect("a checked match application and case share one local enum")
             }),
             "a statically uninhabited enum scrutinee cannot continue to a logical switch",
         );
@@ -769,8 +770,8 @@ impl CheckedFunctionCFGLowerer {
         for case in definition.cases() {
             if !lowerer
                 .program
-                .enum_case_may_be_inhabited(case.id())
-                .expect("a matched enum retains only local checked cases")
+                .enum_case_may_be_inhabited_for_type(scrutinee_type, case.id())
+                .expect("a checked match application and case share one local enum")
             {
                 continue;
             }

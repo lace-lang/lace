@@ -28,7 +28,7 @@ use crate::type_presentation::NominalTypePresentation;
 use crate::{
     CallableEffects, CallableParameterSignature, CallableSignature, CheckedTypeTerm,
     CompileTimeNormalForm, CompileTimeNormalizationError, CompileTimeTerm, CompileTimeTermStore,
-    ConformanceEvidence, DeclContentID, DeclContentKind, DeclRef, DeclarationIndex,
+    ConcreteValue, ConformanceEvidence, DeclContentID, DeclContentKind, DeclRef, DeclarationIndex,
     DeclarationSelectionError, EnumID, NeutralCompileTimeTerm, NormalizationEnvironment,
     SemanticFact, SemanticQuery, StructID, TypeData, TypeStore, TypeStoreError,
 };
@@ -37,7 +37,15 @@ use crate::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PreparedCheckedType {
     /// A canonical checked type that already belongs to the semantic program.
-    Existing(CheckedTypeTerm),
+    Existing {
+        checked_type: CheckedTypeTerm,
+        /// The normalized value under the pending callable telescope.
+        ///
+        /// Nongeneric callable facts do not need this witness. Prepared
+        /// generic arguments retain it so an enclosing nominal application
+        /// can be assembled without reifying the normal form into the term DAG.
+        normal: Option<CompileTimeNormalForm>,
+    },
     /// A function type whose normalized children may still be pending.
     Function {
         parameters: Box<[PreparedCallableParameter]>,
@@ -95,13 +103,19 @@ impl PreparedCallableSignature {
                 .map(|parameter| {
                     PreparedCallableParameter::new(
                         parameter.external_label().map(str::to_owned),
-                        PreparedCheckedType::Existing(parameter.checked_type()),
+                        PreparedCheckedType::Existing {
+                            checked_type: parameter.checked_type(),
+                            normal: None,
+                        },
                     )
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             effects: signature.effects(),
-            return_type: PreparedCheckedType::Existing(signature.return_type()),
+            return_type: PreparedCheckedType::Existing {
+                checked_type: signature.return_type(),
+                normal: None,
+            },
             poisoned: signature.contains_error(),
         }
     }
@@ -345,9 +359,21 @@ impl Error for CallableMaterializationError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PreparedAppliedNominalType {
     source: PreparedNominalSource,
-    specialization: PreparedGenericSpecialization,
-    normal: CompileTimeNormalForm,
-    dependencies: Box<[PreparedAppliedNominalType]>,
+    generic: DeclRef,
+    inner_content: DeclContentID,
+    arguments: Box<[PreparedNominalArgument]>,
+}
+
+/// One generic argument whose normalized type identity may still be pending.
+///
+/// Ordinary compile-time values are already canonical after pure
+/// normalization. Type-valued arguments retain a structural recipe instead:
+/// encoding a tuple or function as a normal form requires a durable `TypeID`,
+/// and preparation is expressly forbidden from allocating that identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PreparedNominalArgument {
+    CompileTime(CompileTimeNormalForm),
+    Type(PreparedCheckedType),
 }
 
 /// Source nominal identity retained by one pending applied type.
@@ -364,7 +390,7 @@ impl PreparedCheckedType {
     /// pending instead of populating a `TypeStore` interior-mutability cache.
     pub(crate) fn find_existing(&self, types: &TypeStore) -> Option<CheckedTypeTerm> {
         match self {
-            Self::Existing(checked_type) => Some(*checked_type),
+            Self::Existing { checked_type, .. } => Some(*checked_type),
             Self::Function {
                 parameters,
                 effects,
@@ -388,9 +414,35 @@ impl PreparedCheckedType {
                     .collect::<Option<Vec<_>>>()?;
                 types.find_tuple_type(elements)
             }
-            Self::AppliedNominal(application) => {
-                types.project_type_normal_form(&application.normal)
+            Self::AppliedNominal(application) => application.find_existing(types),
+        }
+    }
+
+    /// Finds this type together with its canonical compile-time representation.
+    ///
+    /// This stricter projection is used only when the type is itself a generic
+    /// argument. Every successful result can therefore be embedded directly
+    /// into an enclosing specialization normal form without publishing a term.
+    fn find_existing_with_normal(
+        &self,
+        types: &TypeStore,
+    ) -> Option<(CheckedTypeTerm, CompileTimeNormalForm)> {
+        match self {
+            Self::Existing {
+                checked_type,
+                normal: Some(normal),
+            } => Some((*checked_type, normal.clone())),
+            Self::Existing { normal: None, .. } => None,
+            Self::Function { .. } | Self::Tuple(_) => {
+                let checked_type = self.find_existing(types)?;
+                Some((
+                    checked_type,
+                    CompileTimeNormalForm::Concrete(ConcreteValue::type_value(
+                        checked_type.type_id(),
+                    )),
+                ))
             }
+            Self::AppliedNominal(application) => application.find_existing_with_normal(types),
         }
     }
 
@@ -406,7 +458,7 @@ impl PreparedCheckedType {
             return Ok(existing);
         }
         match self {
-            Self::Existing(checked_type) => Ok(checked_type),
+            Self::Existing { checked_type, .. } => Ok(checked_type),
             Self::Function {
                 parameters,
                 effects,
@@ -444,38 +496,114 @@ impl PreparedCheckedType {
                     .map_err(CallableMaterializationError::TypeConstruction)
             }
             Self::AppliedNominal(application) => {
-                application.materialize(presentation, types, declarations, terms)
+                (*application).materialize(presentation, types, declarations, terms)
+            }
+        }
+    }
+
+    /// Publishes this type and returns the exact normal form that denotes it.
+    ///
+    /// Structural types acquire their concrete type-value normal only after
+    /// their children have committed. Applied nominal types instead retain
+    /// their specialization normal, preserving the language-level generic
+    /// identity rather than replacing it with an implementation `TypeID`.
+    fn materialize_with_normal(
+        self,
+        presentation: &NominalTypePresentation,
+        types: &mut TypeStore,
+        declarations: &mut DeclarationIndex,
+        terms: &mut CompileTimeTermStore,
+    ) -> Result<(CheckedTypeTerm, CompileTimeNormalForm), CallableMaterializationError> {
+        if let Some(existing) = self.find_existing_with_normal(types) {
+            return Ok(existing);
+        }
+        match self {
+            Self::Existing {
+                checked_type,
+                normal: Some(normal),
+            } => Ok((checked_type, normal)),
+            Self::Existing { normal: None, .. } => {
+                unreachable!("only generic preparation embeds an existing type as an argument")
+            }
+            Self::AppliedNominal(application) => {
+                (*application).materialize_with_normal(presentation, types, declarations, terms)
+            }
+            recipe @ (Self::Function { .. } | Self::Tuple(_)) => {
+                let checked_type = recipe.materialize(presentation, types, declarations, terms)?;
+                Ok((
+                    checked_type,
+                    CompileTimeNormalForm::Concrete(ConcreteValue::type_value(
+                        checked_type.type_id(),
+                    )),
+                ))
             }
         }
     }
 }
 
 impl PreparedAppliedNominalType {
-    /// Commits nested applications before publishing this nominal type.
-    fn materialize(
-        self: Box<Self>,
+    /// Finds an already-published application without mutating semantic stores.
+    fn find_existing(&self, types: &TypeStore) -> Option<CheckedTypeTerm> {
+        self.find_existing_with_normal(types)
+            .map(|(checked_type, _)| checked_type)
+    }
+
+    /// Reassembles the application normal only when all type arguments exist.
+    fn find_existing_with_normal(
+        &self,
+        types: &TypeStore,
+    ) -> Option<(CheckedTypeTerm, CompileTimeNormalForm)> {
+        let arguments = self
+            .arguments
+            .iter()
+            .map(|argument| argument.find_existing_normal(types))
+            .collect::<Option<Vec<_>>>()?;
+        let normal = CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+            declaration: self.generic,
+            arguments: arguments.into_boxed_slice(),
+        });
+        Some((types.project_type_normal_form(&normal)?, normal))
+    }
+
+    /// Commits type-valued arguments before publishing this nominal type.
+    fn materialize_with_normal(
+        self,
         presentation: &NominalTypePresentation,
         types: &mut TypeStore,
         declarations: &mut DeclarationIndex,
         terms: &mut CompileTimeTermStore,
-    ) -> Result<CheckedTypeTerm, CallableMaterializationError> {
+    ) -> Result<(CheckedTypeTerm, CompileTimeNormalForm), CallableMaterializationError> {
         let Self {
             source,
-            specialization,
-            normal,
-            dependencies,
-        } = *self;
-        for dependency in dependencies.into_vec() {
-            Box::new(dependency).materialize(presentation, types, declarations, terms)?;
-        }
+            generic,
+            inner_content,
+            arguments,
+        } = self;
+        let arguments = arguments
+            .into_vec()
+            .into_iter()
+            .map(|argument| argument.materialize_normal(presentation, types, declarations, terms))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_boxed_slice();
+        let normal = CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+            declaration: generic,
+            arguments: arguments.clone(),
+        });
         if let Some(existing) = types.project_type_normal_form(&normal) {
-            return Ok(existing);
+            return Ok((existing, normal));
         }
 
-        let generic = specialization.generic();
-        let declaration = specialization
-            .commit(declarations)
-            .map_err(|source| CallableMaterializationError::Specialization(Box::new(source)))?;
+        let substitutions = declarations
+            .intern_substitution_environment(generic, arguments, Box::new([]))
+            .map_err(|source| {
+                CallableMaterializationError::Specialization(Box::new(
+                    GenericSpecializationError::InvalidSpecializationEnvironment {
+                        generic,
+                        source,
+                    },
+                ))
+            })?;
+        let declaration = DeclRef::new(inner_content, substitutions);
         let checked_type = match source {
             PreparedNominalSource::Struct(structure) => {
                 let selection = declarations
@@ -507,7 +635,47 @@ impl PreparedAppliedNominalType {
             Some(checked_type),
             "selected nominal materialization publishes its exact canonical normal form",
         );
-        Ok(checked_type)
+        Ok((checked_type, normal))
+    }
+
+    /// Publishes one selected nominal and discards its compile-time witness.
+    fn materialize(
+        self,
+        presentation: &NominalTypePresentation,
+        types: &mut TypeStore,
+        declarations: &mut DeclarationIndex,
+        terms: &mut CompileTimeTermStore,
+    ) -> Result<CheckedTypeTerm, CallableMaterializationError> {
+        self.materialize_with_normal(presentation, types, declarations, terms)
+            .map(|(checked_type, _)| checked_type)
+    }
+}
+
+impl PreparedNominalArgument {
+    /// Returns one argument normal when it already has durable type identity.
+    fn find_existing_normal(&self, types: &TypeStore) -> Option<CompileTimeNormalForm> {
+        match self {
+            Self::CompileTime(normal) => Some(normal.clone()),
+            Self::Type(checked_type) => checked_type
+                .find_existing_with_normal(types)
+                .map(|(_, normal)| normal),
+        }
+    }
+
+    /// Materializes a type-valued recipe before yielding its enclosing value.
+    fn materialize_normal(
+        self,
+        presentation: &NominalTypePresentation,
+        types: &mut TypeStore,
+        declarations: &mut DeclarationIndex,
+        terms: &mut CompileTimeTermStore,
+    ) -> Result<CompileTimeNormalForm, CallableMaterializationError> {
+        match self {
+            Self::CompileTime(normal) => Ok(normal),
+            Self::Type(checked_type) => checked_type
+                .materialize_with_normal(presentation, types, declarations, terms)
+                .map(|(_, normal)| normal),
+        }
     }
 }
 
@@ -548,26 +716,60 @@ fn prepare_checked_type(
         .normalizer()
         .normalize(checked_type.as_compile_time_term(), environment)
         .map_err(CheckedTypeNormalizationError::Normalization)?;
-    if let Some(existing) = context.types().project_type_normal_form(&normal) {
-        return Ok(PreparedCheckedType::Existing(existing));
-    }
-    if let Some(TypeData::Struct(struct_type)) = context.types().data(checked_type.type_id()) {
+    // A generic nominal needs argument-wise preparation even when this shallow
+    // normal still projects to the unspecialized template application.
+    // Normalization deliberately treats concrete type values atomically, so a
+    // tuple or function hidden inside an argument can still contain rigid
+    // parameters that the active callable telescope replaces.
+    let is_generic_application = matches!(
+        normal,
+        CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization { .. })
+    );
+    if let (true, Some(TypeData::Struct(struct_type))) = (
+        is_generic_application,
+        context.types().data(checked_type.type_id()),
+    ) {
+        let original_arguments = context
+            .declarations()
+            .substitution_environment(struct_type.declaration().substitutions())
+            .expect("a checked applied struct retains its declaration frame")
+            .arguments()
+            .to_vec();
         return Ok(PreparedCheckedType::AppliedNominal(Box::new(
             prepare_applied_nominal_type(
                 context,
                 PreparedNominalSource::Struct(struct_type.structure()),
+                &original_arguments,
+                environment,
                 normal,
             )?,
         )));
     }
-    if let Some(TypeData::Enum(enum_type)) = context.types().data(checked_type.type_id()) {
+    if let (true, Some(TypeData::Enum(enum_type))) = (
+        is_generic_application,
+        context.types().data(checked_type.type_id()),
+    ) {
+        let original_arguments = context
+            .declarations()
+            .substitution_environment(enum_type.declaration().substitutions())
+            .expect("a checked applied enum retains its declaration frame")
+            .arguments()
+            .to_vec();
         return Ok(PreparedCheckedType::AppliedNominal(Box::new(
             prepare_applied_nominal_type(
                 context,
                 PreparedNominalSource::Enum(enum_type.enum_id()),
+                &original_arguments,
+                environment,
                 normal,
             )?,
         )));
+    }
+    if let Some(existing) = context.types().project_type_normal_form(&normal) {
+        return Ok(PreparedCheckedType::Existing {
+            checked_type: existing,
+            normal: Some(normal),
+        });
     }
 
     let term = match normal {
@@ -576,7 +778,10 @@ fn prepare_checked_type(
             CompileTimeTerm::RigidParameter(declaration)
         }
         CompileTimeNormalForm::Poisoned { .. } => {
-            return Ok(PreparedCheckedType::Existing(context.types().error()));
+            return Ok(PreparedCheckedType::Existing {
+                checked_type: context.types().error(),
+                normal: Some(normal),
+            });
         }
         normal @ CompileTimeNormalForm::Neutral(
             NeutralCompileTimeTerm::IntrinsicApplication { .. }
@@ -597,13 +802,18 @@ fn prepare_checked_type(
         };
         CheckedTypeNormalizationError::TypeProjection { normal, source }
     })?;
-    Ok(PreparedCheckedType::Existing(projected))
+    Ok(PreparedCheckedType::Existing {
+        checked_type: projected,
+        normal: Some(normal),
+    })
 }
 
 /// Validates one normalized application against its source nominal template.
 fn prepare_applied_nominal_type(
     context: SpecializationContext<'_>,
     expected_source: PreparedNominalSource,
+    original_arguments: &[CompileTimeNormalForm],
+    environment: &NormalizationEnvironment,
     normal: CompileTimeNormalForm,
 ) -> Result<PreparedAppliedNominalType, CheckedTypeNormalizationError> {
     let CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
@@ -651,97 +861,61 @@ fn prepare_applied_nominal_type(
     // specialized nominal frame is meaningful. Constrained generic nominal
     // applications remain outside this increment instead of acquiring an
     // evidence-free identity here.
-    if signature.parameters().len() != arguments.len() || !signature.requirements().is_empty() {
+    if signature.parameters().len() != arguments.len()
+        || original_arguments.len() != arguments.len()
+        || !signature.requirements().is_empty()
+    {
         return Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal });
     }
 
-    let mut telescope_environment = context
-        .normalizer()
-        .environment_for(generic.substitutions())
-        .map_err(CheckedTypeNormalizationError::Normalization)?;
-    for (parameter, argument) in signature
-        .parameters()
+    let arguments = original_arguments
         .iter()
-        .copied()
-        .zip(arguments.iter().cloned())
-    {
-        let contextual_parameter =
-            DeclRef::new(parameter.declaration().content(), generic.substitutions());
-        telescope_environment = telescope_environment
-            .with_substitution(parameter.declaration(), argument.clone())
-            .with_substitution(contextual_parameter, argument);
-    }
-    let dependencies = arguments
-        .iter()
-        .flat_map(|argument| prepared_nominal_dependencies(context, argument))
+        .zip(arguments.iter())
+        .map(|(original, normalized)| {
+            if let Some(argument_type) = project_prepared_type_argument(context.types(), original) {
+                Ok(PreparedNominalArgument::Type(prepare_checked_type(
+                    context,
+                    argument_type,
+                    environment,
+                )?))
+            } else {
+                Ok(PreparedNominalArgument::CompileTime(normalized.clone()))
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(PreparedAppliedNominalType {
         source: expected_source,
-        specialization: PreparedGenericSpecialization::from_validated_nominal_application(
-            *generic,
-            generic_content.inner_content(),
-            arguments.clone(),
-            telescope_environment,
-        ),
-        normal,
-        dependencies: dependencies.into_boxed_slice(),
+        generic: *generic,
+        inner_content: generic_content.inner_content(),
+        arguments: arguments.into_boxed_slice(),
     })
 }
 
-/// Finds unmaterialized nominal applications nested inside a normal form.
-fn prepared_nominal_dependencies(
-    context: SpecializationContext<'_>,
+/// Recovers the checked type denoted by one original generic argument.
+///
+/// Nominal applications live in dedicated reverse maps, while atomic type
+/// values and rigid type parameters project through the ordinary checked-term
+/// boundary. Keeping the two cases explicit prevents a concrete tuple or
+/// function `TypeID` from being mistaken for an ordinary non-type argument.
+fn project_prepared_type_argument(
+    types: &TypeStore,
     normal: &CompileTimeNormalForm,
-) -> Vec<Result<PreparedAppliedNominalType, CheckedTypeNormalizationError>> {
-    let mut dependencies = Vec::new();
-    let CompileTimeNormalForm::Neutral(neutral) = normal else {
-        return dependencies;
-    };
-    match neutral {
-        NeutralCompileTimeTerm::RigidParameter(_) => {}
-        NeutralCompileTimeTerm::IntrinsicApplication { arguments, .. } => {
-            for argument in arguments {
-                dependencies.extend(prepared_nominal_dependencies(context, argument));
-            }
+) -> Option<CheckedTypeTerm> {
+    match normal {
+        CompileTimeNormalForm::Concrete(value) => types
+            .project_type_term(CompileTimeTerm::Concrete(*value))
+            .ok(),
+        CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(declaration)) => {
+            types
+                .project_type_term(CompileTimeTerm::RigidParameter(*declaration))
+                .ok()
         }
-        NeutralCompileTimeTerm::Specialization {
-            declaration,
-            arguments,
-        } => {
-            if context.types().project_type_normal_form(normal).is_none() {
-                let source = context
-                    .declarations()
-                    .content(declaration.content())
-                    .and_then(|content| match content.kind() {
-                        DeclContentKind::Generic(generic) => {
-                            context.declarations().content(generic.inner_content())
-                        }
-                        _ => None,
-                    })
-                    .and_then(|content| match content.kind() {
-                        DeclContentKind::Struct(structure) => {
-                            Some(PreparedNominalSource::Struct(structure.struct_id()))
-                        }
-                        DeclContentKind::Enum(enumeration) => {
-                            Some(PreparedNominalSource::Enum(enumeration.enum_id()))
-                        }
-                        _ => None,
-                    });
-                if let Some(source) = source {
-                    dependencies.push(prepare_applied_nominal_type(
-                        context,
-                        source,
-                        normal.clone(),
-                    ));
-                    return dependencies;
-                }
-            }
-            for argument in arguments {
-                dependencies.extend(prepared_nominal_dependencies(context, argument));
-            }
-        }
+        CompileTimeNormalForm::Neutral(
+            NeutralCompileTimeTerm::IntrinsicApplication { .. }
+            | NeutralCompileTimeTerm::Specialization { .. },
+        ) => types.project_type_normal_form(normal),
+        CompileTimeNormalForm::Poisoned { .. } => None,
     }
-    dependencies
 }
 
 #[cfg(test)]
@@ -757,7 +931,10 @@ mod tests {
     fn preparation_is_pure_and_repeated_commit_is_canonical_across_all_type_shapes() {
         let mut checked = check_test_source(
             "struct Box<Value> { let value: Value }\n\
-             func shape<Value>(operation: Func (Value) -> Box<Value>, value: Value) \
+             struct Envelope<Value> { let value: Value }\n\
+             func shape<Value>(operation: Func (Value) -> Box<Value>, value: Value, \
+                 hidden_tuple: Envelope<Tuple<Value, Unit>>, \
+                 hidden_function: Envelope<Func (Value) -> Unit>) \
                  -> Tuple<Box<Value>, Box<Value>> {\n\
                  return (Box<Value>(value: value), Box<Value>(value: value))\n\
              }\n",
@@ -810,6 +987,18 @@ mod tests {
                 .is_none(),
             "the prepared tuple result should remain pending before selection",
         );
+        for (parameter_index, description) in [
+            (2, "nominal argument hiding a tuple"),
+            (3, "nominal argument hiding a function"),
+        ] {
+            assert!(
+                first.callable_signature().parameters()[parameter_index]
+                    .checked_type()
+                    .find_existing(checked.types())
+                    .is_none(),
+                "{description} should remain wholly unpublished during preparation",
+            );
+        }
 
         let first = first
             .with_evidence(test_context(&checked), Box::new([]))
@@ -822,6 +1011,18 @@ mod tests {
         let frames_after_first = checked.declarations().substitution_environment_count();
         let terms_after_first = checked.compile_time_terms.compound_term_count();
 
+        for (parameter_index, description) in [
+            (2, "nominal argument hiding a tuple"),
+            (3, "nominal argument hiding a function"),
+        ] {
+            assert!(
+                second.callable_signature().parameters()[parameter_index]
+                    .checked_type()
+                    .find_existing(checked.types())
+                    .is_some(),
+                "the first commit should publish the complete {description} recipe",
+            );
+        }
         let (second_declaration, second_signature) = commit_callable(&mut checked, second);
 
         assert_eq!(second_declaration, first_declaration);

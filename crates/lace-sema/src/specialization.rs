@@ -176,28 +176,6 @@ impl PreparedGenericSpecialization {
         &self.telescope_environment
     }
 
-    /// Builds a specialization proven by an already-checked nominal type.
-    ///
-    /// Callable type preparation reaches this constructor only after validating
-    /// the source generic-to-Struct chain, exact arity, and absence of concrete
-    /// requirements. It reuses the ordinary specialization commit operation so
-    /// nominal type materialization cannot acquire a parallel frame interner.
-    pub(crate) fn from_validated_nominal_application(
-        generic: DeclRef,
-        inner_content: DeclContentID,
-        canonical_arguments: Box<[CompileTimeNormalForm]>,
-        telescope_environment: NormalizationEnvironment,
-    ) -> Self {
-        Self {
-            generic,
-            inner_content,
-            canonical_arguments,
-            telescope_environment,
-            requirements: Box::new([]),
-            evidence: Box::new([]),
-        }
-    }
-
     /// Instantiates canonical requirement knowledge through this uncommitted
     /// telescope without publishing a substitution frame.
     ///

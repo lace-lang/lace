@@ -12,9 +12,14 @@
 //! point of nodes not disproved as inhabited. Concrete base values and
 //! conservative unknowns enter immediately; products enter when every element
 //! does, and sums enter when one complete alternative does. A closed recursive
-//! enum therefore needs some finite base alternative to enter. Memoizing every
-//! completed result makes shared product graphs linear to collect instead of
-//! recursively expanding the same subtree once per field.
+//! enum therefore needs some finite base alternative to enter. Exact recursive
+//! applications form ordinary equation cycles. A same-source recurrence whose
+//! application changes, such as `Expand<T> -> Expand<(T, Unit)>`, is detected
+//! on one dependency path and closes the repeated equation node
+//! conservatively, so a finite program cannot induce an unbounded family of
+//! analysis shapes. Memoizing every completed result makes shared product
+//! graphs linear to collect instead of recursively expanding the same subtree
+//! once per field.
 //!
 //! Rigid parameters and semantic forms whose concrete value space is not
 //! statically closed are conservatively treated as potentially inhabited.
@@ -104,7 +109,11 @@ impl<'program> InhabitationAnalysis<'program> {
     ///
     /// `false` is a proof of static uninhabitation. `true` includes both a
     /// concrete construction witness and a conservative unknown, which is the
-    /// safe answer for exhaustiveness and reachability.
+    /// safe answer for exhaustiveness and reachability. Exact recursive
+    /// applications participate in the least fixed point; a changing
+    /// same-source enum recurrence becomes conservatively possible when a
+    /// dependency path detects that repeated source under a changed
+    /// application.
     pub(crate) fn type_may_be_inhabited(&self, checked_type: CheckedTypeTerm) -> bool {
         if let Some(result) = self.completed.borrow().get(&checked_type) {
             return *result;
@@ -166,23 +175,45 @@ impl<'program> InhabitationAnalysis<'program> {
     ///
     /// The explicit worklist avoids tying source nesting depth to the Rust
     /// stack. Inserting each direct rule before its dependencies are processed
-    /// breaks recursive cycles, and every reachable node is collected at most
-    /// once even when many fields share it.
+    /// breaks exact recursive cycles, and every reachable node is collected at
+    /// most once even when many fields share it. A path-sensitive nominal
+    /// ledger detects application-changing recursion; the repeated equation
+    /// node is then shared as one conservative leaf. Distinct tuple elements
+    /// and enum payload alternatives retain their own exact equations.
     fn collect_reachable_rules(
         &self,
         checked_type: CheckedTypeTerm,
         rules: &mut HashMap<CheckedTypeTerm, InhabitationRule>,
     ) {
-        let mut pending = vec![checked_type];
-        while let Some(checked_type) = pending.pop() {
+        let mut pending = vec![(checked_type, Vec::new())];
+        while let Some((checked_type, mut enum_expansion_path)) = pending.pop() {
             if rules.contains_key(&checked_type)
                 || self.completed.borrow().contains_key(&checked_type)
             {
                 continue;
             }
 
+            if let Some(TypeData::Enum(application)) = self.types.data(checked_type.type_id()) {
+                let changes_a_repeated_application =
+                    enum_expansion_path
+                        .iter()
+                        .any(|(ancestor_enum, ancestor_type)| {
+                            *ancestor_enum == application.enum_id()
+                                && *ancestor_type != checked_type
+                        });
+                if changes_a_repeated_application {
+                    rules.insert(checked_type, InhabitationRule::ConservativePossibility);
+                    continue;
+                }
+                enum_expansion_path.push((application.enum_id(), checked_type));
+            }
+
             let rule = self.rule_for_type(checked_type);
-            pending.extend(rule.dependencies());
+            pending.extend(
+                rule.dependencies()
+                    .into_iter()
+                    .map(|dependency| (dependency, enum_expansion_path.clone())),
+            );
             rules.insert(checked_type, rule);
         }
     }

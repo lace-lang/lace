@@ -23,7 +23,7 @@ use crate::{
     BuiltinType, ConformanceWitnessID, DeclContentKind, DeclRef, DeclarationIndex,
     GenericParameterSignature, GenericSignature, ProtocolConstructorID, ProtocolStore,
     ProtocolStoreError, SemanticDatabase, SemanticFact, SemanticQuery,
-    SubstitutionEnvironmentError, SubstitutionEnvironmentID, TypeID, TypeProjectionError,
+    SubstitutionEnvironmentError, SubstitutionEnvironmentID, TypeData, TypeID, TypeProjectionError,
     TypeStore, TypeStoreError, UniverseLevel,
 };
 
@@ -878,9 +878,15 @@ impl<'a> CompileTimeNormalizer<'a> {
                 .map_err(|source| CheckedTypeNormalizationError::TypeConstruction { source });
         }
 
-        let normal = self
-            .normalize(checked_type.as_compile_time_term(), environment)
-            .map_err(CheckedTypeNormalizationError::Normalization)?;
+        let normal = if matches!(
+            self.types.data(checked_type.type_id()),
+            Some(TypeData::Struct(_) | TypeData::Enum(_))
+        ) {
+            self.normalize_nominal_checked_type(checked_type, environment)?
+        } else {
+            self.normalize(checked_type.as_compile_time_term(), environment)
+                .map_err(CheckedTypeNormalizationError::Normalization)?
+        };
 
         let term = match normal {
             CompileTimeNormalForm::Concrete(value) => CompileTimeTerm::Concrete(value),
@@ -912,6 +918,78 @@ impl<'a> CompileTimeNormalizer<'a> {
 
             CheckedTypeNormalizationError::TypeProjection { normal, source }
         })
+    }
+
+    /// Normalizes type-valued arguments hidden beneath one nominal application.
+    ///
+    /// A tuple or function type has a concrete outer `TypeID` even while its
+    /// descriptor contains rigid children. When such a type is passed as a
+    /// generic argument, ordinary compile-time evaluation correctly treats the
+    /// concrete value as atomic and therefore cannot see those children. The
+    /// checked-type boundary has the stronger proof needed to descend through
+    /// them. Reifying each normalized type argument before rebuilding the
+    /// specialization keeps that distinction local. A valid child normal form
+    /// that has not yet acquired a canonical type remains nested in the outer
+    /// normal form, allowing speculative clients to prepare dependencies
+    /// without publishing either one. Non-type generic arguments continue
+    /// through ordinary compile-time normalization.
+    fn normalize_nominal_checked_type(
+        &self,
+        checked_type: CheckedTypeTerm,
+        environment: &NormalizationEnvironment,
+    ) -> Result<CompileTimeNormalForm, CheckedTypeNormalizationError> {
+        let CompileTimeTerm::Compound(compound) = checked_type.as_compile_time_term() else {
+            return self
+                .normalize(checked_type.as_compile_time_term(), environment)
+                .map_err(CheckedTypeNormalizationError::Normalization);
+        };
+        let CompoundCompileTimeTerm::Specialization {
+            declaration,
+            arguments,
+        } = self
+            .terms
+            .resolve(compound)
+            .map_err(CheckedTypeNormalizationError::Normalization)?
+        else {
+            return self
+                .normalize(checked_type.as_compile_time_term(), environment)
+                .map_err(CheckedTypeNormalizationError::Normalization);
+        };
+
+        let empty_environment = self.empty_environment();
+        let mut normalized_arguments = Vec::with_capacity(arguments.len());
+        for argument in arguments.iter().copied() {
+            let normal = match self.types.project_type_term(argument) {
+                Ok(argument_type) => {
+                    match self.normalize_checked_type(argument_type, environment) {
+                        Ok(normalized_type) => self
+                            .normalize(normalized_type.as_compile_time_term(), &empty_environment)
+                            .map_err(CheckedTypeNormalizationError::Normalization)?,
+                        Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal }) => {
+                            normal
+                        }
+                        Err(source) => return Err(source),
+                    }
+                }
+                Err(TypeProjectionError::NotAType) => self
+                    .normalize(argument, environment)
+                    .map_err(CheckedTypeNormalizationError::Normalization)?,
+                Err(source) => {
+                    let normal = self
+                        .normalize(argument, environment)
+                        .map_err(CheckedTypeNormalizationError::Normalization)?;
+                    return Err(CheckedTypeNormalizationError::TypeProjection { normal, source });
+                }
+            };
+            normalized_arguments.push(normal);
+        }
+
+        Ok(CompileTimeNormalForm::Neutral(
+            NeutralCompileTimeTerm::Specialization {
+                declaration: *declaration,
+                arguments: normalized_arguments.into_boxed_slice(),
+            },
+        ))
     }
 
     /// Compares normalized structure without invoking any other type relation.
