@@ -319,21 +319,22 @@ use std::fmt::{self, Write};
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
-    AliasDeclarationSyntax, BindingPatternKindSyntax, BindingPatternSyntax, BindingStatementSyntax,
-    BlockSyntax, CallExpressionSyntax, CoreTypeDeclarationSyntax, DeclarationSyntax,
-    EnumBodyElementSyntax, EnumCaseDeclarationSyntax, EnumDeclarationSyntax,
-    ExpressionStatementSyntax, ExpressionSyntax, ForeignFunctionDeclarationSyntax,
-    FunctionDeclarationSyntax, FunctionRequirementSyntax, FunctionSignatureSyntax,
-    FunctionTypeExpressionSyntax, GenericApplicationExpressionSyntax, GenericParameterSyntax,
-    IdentifierExpressionSyntax, IfStatementSyntax, ImplementationDeclarationSyntax,
-    ImportDeclarationSyntax, InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax,
-    InterfaceRequirementSyntax, KernelDeclarationSyntax, MemberAccessExpressionSyntax,
-    ModuleSyntax, ParameterSyntax, ParsedDeclarationScrapReference, ParsedEnumBodyScrapReference,
-    ParsedStatementScrapReference, ParsedStructBodyScrapReference, ReturnStatementSyntax,
-    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, SomeExpressionSyntax,
-    StatementSequenceSyntax, StatementSyntax, StoredFieldDeclarationSyntax,
-    StoredFieldIntroducerSyntax, StructBodyElementSyntax, StructDeclarationSyntax,
-    TargetFacilityDeclarationSyntax, WhereClauseSyntax, WhereConstraintSyntax,
+    AliasDeclarationSyntax, ArrayTypeExpressionSyntax, BindingPatternKindSyntax,
+    BindingPatternSyntax, BindingStatementSyntax, BlockSyntax, CallExpressionSyntax,
+    CoreTypeDeclarationSyntax, DeclarationSyntax, EnumBodyElementSyntax, EnumCaseDeclarationSyntax,
+    EnumDeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax,
+    ForeignFunctionDeclarationSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
+    FunctionSignatureSyntax, FunctionTypeExpressionSyntax, GenericApplicationExpressionSyntax,
+    GenericParameterSyntax, IdentifierExpressionSyntax, IfStatementSyntax,
+    ImplementationDeclarationSyntax, ImportDeclarationSyntax,
+    InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
+    KernelDeclarationSyntax, MemberAccessExpressionSyntax, ModuleSyntax, ParameterSyntax,
+    ParsedDeclarationScrapReference, ParsedEnumBodyScrapReference, ParsedStatementScrapReference,
+    ParsedStructBodyScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
+    ScrapReferenceSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
+    StoredFieldDeclarationSyntax, StoredFieldIntroducerSyntax, StructBodyElementSyntax,
+    StructDeclarationSyntax, TargetFacilityDeclarationSyntax, WhereClauseSyntax,
+    WhereConstraintSyntax,
 };
 use lace_target::{resolve_target, Target, TargetDescription};
 
@@ -7863,7 +7864,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Parsing accepts every ordinary expression form supported by the CST.
     /// Evaluation accepts an identifier, an exact qualified module type, the
     /// authenticated `C.Ptr<T>` application, or a recursively checked function
-    /// type.
+    /// or bracket-array type.
     /// Keeping all other rejection here makes the prototype boundary explicit
     /// without redefining Lace's expression grammar around current compiler
     /// capability.
@@ -7876,6 +7877,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> CompileTimeTerm {
         let identifier = match alias.value().unparenthesized() {
             ExpressionSyntax::FunctionType(_)
+            | ExpressionSyntax::ArrayType(_)
             | ExpressionSyntax::MemberAccess(_)
             | ExpressionSyntax::GenericApplication(_) => {
                 return self
@@ -7899,7 +7901,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         ),
                         Label::new(
                             alias.value().span(),
-                            "the alias evaluator accepts identifiers, qualified module types, C.Ptr applications, and function-type expressions",
+                            "the alias evaluator accepts identifiers, qualified module types, C.Ptr applications, function types, and bracket-array types",
                         ),
                     ),
                 );
@@ -9479,6 +9481,9 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// value or unsupported type-member meaning. Generic application admits
     /// source nominal struct declarations, the exact authenticated `Tuple` and
     /// `Core.Array` families, and the target-owned `C.Ptr` constructor.
+    /// Contextual `Array [N] T` syntax performs the same lexical lookup and
+    /// exact Core identity check before folding its dimensions around the
+    /// element type; the parser's semi-keyword decision grants no authority.
     /// Qualified source nominal applications follow the same direct-module
     /// selection as their non-generic counterparts; same-spelled declarations
     /// receive no compiler privilege. Function types recursively preserve the
@@ -9518,6 +9523,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 ExpressionSyntax::FunctionType(function_type) => self
                     .resolve_function_type_expression(inference_root, function_type, environment),
+                ExpressionSyntax::ArrayType(array) => {
+                    self.resolve_array_type_expression(inference_root, array, environment)
+                }
                 ExpressionSyntax::MemberAccess(member) => {
                     match self.select_qualified_type_member(
                         inference_root,
@@ -10125,9 +10133,158 @@ impl<'syntax> SemanticChecker<'syntax> {
             None => return self.types.error(),
         };
         let element_syntax = &application.arguments()[1];
+        let Some(element) =
+            self.resolve_array_element_type(inference_root, element_syntax, environment)
+        else {
+            return self.types.error();
+        };
+
+        self.intern_authenticated_array_type(count, element)
+    }
+
+    /// Resolves the contextual bracket spelling through the visible Array name.
+    ///
+    /// Parsing reserves `Array [` so Python-like subscripting cannot acquire a
+    /// type meaning. That syntactic reservation does not grant semantic
+    /// authority: ordinary lexical lookup must still select the exact
+    /// registry-authenticated Core declaration. A local or same-spelled source
+    /// declaration therefore blocks the structural interpretation rather than
+    /// impersonating it.
+    ///
+    /// Counts are checked in reading order before the element type. The
+    /// resulting normal forms are then folded right, preserving
+    /// `Array [N][M] T` as `Array<N, Array<M, T>>`.
+    fn resolve_array_type_expression(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        array: &ArrayTypeExpressionSyntax,
+        environment: TypeExpressionResolutionEnvironment<'_>,
+    ) -> CheckedTypeTerm {
+        if let Some(local) = environment.active_local_type_shadow("Array") {
+            let local_type = format_diagnostic_display(&self.types.display(local.stored_type));
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "bracket array syntax requires the authenticated `Core.Array` family",
+                    Label::new(
+                        array.array_token().span(),
+                        format!("this name resolves to a local place storing `{local_type}`"),
+                    ),
+                )
+                .with_secondary_label(Label::new(
+                    local.introduction_span,
+                    "the local binding is introduced here",
+                )),
+            );
+            return self.types.error();
+        }
+
+        let declaration = match self
+            .declarations
+            .lookup(environment.starting_scope(), "Array")
+        {
+            NameLookup::Unique(candidate) => candidate.declaration(),
+            NameLookup::NotFound => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "bracket array syntax requires visible `Core.Array`",
+                        Label::new(
+                            array.array_token().span(),
+                            "this scope has no visible declaration named `Array`",
+                        ),
+                    )
+                    .with_note(
+                        "activate or import the compiler-distributed Core module before using fixed arrays",
+                    ),
+                );
+                return self.types.error();
+            }
+            NameLookup::Overloaded(overloads) => {
+                let diagnostic = Diagnostic::new(
+                    Severity::Error,
+                    "bracket array syntax requires the authenticated `Core.Array` family",
+                    Label::new(
+                        array.array_token().span(),
+                        "this name resolves to an overload set, not a structural type family",
+                    ),
+                );
+                self.report_overload_use_diagnostic(inference_root, &overloads, diagnostic);
+                return self.types.error();
+            }
+        };
+        if !self.is_authenticated_array_family_declaration(declaration) {
+            let diagnostic = Diagnostic::new(
+                Severity::Error,
+                "bracket array syntax requires the authenticated `Core.Array` family",
+                Label::new(
+                    array.array_token().span(),
+                    "this `Array` name resolves to a different declaration",
+                ),
+            );
+            let diagnostic =
+                if let Some(span) = self.diagnostic_name_span_for_declaration(declaration) {
+                    diagnostic.with_secondary_label(Label::new(
+                        span,
+                        "the selected declaration is introduced here",
+                    ))
+                } else {
+                    diagnostic
+                };
+            self.emit_inference_diagnostic(inference_root, diagnostic);
+            return self.types.error();
+        }
+
+        let mut counts = Vec::with_capacity(array.dimensions().len());
+        for dimension in array.dimensions() {
+            let Some(count_syntax) = dimension.count() else {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "unknown-count Array types are not implemented yet",
+                        Label::new(
+                            dimension.span(),
+                            "write a non-negative fixed count inside these brackets",
+                        ),
+                    )
+                    .with_note(
+                        "`Array [] T` is reserved for a future form of the same Array abstraction",
+                    ),
+                );
+                return self.types.error();
+            };
+            let Some(count) =
+                self.resolve_array_count_argument(inference_root, count_syntax, environment)
+            else {
+                return self.types.error();
+            };
+            counts.push(count);
+        }
+
+        let Some(mut element) =
+            self.resolve_array_element_type(inference_root, array.element_type(), environment)
+        else {
+            return self.types.error();
+        };
+        for count in counts.into_iter().rev() {
+            element = self.intern_authenticated_array_type(count, element);
+        }
+        element
+    }
+
+    /// Resolves and validates the data-type slot shared by both Array spellings.
+    fn resolve_array_element_type(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        element_syntax: &ExpressionSyntax,
+        environment: TypeExpressionResolutionEnvironment<'_>,
+    ) -> Option<CheckedTypeTerm> {
         let element = self.resolve_type_expression(inference_root, element_syntax, environment);
         if element.contains_error() {
-            return self.types.error();
+            return None;
         }
         if !self.types.is_data_type(element) {
             let element_name = format_diagnostic_display(&self.types.display(element));
@@ -10142,9 +10299,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                     ),
                 ),
             );
-            return self.types.error();
+            return None;
         }
+        Some(element)
+    }
 
+    /// Interns one already validated application of authenticated Core.Array.
+    fn intern_authenticated_array_type(
+        &mut self,
+        count: CompileTimeNormalForm,
+        element: CheckedTypeTerm,
+    ) -> CheckedTypeTerm {
         let constructor = self
             .checked_core
             .array_constructor()
@@ -11744,6 +11909,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             ),
             ExpressionSyntax::FunctionType(_) => {
                 unreachable!("function types are handled by recursive type resolution")
+            }
+            ExpressionSyntax::ArrayType(_) => {
+                unreachable!("array types are handled by recursive type resolution")
             }
             ExpressionSyntax::GenericApplication(_) => (
                 "generic applications in type annotations are not implemented yet",
@@ -14460,7 +14628,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::Identifier(identifier) => {
                 self.pre_check_compile_time_identifier(inference_root, identifier, environment)
             }
-            ExpressionSyntax::FunctionType(_) => {
+            ExpressionSyntax::FunctionType(_) | ExpressionSyntax::ArrayType(_) => {
                 let checked_type =
                     self.resolve_body_type_expression(inference_root, expression, environment);
                 Some(SpecializationArgument::CompileTime(

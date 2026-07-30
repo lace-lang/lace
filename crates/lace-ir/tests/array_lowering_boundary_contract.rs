@@ -56,6 +56,28 @@ fn semantic_array_use_stops_at_the_generic_lir_readiness_boundary() {
 }
 
 #[test]
+fn bracket_array_spelling_reaches_the_same_readiness_boundary() {
+    let source = "func preserve(value: Array [4] Int32) -> Unit { return }\n";
+    let (checked, primary_source) = check_source(source);
+    let error = lace_ir::lower_checked_program(&checked)
+        .expect_err("bracket spelling must not bypass the Array representation boundary");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one bracket Array type should produce one readiness diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic LIR cannot represent fixed-array runtime type `Core.Array<4, Int32>`",
+    );
+    assert_eq!(diagnostic.primary().span().source_id(), primary_source);
+    assert_eq!(
+        diagnostic.primary().span().start().offset(),
+        source.find("Array [4] Int32").unwrap(),
+        "the complete bracket type expression should own the lowering remedy",
+    );
+}
+
+#[test]
 fn a_return_array_diagnostic_uses_the_exact_result_type_expression() {
     let source = "enum Never {}\n\
                   func produce(value: Never) -> Array<4, Int32> { return match value {} }\n";

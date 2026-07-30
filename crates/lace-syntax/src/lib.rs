@@ -34,9 +34,10 @@
 //! shared by more than one declaration context. Module-only imports, foreign
 //! functions, and compiler-bound kernel and target-facility declaration claims
 //! are selected at the module root instead. The recursive-descent parser then
-//! constructs postfix expressions, preserves symbolic infix sequences for
-//! semantic association, and performs bounded probing where generic angle
-//! delimiters overlap operator syntax.
+//! constructs postfix expressions, preserves the contextual `Array [N] T`
+//! semi-keyword form as its own source-faithful expression, preserves symbolic
+//! infix sequences for semantic association, and performs bounded probing where
+//! generic angle delimiters overlap operator syntax.
 //!
 //! This crate depends only on earlier source, lexical, literate, and diagnostic
 //! layers. The driver is the construction client and `lace-sema` is the primary
@@ -3682,6 +3683,8 @@ pub enum ExpressionSyntax {
     /// A source-level function type introduced by trivia-separated `Func`.
     ///
     FunctionType(Box<FunctionTypeExpressionSyntax>),
+    /// A contextual `Array [N] T` type expression.
+    ArrayType(Box<ArrayTypeExpressionSyntax>),
     /// A postfix generic application with ordinary expression arguments.
     GenericApplication(Box<GenericApplicationExpressionSyntax>),
     /// A postfix member selection.
@@ -3712,6 +3715,7 @@ impl ExpressionSyntax {
             ExpressionSyntax::UnsafeCall(expression) => expression.span(),
             ExpressionSyntax::Match(expression) => expression.span(),
             ExpressionSyntax::FunctionType(expression) => expression.span(),
+            ExpressionSyntax::ArrayType(expression) => expression.span(),
             ExpressionSyntax::GenericApplication(expression) => expression.span(),
             ExpressionSyntax::MemberAccess(expression) => expression.span(),
             ExpressionSyntax::Some(expression) => expression.span(),
@@ -3948,6 +3952,78 @@ impl FunctionTypeParameterSyntax {
     ///
     pub fn type_expression(&self) -> &ExpressionSyntax {
         &self.type_expression
+    }
+}
+
+/// Concrete syntax for the contextual `Array [N] T` type form.
+///
+/// Dimensions remain in source order. Semantic checking folds them right
+/// around `element_type`, so `Array [N][M] T` denotes an `N`-element array of
+/// `M`-element arrays. Keeping this node distinct from postfix subscripting and
+/// generic application preserves the bracket spelling and lets the reserved
+/// empty dimension remain explicit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArrayTypeExpressionSyntax {
+    span: Span,
+    array_token: SyntaxToken,
+    dimensions: Vec<ArrayTypeDimensionSyntax>,
+    element_type: ExpressionSyntax,
+}
+
+impl ArrayTypeExpressionSyntax {
+    /// Returns the source extent from `Array` through the element type.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `Array` introducer.
+    pub fn array_token(&self) -> &SyntaxToken {
+        &self.array_token
+    }
+
+    /// Returns dimensions in written, outermost-to-innermost order.
+    pub fn dimensions(&self) -> &[ArrayTypeDimensionSyntax] {
+        &self.dimensions
+    }
+
+    /// Returns the complete postfix expression written as the element type.
+    pub fn element_type(&self) -> &ExpressionSyntax {
+        &self.element_type
+    }
+}
+
+/// One bracketed dimension in an [`ArrayTypeExpressionSyntax`].
+///
+/// `None` retains the reserved unknown-count `[]` spelling. A present count is
+/// one complete ordinary expression bounded by the brackets; semantic checking
+/// decides whether it is a supported compile-time `Int`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArrayTypeDimensionSyntax {
+    span: Span,
+    left_bracket: SyntaxToken,
+    count: Option<ExpressionSyntax>,
+    right_bracket: SyntaxToken,
+}
+
+impl ArrayTypeDimensionSyntax {
+    /// Returns the extent of this bracket pair and its optional count.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening `[` delimiter.
+    pub fn left_bracket(&self) -> &SyntaxToken {
+        &self.left_bracket
+    }
+
+    /// Returns the fixed-count expression, or `None` for reserved `[]`.
+    pub fn count(&self) -> Option<&ExpressionSyntax> {
+        self.count.as_ref()
+    }
+
+    /// Returns the closing `]` delimiter.
+    pub fn right_bracket(&self) -> &SyntaxToken {
+        &self.right_bracket
     }
 }
 
@@ -8346,6 +8422,12 @@ impl<'code> Parser<'code> {
                 .map(Box::new)
                 .map(ExpressionSyntax::UnsafeCall);
         }
+        if self.current_tokens_begin_array_type() {
+            return self
+                .parse_array_type_expression(boundary)
+                .map(Box::new)
+                .map(ExpressionSyntax::ArrayType);
+        }
         if self.current_tokens_begin_function_type() {
             return self
                 .parse_function_type_expression(boundary)
@@ -8516,6 +8598,65 @@ impl<'code> Parser<'code> {
 
         self.context_stack.pop();
         result
+    }
+
+    /// Parses one or more fixed or reserved Array dimensions and an element.
+    ///
+    /// The opening `Array [` pair commits to this grammar independent of
+    /// trivia. Counts use the ordinary expression grammar; `]` already forms a
+    /// hard token boundary, so no array-specific precedence rule is needed.
+    /// The element uses one complete postfix expression, matching the operand
+    /// ownership of `some` and `any` without absorbing a surrounding ascription
+    /// or symbolic infix sequence.
+    fn parse_array_type_expression(
+        &mut self,
+        boundary: ExpressionBoundary,
+    ) -> Result<ArrayTypeExpressionSyntax, ParseError> {
+        debug_assert!(self.current_tokens_begin_array_type());
+        let array_token = self.expect_contextual_identifier("Array", "array type introducer")?;
+        let mut dimensions = Vec::new();
+
+        while self.current_token_kind() == Some(&TokenKind::LeftBracket) {
+            let left_bracket =
+                self.expect_token_kind(TokenKind::LeftBracket, "opening array dimension")?;
+            let count = if self.current_token_kind() == Some(&TokenKind::RightBracket) {
+                None
+            } else {
+                Some(self.parse_expression()?)
+            };
+            if self.current_token_kind() != Some(&TokenKind::RightBracket) {
+                return Err(self.error_at_current(
+                    "expected `]` to close an array dimension",
+                    "one array dimension contains exactly one count expression",
+                ));
+            }
+            let right_bracket = self.consume_current_token()?;
+            dimensions.push(ArrayTypeDimensionSyntax {
+                span: span_between(left_bracket.span(), right_bracket.span()),
+                left_bracket,
+                count,
+                right_bracket,
+            });
+        }
+
+        let final_dimension = dimensions
+            .last()
+            .expect("the Array semi-keyword requires one opening bracket");
+        if !self.current_token_can_start_primary_expression() {
+            return Err(self.error_at_span(
+                final_dimension.right_bracket().span(),
+                "array bracket syntax requires an element type",
+                "write `Array [count] Element`; `Array[Element]` is not Lace array type syntax",
+            ));
+        }
+
+        let element_type = self.parse_postfix_expression(boundary)?;
+        Ok(ArrayTypeExpressionSyntax {
+            span: span_between(array_token.span(), element_type.span()),
+            array_token,
+            dimensions,
+            element_type,
+        })
     }
 
     /// Parses the two meanings of a parenthesis-delimited prefix.
@@ -9429,6 +9570,18 @@ impl<'code> Parser<'code> {
                     | TokenKind::LeftBracket
             )
         )
+    }
+
+    /// Reports whether contextual `Array` commits to bracket type syntax.
+    ///
+    /// Unlike `Func`, trivia is not a discriminator. Both `Array[N] T` and
+    /// `Array [N] T` reserve the bracket interpretation, while an `Array`
+    /// identifier not immediately followed by the bracket token remains an
+    /// ordinary expression.
+    fn current_tokens_begin_array_type(&self) -> bool {
+        self.pending_token_fragment.is_none()
+            && self.current_token_is_contextual_identifier("Array")
+            && self.next_token_kind() == Some(&TokenKind::LeftBracket)
     }
 
     /// Reports whether `Func` and `(` select the function-type special form.

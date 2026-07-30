@@ -96,6 +96,132 @@ fn automatic_core_projects_the_authenticated_array_binding_without_flattening_ne
 }
 
 #[test]
+fn bracket_and_generic_spellings_have_one_canonical_array_identity() {
+    let checked = check(
+        VALID_ARRAY_CLAIM,
+        "",
+        "func compare(\n\
+         bracket: Array [2] Int32,\n\
+         generic: Array<2, Int32>,\n\
+         matrix_bracket: Array [2][3] Int32,\n\
+         matrix_generic: Array<2, Array<3, Int32>>\n\
+         ) -> Unit { return }\n",
+        true,
+    )
+    .expect("both fixed-array spellings should resolve");
+    let (_, function) = checked
+        .function_definitions()
+        .next()
+        .expect("the fixture should retain its checked function");
+    let [bracket, generic, matrix_bracket, matrix_generic] = function.parameters() else {
+        panic!("the checked function should retain all four parameters");
+    };
+
+    assert_eq!(bracket.checked_type(), generic.checked_type());
+    assert_eq!(matrix_bracket.checked_type(), matrix_generic.checked_type());
+    assert_eq!(
+        checked
+            .types()
+            .display(matrix_bracket.checked_type())
+            .to_string(),
+        "Core.Array<2, Core.Array<3, Int32>>",
+        "dimensions should fold right in source order",
+    );
+}
+
+#[test]
+fn aliases_admit_bracket_array_types_through_the_shared_type_resolver() {
+    let checked = check(
+        VALID_ARRAY_CLAIM,
+        "",
+        "alias Pair = Array [2] Int32\n\
+         func preserve(value: Pair) -> Array<2, Int32> { return value }\n",
+        true,
+    )
+    .expect("a bracket-array alias should denote the canonical structural type");
+    let (_, function) = checked
+        .function_definitions()
+        .next()
+        .expect("the fixture should retain its checked function");
+
+    assert_eq!(
+        function.parameters()[0].checked_type(),
+        function.return_type(),
+        "alias evaluation and direct generic spelling should converge on one type",
+    );
+}
+
+#[test]
+fn bracket_syntax_preserves_rigid_count_parameters() {
+    let checked = check(
+        VALID_ARRAY_CLAIM,
+        "",
+        "func preserve<N: Int>(value: Array [N] Int32) -> Array<N, Int32> {\n\
+             return value\n\
+         }\n",
+        true,
+    )
+    .expect("a bracket count should use the ordinary rigid Int parameter");
+    let (_, function) = checked
+        .function_definitions()
+        .next()
+        .expect("the fixture should retain its checked function");
+
+    assert_eq!(
+        function.parameters()[0].checked_type(),
+        function.return_type(),
+    );
+}
+
+#[test]
+fn unknown_count_brackets_are_reserved_but_not_valid_array_types() {
+    let error = check(
+        VALID_ARRAY_CLAIM,
+        "",
+        "func deferred(value: Array [] Int32) -> Unit { return }\n",
+        true,
+    )
+    .expect_err("unknown-count Array syntax remains outside the fixed subset");
+    let SemanticProgramCheckError::Semantic(error) = error else {
+        panic!("the component inventory is structurally valid");
+    };
+
+    assert!(error.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message().contains("unknown-count")
+            && diagnostic.message().contains("not implemented")
+            && diagnostic.primary().message().contains("fixed count")
+    }));
+}
+
+#[test]
+fn bracket_syntax_reuses_fixed_count_and_element_validation() {
+    for (source, expected_message) in [
+        (
+            "func invalid(value: Array [-1] Int32) -> Unit { return }\n",
+            "count must be non-negative",
+        ),
+        (
+            "func invalid(value: Array [1] Type) -> Unit { return }\n",
+            "requires a runtime data type",
+        ),
+    ] {
+        let error = check(VALID_ARRAY_CLAIM, "", source, true)
+            .expect_err("bracket syntax must share the canonical Array argument rules");
+        let SemanticProgramCheckError::Semantic(error) = error else {
+            panic!("the component inventory is structurally valid");
+        };
+        assert!(
+            error
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.message().contains(expected_message)),
+            "expected `{expected_message}` in {:#?}",
+            error.diagnostics(),
+        );
+    }
+}
+
+#[test]
 fn a_core_claim_copied_into_primary_source_has_no_authority() {
     let error = check(
         VALID_ARRAY_CLAIM,
@@ -200,8 +326,14 @@ fn malformed_missing_and_duplicate_array_roles_receive_focused_diagnostics() {
 
 #[test]
 fn automatic_array_projection_diagnoses_a_primary_root_collision() {
-    let error = check(VALID_ARRAY_CLAIM, "", "struct Array {}\n", true)
-        .expect_err("automatic projection must not silently shadow a primary declaration");
+    let error = check(
+        VALID_ARRAY_CLAIM,
+        "",
+        "struct Array {}\n\
+         func use(value: Array [1] Int32) -> Unit { return }\n",
+        true,
+    )
+    .expect_err("automatic projection must not silently shadow a primary declaration");
     let SemanticProgramCheckError::Semantic(error) = error else {
         panic!("the component inventory is structurally valid");
     };
@@ -209,6 +341,30 @@ fn automatic_array_projection_diagnoses_a_primary_root_collision() {
     assert!(error.diagnostics().iter().any(|diagnostic| {
         diagnostic.message().contains("Array")
             && diagnostic.message().contains("Core")
+            && diagnostic.secondary_labels().len() == 1
+    }));
+}
+
+#[test]
+fn bracket_syntax_cannot_promote_a_same_spelled_visible_declaration() {
+    let error = check(
+        VALID_ARRAY_CLAIM,
+        "",
+        "struct Array<N: Int, T> {}\n\
+         func use(value: Array [1] Int32) -> Unit { return }\n",
+        false,
+    )
+    .expect_err("bracket syntax must authenticate the declaration selected by lookup");
+    let SemanticProgramCheckError::Semantic(error) = error else {
+        panic!("the component inventory is structurally valid");
+    };
+
+    assert!(error.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message().contains("authenticated `Core.Array`")
+            && diagnostic
+                .primary()
+                .message()
+                .contains("different declaration")
             && diagnostic.secondary_labels().len() == 1
     }));
 }

@@ -669,6 +669,23 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.types.error(),
                 )))
             }
+            ExpressionSyntax::ArrayType(expression) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "array-type expressions are only accepted in type positions",
+                        Label::new(
+                            expression.span(),
+                            "this expression denotes a type, not a runtime array value",
+                        ),
+                    ),
+                );
+                PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                )))
+            }
             ExpressionSyntax::GenericApplication(_) => {
                 self.emit_inference_diagnostic(
                     inference_root,
