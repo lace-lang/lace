@@ -18,9 +18,9 @@ use kernel_environment::{StandardKernelEnvironment, StandardKernelModule};
 use lace_literate::DocumentCodeBlock;
 use lace_sema::{
     check_module, check_modules_with_scrap_input, CheckedProgram, DeclContentKind,
-    DeclarationVisibility, HIRDeclaration, HIRExpression, HIRFunction, HIRStatement,
-    ModuleSyntaxInput, NameLookup, ParsedScrapSyntaxInput, SemanticError,
-    StructCopyableClosureMembership, StructRuntimeReadiness, SyntaxID, TypeData,
+    DeclarationVisibility, HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion,
+    HIRMatchPattern, HIRStatement, ModuleSyntaxInput, NameLookup, ParsedScrapSyntaxInput,
+    SemanticError, StructCopyableClosureMembership, StructRuntimeReadiness, SyntaxID, TypeData,
 };
 use lace_source::{BytePosition, Span};
 use lace_syntax::{
@@ -74,6 +74,31 @@ fn enum_and_case_identities_are_owner_qualified_and_source_stable() {
     assert!(matches!(
         checked.types().data(construction.checked_type().type_id()),
         Some(TypeData::Enum(data)) if data.enum_id() == first.id()
+    ));
+}
+
+#[test]
+fn enum_signatures_join_nominal_identity_declaration_and_canonical_type() {
+    let checked = check("enum Direction { case North; case South }\n");
+    let direction = enum_named(&checked, "Direction");
+    let signature = checked
+        .enum_signature(direction.id())
+        .expect("a healthy checked enum should publish one signature fact");
+
+    assert_eq!(signature.enum_id(), direction.id());
+    assert!(matches!(
+        checked
+            .declarations()
+            .content(signature.declaration().content())
+            .expect("the signature declaration should retain indexed content")
+            .kind(),
+        DeclContentKind::Enum(content) if content.enum_id() == direction.id()
+    ));
+    assert!(matches!(
+        checked.types().data(signature.checked_type().type_id()),
+        Some(TypeData::Enum(data))
+            if data.enum_id() == direction.id()
+                && data.declaration() == signature.declaration()
     ));
 }
 
@@ -298,6 +323,505 @@ fn case_operations_require_direct_payload_free_invocation() {
     }
 }
 
+#[test]
+fn exact_cases_outrank_general_arms_independently_of_source_order() {
+    let checked = check(
+        "enum Direction { case North; case South; case East }\n\
+         func statementFirst(value: Direction) -> Int32 {\n\
+             match value {\n\
+             default: return 9\n\
+             case .North: return 1\n\
+             case .South: return 2\n\
+             }\n\
+         }\n\
+         func statementLast(value: Direction) -> Int32 {\n\
+             match value {\n\
+             case .North: return 1\n\
+             case .South: return 2\n\
+             default: return 9\n\
+             }\n\
+         }\n\
+         func expressionFirst(value: Direction) -> Int32 {\n\
+             return match value {\n\
+             default: 9\n\
+             case .North: 1\n\
+             case .South: 2\n\
+             }\n\
+         }\n\
+         func expressionLast(value: Direction) -> Int32 {\n\
+             return match value {\n\
+             case .North: 1\n\
+             case .South: 2\n\
+             default: 9\n\
+             }\n\
+         }\n",
+    );
+    let direction = enum_named(&checked, "Direction");
+    let [north, south, east] = direction.cases() else {
+        panic!("Direction should retain three cases");
+    };
+    let statement_first = match_statement(function_named(&checked, "statementFirst"));
+    let statement_last = match_statement(function_named(&checked, "statementLast"));
+    let expression_first = returned_match_expression(function_named(&checked, "expressionFirst"));
+    let expression_last = returned_match_expression(function_named(&checked, "expressionLast"));
+
+    for (case, expected) in [
+        (north.id(), Some(north.id())),
+        (south.id(), Some(south.id())),
+        (east.id(), None),
+    ] {
+        assert_eq!(
+            selected_statement_pattern(statement_first, case).enum_case(),
+            expected
+        );
+        assert_eq!(
+            selected_statement_pattern(statement_last, case).enum_case(),
+            expected
+        );
+        assert_eq!(
+            selected_expression_pattern(expression_first, case).enum_case(),
+            expected
+        );
+        assert_eq!(
+            selected_expression_pattern(expression_last, case).enum_case(),
+            expected
+        );
+    }
+    assert_eq!(statement_first.decision().exact_decisions().len(), 2);
+    assert_eq!(statement_last.decision().exact_decisions().len(), 2);
+    assert_eq!(expression_first.checked_type(), checked.types().int32());
+    assert_eq!(expression_last.checked_type(), checked.types().int32());
+}
+
+#[test]
+fn exact_coverage_and_empty_enum_matches_are_exhaustive() {
+    let checked = check(
+        "enum Direction { case North; case South }\n\
+         enum Empty {}\n\
+         func classify(value: Direction) -> Int32 {\n\
+             match value {\n\
+             case Direction.North: return 1\n\
+             case .South: return 2\n\
+             }\n\
+         }\n\
+         func absurdStatement(value: Empty) -> Int32 { match value {} }\n\
+         func absurdExpression(value: Empty) -> Int32 { return match value {} }\n",
+    );
+    let classify = match_statement(function_named(&checked, "classify"));
+    assert_eq!(classify.decision().exact_decisions().len(), 2);
+    assert_eq!(classify.decision().fallback_arm(), None);
+    assert!(!classify.control_flow_summary().has_normal_continuation());
+
+    let absurd_statement = function_named(&checked, "absurdStatement");
+    let empty_statement = match_statement(absurd_statement);
+    assert!(empty_statement.arms().is_empty());
+    assert!(empty_statement.decision().exact_decisions().is_empty());
+    assert_eq!(empty_statement.decision().fallback_arm(), None);
+    assert!(!empty_statement
+        .control_flow_summary()
+        .has_normal_continuation());
+    assert!(matches!(
+        absurd_statement.completion(),
+        HIRFunctionCompletion::ClosingBraceUnreachable
+    ));
+
+    let empty_expression = returned_match_expression(function_named(&checked, "absurdExpression"));
+    assert!(empty_expression.arms().is_empty());
+    assert_eq!(empty_expression.checked_type(), checked.types().int32());
+}
+
+#[test]
+fn context_free_match_arm_synthesis_has_no_first_arm_authority() {
+    let checked = check(
+        "enum Direction { case North; case South }\n\
+         func first(value: Direction) -> Int {\n\
+             let result = match value { case .North: 1 case .South: 2 }\n\
+             return result\n\
+         }\n\
+         func reversed(value: Direction) -> Int {\n\
+             let result = match value { case .South: 2 case .North: 1 }\n\
+             return result\n\
+         }\n",
+    );
+
+    for name in ["first", "reversed"] {
+        let [HIRStatement::Binding(binding), HIRStatement::Return(_)] =
+            function_named(&checked, name).body().statements()
+        else {
+            panic!("{name} should bind and return one synthesized match value");
+        };
+        let HIRExpression::Match(expression) = binding.initializer() else {
+            panic!("the binding initializer should remain a match expression");
+        };
+        assert_eq!(expression.checked_type(), checked.types().int());
+    }
+}
+
+#[test]
+fn invalid_match_shapes_produce_focused_diagnostics() {
+    let cases = [
+        (
+            "func f(value: Int32) -> Int32 { match value { default: return 1 } }\n",
+            "match scrutinee must have an enum type",
+        ),
+        (
+            "enum Direction { case North; case South }\n\
+             func f(value: Direction) -> Int32 {\n\
+                 match value {\n\
+                 case .Missing: return 1\n\
+                 default: return 2\n\
+                 }\n\
+             }\n",
+            "enum `Direction` has no visible case named `Missing`",
+        ),
+        (
+            "enum Direction { case North }\n\
+             enum State { case Ready }\n\
+             func f(value: Direction) -> Int32 {\n\
+                 match value {\n\
+                 case State.Ready: return 1\n\
+                 case _: return 2\n\
+                 }\n\
+             }\n",
+            "case `State.Ready` cannot match `Direction`",
+        ),
+        (
+            "enum Direction { case North; case South }\n\
+             func f(value: Direction) -> Int32 {\n\
+                 match value {\n\
+                 case .North: return 1\n\
+                 case .North: return 2\n\
+                 default: return 3\n\
+                 }\n\
+             }\n",
+            "duplicate match pattern `.North`",
+        ),
+        (
+            "enum Direction { case North; case South }\n\
+             func f(value: Direction) -> Int32 {\n\
+                 match value {\n\
+                 default: return 1\n\
+                 case _: return 2\n\
+                 }\n\
+             }\n",
+            "duplicate wildcard match pattern",
+        ),
+        (
+            "enum Direction { case North; case South }\n\
+             func f(value: Direction) -> Int32 {\n\
+                 match value { case .North: return 1 }\n\
+             }\n",
+            "non-exhaustive match",
+        ),
+        (
+            "enum Direction { case North; case South }\n\
+             func f(value: Direction) -> Int32 {\n\
+                 match value {\n\
+                 case .North: return 1\n\
+                 case .South: return 2\n\
+                 default: return 3\n\
+                 }\n\
+             }\n",
+            "unreachable match arm",
+        ),
+        (
+            "enum Direction { case North; case South }\n\
+             func f(value: Direction) -> Int32 {\n\
+                 return match value { case .North: 1 case .South: true }\n\
+             }\n",
+            "expected `Int32`, found `Bool`",
+        ),
+    ];
+
+    for (source, expected_message) in cases {
+        let error = check_error(source);
+        assert!(
+            error
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.message() == expected_message),
+            "missing `{expected_message}` diagnostic for:\n{source}\nobserved: {:?}",
+            error
+                .diagnostics()
+                .iter()
+                .map(|diagnostic| diagnostic.message())
+                .collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[test]
+fn repeated_exact_match_patterns_always_point_to_the_first_spelling() {
+    let source = "enum Direction { case North; case South }\n\
+                  func f(value: Direction) -> Int32 {\n\
+                      match value {\n\
+                      case .North: return 1\n\
+                      case .North: return 2\n\
+                      case .North: return 3\n\
+                      default: return 4\n\
+                      }\n\
+                  }\n";
+    let error = check_error(source);
+    let diagnostics = error
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.message() == "duplicate match pattern `.North`")
+        .collect::<Vec<_>>();
+    assert_eq!(diagnostics.len(), 2);
+
+    let pattern_offsets = source
+        .match_indices(".North")
+        .map(|(offset, _)| offset)
+        .collect::<Vec<_>>();
+    assert_eq!(pattern_offsets.len(), 3);
+    for (diagnostic, duplicate_offset) in diagnostics.iter().zip(&pattern_offsets[1..]) {
+        assert_source_extent(diagnostic.primary().span(), *duplicate_offset, ".North");
+        let [first] = diagnostic.secondary_labels() else {
+            panic!("every duplicate should identify the first equivalent pattern");
+        };
+        assert_eq!(first.message(), "first equivalent pattern written here");
+        assert_source_extent(first.span(), pattern_offsets[0], ".North");
+    }
+}
+
+#[test]
+fn candidate_coercion_context_reaches_every_match_arm() {
+    let checked = check(
+        "enum Direction { case North; case South }\n\
+         func accept(value: Int32) -> Int32 { return value }\n\
+         func classify(value: Direction) -> Int32 {\n\
+             return accept(match value {\n\
+                 case .North: 1\n\
+                 case .South: 2\n\
+             })\n\
+         }\n",
+    );
+    let [HIRStatement::Return(statement)] =
+        function_named(&checked, "classify").body().statements()
+    else {
+        panic!("classify should contain one return");
+    };
+    let expression = strip_identity_coercions(statement.expression());
+    let HIRExpression::Call(call) = expression else {
+        panic!("the return should retain the selected accept call");
+    };
+    let [argument] = call.arguments() else {
+        panic!("accept should retain one argument");
+    };
+    let HIRExpression::Match(expression) = argument else {
+        panic!("candidate application should materialize the deferred match");
+    };
+    assert_eq!(expression.checked_type(), checked.types().int32());
+    assert!(expression
+        .arms()
+        .iter()
+        .all(|arm| arm.expression().checked_type() == checked.types().int32()));
+}
+
+#[test]
+fn incompatible_and_empty_context_free_match_results_are_order_independent() {
+    let source = "enum Direction { case North; case South }\n\
+                  enum Empty {}\n\
+                  func first(value: Direction, integer: Int32, boolean: Bool) {\n\
+                      let result = match value {\n\
+                          case .North: integer\n\
+                          case .South: boolean\n\
+                      }\n\
+                  }\n\
+                  func reversed(value: Direction, integer: Int32, boolean: Bool) {\n\
+                      let result = match value {\n\
+                          case .South: boolean\n\
+                          case .North: integer\n\
+                      }\n\
+                  }\n\
+                  func empty(value: Empty) { let result = match value {} }\n";
+    let error = check_error(source);
+    let messages = error
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.message())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| **message == "match expression arms do not produce one type")
+            .count(),
+        2
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| {
+                **message == "cannot infer the result type of an empty match expression"
+            })
+            .count(),
+        1
+    );
+    for diagnostic in error.diagnostics().iter().filter(|diagnostic| {
+        diagnostic.message() == "match expression arms do not produce one type"
+    }) {
+        let labels = diagnostic
+            .secondary_labels()
+            .iter()
+            .map(|label| label.message())
+            .collect::<Vec<_>>();
+        assert!(labels.iter().any(|label| label.contains("`Int32`")));
+        assert!(labels.iter().any(|label| label.contains("`Bool`")));
+    }
+}
+
+#[test]
+fn statement_match_arms_isolate_sibling_locals_and_preserve_outer_identity() {
+    let checked = check(
+        "enum Direction { case North; case South }\n\
+         func scoped(value: Direction) -> Int {\n\
+             var outer = 0\n\
+             match value {\n\
+             case .North:\n\
+                 let branch = 1\n\
+                 outer = branch\n\
+             case .South:\n\
+                 let branch = 2\n\
+                 outer = branch\n\
+             }\n\
+             return outer\n\
+         }\n",
+    );
+    let [HIRStatement::Binding(outer), HIRStatement::Match(statement), HIRStatement::Return(returned)] =
+        function_named(&checked, "scoped").body().statements()
+    else {
+        panic!("scoped should retain outer binding, match, and return");
+    };
+    let outer_id = outer
+        .pattern()
+        .introduced_local()
+        .expect("outer should introduce one local")
+        .id();
+    let branch_ids = statement
+        .arms()
+        .iter()
+        .map(|arm| {
+            let [HIRStatement::Binding(binding), HIRStatement::Assignment(assignment)] =
+                arm.body().statements()
+            else {
+                panic!("each arm should retain one local binding and outer assignment");
+            };
+            let branch = binding
+                .pattern()
+                .introduced_local()
+                .expect("branch should introduce one local")
+                .id();
+            assert_eq!(
+                assignment.destination().root_local().binding(),
+                outer_id,
+                "both arms should update the same outer local identity"
+            );
+            branch
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(outer_id.ordinal(), 0);
+    assert_eq!(
+        branch_ids
+            .iter()
+            .map(|binding| binding.ordinal())
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_ne!(branch_ids[0], branch_ids[1]);
+
+    let HIRExpression::PlaceRead(read) = strip_identity_coercions(returned.expression()) else {
+        panic!("the suffix should read the still-visible outer binding");
+    };
+    assert_eq!(read.place().root_local().binding(), outer_id);
+}
+
+#[test]
+fn statement_match_arm_locals_do_not_escape_their_arm() {
+    let source = "enum Direction { case North; case South }\n\
+                  func invalid(value: Direction) -> Int {\n\
+                      match value {\n\
+                      case .North: let branch = 1\n\
+                      case .South: let branch = 2\n\
+                      }\n\
+                      return branch\n\
+                  }\n";
+    let error = check_error(source);
+    assert!(error
+        .diagnostics()
+        .iter()
+        .any(|diagnostic| diagnostic.message() == "unknown name `branch`"));
+}
+
+#[test]
+fn match_scrutinee_calls_are_retained_once_outside_arm_decisions() {
+    let checked = check(
+        "enum Direction { case North; case South }\n\
+         func identity(value: Direction) -> Direction { return value }\n\
+         func statement(value: Direction) -> Int {\n\
+             match identity(value) {\n\
+             case .North: return 1\n\
+             case .South: return 2\n\
+             }\n\
+         }\n\
+         func expression(value: Direction) -> Int32 {\n\
+             return match identity(value) {\n\
+             case .North: 1\n\
+             case .South: 2\n\
+             }\n\
+         }\n",
+    );
+    let statement = match_statement(function_named(&checked, "statement"));
+    assert!(matches!(statement.scrutinee(), HIRExpression::Call(_)));
+    assert_eq!(
+        statement
+            .arms()
+            .iter()
+            .flat_map(|arm| arm.body().statements())
+            .map(count_statement_calls)
+            .sum::<usize>(),
+        0
+    );
+
+    let expression = returned_match_expression(function_named(&checked, "expression"));
+    assert!(matches!(expression.scrutinee(), HIRExpression::Call(_)));
+    assert_eq!(
+        expression
+            .arms()
+            .iter()
+            .map(|arm| count_expression_calls(arm.expression()))
+            .sum::<usize>(),
+        0
+    );
+}
+
+#[test]
+fn statement_match_flow_unions_returning_and_continuing_arms() {
+    let checked = check(
+        "enum Direction { case North; case South }\n\
+         func mixed(value: Direction) -> Int32 {\n\
+             match value {\n\
+             case .North: return 1\n\
+             case .South: let continued = 2\n\
+             }\n\
+             return 3\n\
+         }\n",
+    );
+    let [HIRStatement::Match(statement), HIRStatement::Return(_)] =
+        function_named(&checked, "mixed").body().statements()
+    else {
+        panic!("mixed should retain a match and reachable suffix return");
+    };
+    assert!(statement.control_flow_summary().has_normal_continuation());
+    assert!(!statement.arms()[0]
+        .body()
+        .control_flow_summary()
+        .has_normal_continuation());
+    assert!(statement.arms()[1]
+        .body()
+        .control_flow_summary()
+        .has_normal_continuation());
+}
+
 struct SelectedSyntaxVisibility {
     visible: Vec<SyntaxID>,
 }
@@ -357,6 +881,150 @@ fn returned_enum_construction(
         panic!("the returned operand should construct an enum case");
     };
     construction
+}
+
+fn match_statement(function: &HIRFunction) -> &lace_sema::HIRMatchStatement {
+    let [HIRStatement::Match(statement)] = function.body().statements() else {
+        panic!("the function should contain one match statement");
+    };
+    statement
+}
+
+fn returned_match_expression(function: &HIRFunction) -> &lace_sema::HIRMatchExpression {
+    let [HIRStatement::Return(statement)] = function.body().statements() else {
+        panic!("the function should contain one return statement");
+    };
+    let match_expression = match statement.expression() {
+        HIRExpression::Match(expression) => expression.as_ref(),
+        HIRExpression::Coercion(coercion) => {
+            let HIRExpression::Match(expression) = coercion.operand() else {
+                panic!("the returned operand should remain a match expression");
+            };
+            expression.as_ref()
+        }
+        _ => panic!("the returned value should remain a match expression"),
+    };
+    match_expression
+}
+
+fn selected_statement_pattern(
+    statement: &lace_sema::HIRMatchStatement,
+    case: lace_sema::EnumCaseID,
+) -> HIRMatchPattern {
+    let selected = statement
+        .decision()
+        .selected_arm(case)
+        .expect("an exhaustive match should select every case");
+    statement.arms()[selected.index()].pattern()
+}
+
+fn selected_expression_pattern(
+    expression: &lace_sema::HIRMatchExpression,
+    case: lace_sema::EnumCaseID,
+) -> HIRMatchPattern {
+    let selected = expression
+        .decision()
+        .selected_arm(case)
+        .expect("an exhaustive match should select every case");
+    expression.arms()[selected.index()].pattern()
+}
+
+fn strip_identity_coercions(mut expression: &HIRExpression) -> &HIRExpression {
+    while let HIRExpression::Coercion(coercion) = expression {
+        expression = coercion.operand();
+    }
+    expression
+}
+
+fn count_statement_calls(statement: &HIRStatement) -> usize {
+    match statement {
+        HIRStatement::Expression(statement) => count_expression_calls(statement.expression()),
+        HIRStatement::Binding(statement) => count_expression_calls(statement.initializer()),
+        HIRStatement::Assignment(statement) => count_expression_calls(statement.value()),
+        HIRStatement::Conditional(statement) => {
+            statement
+                .arms()
+                .iter()
+                .map(|arm| {
+                    count_expression_calls(arm.condition())
+                        + arm
+                            .body()
+                            .statements()
+                            .iter()
+                            .map(count_statement_calls)
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+                + statement.else_block().map_or(0, |body| {
+                    body.statements().iter().map(count_statement_calls).sum()
+                })
+        }
+        HIRStatement::Match(statement) => {
+            count_expression_calls(statement.scrutinee())
+                + statement
+                    .arms()
+                    .iter()
+                    .flat_map(|arm| arm.body().statements())
+                    .map(count_statement_calls)
+                    .sum::<usize>()
+        }
+        HIRStatement::While(statement) => {
+            count_expression_calls(statement.condition())
+                + statement
+                    .body()
+                    .statements()
+                    .iter()
+                    .map(count_statement_calls)
+                    .sum::<usize>()
+        }
+        HIRStatement::Return(statement) => count_expression_calls(statement.expression()),
+        HIRStatement::ScrapReference(statement) => statement
+            .definition_bodies()
+            .iter()
+            .flat_map(|body| body.statements())
+            .map(count_statement_calls)
+            .sum(),
+    }
+}
+
+fn count_expression_calls(expression: &HIRExpression) -> usize {
+    match expression {
+        HIRExpression::Call(call) => {
+            1 + call
+                .arguments()
+                .iter()
+                .map(count_expression_calls)
+                .sum::<usize>()
+        }
+        HIRExpression::Coercion(coercion) => count_expression_calls(coercion.operand()),
+        HIRExpression::StoredFieldProjection(projection) => {
+            count_expression_calls(projection.base())
+        }
+        HIRExpression::TupleElementProjection(projection) => {
+            count_expression_calls(projection.base())
+        }
+        HIRExpression::StructConstruction(construction) => construction
+            .initializers()
+            .iter()
+            .map(|initializer| count_expression_calls(initializer.value()))
+            .sum(),
+        HIRExpression::Tuple(tuple) => tuple.elements().iter().map(count_expression_calls).sum(),
+        HIRExpression::Match(expression) => {
+            count_expression_calls(expression.scrutinee())
+                + expression
+                    .arms()
+                    .iter()
+                    .map(|arm| count_expression_calls(arm.expression()))
+                    .sum::<usize>()
+        }
+        HIRExpression::Error(_)
+        | HIRExpression::Unit(_)
+        | HIRExpression::BooleanLiteral(_)
+        | HIRExpression::IntegerLiteral(_)
+        | HIRExpression::ParameterReference(_)
+        | HIRExpression::PlaceRead(_)
+        | HIRExpression::EnumCaseConstruction(_) => 0,
+    }
 }
 
 fn check(source: &str) -> CheckedProgram {

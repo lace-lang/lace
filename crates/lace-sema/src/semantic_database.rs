@@ -21,8 +21,8 @@ use lace_diagnostics::Diagnostic;
 
 use crate::query::{QueryCycle, QueryEvaluation, QueryMemo, QueryRuntime};
 use crate::{
-    CallableSignature, CompileTimeTerm, ConformanceTemplate, DeclContentID, DeclRef,
-    GenericSignature, HIRFunction, ImplementationSignature, ProtocolConstructorID,
+    CallableSignature, CompileTimeTerm, ConformanceTemplate, DeclContentID, DeclRef, EnumID,
+    EnumSignature, GenericSignature, HIRFunction, ImplementationSignature, ProtocolConstructorID,
     ProtocolPropositionID, ProtocolSignature, ScopeID, SpecializedProtocolSignature,
     StructCopyableClosure, StructID, StructRuntimeClosure, StructSignature,
 };
@@ -52,6 +52,8 @@ pub enum SemanticQuery {
     /// remain rigid. Because substitutions are absent from this query shape,
     /// specialization cannot accidentally trigger a second body check.
     CheckedFunction(DeclContentID),
+    /// Authenticate one nominal enum's exact declaration and canonical type.
+    EnumSignature(EnumID),
     /// Check the ordered field and synthetic-constructor contract of one struct.
     ///
     StructSignature(StructID),
@@ -108,7 +110,9 @@ impl SemanticQuery {
             // another struct's fields. Re-entry would therefore expose an
             // invalid provider dependency rather than recursive containment.
             //
-            SemanticQuery::StructSignature(_) => SemanticQueryCyclePolicy::AcyclicByConstruction,
+            SemanticQuery::EnumSignature(_) | SemanticQuery::StructSignature(_) => {
+                SemanticQueryCyclePolicy::AcyclicByConstruction
+            }
             // Both closure queries build the complete containment graph and
             // analyze its strongly connected components directly. They never
             // express graph recursion by re-entering the query runtime.
@@ -151,6 +155,8 @@ pub enum SemanticFact {
     /// Parametrically checked HIR for one inner function definition, or no HIR
     /// after recoverable diagnostics.
     CheckedFunction(Option<HIRFunction>),
+    /// Exact declaration and canonical type meaning of one nominal enum.
+    EnumSignature(EnumSignature),
     /// Ordered checked fields and the dedicated memberwise constructor contract.
     ///
     StructSignature(StructSignature),

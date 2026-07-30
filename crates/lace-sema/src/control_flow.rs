@@ -196,23 +196,23 @@ impl HIRControlFlowSummary {
 
     /// Summarizes `self`, followed by one of the supplied alternatives.
     ///
-    /// The alternatives must describe an exhaustive structural choice, so an
-    /// empty iterator is an internal error. If `self` cannot continue normally,
-    /// none of them is reachable and its existing outcomes are returned
-    /// unchanged. Otherwise its normal path is replaced by the union of the
-    /// alternatives, while its earlier transfers and untargeted exits remain.
+    /// The alternatives must describe an exhaustive structural choice. An
+    /// empty iterator is valid only when `self` cannot continue normally, as
+    /// for a match over an uninhabited enum. Otherwise its normal path is
+    /// replaced by the union of the alternatives, while its earlier transfers
+    /// and untargeted exits remain.
     pub(crate) fn then_alternatives<'summary>(
         mut self,
         alternatives: impl IntoIterator<Item = &'summary Self>,
     ) -> Self {
         let mut alternatives = alternatives.into_iter().peekable();
+        if !self.has_normal_continuation {
+            return self;
+        }
         assert!(
             alternatives.peek().is_some(),
             "conditional flow composition requires at least one alternative"
         );
-        if !self.has_normal_continuation {
-            return self;
-        }
 
         self.has_normal_continuation = false;
         for alternative in alternatives {
@@ -442,5 +442,25 @@ mod tests {
         };
 
         assert_eq!(condition.clone().then_alternatives([&arm]), condition);
+    }
+
+    #[test]
+    fn noncontinuing_prefix_admits_an_empty_exhaustive_choice() {
+        let (target, _) = targets();
+        let prefix = HIRControlFlowSummary::transfer(HIRControlTransferKind::Return, target);
+
+        assert_eq!(
+            prefix
+                .clone()
+                .then_alternatives(std::iter::empty::<&HIRControlFlowSummary>()),
+            prefix
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "conditional flow composition requires at least one alternative")]
+    fn continuing_prefix_rejects_an_empty_exhaustive_choice() {
+        HIRControlFlowSummary::normal()
+            .then_alternatives(std::iter::empty::<&HIRControlFlowSummary>());
     }
 }

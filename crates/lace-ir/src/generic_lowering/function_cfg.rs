@@ -304,6 +304,9 @@ impl CheckedFunctionCFGLowerer {
             HIRStatement::Binding(binding) => self.lower_binding(binding, lowerer),
             HIRStatement::Assignment(assignment) => self.lower_assignment(assignment, lowerer),
             HIRStatement::Conditional(conditional) => self.lower_conditional(conditional, lowerer),
+            HIRStatement::Match(_) => {
+                unreachable!("enum matches stop at generic-LIR readiness preflight")
+            }
             HIRStatement::While(loop_statement) => self.lower_while(loop_statement, lowerer),
             HIRStatement::Return(returned) => self.lower_return(
                 returned.target(),
@@ -922,6 +925,9 @@ impl CheckedFunctionCFGLowerer {
             }
             HIRExpression::EnumCaseConstruction(_) => {
                 unreachable!("enum construction stops at generic-LIR readiness preflight")
+            }
+            HIRExpression::Match(_) => {
+                unreachable!("enum matches stop at generic-LIR readiness preflight")
             }
             HIRExpression::StoredFieldProjection(projection) => {
                 let base = self.lower_expression(projection.base(), lowerer);

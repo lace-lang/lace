@@ -1,0 +1,25 @@
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
+
+enum Direction { case North; case South }
+enum Empty {}
+
+func incompatible(value: Direction, integer: Int32, boolean: Bool)
+{
+    let result = match value
+    {
+    case .North: integer
+    case .South: boolean
+    }
+}
+
+func noContext(value: Empty)
+{
+    let result = match value {}
+}
+
+// CHECK: error: match expression arms do not produce one type
+// CHECK: this arm produces `Int32`
+// CHECK: this arm produces `Bool`
+// CHECK: error: cannot infer the result type of an empty match expression
+// CHECK: this match needs an expected result type
+// PROFILE: minimal-host-test

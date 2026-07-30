@@ -1,0 +1,22 @@
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
+
+enum Direction
+{
+    case North
+    case South
+}
+
+func classify(value: Direction) -> Int32
+{
+    match value
+    {
+    case .North:
+        return 1
+    }
+}
+
+// CHECK: error: non-exhaustive match
+// CHECK: this match does not select an arm for every inhabited `Direction` case
+// CHECK: case declared here
+// CHECK-NOT: function body may reach its closing brace
+// PROFILE: minimal-host-test

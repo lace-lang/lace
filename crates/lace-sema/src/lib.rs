@@ -98,7 +98,9 @@ mod convertibility;
 mod declaration_visibility;
 mod declarations;
 mod elaboration;
+mod enum_checking;
 mod enum_construction;
+mod enum_matching;
 mod enums;
 mod foreign_checking;
 mod foreign_functions;
@@ -163,7 +165,12 @@ pub use declarations::{
     SynthesizedDeclOrigin, SynthesizedDeclRole, TargetCarrierDeclContent,
     TargetOperationDeclContent, TargetPointerConstructorDeclContent,
 };
+pub use enum_checking::EnumSignature;
 pub use enum_construction::HIREnumCaseConstructionExpression;
+pub use enum_matching::{
+    HIRMatchArmIndex, HIRMatchCaseDecision, HIRMatchDecisionPlan, HIRMatchExpression,
+    HIRMatchExpressionArm, HIRMatchPattern, HIRMatchStatement, HIRMatchStatementArm,
+};
 pub use enums::{
     EnumCase, EnumCaseScrapDefinitionSource, EnumCaseScrapExpansion, EnumCaseScrapReferenceSource,
     EnumCaseSource, EnumCaseUseSiteInventory, EnumDefinition, EnumStore, EnumStoreError,
@@ -683,6 +690,22 @@ impl CheckedProgram {
     /// Returns nominal enum definitions and owner-qualified payload-free cases.
     pub fn enums(&self) -> &EnumStore {
         &self.enums
+    }
+
+    /// Returns an enum's exact checked declaration and canonical type.
+    ///
+    /// This operation observes an already completed semantic fact and never
+    /// triggers checking. `None` means the identity is foreign, unknown, or did
+    /// not produce a healthy signature in this program.
+    pub fn enum_signature(&self, enumeration: EnumID) -> Option<&EnumSignature> {
+        let record = self
+            .semantic_database
+            .record(SemanticQuery::EnumSignature(enumeration))?;
+        let SemanticFact::EnumSignature(signature) = record.fact() else {
+            unreachable!("an enum-signature query stores its matching fact")
+        };
+
+        (!signature.contains_error()).then_some(signature)
     }
 
     /// Returns nominal struct definitions and their owner-qualified fields.
@@ -1608,6 +1631,8 @@ pub enum HIRStatement {
     Assignment(HIRAssignmentStatement),
     /// An ordered statement-position conditional chain with structurally joined flow.
     Conditional(HIRConditionalStatement),
+    /// An exhaustive source-order-independent choice over one nominal enum value.
+    Match(HIRMatchStatement),
     /// A condition-controlled loop with one stable semantic transfer target.
     While(HIRWhileStatement),
     /// A return statement checked against the surrounding function result type.
@@ -1624,6 +1649,7 @@ impl HIRStatement {
             HIRStatement::Binding(statement) => statement.span(),
             HIRStatement::Assignment(statement) => statement.span(),
             HIRStatement::Conditional(statement) => statement.span(),
+            HIRStatement::Match(statement) => statement.span(),
             HIRStatement::While(statement) => statement.span(),
             HIRStatement::Return(statement) => statement.span(),
             HIRStatement::ScrapReference(statement) => statement.span(),
@@ -1637,6 +1663,7 @@ impl HIRStatement {
             HIRStatement::Binding(statement) => statement.control_flow_summary(),
             HIRStatement::Assignment(statement) => statement.control_flow_summary(),
             HIRStatement::Conditional(statement) => statement.control_flow_summary(),
+            HIRStatement::Match(statement) => statement.control_flow_summary(),
             HIRStatement::While(statement) => statement.control_flow_summary(),
             HIRStatement::Return(statement) => statement.control_flow_summary(),
             HIRStatement::ScrapReference(statement) => statement.control_flow_summary(),
@@ -1657,6 +1684,15 @@ impl HIRStatement {
                     .else_block
                     .as_ref()
                     .is_some_and(|block| block.statements.iter().any(HIRStatement::contains_error))
+            }
+            Self::Match(statement) => {
+                statement.scrutinee().contains_error()
+                    || statement.arms().iter().any(|arm| {
+                        arm.body()
+                            .statements()
+                            .iter()
+                            .any(HIRStatement::contains_error)
+                    })
             }
             Self::While(statement) => {
                 statement.condition.contains_error()
@@ -1907,6 +1943,8 @@ pub enum HIRExpression {
     EnumCaseConstruction(HIREnumCaseConstructionExpression),
     /// A structural product value whose children remain in evaluation order.
     Tuple(Box<HIRTupleExpression>),
+    /// An exhaustive source-order-independent value choice over one nominal enum.
+    Match(Box<HIRMatchExpression>),
 }
 
 impl HIRExpression {
@@ -1926,6 +1964,7 @@ impl HIRExpression {
             HIRExpression::StructConstruction(expression) => expression.span(),
             HIRExpression::EnumCaseConstruction(expression) => expression.span(),
             HIRExpression::Tuple(expression) => expression.span(),
+            HIRExpression::Match(expression) => expression.span(),
         }
     }
 
@@ -1945,6 +1984,7 @@ impl HIRExpression {
             HIRExpression::StructConstruction(expression) => expression.checked_type(),
             HIRExpression::EnumCaseConstruction(expression) => expression.checked_type(),
             HIRExpression::Tuple(expression) => expression.checked_type(),
+            HIRExpression::Match(expression) => expression.checked_type(),
         }
     }
 
@@ -1966,6 +2006,13 @@ impl HIRExpression {
                 .any(|initializer| initializer.value.contains_error()),
             Self::EnumCaseConstruction(_) => false,
             Self::Tuple(expression) => expression.elements().iter().any(Self::contains_error),
+            Self::Match(expression) => {
+                expression.scrutinee().contains_error()
+                    || expression
+                        .arms()
+                        .iter()
+                        .any(|arm| arm.expression().contains_error())
+            }
             Self::Unit(_)
             | Self::BooleanLiteral(_)
             | Self::IntegerLiteral(_)
@@ -3873,6 +3920,7 @@ enum CheckedStatementDraft {
         arms: Vec<CheckedConditionalArmDraft>,
         else_block: Option<HIRBlock>,
     },
+    Match(enum_matching::CheckedMatchStatementDraft),
     While(while_checking::CheckedWhileStatementDraft),
     Return {
         owner: solver::InferenceDraftOwner,
@@ -3905,6 +3953,7 @@ impl CheckedStatementDraft {
             Self::Expression { .. }
             | Self::Assignment(_)
             | Self::Conditional { .. }
+            | Self::Match(_)
             | Self::While(_)
             | Self::Return { .. }
             | Self::ScrapReference { .. } => Vec::new(),
@@ -3978,6 +4027,7 @@ impl CheckedStatementDraft {
                     control_flow_summary,
                 })
             }
+            Self::Match(statement) => HIRStatement::Match(statement.zonk(checker, solved)?),
             Self::While(loop_statement) => {
                 HIRStatement::While(loop_statement.zonk(checker, solved)?)
             }
@@ -4898,6 +4948,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     continue;
                 }
             };
+            self.query_enum_signature(indexed.enumeration);
             hir_modules[module.index()]
                 .as_mut()
                 .expect("enum placement requires one HIR owner")
@@ -9683,6 +9734,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .proposition(proposition)
                 .map(|proposition| proposition.declaration().content()),
             SemanticQuery::CheckedFunction(content) => Some(content),
+            SemanticQuery::EnumSignature(enumeration) => self
+                .indexed_enums
+                .iter()
+                .find(|indexed| indexed.enumeration == enumeration)
+                .map(|indexed| indexed.content),
             SemanticQuery::StructSignature(structure) => self
                 .indexed_structs
                 .iter()
@@ -10870,20 +10926,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                 environment,
                 sequence,
             ),
-            StatementSyntax::Match(match_statement) => {
-                self.emit_inference_diagnostic(
+            StatementSyntax::Match(match_statement) => self
+                .check_match_statement(
                     statement_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        "match statements are not checked yet",
-                        Label::new(
-                            match_statement.span(),
-                            "syntax preserves this match, but semantic checking is not available yet",
-                        ),
-                    ),
-                );
-                None
-            }
+                    statement.code_block_index,
+                    match_statement,
+                    return_type,
+                    environment,
+                    sequence,
+                )
+                .map(CheckedStatementDraft::Match),
             StatementSyntax::While(loop_statement) => self
                 .check_while_statement(
                     statement_root,
@@ -11090,6 +11142,49 @@ impl<'syntax> SemanticChecker<'syntax> {
         checked
     }
 
+    /// Checks one match-arm statement sequence in an isolated nested scope.
+    ///
+    /// Match arms omit braces in concrete syntax but own exactly the same
+    /// sequential-local and reachability boundaries as structured blocks.
+    fn check_nested_statement_sequence(
+        &mut self,
+        statement_root: &ActiveInferenceRoot,
+        code_block_index: usize,
+        body: &StatementSequenceSyntax,
+        return_type: CheckedTypeTerm,
+        environment: &FunctionBodyEnvironment<'_>,
+        sequence: &mut EffectiveStatementSequence,
+    ) -> Option<HIRBlock> {
+        let module = self
+            .declarations
+            .scope(environment.body_scope)
+            .expect("a nested statement sequence retains its logical module")
+            .owning_module();
+        let mut future_local_bindings = Vec::new();
+        self.collect_future_local_bindings(
+            module,
+            code_block_index,
+            body.statements(),
+            &mut future_local_bindings,
+        );
+        sequence.local_bindings.enter_scope(future_local_bindings);
+        let outer_reachability = std::mem::replace(
+            &mut sequence.reachability,
+            SequenceReachability::reachable_entry(),
+        );
+        let checked = self.check_statement_sequence(
+            statement_root,
+            code_block_index,
+            body,
+            return_type,
+            environment,
+            sequence,
+        );
+        sequence.local_bindings.leave_scope();
+        sequence.reachability = outer_reachability;
+        checked
+    }
+
     /// Checks an ordinary expression statement without supplying result context.
     ///
     /// Synthesis must complete before semantic policy inspects the source type:
@@ -11200,6 +11295,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .fold(HIRControlFlowSummary::normal(), |summary, element| {
                     summary.then(&self.summarize_expression_control_flow(element))
                 })
+                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
+            HIRExpression::Match(expression) => self
+                .summarize_expression_control_flow(expression.scrutinee())
+                .then_alternatives(
+                    expression
+                        .arms()
+                        .iter()
+                        .map(|arm| self.summarize_expression_control_flow(arm.expression()))
+                        .collect::<Vec<_>>()
+                        .iter(),
+                )
                 .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
             HIRExpression::Unit(_)
             | HIRExpression::BooleanLiteral(_)
@@ -13297,6 +13403,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | HIRExpression::StructConstruction(_)
             | HIRExpression::EnumCaseConstruction(_)
             | HIRExpression::Tuple(_)
+            | HIRExpression::Match(_)
             | HIRExpression::PlaceRead(_) => Some(SpecializationArgument::RuntimeOnly {
                 checked_type: expression.checked_type(),
             }),
@@ -13832,6 +13939,7 @@ impl<'program> HIRTreeDumper<'program> {
             HIRStatement::Binding(statement) => self.dump_binding_statement(statement),
             HIRStatement::Assignment(statement) => self.dump_assignment_statement(statement),
             HIRStatement::Conditional(statement) => self.dump_conditional_statement(statement),
+            HIRStatement::Match(statement) => self.dump_match_statement(statement),
             HIRStatement::While(statement) => self.dump_while_statement(statement),
             HIRStatement::Return(statement) => self.dump_return_statement(statement),
             HIRStatement::ScrapReference(statement) => self.dump_scrap_reference(statement),
@@ -13867,6 +13975,26 @@ impl<'program> HIRTreeDumper<'program> {
             dumper.indented(|dumper| dumper.dump_expression(statement.condition()));
             dumper.line("body");
             dumper.indented(|dumper| dumper.dump_block(statement.body()));
+        });
+    }
+
+    fn dump_match_statement(&mut self, statement: &HIRMatchStatement) {
+        let owner = self
+            .enums
+            .definition(statement.decision().enum_id())
+            .expect("checked match HIR retains one local enum owner");
+        self.line(format_args!("match statement {}", owner.name()));
+        self.indented(|dumper| {
+            dumper.line("scrutinee");
+            dumper.indented(|dumper| dumper.dump_expression(statement.scrutinee()));
+            dumper.dump_match_decision(statement.decision());
+            for arm in statement.arms() {
+                dumper.line(format_args!("arm {}", arm.index().index()));
+                dumper.indented(|dumper| {
+                    dumper.dump_match_pattern(arm.pattern());
+                    dumper.dump_block(arm.body());
+                });
+            }
         });
     }
 
@@ -14056,6 +14184,70 @@ impl<'program> HIRTreeDumper<'program> {
                     }
                 });
             }
+            HIRExpression::Match(expression) => {
+                let owner = self
+                    .enums
+                    .definition(expression.decision().enum_id())
+                    .expect("checked match HIR retains one local enum owner");
+                self.line(format_args!(
+                    "match expression {} : {}",
+                    owner.name(),
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ));
+                self.indented(|dumper| {
+                    dumper.line("scrutinee");
+                    dumper.indented(|dumper| dumper.dump_expression(expression.scrutinee()));
+                    dumper.dump_match_decision(expression.decision());
+                    for arm in expression.arms() {
+                        dumper.line(format_args!("arm {}", arm.index().index()));
+                        dumper.indented(|dumper| {
+                            dumper.dump_match_pattern(arm.pattern());
+                            dumper.dump_expression(arm.expression());
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    fn dump_match_decision(&mut self, decision: &HIRMatchDecisionPlan) {
+        self.line("decision");
+        self.indented(|dumper| {
+            if decision.exact_decisions().is_empty() && decision.fallback_arm().is_none() {
+                dumper.line("uninhabited");
+                return;
+            }
+            for exact in decision.exact_decisions() {
+                let case = dumper
+                    .enums
+                    .case(exact.case())
+                    .expect("a visible exact match decision retains one local case");
+                dumper.line(format_args!(
+                    ".{} -> arm#{}",
+                    case.name(),
+                    exact.arm().index()
+                ));
+            }
+            if let Some(fallback) = decision.fallback_arm() {
+                dumper.line(format_args!("otherwise -> arm#{}", fallback.index()));
+            }
+        });
+    }
+
+    fn dump_match_pattern(&mut self, pattern: HIRMatchPattern) {
+        match pattern {
+            HIRMatchPattern::EnumCase { case, .. } => {
+                let owner = self
+                    .enums
+                    .definition(case.owner())
+                    .expect("a checked match pattern retains one local enum owner");
+                let case = self
+                    .enums
+                    .case(case)
+                    .expect("a checked match pattern retains one local enum case");
+                self.line(format_args!("pattern {}.{}", owner.name(), case.name()));
+            }
+            HIRMatchPattern::Wildcard { .. } => self.line("pattern _"),
         }
     }
 

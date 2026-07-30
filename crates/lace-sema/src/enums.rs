@@ -308,6 +308,19 @@ pub struct EnumCaseUseSiteInventory {
 }
 
 impl EnumCaseUseSiteInventory {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        enumeration: EnumID,
+        visible_cases: impl Into<Box<[EnumCaseID]>>,
+        has_additional_inhabited_cases: bool,
+    ) -> Self {
+        Self {
+            enumeration,
+            visible_cases: visible_cases.into(),
+            has_additional_inhabited_cases,
+        }
+    }
+
     /// Returns the nominal enum being viewed.
     pub fn enum_id(&self) -> EnumID {
         self.enumeration
@@ -454,6 +467,10 @@ impl EnumStore {
             program,
             enumerations: Vec::new(),
         }
+    }
+
+    pub(crate) fn program(&self) -> SemanticProgramID {
+        self.program
     }
 
     pub(crate) fn all_reserved_enums_are_defined(&self) -> bool {

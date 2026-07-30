@@ -2651,6 +2651,9 @@ impl<'program> Lowerer<'program> {
                         self.discover_block(else_block);
                     }
                 }
+                HIRStatement::Match(_) => {
+                    unreachable!("enum matches stop at generic-LIR readiness preflight")
+                }
                 HIRStatement::While(loop_statement) => {
                     self.discover_expression(loop_statement.condition());
                     self.discover_block(loop_statement.body());
@@ -2690,6 +2693,9 @@ impl<'program> Lowerer<'program> {
             }
             HIRExpression::EnumCaseConstruction(_) => {
                 unreachable!("enum construction stops at generic-LIR readiness preflight")
+            }
+            HIRExpression::Match(_) => {
+                unreachable!("enum matches stop at generic-LIR readiness preflight")
             }
             HIRExpression::StoredFieldProjection(projection) => {
                 self.lower_struct_field(projection.field());

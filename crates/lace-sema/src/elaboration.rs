@@ -81,6 +81,11 @@ pub(super) enum CheckedExpressionDraft {
         owner: InferenceDraftOwner,
         span: Span,
     },
+    /// A match whose independently synthesized arm still needs context.
+    UnresolvedMatch {
+        owner: InferenceDraftOwner,
+        span: Span,
+    },
 }
 
 impl CheckedExpressionDraft {
@@ -97,7 +102,9 @@ impl CheckedExpressionDraft {
     pub(super) fn known_expression(&self) -> Option<&HIRExpression> {
         match self {
             Self::Durable { expression, .. } => Some(expression),
-            Self::UnresolvedEmptyArray { .. } | Self::UnresolvedTuple { .. } => None,
+            Self::UnresolvedEmptyArray { .. }
+            | Self::UnresolvedTuple { .. }
+            | Self::UnresolvedMatch { .. } => None,
         }
     }
 
@@ -135,6 +142,11 @@ impl CheckedExpressionDraft {
                 return Err(SolverError::UnsolvedElaborationDraft);
             }
             Self::UnresolvedTuple { owner, span } => {
+                checker.solver.validate_draft_owner(solved, owner)?;
+                let _ = span;
+                return Err(SolverError::UnsolvedElaborationDraft);
+            }
+            Self::UnresolvedMatch { owner, span } => {
                 checker.solver.validate_draft_owner(solved, owner)?;
                 let _ = span;
                 return Err(SolverError::UnsolvedElaborationDraft);
@@ -231,6 +243,8 @@ pub(super) enum DeferredExpression {
         span: Span,
         elements: Vec<PrecheckedExpression>,
     },
+    /// An exhaustive enum choice retaining contextual meaning for every result arm.
+    Match(Box<crate::enum_matching::DeferredMatchExpression>),
 }
 
 impl DeferredExpression {
@@ -243,6 +257,7 @@ impl DeferredExpression {
             | Self::Tuple { span, .. } => *span,
             Self::OverloadSet(overloads) => overloads.span(),
             Self::Call(call) => call.span(),
+            Self::Match(expression) => expression.span(),
         }
     }
 }
@@ -275,6 +290,11 @@ pub(super) enum PreparedCoercion {
     Tuple {
         checked_type: CheckedTypeTerm,
         elements: Vec<PreparedCoercion>,
+    },
+    /// Contextually checks every value-producing match arm against one type.
+    Match {
+        checked_type: CheckedTypeTerm,
+        arms: Vec<PreparedCoercion>,
     },
 }
 
@@ -440,21 +460,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 environment,
             ),
             ExpressionSyntax::Match(expression) => {
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        "match expressions are not checked yet",
-                        Label::new(
-                            expression.span(),
-                            "syntax preserves this match, but semantic checking is not available yet",
-                        ),
-                    ),
-                );
-                PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
-                    expression.span(),
-                    self.types.error(),
-                )))
+                self.precheck_match_expression(inference_root, expression, environment)
             }
             ExpressionSyntax::MemberAccess(expression) if expression.member_is_positional() => {
                 self.precheck_tuple_element_projection(inference_root, expression, environment)
@@ -734,6 +740,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                     visibility,
                 );
             }
+            PrecheckedExpression::Deferred(DeferredExpression::Match(expression)) => {
+                return self.coerce_match_expression(
+                    inference_root,
+                    *expression,
+                    expected_type,
+                    visibility,
+                );
+            }
             expression => expression,
         };
 
@@ -872,6 +886,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             PrecheckedExpression::Deferred(DeferredExpression::Tuple { elements, .. }) => {
                 self.recover_deferred_argument_questions(inference_root, elements);
             }
+            PrecheckedExpression::Deferred(DeferredExpression::Match(expression)) => {
+                for arm in expression.arms() {
+                    self.recover_deferred_expression_questions(inference_root, arm.expression());
+                }
+            }
             PrecheckedExpression::Checked(_)
             | PrecheckedExpression::Place(_)
             | PrecheckedExpression::Deferred(DeferredExpression::Integer { .. })
@@ -930,6 +949,25 @@ impl<'syntax> SemanticChecker<'syntax> {
             return Ok(CoercionPreparation::Ready(PreparedCoercion::Tuple {
                 checked_type: expected_type,
                 elements: plans,
+            }));
+        }
+        if let PrecheckedExpression::Deferred(DeferredExpression::Match(expression)) = expression {
+            let mut plans = Vec::with_capacity(expression.arms().len());
+            for arm in expression.arms() {
+                match self.prepare_candidate_coercion(
+                    inference_root,
+                    candidate,
+                    arm.expression(),
+                    expected_type,
+                    visibility,
+                )? {
+                    CoercionPreparation::Ready(plan) => plans.push(plan),
+                    failure => return Ok(failure),
+                }
+            }
+            return Ok(CoercionPreparation::Ready(PreparedCoercion::Match {
+                checked_type: expected_type,
+                arms: plans,
             }));
         }
         let preparation =
@@ -1136,7 +1174,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             PrecheckedExpression::Deferred(DeferredExpression::EmptyArray { .. })
             | PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(_))
             | PrecheckedExpression::Deferred(DeferredExpression::Call(_))
-            | PrecheckedExpression::Deferred(DeferredExpression::Tuple { .. }) => {
+            | PrecheckedExpression::Deferred(DeferredExpression::Tuple { .. })
+            | PrecheckedExpression::Deferred(DeferredExpression::Match(_)) => {
                 CoercionPreparation::Indeterminate
             }
         })
@@ -1245,6 +1284,44 @@ impl<'syntax> SemanticChecker<'syntax> {
                     &self.types,
                     span,
                     checked_elements,
+                    checked_type,
+                )))
+            }
+            (
+                PrecheckedExpression::Deferred(DeferredExpression::Match(expression)),
+                PreparedCoercion::Match {
+                    checked_type,
+                    arms: plans,
+                },
+            ) => {
+                let (span, scrutinee, source_arms, decision) = expression.into_parts();
+                assert_eq!(
+                    source_arms.len(),
+                    plans.len(),
+                    "a prepared match coercion retains one plan per source arm"
+                );
+                let arms = source_arms
+                    .into_iter()
+                    .zip(plans)
+                    .enumerate()
+                    .map(|(index, (arm, plan))| {
+                        let (arm_span, pattern, source) = arm.into_parts();
+                        let expression = self
+                            .apply_prepared_coercion(inference_root, source, plan)
+                            .into_subexpression(self, inference_root);
+                        crate::HIRMatchExpressionArm::new(
+                            crate::HIRMatchArmIndex::new(index),
+                            arm_span,
+                            pattern,
+                            expression,
+                        )
+                    })
+                    .collect();
+                HIRExpression::Match(Box::new(crate::HIRMatchExpression::new(
+                    span,
+                    scrutinee,
+                    arms,
+                    decision,
                     checked_type,
                 )))
             }
@@ -1487,6 +1564,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ),
                 "this tuple does not have the required structural shape",
             ),
+            PrecheckedExpression::Deferred(DeferredExpression::Match(_)) => {
+                unreachable!("deferred matches are resolved before coercion failure policy")
+            }
         };
         let mut diagnostic = Diagnostic::new(Severity::Error, message, Label::new(span, label));
         if let Some(secondary_label) = secondary_label {
@@ -1589,6 +1669,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             PrecheckedExpression::Deferred(DeferredExpression::Tuple { span, elements }) => {
                 self.synthesize_tuple_expression(inference_root, span, elements)
+            }
+            PrecheckedExpression::Deferred(DeferredExpression::Match(expression)) => {
+                self.synthesize_match_expression(inference_root, *expression)
             }
         }
     }

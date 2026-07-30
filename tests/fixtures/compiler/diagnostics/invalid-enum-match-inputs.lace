@@ -1,0 +1,26 @@
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
+
+enum Direction { case North; case South }
+
+func nonEnum(value: Int32) -> Int32
+{
+    match value { default: return 0 }
+}
+
+func unknownCase(value: Direction) -> Int32
+{
+    match value
+    {
+    case .Missing:
+        return 1
+    default:
+        return 2
+    }
+}
+
+// CHECK: error: match scrutinee must have an enum type
+// CHECK: this expression has type `Int32`
+// CHECK: error: enum `Direction` has no visible case named `Missing`
+// CHECK: no visible enum case has this name
+// CHECK-NOT: generic LIR
+// PROFILE: minimal-host-test

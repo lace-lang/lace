@@ -269,6 +269,9 @@ fn collect_assignment_destinations(body: &HIRBlock, assigned: &mut HashSet<Local
             HIRStatement::While(nested) => {
                 collect_assignment_destinations(nested.body(), assigned);
             }
+            HIRStatement::Match(_) => {
+                unreachable!("enum matches stop at generic-LIR readiness preflight")
+            }
             HIRStatement::ScrapReference(scrap) => {
                 for definition in scrap.definition_bodies() {
                     collect_assignment_destinations(definition, assigned);

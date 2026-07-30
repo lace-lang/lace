@@ -1,0 +1,45 @@
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
+
+enum Duplicate
+{
+    case Same
+    case Same
+}
+
+enum Direction
+{
+    case North
+    case South
+}
+
+func duplicateCase(value: Direction) -> Int32
+{
+    match value
+    {
+    case .North:
+        return 1
+    case .North:
+        return 2
+    default:
+        return 3
+    }
+}
+
+func duplicateGeneral(value: Direction) -> Int32
+{
+    match value
+    {
+    default:
+        return 1
+    case _:
+        return 2
+    }
+}
+
+// CHECK: error: duplicate enum case `Same`
+// CHECK: first declared here
+// CHECK: error: duplicate match pattern `.North`
+// CHECK: first equivalent pattern written here
+// CHECK: error: duplicate wildcard match pattern
+// CHECK: first equivalent pattern written here
+// PROFILE: minimal-host-test

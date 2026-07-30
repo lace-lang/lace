@@ -608,9 +608,9 @@ impl ConversionQuality {
             }
             PreparedCoercion::Checked(TypeConvertibilityWitness::UserDefined(_))
             | PreparedCoercion::UserDefined(_) => Self::UserDefined,
-            PreparedCoercion::IntegerLiteral { .. } | PreparedCoercion::Tuple { .. } => {
-                Self::ContextualMaterialization
-            }
+            PreparedCoercion::IntegerLiteral { .. }
+            | PreparedCoercion::Tuple { .. }
+            | PreparedCoercion::Match { .. } => Self::ContextualMaterialization,
         }
     }
 
@@ -2683,6 +2683,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             }) => {
                 format!("{}-element tuple", elements.len())
             }
+            PrecheckedExpression::Deferred(super::elaboration::DeferredExpression::Match(
+                expression,
+            )) => format!("{}-arm match expression", expression.arms().len()),
         }
     }
 

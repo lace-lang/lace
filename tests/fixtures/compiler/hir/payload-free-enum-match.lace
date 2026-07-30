@@ -1,0 +1,89 @@
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
+
+enum Direction { case North; case South; case East }
+enum Empty {}
+
+func statement(value: Direction) -> Int32
+{
+    match value
+    {
+    default:
+        return 9
+    case .North:
+        return 1
+    case .South:
+        return 2
+    }
+}
+
+func expression(value: Direction) -> Int32
+{
+    return match value
+    {
+    case .North: 1
+    case .South: 2
+    default: 9
+    }
+}
+
+func exact(value: Direction) -> Int32
+{
+    match value
+    {
+    case .North:
+        return 1
+    case .South:
+        return 2
+    case .East:
+        return 3
+    }
+}
+
+func absurdStatement(value: Empty) -> Int32
+{
+    match value {}
+}
+
+func absurdExpression(value: Empty) -> Int32
+{
+    return match value {}
+}
+
+// CHECK-LABEL: function statement(value: Direction) -> Int32
+// CHECK: match statement Direction
+// CHECK: decision
+// CHECK-NEXT: .North -> arm#1
+// CHECK-NEXT: .South -> arm#2
+// CHECK-NEXT: otherwise -> arm#0
+// CHECK: arm 0
+// CHECK: pattern _
+// CHECK: arm 1
+// CHECK: pattern Direction.North
+// CHECK: arm 2
+// CHECK: pattern Direction.South
+
+// CHECK-LABEL: function expression(value: Direction) -> Int32
+// CHECK: match expression Direction : Int32
+// CHECK: decision
+// CHECK-NEXT: .North -> arm#0
+// CHECK-NEXT: .South -> arm#1
+// CHECK-NEXT: otherwise -> arm#2
+
+// CHECK-LABEL: function exact(value: Direction) -> Int32
+// CHECK: match statement Direction
+// CHECK: decision
+// CHECK-NEXT: .North -> arm#0
+// CHECK-NEXT: .South -> arm#1
+// CHECK-NEXT: .East -> arm#2
+// CHECK-NOT: otherwise
+
+// CHECK-LABEL: function absurdStatement(value: Empty) -> Int32
+// CHECK: match statement Empty
+// CHECK: decision
+// CHECK-NEXT: uninhabited
+
+// CHECK-LABEL: function absurdExpression(value: Empty) -> Int32
+// CHECK: match expression Empty : Int32
+// CHECK: decision
+// CHECK-NEXT: uninhabited
+// PROFILE: minimal-host-test

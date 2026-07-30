@@ -5524,18 +5524,66 @@ mod tests {
     #[test]
     fn compile_hir_accepts_payload_free_enums_and_reports_later_capability_boundaries() {
         let enum_path = temporary_path("lace");
-        fs::write(&enum_path, "enum Direction { case North }\n").unwrap();
+        fs::write(
+            &enum_path,
+            "enum Direction { case North; case South; case East }\n\
+             enum Empty {}\n\
+             func statement(value: Direction) -> Int32 {\n\
+                 match value {\n\
+                 default: return 9\n\
+                 case .North: return 1\n\
+                 case .South: return 2\n\
+                 }\n\
+             }\n\
+             func expression(value: Direction) -> Int32 {\n\
+                 return match value {\n\
+                 case .North: 1\n\
+                 case .South: 2\n\
+                 default: 9\n\
+                 }\n\
+             }\n\
+             func absurdStatement(value: Empty) -> Int32 { match value {} }\n\
+             func absurdExpression(value: Empty) -> Int32 { return match value {} }\n",
+        )
+        .unwrap();
         let enum_result =
             compile_source_files_for_hosted_test(vec![enum_path.clone()], EmitKind::HIR).unwrap();
-        fs::remove_file(&enum_path).unwrap();
         let enum_definitions = enum_result.checked_programs[0]
             .enums()
             .definitions()
             .collect::<Vec<_>>();
-        let [direction] = enum_definitions.as_slice() else {
-            panic!("payload-free enum HIR should retain one nominal definition")
+        let [direction, empty] = enum_definitions.as_slice() else {
+            panic!("payload-free enum HIR should retain both nominal definitions")
         };
         assert_eq!(direction.name(), "Direction");
+        assert_eq!(empty.name(), "Empty");
+        let hir = enum_result.hir_dump();
+        for expected in [
+            "match statement Direction",
+            "match expression Direction : Int32",
+            ".North -> arm#1",
+            ".South -> arm#2",
+            "otherwise -> arm#0",
+            ".North -> arm#0",
+            ".South -> arm#1",
+            "otherwise -> arm#2",
+            "match statement Empty",
+            "match expression Empty : Int32",
+            "uninhabited",
+        ] {
+            assert!(hir.contains(expected), "missing `{expected}` in:\n{hir}");
+        }
+
+        let lir_failure =
+            compile_source_files_for_hosted_test(vec![enum_path.clone()], EmitKind::LIR)
+                .expect_err("checked enum matches should stop at generic-LIR readiness");
+        fs::remove_file(&enum_path).unwrap();
+        let CompileError::LowerGenericLIR { source, .. } = lir_failure.error() else {
+            panic!("enum HIR should reach the explicit generic-LIR capability boundary");
+        };
+        assert!(source.diagnostics().iter().all(
+            |diagnostic| diagnostic.message() == "generic LIR does not lower nominal enums yet"
+        ));
 
         let cases = [
             (
@@ -5547,13 +5595,13 @@ mod tests {
                      match value { default: return 1 }\n\
                      return 0\n\
                  }\n",
-                "match statements are not checked yet",
+                "match scrutinee must have an enum type",
             ),
             (
                 "func classify(value: Int32) -> Int32 {\n\
                      return match value { default: 1 }\n\
                  }\n",
-                "match expressions are not checked yet",
+                "match scrutinee must have an enum type",
             ),
         ];
 
