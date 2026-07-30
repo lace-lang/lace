@@ -9,8 +9,10 @@
 //!
 //! Function bodies are typed control-flow graphs. Blocks have stable identities
 //! owned by their exact function, while presentation order and optional display
-//! names remain non-semantic. Branches pass ordered SSA arguments to typed block
-//! parameters, so later phases never need to rediscover value merging.
+//! names remain non-semantic. Branches pass ordered incoming operands to typed
+//! block parameters: ordinary edges carry existing SSA values, while exact
+//! enum-switch edges may produce logical payload slots. Later phases therefore
+//! preserve value merging and pattern bindings without selecting memory layout.
 //!
 //! Function types remain structural compile-time terms at this boundary. That
 //! preserves their ordered, label-sensitive identity through specialization
@@ -3828,7 +3830,7 @@ impl GenericLIRTerminator {
 pub enum GenericLIRTerminatorKind {
     /// Transfers one value to the enclosing function's exit.
     Return(GenericLIRValueID),
-    /// Transfers control and ordered arguments to one exact block.
+    /// Transfers control and ordered incoming operands to one exact block.
     Branch(GenericLIRBranchDestination),
     /// Selects one of two distinct destinations from a canonical Bool value.
     ConditionalBranch {
@@ -3887,16 +3889,50 @@ impl GenericLIREnumSwitchCaseGroup {
     }
 }
 
-/// One control-flow edge and the ordered SSA arguments it supplies.
+/// One control-flow edge and the ordered operands it supplies.
+///
+/// An **incoming operand** supplies one target block parameter. Ordinary
+/// control flow carries an SSA value already available before the edge. An
+/// enum switch may instead produce one payload slot while selecting its exact
+/// case. Keeping these origins distinct lets LIR describe logical extraction
+/// without inventing a standalone projection instruction or payload layout.
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GenericLIRIncomingOperand {
+    /// One SSA definition available before control traverses this edge.
+    Value(GenericLIRValueID),
+    /// One logical payload value produced by an exact-case enum-switch edge.
+    Payload(GenericLIREnumPayloadSlotID),
+}
+
+/// One control-flow edge and the ordered operands it supplies.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GenericLIRBranchDestination {
     pub(crate) target: GenericLIRBlockID,
-    pub(crate) arguments: Vec<GenericLIRValueID>,
+    pub(crate) incoming: Vec<GenericLIRIncomingOperand>,
 }
 
 impl GenericLIRBranchDestination {
+    /// Creates an ordinary edge from existing SSA values.
+    ///
+    /// Payload-producing edges use [`Self::new_with_incoming`] so their
+    /// distinct provenance remains explicit at the construction site.
     pub(crate) fn new(target: GenericLIRBlockID, arguments: Vec<GenericLIRValueID>) -> Self {
-        Self { target, arguments }
+        Self {
+            target,
+            incoming: arguments
+                .into_iter()
+                .map(GenericLIRIncomingOperand::Value)
+                .collect(),
+        }
+    }
+
+    /// Creates an edge from an explicit ordered incoming-operand contract.
+    pub(crate) fn new_with_incoming(
+        target: GenericLIRBlockID,
+        incoming: Vec<GenericLIRIncomingOperand>,
+    ) -> Self {
+        Self { target, incoming }
     }
 
     /// Returns the exact destination block of this edge.
@@ -3904,9 +3940,9 @@ impl GenericLIRBranchDestination {
         self.target
     }
 
-    /// Returns the ordered SSA operands supplied to the target's parameters.
-    pub fn arguments(&self) -> &[GenericLIRValueID] {
-        &self.arguments
+    /// Returns the ordered operands paired with the target's parameters.
+    pub fn incoming(&self) -> &[GenericLIRIncomingOperand] {
+        &self.incoming
     }
 }
 

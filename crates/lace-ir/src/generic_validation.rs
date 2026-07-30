@@ -28,11 +28,11 @@ use crate::{
     GenericLIRBuiltinType, GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic,
     GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind, GenericLIRCompileTimeTermType,
     GenericLIRConcreteValue, GenericLIRDeclarationID, GenericLIRDeclarationKind, GenericLIREnumID,
-    GenericLIRFunction, GenericLIRFunctionReference, GenericLIRGenericID, GenericLIRInstruction,
-    GenericLIRInstructionKind, GenericLIRProgram, GenericLIRStructFieldInitializer,
-    GenericLIRStructID, GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
-    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID, LIRCallAuthorization,
-    LIRCallableEffects, LIRKernelCallContract,
+    GenericLIRFunction, GenericLIRFunctionReference, GenericLIRGenericID,
+    GenericLIRIncomingOperand, GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRProgram,
+    GenericLIRStructFieldInitializer, GenericLIRStructID, GenericLIRSubstitutionEnvironmentID,
+    GenericLIRSubstitutionEnvironmentKind, GenericLIRTerminatorKind, GenericLIRType,
+    GenericLIRValueID, LIRCallAuthorization, LIRCallableEffects, LIRKernelCallContract,
 };
 
 mod enum_definitions;
@@ -317,7 +317,7 @@ impl<'program> FunctionValidator<'program> {
                             );
                             previous_ordinal = Some(case.ordinal());
                         }
-                        self.validate_branch_destination(group.destination());
+                        self.validate_enum_switch_destination(group);
                     }
                     assert_eq!(
                         seen_cases.len(),
@@ -347,22 +347,72 @@ impl<'program> FunctionValidator<'program> {
         }
     }
 
+    /// Checks an ordinary edge whose operands all precede the transfer.
     fn validate_branch_destination(&self, destination: &GenericLIRBranchDestination) {
         let target = self
             .blocks
             .get(&destination.target())
             .expect("resolved branch destinations remain in the block inventory");
         assert_eq!(
-            destination.arguments().len(),
+            destination.incoming().len(),
             target.parameters().len(),
-            "a generic LIR branch supplies exactly one argument per target parameter"
+            "a generic LIR branch supplies exactly one operand per target parameter"
         );
-        for (argument, parameter) in destination.arguments().iter().zip(target.parameters()) {
+        for (incoming, parameter) in destination.incoming().iter().zip(target.parameters()) {
+            let GenericLIRIncomingOperand::Value(argument) = incoming else {
+                panic!("an ordinary generic LIR edge carries only existing SSA values")
+            };
             let argument_type = self.get_definition(*argument).type_;
             assert_eq!(
                 self.type_shape(argument_type),
                 self.type_shape(parameter.type_()),
                 "a generic LIR branch argument has its target parameter's type"
+            );
+        }
+    }
+
+    /// Checks an enum-switch edge whose exact selection may produce payload values.
+    fn validate_enum_switch_destination(&self, group: &crate::GenericLIREnumSwitchCaseGroup) {
+        let destination = group.destination();
+        let target = self
+            .blocks
+            .get(&destination.target())
+            .expect("resolved enum-switch destinations remain in the block inventory");
+        assert_eq!(
+            destination.incoming().len(),
+            target.parameters().len(),
+            "an enum-switch edge supplies exactly one operand per target parameter",
+        );
+
+        let exact_case = (group.cases().len() == 1).then(|| group.cases()[0]);
+        let mut previous_payload_ordinal = None;
+        for (incoming, parameter) in destination.incoming().iter().zip(target.parameters()) {
+            let incoming_type = match incoming {
+                GenericLIRIncomingOperand::Value(value) => self.get_definition(*value).type_,
+                GenericLIRIncomingOperand::Payload(slot_id) => {
+                    let case = exact_case.expect(
+                        "only a singleton exact-case enum-switch edge may produce payload values",
+                    );
+                    assert_eq!(
+                        slot_id.case(),
+                        case,
+                        "an enum-switch payload operand belongs to its selected exact case",
+                    );
+                    assert!(
+                        previous_payload_ordinal.is_none_or(|ordinal| ordinal < slot_id.ordinal()),
+                        "enum-switch payload operands retain declaration-slot order",
+                    );
+                    previous_payload_ordinal = Some(slot_id.ordinal());
+                    self.program
+                        .enum_payload_slot(*slot_id)
+                        .expect("an enum-switch payload operand names one exact local slot")
+                        .declared_type()
+                }
+            };
+            assert_eq!(
+                self.type_shape(incoming_type),
+                self.type_shape(parameter.type_()),
+                "an enum-switch incoming operand has its target parameter's exact type",
             );
         }
     }
@@ -1116,7 +1166,7 @@ impl<'program> FunctionValidator<'program> {
                 );
             }
             GenericLIRTerminatorKind::Branch(destination) => {
-                self.validate_branch_argument_uses(destination, use_location)
+                self.validate_branch_incoming_uses(destination, use_location)
             }
             GenericLIRTerminatorKind::ConditionalBranch {
                 condition,
@@ -1124,8 +1174,8 @@ impl<'program> FunctionValidator<'program> {
                 false_destination,
             } => {
                 self.require_available_value(*condition, use_location);
-                self.validate_branch_argument_uses(true_destination, use_location);
-                self.validate_branch_argument_uses(false_destination, use_location);
+                self.validate_branch_incoming_uses(true_destination, use_location);
+                self.validate_branch_incoming_uses(false_destination, use_location);
             }
             GenericLIRTerminatorKind::SwitchEnum {
                 scrutinee,
@@ -1133,7 +1183,7 @@ impl<'program> FunctionValidator<'program> {
             } => {
                 self.require_available_value(*scrutinee, use_location);
                 for group in case_groups {
-                    self.validate_branch_argument_uses(group.destination(), use_location);
+                    self.validate_enum_switch_incoming_uses(group, use_location);
                 }
             }
             GenericLIRTerminatorKind::Unreachable { source } => {
@@ -1142,13 +1192,39 @@ impl<'program> FunctionValidator<'program> {
         }
     }
 
-    fn validate_branch_argument_uses(
+    fn validate_branch_incoming_uses(
         &self,
         destination: &GenericLIRBranchDestination,
         use_location: ValueUseLocation,
     ) {
-        for argument in destination.arguments() {
-            self.require_available_value(*argument, use_location);
+        for incoming in destination.incoming() {
+            let GenericLIRIncomingOperand::Value(value) = incoming else {
+                panic!("an ordinary generic LIR edge carries only existing SSA values")
+            };
+            self.require_available_value(*value, use_location);
+        }
+    }
+
+    /// Checks dominance only for values that exist before one switch edge.
+    ///
+    /// A payload operand is defined by traversing the edge, so it deliberately
+    /// has no predecessor-side SSA use to prove.
+    fn validate_enum_switch_incoming_uses(
+        &self,
+        group: &crate::GenericLIREnumSwitchCaseGroup,
+        use_location: ValueUseLocation,
+    ) {
+        for incoming in group.destination().incoming() {
+            match incoming {
+                GenericLIRIncomingOperand::Value(value) => {
+                    self.require_available_value(*value, use_location);
+                }
+                GenericLIRIncomingOperand::Payload(_) => assert_eq!(
+                    group.cases().len(),
+                    1,
+                    "only a singleton exact-case enum-switch edge may produce payload values",
+                ),
+            }
         }
     }
 

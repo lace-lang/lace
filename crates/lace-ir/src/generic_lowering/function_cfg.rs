@@ -50,6 +50,11 @@
 //! A checked enum match evaluates its scrutinee exactly once, expands the sparse
 //! best-match decision against the semantic definition's runtime-possible case
 //! inventory, and emits one logical switch group per selected source arm.
+//! Named payload patterns become arm-block parameters whose incoming operands
+//! retain their exact case-owned slots; wildcard positions create nothing.
+//! Only singleton exact-case edges can produce payload values, while grouped
+//! fallback edges remain payload-free. Each arm publishes its parameter values
+//! under the checked function-local identities before lowering the body.
 //! Statement and expression forms share the same join construction, with outer
 //! mutable locals followed by the optional expression result. An empty enum
 //! terminates with the scrutinee as uninhabited evidence and creates no arm,
@@ -74,10 +79,10 @@ use lace_sema::{
     HIRBindingStatement, HIRBlock, HIRBooleanLiteralExpression, HIRCallAuthorization,
     HIRCoercionExpression, HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression,
     HIRFunctionCompletion, HIRIntegerLiteralExpression, HIRLocalBinding, HIRMatchDecisionPlan,
-    HIRMatchExpression, HIRMatchStatement, HIRParameterReferenceExpression, HIRPlace,
-    HIRPlaceProjection, HIRPlaceReadExpression, HIRStatement, HIRTupleElementProjectionExpression,
-    HIRTupleExpression, HIRUnitExpression, LocalBindingID, NormalizationEnvironment,
-    TypeConvertibilityWitness,
+    HIRMatchExpression, HIRMatchPattern, HIRMatchStatement, HIRParameterReferenceExpression,
+    HIRPlace, HIRPlaceProjection, HIRPlaceReadExpression, HIRStatement,
+    HIRTupleElementProjectionExpression, HIRTupleExpression, HIRUnitExpression, LocalBindingID,
+    NormalizationEnvironment, TypeConvertibilityWitness,
 };
 use lace_source::Span;
 
@@ -85,8 +90,9 @@ use crate::generic_cfg_builder::{GenericLIRCFGConstructionError, GenericLIRFunct
 use crate::{
     GenericLIRBlockID, GenericLIRBranchDestination, GenericLIRCallableReference,
     GenericLIREnumPayloadInitializer, GenericLIREnumSwitchCaseGroup, GenericLIRFunction,
-    GenericLIRFunctionID, GenericLIRInstructionKind, GenericLIRStructFieldInitializer,
-    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID, LIRCallAuthorization,
+    GenericLIRFunctionID, GenericLIRIncomingOperand, GenericLIRInstructionKind,
+    GenericLIRStructFieldInitializer, GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
+    LIRCallAuthorization,
 };
 
 use super::Lowerer;
@@ -167,6 +173,18 @@ struct PendingJoinPredecessor {
     local_values: CurrentLocalValues,
     result: Option<GenericLIRValueID>,
     terminator: PendingJoinTerminator,
+}
+
+/// One predeclared match arm and the payload locals defined at its entry.
+///
+/// The block and incoming operands form the predecessor-side edge contract.
+/// Each binding/value pair forms the successor-side lexical contract. Keeping
+/// both views together makes it impossible to allocate a payload parameter
+/// without also seeding the checked local that consumes it.
+struct PreparedMatchArm<'hir> {
+    block: GenericLIRBlockID,
+    incoming: Vec<GenericLIRIncomingOperand>,
+    payload_bindings: Vec<(&'hir HIRLocalBinding, GenericLIRValueID)>,
 }
 
 /// Shape of a pending edge whose join destination is not complete yet.
@@ -513,17 +531,20 @@ impl CheckedFunctionCFGLowerer {
 
         let ordinal = self.next_match_ordinal;
         self.next_match_ordinal += 1;
-        let arm_blocks = matched
+        let prepared_arms = matched
             .arms()
             .iter()
             .map(|arm| {
-                self.function_builder.create_block(
-                    Some(format!("match.{ordinal}.arm.{}", arm.index().index())),
-                    Some(arm.span()),
+                self.prepare_match_arm(
+                    ordinal,
+                    arm.index().index(),
+                    arm.span(),
+                    arm.pattern(),
+                    lowerer,
                 )
             })
             .collect::<Vec<_>>();
-        let case_groups = self.expand_match_decision(matched.decision(), &arm_blocks, lowerer);
+        let case_groups = self.expand_match_decision(matched.decision(), &prepared_arms, lowerer);
         self.terminate_active(
             Some(matched.span()),
             GenericLIRTerminatorKind::SwitchEnum {
@@ -534,8 +555,10 @@ impl CheckedFunctionCFGLowerer {
 
         let mut pending_predecessors = Vec::new();
         for arm in matched.arms() {
+            let prepared = &prepared_arms[arm.index().index()];
             self.local_values.reset_to(&outer_local_values);
-            self.activate_block(arm_blocks[arm.index().index()]);
+            self.activate_block(prepared.block);
+            self.publish_match_arm_payload_bindings(prepared);
             self.lower_block(arm.body(), lowerer);
             if arm.body().control_flow_summary().has_normal_continuation() {
                 pending_predecessors.push(PendingJoinPredecessor {
@@ -602,17 +625,20 @@ impl CheckedFunctionCFGLowerer {
 
         let ordinal = self.next_match_ordinal;
         self.next_match_ordinal += 1;
-        let arm_blocks = matched
+        let prepared_arms = matched
             .arms()
             .iter()
             .map(|arm| {
-                self.function_builder.create_block(
-                    Some(format!("match.{ordinal}.arm.{}", arm.index().index())),
-                    Some(arm.span()),
+                self.prepare_match_arm(
+                    ordinal,
+                    arm.index().index(),
+                    arm.span(),
+                    arm.pattern(),
+                    lowerer,
                 )
             })
             .collect::<Vec<_>>();
-        let case_groups = self.expand_match_decision(matched.decision(), &arm_blocks, lowerer);
+        let case_groups = self.expand_match_decision(matched.decision(), &prepared_arms, lowerer);
         self.terminate_active(
             Some(matched.span()),
             GenericLIRTerminatorKind::SwitchEnum {
@@ -623,8 +649,10 @@ impl CheckedFunctionCFGLowerer {
 
         let mut pending_predecessors = Vec::new();
         for arm in matched.arms() {
+            let prepared = &prepared_arms[arm.index().index()];
             self.local_values.reset_to(&outer_local_values);
-            self.activate_block(arm_blocks[arm.index().index()]);
+            self.activate_block(prepared.block);
+            self.publish_match_arm_payload_bindings(prepared);
             if let LoweredExpression::Continues(result) =
                 self.lower_expression(arm.expression(), lowerer)
             {
@@ -664,11 +692,63 @@ impl CheckedFunctionCFGLowerer {
         LoweredExpression::Continues(result)
     }
 
+    /// Predeclares one arm's edge-produced values and checked local bindings.
+    ///
+    /// Only a named positional pattern requests a payload value. Its exact
+    /// source slot becomes one incoming operand and one correspondingly typed
+    /// block parameter. Wildcards deliberately allocate neither, so later
+    /// phases never mistake an ignored payload for live runtime data.
+    fn prepare_match_arm<'hir>(
+        &mut self,
+        match_ordinal: usize,
+        arm_index: usize,
+        arm_span: Span,
+        pattern: &'hir HIRMatchPattern,
+        lowerer: &mut Lowerer<'_>,
+    ) -> PreparedMatchArm<'hir> {
+        let block = self.function_builder.create_block(
+            Some(format!("match.{match_ordinal}.arm.{arm_index}")),
+            Some(arm_span),
+        );
+        let mut incoming = Vec::new();
+        let mut payload_bindings = Vec::new();
+        for payload_pattern in pattern.payload().into_iter().flatten() {
+            let Some(binding) = payload_pattern.binding() else {
+                continue;
+            };
+            let slot = lowerer.lower_enum_payload_slot(payload_pattern.slot());
+            let type_ = lowerer.lower_checked_type(binding.stored_type(), &self.normalization);
+            let value = self
+                .function_builder
+                .append_block_parameter(block, type_, Some(payload_pattern.span()))
+                .expect("a freshly created match arm accepts its payload parameters");
+            incoming.push(GenericLIRIncomingOperand::Payload(slot));
+            payload_bindings.push((binding, value));
+        }
+        PreparedMatchArm {
+            block,
+            incoming,
+            payload_bindings,
+        }
+    }
+
+    /// Makes one exact arm's payload parameters available under their HIR names.
+    ///
+    /// Publication happens only after the outer lexical environment has been
+    /// restored for this alternative. Consequently an arm-local name may
+    /// shadow an outer local in source while retaining a distinct semantic
+    /// identity, and cannot escape into a sibling arm or the post-match join.
+    fn publish_match_arm_payload_bindings(&mut self, arm: &PreparedMatchArm<'_>) {
+        for (binding, value) in &arm.payload_bindings {
+            self.publish_local_value(binding, binding.stored_type(), *value);
+        }
+    }
+
     /// Expands one visibility-safe decision over runtime-possible cases.
     fn expand_match_decision(
         &self,
         decision: &HIRMatchDecisionPlan,
-        arm_blocks: &[GenericLIRBlockID],
+        arms: &[PreparedMatchArm<'_>],
         lowerer: &mut Lowerer<'_>,
     ) -> Vec<GenericLIREnumSwitchCaseGroup> {
         let definition = lowerer
@@ -685,7 +765,7 @@ impl CheckedFunctionCFGLowerer {
             }),
             "a statically uninhabited enum scrutinee cannot continue to a logical switch",
         );
-        let mut cases_by_arm = vec![Vec::new(); arm_blocks.len()];
+        let mut cases_by_arm = vec![Vec::new(); arms.len()];
         for case in definition.cases() {
             if !lowerer
                 .program
@@ -705,9 +785,24 @@ impl CheckedFunctionCFGLowerer {
 
         let mut groups = cases_by_arm
             .into_iter()
-            .zip(arm_blocks)
-            .map(|(cases, target)| {
-                GenericLIREnumSwitchCaseGroup::new(cases, empty_destination(*target))
+            .zip(arms)
+            .map(|(cases, arm)| {
+                if !arm.incoming.is_empty() {
+                    let [case] = cases.as_slice() else {
+                        panic!("a payload-binding arm must select one exact runtime enum case")
+                    };
+                    assert!(
+                        arm.incoming.iter().all(|incoming| matches!(
+                            incoming,
+                            GenericLIRIncomingOperand::Payload(slot) if slot.case() == *case
+                        )),
+                        "every arm payload operand belongs to its exact selected enum case"
+                    );
+                }
+                GenericLIREnumSwitchCaseGroup::new(
+                    cases,
+                    GenericLIRBranchDestination::new_with_incoming(arm.block, arm.incoming.clone()),
+                )
             })
             .collect::<Vec<_>>();
         groups.sort_by_key(|group| {

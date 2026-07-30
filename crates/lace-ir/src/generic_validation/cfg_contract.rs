@@ -515,9 +515,7 @@ fn validation_rejects_the_same_conditional_destination() {
 }
 
 #[test]
-#[should_panic(
-    expected = "a generic LIR branch supplies exactly one argument per target parameter"
-)]
+#[should_panic(expected = "a generic LIR branch supplies exactly one operand per target parameter")]
 fn validation_rejects_branch_arity_mismatch() {
     let program = lower(choose_fixture());
     let source = function_named(&program, "choose");

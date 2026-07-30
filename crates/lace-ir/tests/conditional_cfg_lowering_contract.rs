@@ -524,7 +524,20 @@ fn assert_destination(
     expected_arguments: &[GenericLIRValueID],
 ) {
     assert_eq!(destination.target(), expected_block.id());
-    assert_eq!(destination.arguments(), expected_arguments);
+    assert_eq!(existing_edge_values(destination), expected_arguments);
+}
+
+fn existing_edge_values(destination: &GenericLIRBranchDestination) -> Vec<GenericLIRValueID> {
+    destination
+        .incoming()
+        .iter()
+        .map(|incoming| {
+            let lace_ir::GenericLIRIncomingOperand::Value(value) = incoming else {
+                panic!("an ordinary conditional edge carries only predecessor values")
+            };
+            *value
+        })
+        .collect()
 }
 
 fn assert_single_unit_then_branch(block: &GenericLIRBlock, expected_join: &GenericLIRBlock) {

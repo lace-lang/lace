@@ -500,7 +500,10 @@ mod tests {
         };
 
         assert_eq!(destination.target(), header.id());
-        assert_eq!(destination.arguments(), &[next.result()]);
+        assert_eq!(
+            destination.incoming(),
+            &[crate::GenericLIRIncomingOperand::Value(next.result())]
+        );
     }
 
     #[test]

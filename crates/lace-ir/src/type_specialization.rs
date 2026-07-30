@@ -25,7 +25,7 @@
 //! exact lookup, so presentation order never contributes semantic meaning.
 //! Logical enum switches additionally consume the planner's selected closed
 //! enum instance and rehome every owner-qualified source case under that one
-//! specialized identity while preserving case grouping and edge arguments.
+//! specialized identity while preserving case grouping and incoming provenance.
 //!
 //! Structural tuples need no parallel definition arena in this private draft.
 //! Their closed canonical term already identifies the result or base type,
@@ -46,15 +46,16 @@ use crate::{
     CanonicalSpecializationWitnessID, GenericLIRBlock, GenericLIRBlockID,
     GenericLIRBranchDestination, GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic,
     GenericLIRDeclarationID, GenericLIRFieldID, GenericLIRForeignFunctionDeclarationID,
-    GenericLIRFunction, GenericLIRFunctionID, GenericLIRInstruction, GenericLIRInstructionKind,
-    GenericLIRKernelIntrinsic, GenericLIRProgram, GenericLIRStoredFieldMutability,
-    GenericLIRStructID, GenericLIRTargetOperationDeclarationID, GenericLIRTargetOperationKind,
-    GenericLIRTerminatorKind, GenericLIRValueID, LIRCallAuthorization, LIRCallableEffects,
-    LIRForeignABILoweringSignature, LIRForeignSymbolContract, MonomorphizationPlan,
-    PlannedAggregateOperation, PlannedBlockClosure, PlannedCallable, PlannedEnumInstanceID,
-    PlannedExternalCallable, PlannedExternalCallableOrigin, PlannedForeignFunctionID,
-    PlannedForeignSymbolContractID, PlannedFunctionInstance, PlannedFunctionInstanceID,
-    PlannedFunctionOrigin, PlannedInstructionClosure, PlannedRuntimeMaterialization,
+    GenericLIRFunction, GenericLIRFunctionID, GenericLIRIncomingOperand, GenericLIRInstruction,
+    GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
+    GenericLIRStoredFieldMutability, GenericLIRStructID, GenericLIRTargetOperationDeclarationID,
+    GenericLIRTargetOperationKind, GenericLIRTerminatorKind, GenericLIRValueID,
+    LIRCallAuthorization, LIRCallableEffects, LIRForeignABILoweringSignature,
+    LIRForeignSymbolContract, MonomorphizationPlan, PlannedAggregateOperation, PlannedBlockClosure,
+    PlannedCallable, PlannedEnumInstanceID, PlannedEnumSwitchCaseGroup, PlannedExternalCallable,
+    PlannedExternalCallableOrigin, PlannedForeignFunctionID, PlannedForeignSymbolContractID,
+    PlannedFunctionInstance, PlannedFunctionInstanceID, PlannedFunctionOrigin,
+    PlannedIncomingOperand, PlannedInstructionClosure, PlannedRuntimeMaterialization,
     PlannedStructInstanceID, PlannedTargetOperationID, PlannedTerminatorClosure,
 };
 
@@ -791,7 +792,7 @@ pub(crate) struct TypeSpecializedTerminator {
 pub(crate) enum TypeSpecializedTerminatorKind {
     /// Transfers one value to the enclosing function's exit.
     Return(TypeSpecializedValueID),
-    /// Transfers control and ordered arguments to one exact block.
+    /// Transfers control and ordered operands to one exact block.
     Branch(TypeSpecializedBranchDestination),
     /// Selects one of two destinations from a canonical Bool value.
     ConditionalBranch {
@@ -815,11 +816,20 @@ pub(crate) struct TypeSpecializedEnumSwitchCaseGroup {
     pub(crate) destination: TypeSpecializedBranchDestination,
 }
 
-/// One specialized control-flow edge and its ordered SSA arguments.
+/// One specialized control-flow edge and its ordered incoming operands.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct TypeSpecializedBranchDestination {
     pub(crate) target: TypeSpecializedBlockID,
-    pub(crate) arguments: Vec<TypeSpecializedValueID>,
+    pub(crate) incoming: Vec<TypeSpecializedIncomingOperand>,
+}
+
+/// The specialized origin of one destination block parameter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TypeSpecializedIncomingOperand {
+    /// One specialized SSA value available in the predecessor.
+    Value(TypeSpecializedValueID),
+    /// One rehomed payload slot produced by an exact enum-switch edge.
+    Payload(TypeSpecializedEnumPayloadSlotID),
 }
 
 /// Complete plan-to-draft identity relation for bodyless callables and symbols.
@@ -1689,7 +1699,7 @@ fn materialize_terminator(
             let source_enumeration = planned
                 .case_groups
                 .iter()
-                .find_map(|cases| cases.first())
+                .find_map(|group| group.cases.first())
                 .expect("a planned enum switch retains one nonempty case group")
                 .enumeration();
             assert_eq!(
@@ -1704,23 +1714,27 @@ fn materialize_terminator(
             let case_groups = case_groups
                 .iter()
                 .zip(&planned.case_groups)
-                .map(|(group, planned_cases)| {
-                    assert_eq!(group.cases(), planned_cases);
-                    let group_enumeration = planned_cases
+                .map(|(group, planned_group)| {
+                    assert_eq!(group.cases(), planned_group.cases);
+                    let group_enumeration = planned_group
+                        .cases
                         .first()
                         .expect("a planned enum switch group remains nonempty")
                         .enumeration();
                     assert_eq!(group_enumeration, source_enumeration);
                     TypeSpecializedEnumSwitchCaseGroup {
-                        cases: planned_cases
+                        cases: planned_group
+                            .cases
                             .iter()
                             .map(|case| {
                                 assert_eq!(case.enumeration(), group_enumeration);
                                 TypeSpecializedEnumCaseID::new(enumeration, case.ordinal())
                             })
                             .collect(),
-                        destination: materialize_branch_destination(
+                        destination: materialize_enum_switch_destination(
                             group.destination(),
+                            planned_group,
+                            enumeration,
                             identities,
                         ),
                     }
@@ -1741,8 +1755,9 @@ fn materialize_terminator(
     }
 }
 
-// A destination maps its target and every argument through the same complete
-// identity relation. This uniform rule covers forward edges and backedges.
+// An ordinary destination maps every predecessor-owned SSA argument through
+// the complete identity relation. This covers forward edges and backedges;
+// payload-producing switch edges use the distinct helper below.
 //
 fn materialize_branch_destination(
     source: &GenericLIRBranchDestination,
@@ -1750,11 +1765,57 @@ fn materialize_branch_destination(
 ) -> TypeSpecializedBranchDestination {
     TypeSpecializedBranchDestination {
         target: identities.get_block(source.target()),
-        arguments: source
-            .arguments()
+        incoming: source
+            .incoming()
             .iter()
-            .map(|argument| identities.get_value(*argument))
+            .map(|incoming| {
+                let GenericLIRIncomingOperand::Value(value) = incoming else {
+                    panic!("an ordinary planned edge cannot produce an enum payload")
+                };
+                TypeSpecializedIncomingOperand::Value(identities.get_value(*value))
+            })
             .collect(),
+    }
+}
+
+/// Rehomes both predecessor values and exact edge-produced enum payloads.
+///
+/// The planned group is intentionally consumed here: its retained source
+/// provenance must agree with generic LIR before a payload ordinal is placed
+/// under the already-selected specialized enum instance.
+fn materialize_enum_switch_destination(
+    source: &GenericLIRBranchDestination,
+    planned: &PlannedEnumSwitchCaseGroup,
+    enumeration: TypeSpecializedEnumID,
+    identities: &InstanceIdentityMap,
+) -> TypeSpecializedBranchDestination {
+    assert_eq!(source.incoming().len(), planned.incoming.len());
+    let incoming = source
+        .incoming()
+        .iter()
+        .zip(&planned.incoming)
+        .map(|(source, planned)| match (source, planned) {
+            (GenericLIRIncomingOperand::Value(source), PlannedIncomingOperand::Value(planned)) => {
+                assert_eq!(source, planned);
+                TypeSpecializedIncomingOperand::Value(identities.get_value(*source))
+            }
+            (
+                GenericLIRIncomingOperand::Payload(source),
+                PlannedIncomingOperand::Payload(planned),
+            ) => {
+                assert_eq!(source, planned);
+                let case = TypeSpecializedEnumCaseID::new(enumeration, source.case().ordinal());
+                TypeSpecializedIncomingOperand::Payload(TypeSpecializedEnumPayloadSlotID::new(
+                    case,
+                    source.ordinal(),
+                ))
+            }
+            _ => panic!("a planned switch operand retains its exact source provenance"),
+        })
+        .collect();
+    TypeSpecializedBranchDestination {
+        target: identities.get_block(source.target()),
+        incoming,
     }
 }
 
@@ -2781,20 +2842,22 @@ impl TypeSpecializationDraft<'_> {
                 let source_enumeration = planned
                     .case_groups
                     .iter()
-                    .find_map(|cases| cases.first())
+                    .find_map(|group| group.cases.first())
                     .expect("a planned enum switch retains one nonempty case group")
                     .enumeration();
                 assert_eq!(enumeration.source, source_enumeration);
                 assert_eq!(actual_groups.len(), source_groups.len());
                 assert_eq!(actual_groups.len(), planned.case_groups.len());
-                for ((actual_group, source_group), planned_cases) in actual_groups
+                for ((actual_group, source_group), planned_group) in actual_groups
                     .iter()
                     .zip(source_groups)
                     .zip(&planned.case_groups)
                 {
-                    assert_eq!(source_group.cases(), planned_cases);
-                    assert_eq!(actual_group.cases.len(), planned_cases.len());
-                    for (actual_case, source_case) in actual_group.cases.iter().zip(planned_cases) {
+                    assert_eq!(source_group.cases(), planned_group.cases);
+                    assert_eq!(actual_group.cases.len(), planned_group.cases.len());
+                    for (actual_case, source_case) in
+                        actual_group.cases.iter().zip(&planned_group.cases)
+                    {
                         assert_eq!(actual_case.enumeration(), enumeration.id);
                         assert_eq!(actual_case.ordinal(), source_case.ordinal());
                         assert_eq!(
@@ -2802,9 +2865,11 @@ impl TypeSpecializationDraft<'_> {
                             Some(*source_case),
                         );
                     }
-                    assert_specialized_destination_alignment(
+                    assert_specialized_switch_destination_alignment(
                         &actual_group.destination,
                         source_group.destination(),
+                        planned_group,
+                        enumeration.id,
                         identities,
                     );
                 }
@@ -2831,13 +2896,53 @@ fn assert_specialized_destination_alignment(
 ) {
     assert_eq!(actual.target, identities.get_block(source.target()));
     assert_eq!(
-        actual.arguments,
+        actual.incoming,
         source
-            .arguments()
+            .incoming()
             .iter()
-            .map(|argument| identities.get_value(*argument))
+            .map(|incoming| {
+                let GenericLIRIncomingOperand::Value(value) = incoming else {
+                    panic!("an ordinary specialized edge retains only SSA values")
+                };
+                TypeSpecializedIncomingOperand::Value(identities.get_value(*value))
+            })
             .collect::<Vec<_>>(),
     );
+}
+
+/// Checks a switch destination's preserved value-or-payload provenance.
+fn assert_specialized_switch_destination_alignment(
+    actual: &TypeSpecializedBranchDestination,
+    source: &GenericLIRBranchDestination,
+    planned: &PlannedEnumSwitchCaseGroup,
+    enumeration: TypeSpecializedEnumID,
+    identities: &InstanceIdentityMap,
+) {
+    assert_eq!(actual.target, identities.get_block(source.target()));
+    assert_eq!(source.incoming().len(), planned.incoming.len());
+    let expected = source
+        .incoming()
+        .iter()
+        .zip(&planned.incoming)
+        .map(|(source, planned)| match (source, planned) {
+            (GenericLIRIncomingOperand::Value(source), PlannedIncomingOperand::Value(planned)) => {
+                assert_eq!(source, planned);
+                TypeSpecializedIncomingOperand::Value(identities.get_value(*source))
+            }
+            (
+                GenericLIRIncomingOperand::Payload(source),
+                PlannedIncomingOperand::Payload(planned),
+            ) => {
+                assert_eq!(source, planned);
+                TypeSpecializedIncomingOperand::Payload(TypeSpecializedEnumPayloadSlotID::new(
+                    TypeSpecializedEnumCaseID::new(enumeration, source.case().ordinal()),
+                    source.ordinal(),
+                ))
+            }
+            _ => panic!("a specialized switch destination preserves planned provenance"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual.incoming, expected);
 }
 
 /// Returns the source binding spelling for declaration-backed debug metadata.
@@ -3620,7 +3725,7 @@ mod tests {
             };
             assert_eq!(true_destination.target, join.id);
             assert_eq!(
-                true_destination.arguments[0].index(),
+                specialized_incoming_value(&true_destination.incoming[0]).index(),
                 source_left.value().index()
             );
 
@@ -3631,7 +3736,7 @@ mod tests {
             };
             assert_eq!(false_destination.target, join.id);
             assert_eq!(
-                false_destination.arguments[0].index(),
+                specialized_incoming_value(&false_destination.incoming[0]).index(),
                 source_right.value().index()
             );
 
@@ -3666,10 +3771,13 @@ mod tests {
 
         assert_eq!(destination.target.index(), source_header.id().index());
         assert_eq!(
-            destination.arguments[0].index(),
+            specialized_incoming_value(&destination.incoming[0]).index(),
             source_next.result().index()
         );
-        assert_eq!(destination.arguments[0], body.instructions[0].result);
+        assert_eq!(
+            specialized_incoming_value(&destination.incoming[0]),
+            body.instructions[0].result
+        );
     }
 
     #[test]
@@ -4049,5 +4157,14 @@ mod tests {
             .module_chunk()
             .unwrap_or(TokenRange::new(0, lexed.tokens().len()));
         lace_syntax::parse_module_chunk(&lexed, module_chunk).expect("test source should parse")
+    }
+
+    fn specialized_incoming_value(
+        incoming: &TypeSpecializedIncomingOperand,
+    ) -> TypeSpecializedValueID {
+        let TypeSpecializedIncomingOperand::Value(value) = incoming else {
+            panic!("the ordinary CFG fixture carries only predecessor values")
+        };
+        *value
     }
 }

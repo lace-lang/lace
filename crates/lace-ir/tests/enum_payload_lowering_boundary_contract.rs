@@ -11,12 +11,13 @@ mod kernel_environment;
 
 use kernel_environment::StandardKernelModule;
 use lace_ir::{
-    dump_type_specialized_lir, lower_checked_program, monomorphize_lir,
-    plan_monomorphic_specializations, GenericLIRBuiltinType, GenericLIRCompileTimeTermKind,
-    GenericLIRConcreteValue, GenericLIREnumDefinition, GenericLIRInstructionKind,
+    dump_lir_program, dump_monomorphic_lir, dump_monomorphization_plan, dump_type_specialized_lir,
+    lower_checked_program, monomorphize_lir, plan_monomorphic_specializations,
+    GenericLIRBuiltinType, GenericLIRCompileTimeTermKind, GenericLIRConcreteValue,
+    GenericLIREnumDefinition, GenericLIRIncomingOperand, GenericLIRInstructionKind,
     GenericLIRProgram, GenericLIRTerminatorKind, MonomorphicLIREnumDefinition,
-    MonomorphicLIRInstructionKind, MonomorphicLIRProgram, MonomorphicLIRTerminatorKind,
-    MonomorphicLIRType,
+    MonomorphicLIRIncomingOperand, MonomorphicLIRInstructionKind, MonomorphicLIRProgram,
+    MonomorphicLIRTerminatorKind, MonomorphicLIRType,
 };
 use lace_sema::check_module;
 
@@ -437,25 +438,198 @@ fn wildcard_payload_matches_switch_only_over_runtime_possible_cases() {
 }
 
 #[test]
-fn generic_lir_rejects_payload_binding_matches_before_values_can_be_erased() {
-    let text = "enum Message { case Value(Int32) }\n\
-                func read(message: Message) -> Int32 {\n\
-                    return match message { case .Value(let value): value }\n\
-                }\n";
-    let module = StandardKernelModule::parse(file!(), text);
-    let checked = check_module(module.kernel_input(), module.module())
-        .expect("payload bindings should reach checked HIR");
-    let error = lower_checked_program(&checked)
-        .expect_err("generic LIR has no payload-carrying switch edge yet");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one payload-binding use should produce one readiness diagnostic");
+fn exact_match_edges_materialize_named_payload_bindings_and_skip_wildcards() {
+    let lir = lower(PAYLOAD_BINDING_FIXTURE);
+    let message = generic_enum_named(&lir, "Message");
+    let [values, empty] = message.cases() else {
+        panic!("Message should retain Values and Empty");
+    };
+    let [number_slot, _, unit_slot] = values.payload() else {
+        panic!("Values should retain its complete ordered payload");
+    };
+
+    let read = generic_function_named(&lir, "read");
+    let values_group = read
+        .blocks()
+        .iter()
+        .find_map(|block| match block.terminator().kind() {
+            GenericLIRTerminatorKind::SwitchEnum { case_groups, .. } => case_groups
+                .iter()
+                .find(|group| group.cases() == [values.id()]),
+            _ => None,
+        })
+        .expect("read should dispatch Values through one exact edge");
+    assert_eq!(
+        values_group.destination().incoming(),
+        [GenericLIRIncomingOperand::Payload(number_slot.id())],
+        "the wildcard Bool and Unit slots create no incoming operand",
+    );
+    let values_arm = read
+        .find_block(values_group.destination().target())
+        .expect("the exact Values edge should target one arm block");
+    let [number] = values_arm.parameters() else {
+        panic!("the one named payload pattern should create one arm parameter");
+    };
+    assert_eq!(number.type_(), number_slot.declared_type());
+    let GenericLIRTerminatorKind::Branch(result_edge) = values_arm.terminator().kind() else {
+        panic!("the value-producing arm should branch to its expression join");
     };
     assert_eq!(
-        diagnostic.message(),
-        "generic LIR cannot carry an enum payload binding into a match arm",
+        result_edge.incoming(),
+        [GenericLIRIncomingOperand::Value(number.value())],
+        "the arm result should use the materialized payload SSA value",
     );
-    assert_eq!(source_text(diagnostic.primary().span(), text), "let value",);
+
+    let empty_group = read
+        .blocks()
+        .iter()
+        .find_map(|block| match block.terminator().kind() {
+            GenericLIRTerminatorKind::SwitchEnum { case_groups, .. } => case_groups
+                .iter()
+                .find(|group| group.cases() == [empty.id()]),
+            _ => None,
+        })
+        .expect("read should dispatch Empty through one exact edge");
+    assert!(empty_group.destination().incoming().is_empty());
+
+    let read_unit = generic_function_named(&lir, "readUnit");
+    let unit_group = read_unit
+        .blocks()
+        .iter()
+        .find_map(|block| match block.terminator().kind() {
+            GenericLIRTerminatorKind::SwitchEnum { case_groups, .. } => case_groups
+                .iter()
+                .find(|group| group.cases() == [values.id()]),
+            _ => None,
+        })
+        .expect("readUnit should retain one exact Values edge");
+    assert_eq!(
+        unit_group.destination().incoming(),
+        [GenericLIRIncomingOperand::Payload(unit_slot.id())],
+        "Unit remains a logical payload binding despite requiring no physical bits",
+    );
+    let unit_arm = read_unit
+        .find_block(unit_group.destination().target())
+        .expect("the Unit payload edge should target one arm block");
+    let [unit] = unit_arm.parameters() else {
+        panic!("one named Unit slot should create one logical arm parameter");
+    };
+    assert_builtin(&lir, unit.type_(), GenericLIRBuiltinType::Unit);
 }
+
+#[test]
+fn payload_values_coexist_with_outer_locals_and_cross_statement_joins() {
+    let lir = lower(PAYLOAD_BINDING_FIXTURE);
+    let message = generic_enum_named(&lir, "Message");
+    let [values, _] = message.cases() else {
+        panic!("Message should retain Values and Empty");
+    };
+    let update = generic_function_named(&lir, "update");
+    let values_group = update
+        .blocks()
+        .iter()
+        .find_map(|block| match block.terminator().kind() {
+            GenericLIRTerminatorKind::SwitchEnum { case_groups, .. } => case_groups
+                .iter()
+                .find(|group| group.cases() == [values.id()]),
+            _ => None,
+        })
+        .expect("update should retain one exact Values edge");
+    let values_arm = update
+        .find_block(values_group.destination().target())
+        .expect("the payload edge should target one statement arm");
+    let [payload_value] = values_arm.parameters() else {
+        panic!("the statement arm should materialize its one named slot");
+    };
+    let GenericLIRTerminatorKind::Branch(join_edge) = values_arm.terminator().kind() else {
+        panic!("the continuing statement arm should branch to its outer-local join");
+    };
+    assert_eq!(
+        join_edge.incoming(),
+        [GenericLIRIncomingOperand::Value(payload_value.value())],
+        "the arm-local payload value may become the next version of an outer local",
+    );
+}
+
+#[test]
+fn payload_incoming_operands_survive_planning_specialization_and_sealing() {
+    let lir = lower(PAYLOAD_BINDING_FIXTURE);
+    let plan = plan_monomorphic_specializations(&lir)
+        .expect("closed payload bindings should enter the specialization plan");
+    let generic_dump = dump_lir_program(&lir);
+    let plan_dump = dump_monomorphization_plan(&lir, &plan);
+    let specialized_dump = dump_type_specialized_lir(&lir, &plan);
+    assert!(generic_dump.contains("payload Message.Values[0]"));
+    assert!(plan_dump.contains("payload Message.Values[0]"));
+    assert!(specialized_dump.contains("payload Message@enum<0>.Values[0]"));
+
+    let program = monomorphize_lir(&lir)
+        .expect("payload-carrying logical switch edges should reach sealed LIR");
+    let message = monomorphic_enum_named(&program, "Message");
+    let [values, _] = message.cases() else {
+        panic!("sealed Message should retain Values and Empty");
+    };
+    let [number_slot, _, unit_slot] = values.payload() else {
+        panic!("sealed Values should retain its complete payload");
+    };
+    let read = monomorphic_function_named(&program, "read");
+    let read_group = read
+        .blocks()
+        .iter()
+        .find_map(|block| match block.terminator().kind() {
+            MonomorphicLIRTerminatorKind::SwitchEnum { case_groups, .. } => case_groups
+                .iter()
+                .find(|group| group.cases() == [values.id()]),
+            _ => None,
+        })
+        .expect("sealed read should retain its exact Values edge");
+    assert_eq!(
+        read_group.destination().incoming(),
+        [MonomorphicLIRIncomingOperand::Payload(number_slot.id())],
+    );
+
+    let read_unit = monomorphic_function_named(&program, "readUnit");
+    let unit_group = read_unit
+        .blocks()
+        .iter()
+        .find_map(|block| match block.terminator().kind() {
+            MonomorphicLIRTerminatorKind::SwitchEnum { case_groups, .. } => case_groups
+                .iter()
+                .find(|group| group.cases() == [values.id()]),
+            _ => None,
+        })
+        .expect("sealed readUnit should retain its exact Values edge");
+    assert_eq!(
+        unit_group.destination().incoming(),
+        [MonomorphicLIRIncomingOperand::Payload(unit_slot.id())],
+    );
+    assert!(dump_monomorphic_lir(&program).contains("payload Message@enum<0>.Values[0]"));
+}
+
+const PAYLOAD_BINDING_FIXTURE: &str = "enum Message {\n\
+    case Values(Int32, Bool, Unit)\n\
+    case Empty\n\
+}\n\
+func read(message: Message, fallback: Int32) -> Int32 {\n\
+    return match message {\n\
+        case .Values(let value, _, _): value\n\
+        case .Empty: fallback\n\
+    }\n\
+}\n\
+func readUnit(message: Message) -> Unit {\n\
+    return match message {\n\
+        case .Values(_, _, let marker): marker\n\
+        case .Empty: ()\n\
+    }\n\
+}\n\
+func update(message: Message, seed: Int32) -> Int32 {\n\
+    var result = seed\n\
+    match message {\n\
+        case .Values(let value, _, _): result = value\n\
+        case .Empty: result = seed\n\
+    }\n\
+    return result\n\
+}\n";
 
 fn lower(text: &str) -> GenericLIRProgram {
     let module = StandardKernelModule::parse(file!(), text);

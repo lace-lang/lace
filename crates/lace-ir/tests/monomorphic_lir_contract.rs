@@ -7,9 +7,9 @@
 
 use lace_ir::{
     dump_monomorphic_lir, monomorphize_lir, GenericLIRProgram, MonomorphicLIRCallable,
-    MonomorphicLIRFunction, MonomorphicLIRFunctionOrigin, MonomorphicLIRInstructionKind,
-    MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram, MonomorphicLIRTerminatorKind,
-    MonomorphicLIRType,
+    MonomorphicLIRFunction, MonomorphicLIRFunctionOrigin, MonomorphicLIRIncomingOperand,
+    MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram,
+    MonomorphicLIRTerminatorKind, MonomorphicLIRType,
 };
 use lace_literate::TokenRange;
 use lace_sema::{
@@ -102,9 +102,9 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                 MonomorphicLIRTerminatorKind::Branch(destination) => {
                     assert_eq!(destination.target().function(), function.id());
                     assert!(destination
-                        .arguments()
+                        .incoming()
                         .iter()
-                        .all(|argument| argument.function() == function.id()));
+                        .all(|incoming| incoming_belongs_to_edge(&program, function, incoming)));
                 }
                 MonomorphicLIRTerminatorKind::ConditionalBranch {
                     condition,
@@ -114,10 +114,9 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                     assert_eq!(condition.function(), function.id());
                     for destination in [true_destination, false_destination] {
                         assert_eq!(destination.target().function(), function.id());
-                        assert!(destination
-                            .arguments()
-                            .iter()
-                            .all(|argument| argument.function() == function.id()));
+                        assert!(destination.incoming().iter().all(|incoming| {
+                            incoming_belongs_to_edge(&program, function, incoming)
+                        }));
                     }
                 }
                 MonomorphicLIRTerminatorKind::SwitchEnum {
@@ -131,11 +130,9 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                             .iter()
                             .all(|case| { program.enum_case(*case).is_some() }));
                         assert_eq!(group.destination().target().function(), function.id());
-                        assert!(group
-                            .destination()
-                            .arguments()
-                            .iter()
-                            .all(|argument| argument.function() == function.id()));
+                        assert!(group.destination().incoming().iter().all(|incoming| {
+                            incoming_belongs_to_edge(&program, function, incoming)
+                        }));
                     }
                 }
                 MonomorphicLIRTerminatorKind::Unreachable { source } => {
@@ -154,6 +151,17 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
             !dump.contains(forbidden),
             "sealed dump must not contain residual `{forbidden}` state:\n{dump}"
         );
+    }
+}
+
+fn incoming_belongs_to_edge(
+    program: &MonomorphicLIRProgram,
+    function: &MonomorphicLIRFunction,
+    incoming: &MonomorphicLIRIncomingOperand,
+) -> bool {
+    match incoming {
+        MonomorphicLIRIncomingOperand::Value(value) => value.function() == function.id(),
+        MonomorphicLIRIncomingOperand::Payload(slot) => program.enum_payload_slot(*slot).is_some(),
     }
 }
 

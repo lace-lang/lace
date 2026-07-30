@@ -18,6 +18,18 @@ const SOURCE: &str = "enum Left { case Same; case Other }\n\
          }\n\
      }\n";
 
+const PAYLOAD_SWITCH_SOURCE: &str = "enum Choice {\n\
+        case Pair(Int32, Bool)\n\
+        case Other(Int32)\n\
+        case Empty\n\
+    }\n\
+    func read(choice: Choice, fallback: Int32) -> Int32 {\n\
+        return match choice {\n\
+            case .Pair(let value, let marker): value\n\
+            default: fallback\n\
+        }\n\
+    }\n";
+
 #[test]
 #[should_panic(expected = "a sealed enum retains every indexed case")]
 fn a_missing_definition_case_suffix_is_rejected() {
@@ -164,14 +176,14 @@ fn a_sealed_switch_rejects_a_non_enum_scrutinee() {
 }
 
 #[test]
-#[should_panic(expected = "a sealed branch supplies exactly one argument per target parameter")]
+#[should_panic(expected = "a sealed enum-switch edge supplies one operand per target parameter")]
 fn a_sealed_switch_edge_rejects_extra_arguments() {
     let mut program = fixture();
     let value = function_named(&program, "classify").parameters[0].value;
     switch_groups_mut(&mut program)[0]
         .destination
-        .arguments
-        .push(value);
+        .incoming
+        .push(MonomorphicLIRIncomingOperand::Value(value));
 
     program.assert_structural_invariants();
 }
@@ -183,6 +195,119 @@ fn sealed_unreachable_rejects_an_inhabited_enum_source() {
     let value = function_named(&program, "classify").parameters[0].value;
     switch_block_mut(&mut program).terminator.kind =
         MonomorphicLIRTerminatorKind::Unreachable { source: value };
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "only a singleton exact-case sealed edge may produce payload")]
+fn sealed_payloads_are_rejected_on_multi_case_fallback_edges() {
+    let mut program = payload_switch_fixture();
+    let groups = switch_groups_named_mut(&mut program, "read");
+    let payload_index = groups
+        .iter()
+        .position(|group| !group.destination.incoming.is_empty())
+        .expect("the exact Pair arm receives payload values");
+    let fallback_index = usize::from(payload_index == 0);
+    let fallback = groups.remove(fallback_index);
+    let payload_index = if fallback_index < payload_index {
+        payload_index - 1
+    } else {
+        payload_index
+    };
+    groups[payload_index].cases.extend(fallback.cases);
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a sealed switch payload belongs to its selected exact case")]
+fn sealed_payloads_cannot_name_slots_from_another_case() {
+    let mut program = payload_switch_fixture();
+    let other_slot = enum_named(&program, "Choice")
+        .cases
+        .iter()
+        .find(|case| case.name == "Other")
+        .expect("the fixture contains Choice.Other")
+        .payload[0]
+        .id;
+    payload_switch_group_mut(&mut program).destination.incoming[0] =
+        MonomorphicLIRIncomingOperand::Payload(other_slot);
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "sealed switch payload operands retain declaration-slot order")]
+fn sealed_payloads_retain_declaration_order() {
+    let mut program = payload_switch_fixture();
+    let target = payload_switch_group_mut(&mut program).destination.target;
+    payload_switch_group_mut(&mut program)
+        .destination
+        .incoming
+        .swap(0, 1);
+    function_named_mut(&mut program, "read")
+        .blocks
+        .iter_mut()
+        .find(|block| block.id == target)
+        .expect("the payload arm target belongs to read")
+        .parameters
+        .swap(0, 1);
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a sealed switch incoming operand has its target parameter's exact type")]
+fn sealed_payloads_match_their_arm_parameter_types() {
+    let mut program = payload_switch_fixture();
+    let target = payload_switch_group_mut(&mut program).destination.target;
+    let block = function_named_mut(&mut program, "read")
+        .blocks
+        .iter_mut()
+        .find(|block| block.id == target)
+        .expect("the payload arm target belongs to read");
+    block.parameters[0].type_ = block.parameters[1].type_;
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "an ordinary sealed edge carries only existing SSA values")]
+fn ordinary_sealed_branches_cannot_claim_to_produce_payloads() {
+    let mut program = payload_switch_fixture();
+    let payload = payload_switch_group_mut(&mut program).destination.incoming[0];
+    let destination = function_named_mut(&mut program, "read")
+        .blocks
+        .iter_mut()
+        .find_map(|block| match &mut block.terminator.kind {
+            MonomorphicLIRTerminatorKind::Branch(destination)
+                if !destination.incoming.is_empty() =>
+            {
+                Some(destination)
+            }
+            _ => None,
+        })
+        .expect("a continuing value arm branches to the expression join");
+    destination.incoming[0] = payload;
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a sealed block parameter is used only where its block dominates")]
+fn sealed_switch_values_must_exist_before_the_edge() {
+    let mut program = payload_switch_fixture();
+    let target = payload_switch_group_mut(&mut program).destination.target;
+    let parameter = function_named(&program, "read")
+        .blocks
+        .iter()
+        .find(|block| block.id == target)
+        .expect("the payload arm target belongs to read")
+        .parameters[0]
+        .value;
+    payload_switch_group_mut(&mut program).destination.incoming[0] =
+        MonomorphicLIRIncomingOperand::Value(parameter);
 
     program.assert_structural_invariants();
 }
@@ -252,6 +377,17 @@ fn function_named<'program>(
         .unwrap_or_else(|| panic!("fixture should contain function `{name}`"))
 }
 
+fn function_named_mut<'program>(
+    program: &'program mut MonomorphicLIRProgram,
+    name: &str,
+) -> &'program mut MonomorphicLIRFunction {
+    program
+        .functions
+        .iter_mut()
+        .find(|function| function.display_name == name)
+        .unwrap_or_else(|| panic!("fixture should contain function `{name}`"))
+}
+
 fn switch_block_mut(program: &mut MonomorphicLIRProgram) -> &mut MonomorphicLIRBlock {
     program
         .functions
@@ -280,6 +416,37 @@ fn switch_groups_mut(
     case_groups
 }
 
+fn switch_groups_named_mut<'program>(
+    program: &'program mut MonomorphicLIRProgram,
+    function_name: &str,
+) -> &'program mut Vec<MonomorphicLIREnumSwitchCaseGroup> {
+    let function = function_named_mut(program, function_name);
+    let block = function
+        .blocks
+        .iter_mut()
+        .find(|block| {
+            matches!(
+                block.terminator.kind,
+                MonomorphicLIRTerminatorKind::SwitchEnum { .. }
+            )
+        })
+        .unwrap_or_else(|| panic!("`{function_name}` contains one enum switch"));
+    let MonomorphicLIRTerminatorKind::SwitchEnum { case_groups, .. } = &mut block.terminator.kind
+    else {
+        unreachable!("the helper selected an enum switch")
+    };
+    case_groups
+}
+
+fn payload_switch_group_mut(
+    program: &mut MonomorphicLIRProgram,
+) -> &mut MonomorphicLIREnumSwitchCaseGroup {
+    switch_groups_named_mut(program, "read")
+        .iter_mut()
+        .find(|group| !group.destination.incoming.is_empty())
+        .expect("the exact Pair arm receives payload values")
+}
+
 fn fixture() -> MonomorphicLIRProgram {
     lower_fixture("monomorphic-enum-validation.lace", SOURCE)
 }
@@ -291,6 +458,13 @@ fn payload_fixture() -> MonomorphicLIRProgram {
          func make_payload(value: Int32, marker: Bool) -> Choice {\n\
              return Choice.Pair(value, marker)\n\
          }\n",
+    )
+}
+
+fn payload_switch_fixture() -> MonomorphicLIRProgram {
+    lower_fixture(
+        "monomorphic-enum-payload-switch-validation.lace",
+        PAYLOAD_SWITCH_SOURCE,
     )
 }
 

@@ -146,7 +146,7 @@ fn conditional_assignments_inside_a_statement_scrap_feed_the_backedge() {
         block_named(function, "while.0.header").id()
     );
     assert_eq!(
-        backedge.arguments(),
+        existing_edge_values(backedge),
         &[joined_current.value(), false_value.result()]
     );
     assert_ne!(joined_current.value(), header_current.value());
@@ -264,7 +264,20 @@ fn assert_destination(
     expected_arguments: &[GenericLIRValueID],
 ) {
     assert_eq!(destination.target(), expected_block.id());
-    assert_eq!(destination.arguments(), expected_arguments);
+    assert_eq!(existing_edge_values(destination), expected_arguments);
+}
+
+fn existing_edge_values(destination: &GenericLIRBranchDestination) -> Vec<GenericLIRValueID> {
+    destination
+        .incoming()
+        .iter()
+        .map(|incoming| {
+            let lace_ir::GenericLIRIncomingOperand::Value(value) = incoming else {
+                panic!("an ordinary loop edge carries only predecessor values")
+            };
+            *value
+        })
+        .collect()
 }
 
 fn assert_return(block: &GenericLIRBlock, expected_value: GenericLIRValueID) {

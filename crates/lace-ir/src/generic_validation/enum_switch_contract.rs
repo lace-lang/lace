@@ -17,6 +17,18 @@ const SOURCE: &str = "enum Direction { case North; case South; case East }\n\
         }\n\
     }\n";
 
+const PAYLOAD_SOURCE: &str = "enum Choice {\n\
+        case Pair(Int32, Bool)\n\
+        case Other(Int32)\n\
+        case Empty\n\
+    }\n\
+    func read(choice: Choice, fallback: Int32) -> Int32 {\n\
+        return match choice {\n\
+            case .Pair(let value, let marker): value\n\
+            default: fallback\n\
+        }\n\
+    }\n";
+
 #[test]
 #[should_panic(expected = "an enum switch covers every runtime-possible case exactly once")]
 fn a_switch_missing_one_private_case_is_rejected() {
@@ -88,16 +100,14 @@ fn a_switch_scrutinee_with_a_non_enum_type_is_rejected() {
 }
 
 #[test]
-#[should_panic(
-    expected = "a generic LIR branch supplies exactly one argument per target parameter"
-)]
+#[should_panic(expected = "an enum-switch edge supplies exactly one operand per target parameter")]
 fn a_switch_edge_with_extra_arguments_is_rejected() {
     let (program, mut function) = fixture();
     let value = function.parameters()[0].value();
     switch_groups_mut(&mut function)[0]
         .destination
-        .arguments
-        .push(value);
+        .incoming
+        .push(crate::GenericLIRIncomingOperand::Value(value));
 
     assert_function_is_well_formed(&program, &function);
 }
@@ -109,6 +119,117 @@ fn unreachable_cannot_claim_an_inhabited_enum_value() {
     function.blocks[0].terminator.kind = GenericLIRTerminatorKind::Unreachable {
         source: function.parameters()[0].value(),
     };
+
+    assert_function_is_well_formed(&program, &function);
+}
+
+#[test]
+#[should_panic(expected = "only a singleton exact-case enum-switch edge may produce payload")]
+fn a_payload_operand_is_rejected_on_a_multi_case_fallback_edge() {
+    let (program, mut function) = payload_fixture();
+    let groups = switch_groups_mut(&mut function);
+    let payload_index = groups
+        .iter()
+        .position(|group| !group.destination.incoming.is_empty())
+        .expect("the exact Pair arm receives payload values");
+    let fallback_index = usize::from(payload_index == 0);
+    let fallback = groups.remove(fallback_index);
+    let payload_index = if fallback_index < payload_index {
+        payload_index - 1
+    } else {
+        payload_index
+    };
+    groups[payload_index].cases.extend(fallback.cases);
+
+    assert_function_is_well_formed(&program, &function);
+}
+
+#[test]
+#[should_panic(expected = "an enum-switch payload operand belongs to its selected exact case")]
+fn a_payload_operand_cannot_name_a_slot_from_another_case() {
+    let (program, mut function) = payload_fixture();
+    let other_slot = enum_named(&program, "Choice")
+        .cases()
+        .iter()
+        .find(|case| case.name() == "Other")
+        .expect("the fixture contains Choice.Other")
+        .payload()[0]
+        .id();
+    payload_group_mut(&mut function).destination.incoming[0] =
+        GenericLIRIncomingOperand::Payload(other_slot);
+
+    assert_function_is_well_formed(&program, &function);
+}
+
+#[test]
+#[should_panic(expected = "enum-switch payload operands retain declaration-slot order")]
+fn payload_operands_cannot_reorder_named_slots() {
+    let (program, mut function) = payload_fixture();
+    let target = payload_group_mut(&mut function).destination.target;
+    payload_group_mut(&mut function)
+        .destination
+        .incoming
+        .swap(0, 1);
+    function
+        .blocks
+        .iter_mut()
+        .find(|block| block.id == target)
+        .expect("the payload arm target belongs to read")
+        .parameters
+        .swap(0, 1);
+
+    assert_function_is_well_formed(&program, &function);
+}
+
+#[test]
+#[should_panic(expected = "an enum-switch incoming operand has its target parameter's exact type")]
+fn a_payload_operand_must_match_its_arm_parameter_type() {
+    let (program, mut function) = payload_fixture();
+    let target = payload_group_mut(&mut function).destination.target;
+    let block = function
+        .blocks
+        .iter_mut()
+        .find(|block| block.id == target)
+        .expect("the payload arm target belongs to read");
+    block.parameters[0].type_ = block.parameters[1].type_;
+
+    assert_function_is_well_formed(&program, &function);
+}
+
+#[test]
+#[should_panic(expected = "an ordinary generic LIR edge carries only existing SSA values")]
+fn an_ordinary_branch_cannot_claim_to_produce_a_payload() {
+    let (program, mut function) = payload_fixture();
+    let payload = payload_group_mut(&mut function).destination.incoming[0];
+    let destination = function
+        .blocks
+        .iter_mut()
+        .find_map(|block| match &mut block.terminator.kind {
+            GenericLIRTerminatorKind::Branch(destination) if !destination.incoming.is_empty() => {
+                Some(destination)
+            }
+            _ => None,
+        })
+        .expect("a continuing value arm branches to the expression join");
+    destination.incoming[0] = payload;
+
+    assert_function_is_well_formed(&program, &function);
+}
+
+#[test]
+#[should_panic(expected = "a block parameter is used only where its block dominates")]
+fn a_switch_value_operand_must_exist_before_the_edge() {
+    let (program, mut function) = payload_fixture();
+    let target = payload_group_mut(&mut function).destination.target;
+    let parameter = function
+        .blocks
+        .iter()
+        .find(|block| block.id == target)
+        .expect("the payload arm target belongs to read")
+        .parameters[0]
+        .value;
+    payload_group_mut(&mut function).destination.incoming[0] =
+        GenericLIRIncomingOperand::Value(parameter);
 
     assert_function_is_well_formed(&program, &function);
 }
@@ -138,6 +259,42 @@ fn fixture() -> (GenericLIRProgram, GenericLIRFunction) {
         .expect("the fixture contains classify")
         .clone();
     (program, function)
+}
+
+fn payload_fixture() -> (GenericLIRProgram, GenericLIRFunction) {
+    let fixture = crate::semantic_test_support::StandardKernelModule::parse(
+        "generic-enum-payload-switch-validation.lace",
+        PAYLOAD_SOURCE,
+    );
+    let checked = lace_sema::check_module(fixture.kernel_input(), fixture.module())
+        .expect("the payload switch fixture should pass semantic checking");
+    let program =
+        crate::lower_checked_program(&checked).expect("the fixture should reach generic LIR");
+    let function = program
+        .functions()
+        .iter()
+        .find(|function| declaration_name(&program, function.declaration()) == "read")
+        .expect("the fixture contains read")
+        .clone();
+    (program, function)
+}
+
+fn enum_named<'program>(
+    program: &'program GenericLIRProgram,
+    name: &str,
+) -> &'program crate::GenericLIREnumDefinition {
+    program
+        .enum_definitions()
+        .iter()
+        .find(|definition| declaration_name(program, definition.declaration()) == name)
+        .unwrap_or_else(|| panic!("fixture should contain enum `{name}`"))
+}
+
+fn payload_group_mut(function: &mut GenericLIRFunction) -> &mut GenericLIREnumSwitchCaseGroup {
+    switch_groups_mut(function)
+        .iter_mut()
+        .find(|group| !group.destination.incoming.is_empty())
+        .expect("the exact Pair arm receives payload values")
 }
 
 fn declaration_name(program: &GenericLIRProgram, declaration: GenericLIRDeclarationID) -> &str {

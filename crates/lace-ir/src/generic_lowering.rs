@@ -21,11 +21,10 @@
 //! # Approach
 //!
 //! [`lower_checked_program`] first consults semantic runtime readiness for
-//! concrete non-generic structs and for checked constructs whose payload flow
-//! is not yet representable. Enum definitions and construction cross through
-//! owner-qualified case and payload-slot identities; payload-binding matches
-//! remain outside this checkpoint because their CFG edges must carry extracted
-//! values explicitly. Generic structs cross the boundary as
+//! concrete non-generic structs. Enum definitions, construction, and exact-case
+//! payload bindings cross through owner-qualified case and slot identities;
+//! switch edges distinguish existing SSA values from payload values produced
+//! by selecting one exact case. Generic structs cross the boundary as
 //! binder-bearing templates:
 //! their eventual runtime shape depends
 //! on the closed application selected by a reachable use, so the specialization
@@ -118,11 +117,6 @@ pub fn lower_checked_program(
 
 /// Returns diagnostics for checked constructs generic LIR cannot represent.
 ///
-/// Enum definitions and direct construction are lossless at this boundary.
-/// Payload-binding match patterns remain a function-body capability gap: until
-/// switch edges can carry extracted values, accepting one would publish an arm
-/// local without any defining SSA value.
-///
 /// Struct readiness remains transitive: several enclosing structs may report
 /// the same unsupported type contained by one terminal field. Tuple layers are
 /// transparent in the retained nominal field path, so the leaf need not be the
@@ -133,8 +127,6 @@ pub fn lower_checked_program(
 fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
     let mut diagnosed_terminal_fields = HashSet::new();
     let mut diagnostics = Vec::new();
-
-    diagnostics.extend(enum_payload_match_readiness_diagnostics(program));
 
     for definition in program.structs().definitions() {
         let signature = program
@@ -214,182 +206,6 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
     }
 
     diagnostics
-}
-
-/// Finds checked match bindings whose values require payload-carrying edges.
-///
-/// Definition and construction lowering can preserve payload products without
-/// extracting them. A binding pattern is different: the selected switch edge
-/// must define the arm-local SSA value before the body can read it. This
-/// traversal rejects exactly those uses at the atomic lowering boundary,
-/// leaving wildcard payload patterns available because they introduce no
-/// runtime value.
-fn enum_payload_match_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-    for (_, function) in program.function_definitions() {
-        collect_enum_payload_match_diagnostics_from_block(function.body(), &mut diagnostics);
-    }
-    diagnostics
-}
-
-fn collect_enum_payload_match_diagnostics_from_block(
-    block: &HIRBlock,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    for statement in block.statements() {
-        match statement {
-            HIRStatement::Expression(statement) => {
-                collect_enum_payload_match_diagnostics_from_expression(
-                    statement.expression(),
-                    diagnostics,
-                );
-            }
-            HIRStatement::Binding(binding) => {
-                collect_enum_payload_match_diagnostics_from_expression(
-                    binding.initializer(),
-                    diagnostics,
-                );
-            }
-            HIRStatement::Assignment(assignment) => {
-                collect_enum_payload_match_diagnostics_from_expression(
-                    assignment.value(),
-                    diagnostics,
-                );
-            }
-            HIRStatement::Conditional(conditional) => {
-                for arm in conditional.arms() {
-                    collect_enum_payload_match_diagnostics_from_expression(
-                        arm.condition(),
-                        diagnostics,
-                    );
-                    collect_enum_payload_match_diagnostics_from_block(arm.body(), diagnostics);
-                }
-                if let Some(else_block) = conditional.else_block() {
-                    collect_enum_payload_match_diagnostics_from_block(else_block, diagnostics);
-                }
-            }
-            HIRStatement::Match(matched) => {
-                collect_enum_payload_match_diagnostics_from_expression(
-                    matched.scrutinee(),
-                    diagnostics,
-                );
-                for arm in matched.arms() {
-                    collect_enum_payload_binding_pattern_diagnostics(arm.pattern(), diagnostics);
-                    collect_enum_payload_match_diagnostics_from_block(arm.body(), diagnostics);
-                }
-            }
-            HIRStatement::While(loop_statement) => {
-                collect_enum_payload_match_diagnostics_from_expression(
-                    loop_statement.condition(),
-                    diagnostics,
-                );
-                collect_enum_payload_match_diagnostics_from_block(
-                    loop_statement.body(),
-                    diagnostics,
-                );
-            }
-            HIRStatement::Return(returned) => {
-                collect_enum_payload_match_diagnostics_from_expression(
-                    returned.expression(),
-                    diagnostics,
-                );
-            }
-            HIRStatement::ScrapReference(scrap) => {
-                for body in scrap.definition_bodies() {
-                    collect_enum_payload_match_diagnostics_from_block(body, diagnostics);
-                }
-            }
-        }
-    }
-}
-
-fn collect_enum_payload_match_diagnostics_from_expression(
-    expression: &HIRExpression,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    match expression {
-        HIRExpression::Error(_)
-        | HIRExpression::Unit(_)
-        | HIRExpression::BooleanLiteral(_)
-        | HIRExpression::IntegerLiteral(_)
-        | HIRExpression::PlaceRead(_)
-        | HIRExpression::ParameterReference(_) => {}
-        HIRExpression::Call(call) => {
-            for argument in call.arguments() {
-                collect_enum_payload_match_diagnostics_from_expression(argument, diagnostics);
-            }
-        }
-        HIRExpression::StructConstruction(construction) => {
-            for initializer in construction.initializers() {
-                collect_enum_payload_match_diagnostics_from_expression(
-                    initializer.value(),
-                    diagnostics,
-                );
-            }
-        }
-        HIRExpression::EnumCaseConstruction(construction) => {
-            for initializer in construction.initializers() {
-                collect_enum_payload_match_diagnostics_from_expression(
-                    initializer.value(),
-                    diagnostics,
-                );
-            }
-        }
-        HIRExpression::Match(matched) => {
-            collect_enum_payload_match_diagnostics_from_expression(
-                matched.scrutinee(),
-                diagnostics,
-            );
-            for arm in matched.arms() {
-                collect_enum_payload_binding_pattern_diagnostics(arm.pattern(), diagnostics);
-                collect_enum_payload_match_diagnostics_from_expression(
-                    arm.expression(),
-                    diagnostics,
-                );
-            }
-        }
-        HIRExpression::StoredFieldProjection(projection) => {
-            collect_enum_payload_match_diagnostics_from_expression(projection.base(), diagnostics);
-        }
-        HIRExpression::TupleElementProjection(projection) => {
-            collect_enum_payload_match_diagnostics_from_expression(projection.base(), diagnostics);
-        }
-        HIRExpression::Tuple(tuple) => {
-            for element in tuple.elements() {
-                collect_enum_payload_match_diagnostics_from_expression(element, diagnostics);
-            }
-        }
-        HIRExpression::Coercion(coercion) => {
-            collect_enum_payload_match_diagnostics_from_expression(coercion.operand(), diagnostics);
-        }
-    }
-}
-
-fn collect_enum_payload_binding_pattern_diagnostics(
-    pattern: &lace_sema::HIRMatchPattern,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    let Some(payload) = pattern.payload() else {
-        return;
-    };
-    for pattern in payload {
-        if pattern.binding().is_none() {
-            continue;
-        }
-        diagnostics.push(
-            Diagnostic::new(
-                Severity::Error,
-                "generic LIR cannot carry an enum payload binding into a match arm",
-                Label::new(
-                    pattern.span(),
-                    "this binding requires an extracted payload value on the selected switch edge",
-                ),
-            )
-            .with_note(
-                "enum payload definitions and construction are preserved; payload-carrying match edges remain a compiler capability limitation",
-            ),
-        );
-    }
 }
 
 type RequirementKey = (DeclContentID, usize);

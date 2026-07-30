@@ -39,9 +39,10 @@
 //! happen to be ordered for presentation. Each block identity combines the
 //! exact monomorphic function with the stable index of its specialized source
 //! block. Branches name those identities directly, and block parameters pair
-//! with the ordered arguments on each incoming edge. Sealing predeclares all
-//! block and value identities before it translates any body, so forward edges,
-//! backedges, and reordered block vectors all use the same exact mapping.
+//! with the ordered value-or-payload operands on each incoming edge. Sealing
+//! predeclares all block and value identities before it translates any body, so
+//! forward edges, backedges, and reordered block vectors all use the same exact
+//! mapping.
 //!
 //! Target-owned values retain their logical C or POSIX identity in this graph.
 //! The program owns the exact target description selected before semantic
@@ -68,10 +69,10 @@ use crate::type_specialization::{
     TypeSpecializedEnumCaseID, TypeSpecializedEnumDefinition, TypeSpecializedEnumID,
     TypeSpecializedEnumPayloadSlotID, TypeSpecializedExternalCallable, TypeSpecializedFieldID,
     TypeSpecializedForeignFunction, TypeSpecializedFunction, TypeSpecializedFunctionID,
-    TypeSpecializedInstruction, TypeSpecializedInstructionKind, TypeSpecializedStructConstructorID,
-    TypeSpecializedStructDefinition, TypeSpecializedStructID, TypeSpecializedTargetOperation,
-    TypeSpecializedTerminator, TypeSpecializedTerminatorKind, TypeSpecializedType,
-    TypeSpecializedValueID,
+    TypeSpecializedIncomingOperand, TypeSpecializedInstruction, TypeSpecializedInstructionKind,
+    TypeSpecializedStructConstructorID, TypeSpecializedStructDefinition, TypeSpecializedStructID,
+    TypeSpecializedTargetOperation, TypeSpecializedTerminator, TypeSpecializedTerminatorKind,
+    TypeSpecializedType, TypeSpecializedValueID,
 };
 use crate::{
     plan_monomorphic_specializations, CanonicalSpecializationTermID,
@@ -1796,7 +1797,7 @@ impl MonomorphicLIRTerminator {
 pub enum MonomorphicLIRTerminatorKind {
     /// Returns a function-local SSA value to the caller.
     Return(MonomorphicLIRValueID),
-    /// Transfers control and ordered arguments to one exact block.
+    /// Transfers control and ordered operands to one exact block.
     Branch(MonomorphicLIRBranchDestination),
     /// Selects one of two distinct destinations from a canonical Bool value.
     ConditionalBranch {
@@ -1842,11 +1843,20 @@ impl MonomorphicLIREnumSwitchCaseGroup {
     }
 }
 
-/// One control-flow edge and the ordered SSA arguments it supplies.
+/// One control-flow edge and the ordered incoming operands it supplies.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MonomorphicLIRBranchDestination {
     target: MonomorphicLIRBlockID,
-    arguments: Vec<MonomorphicLIRValueID>,
+    incoming: Vec<MonomorphicLIRIncomingOperand>,
+}
+
+/// The sealed origin of one destination block parameter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MonomorphicLIRIncomingOperand {
+    /// One SSA value already available in the predecessor block.
+    Value(MonomorphicLIRValueID),
+    /// One logical payload slot produced by an exact enum-switch edge.
+    Payload(MonomorphicLIREnumPayloadSlotID),
 }
 
 impl MonomorphicLIRBranchDestination {
@@ -1855,9 +1865,9 @@ impl MonomorphicLIRBranchDestination {
         self.target
     }
 
-    /// Returns arguments paired positionally with the target's parameters.
-    pub fn arguments(&self) -> &[MonomorphicLIRValueID] {
-        &self.arguments
+    /// Returns operands paired positionally with the target's parameters.
+    pub fn incoming(&self) -> &[MonomorphicLIRIncomingOperand] {
+        &self.incoming
     }
 }
 
@@ -2439,7 +2449,7 @@ fn seal_block(
 ) -> Result<MonomorphicLIRBlock, MonomorphizationError> {
     // A block parameter's type is already closed under this exact function
     // instance. Sealing admits only runtime types and preserves its value ID so
-    // that incoming edge arguments remain positionally meaningful.
+    // that incoming edge operands remain positionally meaningful.
     //
     let parameters = block
         .parameters
@@ -2681,7 +2691,11 @@ fn seal_terminator(
                                 .get_enum_case(body_sealing.draft, *case)
                         })
                         .collect(),
-                    destination: identities.seal_destination(&group.destination),
+                    destination: identities.seal_enum_switch_destination(
+                        &group.destination,
+                        body_sealing.draft,
+                        body_sealing.type_identities,
+                    ),
                 })
                 .collect(),
         },
@@ -3014,17 +3028,48 @@ impl MonomorphicFunctionIdentityMap {
             .expect("every specialized value reference names a declared SSA definition")
     }
 
-    /// Seals one edge by resolving its target and arguments through the inventory.
+    /// Seals an ordinary edge through the block/value identity inventory.
     fn seal_destination(
         &self,
         source: &TypeSpecializedBranchDestination,
     ) -> MonomorphicLIRBranchDestination {
         MonomorphicLIRBranchDestination {
             target: self.get_block(source.target),
-            arguments: source
-                .arguments
+            incoming: source
+                .incoming
                 .iter()
-                .map(|argument| self.get_value(*argument))
+                .map(|incoming| {
+                    let TypeSpecializedIncomingOperand::Value(value) = incoming else {
+                        panic!("an ordinary specialized edge cannot produce an enum payload")
+                    };
+                    MonomorphicLIRIncomingOperand::Value(self.get_value(*value))
+                })
+                .collect(),
+        }
+    }
+
+    /// Seals an enum-switch edge while retaining logical payload identity.
+    fn seal_enum_switch_destination(
+        &self,
+        source: &TypeSpecializedBranchDestination,
+        draft: &TypeSpecializationDraft<'_>,
+        type_identities: &MonomorphicTypeIdentityMap,
+    ) -> MonomorphicLIRBranchDestination {
+        MonomorphicLIRBranchDestination {
+            target: self.get_block(source.target),
+            incoming: source
+                .incoming
+                .iter()
+                .map(|incoming| match incoming {
+                    TypeSpecializedIncomingOperand::Value(value) => {
+                        MonomorphicLIRIncomingOperand::Value(self.get_value(*value))
+                    }
+                    TypeSpecializedIncomingOperand::Payload(slot) => {
+                        MonomorphicLIRIncomingOperand::Payload(
+                            type_identities.get_enum_payload_slot(draft, *slot),
+                        )
+                    }
+                })
                 .collect(),
         }
     }

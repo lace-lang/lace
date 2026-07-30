@@ -18,8 +18,13 @@ use crate::kernel_intrinsic_test_support::{
     type_specialized_function_named_mut, with_test_executable_binary_int32_draft,
     with_test_widening_draft,
 };
-use crate::type_specialization::{materialize_type_specializations, TypeSpecializedTerminatorKind};
-use crate::{GenericLIRFunction, GenericLIRKernelIntrinsic, GenericLIRTerminatorKind};
+use crate::type_specialization::{
+    materialize_type_specializations, TypeSpecializedIncomingOperand, TypeSpecializedTerminatorKind,
+};
+use crate::{
+    GenericLIRFunction, GenericLIRIncomingOperand, GenericLIRKernelIntrinsic,
+    GenericLIRTerminatorKind,
+};
 
 #[test]
 fn reversed_generic_diamonds_preserve_exact_identities_edges_types_and_dump_spelling() {
@@ -332,19 +337,19 @@ fn assert_terminator_mapping(
         ) => assert_destination_mapping(
             generic_destination.target().index(),
             generic_destination
-                .arguments()
+                .incoming()
                 .iter()
-                .map(|argument| argument.index()),
+                .map(generic_value_index),
             specialized_destination.target.index(),
             specialized_destination
-                .arguments
+                .incoming
                 .iter()
-                .map(|argument| argument.index()),
+                .map(specialized_value_index),
             monomorphic_destination.target().index(),
             monomorphic_destination
-                .arguments()
+                .incoming()
                 .iter()
-                .map(|argument| argument.index()),
+                .map(monomorphic_value_index),
         ),
         (
             GenericLIRTerminatorKind::ConditionalBranch {
@@ -367,41 +372,56 @@ fn assert_terminator_mapping(
             assert_eq!(specialized_condition.index(), monomorphic_condition.index());
             assert_destination_mapping(
                 generic_true.target().index(),
-                generic_true
-                    .arguments()
-                    .iter()
-                    .map(|argument| argument.index()),
+                generic_true.incoming().iter().map(generic_value_index),
                 specialized_true.target.index(),
                 specialized_true
-                    .arguments
+                    .incoming
                     .iter()
-                    .map(|argument| argument.index()),
+                    .map(specialized_value_index),
                 monomorphic_true.target().index(),
                 monomorphic_true
-                    .arguments()
+                    .incoming()
                     .iter()
-                    .map(|argument| argument.index()),
+                    .map(monomorphic_value_index),
             );
             assert_destination_mapping(
                 generic_false.target().index(),
-                generic_false
-                    .arguments()
-                    .iter()
-                    .map(|argument| argument.index()),
+                generic_false.incoming().iter().map(generic_value_index),
                 specialized_false.target.index(),
                 specialized_false
-                    .arguments
+                    .incoming
                     .iter()
-                    .map(|argument| argument.index()),
+                    .map(specialized_value_index),
                 monomorphic_false.target().index(),
                 monomorphic_false
-                    .arguments()
+                    .incoming()
                     .iter()
-                    .map(|argument| argument.index()),
+                    .map(monomorphic_value_index),
             );
         }
         _ => panic!("both publication boundaries preserve the terminator case"),
     }
+}
+
+fn generic_value_index(incoming: &GenericLIRIncomingOperand) -> usize {
+    let GenericLIRIncomingOperand::Value(value) = incoming else {
+        panic!("the ordinary diamond carries only predecessor values")
+    };
+    value.index()
+}
+
+fn specialized_value_index(incoming: &TypeSpecializedIncomingOperand) -> usize {
+    let TypeSpecializedIncomingOperand::Value(value) = incoming else {
+        panic!("the ordinary specialized diamond carries only predecessor values")
+    };
+    value.index()
+}
+
+fn monomorphic_value_index(incoming: &MonomorphicLIRIncomingOperand) -> usize {
+    let MonomorphicLIRIncomingOperand::Value(value) = incoming else {
+        panic!("the ordinary sealed diamond carries only predecessor values")
+    };
+    value.index()
 }
 
 /// Compares the stable target and ordered value indices for one edge.

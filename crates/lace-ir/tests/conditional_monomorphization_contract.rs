@@ -60,8 +60,8 @@ fn generic_choose_preserves_its_all_return_graph_without_a_synthetic_join() {
         panic!("choose<Int32> should branch on its checked condition")
     };
     assert_eq!(*actual_condition, condition.value());
-    assert!(true_destination.arguments().is_empty());
-    assert!(false_destination.arguments().is_empty());
+    assert!(true_destination.incoming().is_empty());
+    assert!(false_destination.incoming().is_empty());
     assert_ne!(true_destination.target(), false_destination.target());
 
     assert_returns(
@@ -217,7 +217,7 @@ fn generic_assignment_joins_remain_typed_for_int32_and_unit_specializations() {
             panic!("merge<{type_:?}> should retain its source conditional")
         };
         assert_eq!(*actual_condition, condition.value());
-        assert!(true_destination.arguments().is_empty());
+        assert!(true_destination.incoming().is_empty());
         let join = merge
             .find_block(false_destination.target())
             .expect("the no-else false edge should target the merge join");
@@ -239,7 +239,7 @@ fn branch_target_without_arguments(block: &MonomorphicLIRBlock) -> lace_ir::Mono
     let MonomorphicLIRTerminatorKind::Branch(destination) = block.terminator().kind() else {
         panic!("a continuing conditional arm should branch to its continuation")
     };
-    assert!(destination.arguments().is_empty());
+    assert!(destination.incoming().is_empty());
     destination.target()
 }
 
@@ -256,7 +256,22 @@ fn assert_destination(
     arguments: &[lace_ir::MonomorphicLIRValueID],
 ) {
     assert_eq!(destination.target(), target.id());
-    assert_eq!(destination.arguments(), arguments);
+    assert_eq!(existing_edge_values(destination), arguments);
+}
+
+fn existing_edge_values(
+    destination: &MonomorphicLIRBranchDestination,
+) -> Vec<lace_ir::MonomorphicLIRValueID> {
+    destination
+        .incoming()
+        .iter()
+        .map(|incoming| {
+            let lace_ir::MonomorphicLIRIncomingOperand::Value(value) = incoming else {
+                panic!("an ordinary conditional edge carries only predecessor values")
+            };
+            *value
+        })
+        .collect()
 }
 
 fn assert_returns(block: &MonomorphicLIRBlock, expected: lace_ir::MonomorphicLIRValueID) {

@@ -77,11 +77,11 @@ use inkwell::values::{
 use lace_ir::{
     MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
     MonomorphicLIRCallable, MonomorphicLIRFieldID, MonomorphicLIRFunction,
-    MonomorphicLIRFunctionID, MonomorphicLIRInstruction, MonomorphicLIRInstructionKind,
-    MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram, MonomorphicLIRStructConstructorID,
-    MonomorphicLIRStructFieldInitializer, MonomorphicLIRTargetOperationID,
-    MonomorphicLIRTargetOperationKind, MonomorphicLIRTerminator, MonomorphicLIRTerminatorKind,
-    MonomorphicLIRType, MonomorphicLIRValueID,
+    MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction,
+    MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram,
+    MonomorphicLIRStructConstructorID, MonomorphicLIRStructFieldInitializer,
+    MonomorphicLIRTargetOperationID, MonomorphicLIRTargetOperationKind, MonomorphicLIRTerminator,
+    MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
 };
 
 mod aggregate_layouts;
@@ -215,7 +215,11 @@ impl<'lir, 'ctx> LLVMFunctionLoweringState<'lir, 'ctx> {
             .expect("the sealed monomorphic value is available at its use")
     }
 
-    /// Records one physical outgoing edge without transforming its LIR arguments.
+    /// Records one backend-ready edge after proving every operand already exists.
+    ///
+    /// The readiness preflight rejects payload-bearing enums before function
+    /// lowering. Encountering an edge-produced payload here would therefore
+    /// mean that boundary was bypassed or its inventory became inconsistent.
     fn record_edge(
         &mut self,
         predecessor: BasicBlock<'ctx>,
@@ -224,7 +228,16 @@ impl<'lir, 'ctx> LLVMFunctionLoweringState<'lir, 'ctx> {
         self.pending_edges.push(PendingControlFlowEdge {
             predecessor,
             target: destination.target(),
-            arguments: destination.arguments().to_vec(),
+            arguments: destination
+                .incoming()
+                .iter()
+                .map(|incoming| {
+                    let MonomorphicLIRIncomingOperand::Value(value) = incoming else {
+                        panic!("LLVM readiness rejects enum payload operands before edge lowering")
+                    };
+                    *value
+                })
+                .collect(),
         });
     }
 }
@@ -1288,7 +1301,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 // LLVM requires a default even though sealed LIR has already
                 // proved this logical switch exhaustive. The private block
                 // covers only a corrupted or otherwise impossible physical
-                // tag. It is not a Lace arm and receives no LIR edge arguments.
+                // tag. It is not a Lace arm and receives no LIR incoming operands.
                 let invalid_name = format!("lace.enum.invalid.{}", logical_block.index());
                 let invalid = self
                     .context

@@ -13,7 +13,7 @@ use crate::generic_cfg_test_support::{
 use crate::MonomorphicLIRKernelIntrinsic;
 use crate::{
     monomorphize_lir, MonomorphicLIRBlockParameter, MonomorphicLIRBranchDestination,
-    MonomorphicLIRInstruction,
+    MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction,
 };
 
 // Valid graphs establish the ordinary cases before individual invariants are
@@ -39,7 +39,10 @@ fn a_body_defined_backedge_value_is_available_at_its_edge_site() {
     };
 
     assert_eq!(destination.target, header.id);
-    assert_eq!(destination.arguments, [next.result]);
+    assert_eq!(
+        destination.incoming,
+        [MonomorphicLIRIncomingOperand::Value(next.result)]
+    );
     program.assert_structural_invariants();
 }
 
@@ -130,7 +133,7 @@ fn entry_blocks_reject_predecessors() {
     block_mut(function, "join").terminator.kind =
         MonomorphicLIRTerminatorKind::Branch(MonomorphicLIRBranchDestination {
             target: entry,
-            arguments: Vec::new(),
+            incoming: Vec::new(),
         });
     program.assert_structural_invariants();
 }
@@ -167,18 +170,18 @@ fn validation_rejects_unreachable_blocks() {
     };
     *false_destination = MonomorphicLIRBranchDestination {
         target: join,
-        arguments: vec![left],
+        incoming: vec![MonomorphicLIRIncomingOperand::Value(left)],
     };
     program.assert_structural_invariants();
 }
 
 #[test]
-#[should_panic(expected = "a sealed branch supplies exactly one argument per target parameter")]
+#[should_panic(expected = "a sealed branch supplies exactly one operand per target parameter")]
 fn branches_require_exact_parameter_arity() {
     let mut program = diamond_program();
     let function = function_mut(&mut program, "select", MonomorphicLIRType::Int32);
     branch_destination_mut(block_mut(function, "when_true"))
-        .arguments
+        .incoming
         .clear();
     program.assert_structural_invariants();
 }
@@ -189,7 +192,8 @@ fn branch_arguments_must_match_parameter_types() {
     let mut program = diamond_program();
     let function = function_mut(&mut program, "select", MonomorphicLIRType::Int32);
     let condition = function.parameters[0].value;
-    branch_destination_mut(block_mut(function, "when_true")).arguments[0] = condition;
+    branch_destination_mut(block_mut(function, "when_true")).incoming[0] =
+        MonomorphicLIRIncomingOperand::Value(condition);
     program.assert_structural_invariants();
 }
 
@@ -260,7 +264,8 @@ fn target_block_parameters_are_unavailable_on_incoming_edges() {
     let mut program = diamond_program();
     let function = function_mut(&mut program, "select", MonomorphicLIRType::Int32);
     let joined = block(function, "join").parameters[0].value;
-    branch_destination_mut(block_mut(function, "when_true")).arguments[0] = joined;
+    branch_destination_mut(block_mut(function, "when_true")).incoming[0] =
+        MonomorphicLIRIncomingOperand::Value(joined);
     program.assert_structural_invariants();
 }
 

@@ -8,7 +8,7 @@
 //!
 //! Control flow prints each stable block identity independently from its entry
 //! role and optional display name. Branch destinations use only that identity
-//! and print their ordered SSA arguments at the edge.
+//! and print each ordered existing-value or edge-produced payload operand.
 
 use std::collections::HashSet;
 use std::fmt::{self, Write};
@@ -22,9 +22,9 @@ use crate::{
     GenericLIRDeclarationID, GenericLIRDeclarationKind, GenericLIRDeclarationReference,
     GenericLIREvidence, GenericLIRForeignFunctionDeclaration, GenericLIRFunction,
     GenericLIRFunctionReference, GenericLIRGeneric, GenericLIRGenericReference,
-    GenericLIRImplementationKind, GenericLIRImplementationReference, GenericLIRInstruction,
-    GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRModule, GenericLIRProgram,
-    GenericLIRProtocolConstructor, GenericLIRProtocolPropositionID,
+    GenericLIRImplementationKind, GenericLIRImplementationReference, GenericLIRIncomingOperand,
+    GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRModule,
+    GenericLIRProgram, GenericLIRProtocolConstructor, GenericLIRProtocolPropositionID,
     GenericLIRRequirementImplementationReference, GenericLIRStructDefinition,
     GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
     GenericLIRSynthesizedBindingRole, GenericLIRTerminator, GenericLIRTerminatorKind,
@@ -744,7 +744,10 @@ impl<'program> GenericLIRTreeDumper<'program> {
                 self.line(format_args!("return {}", value_name(*value)));
             }
             GenericLIRTerminatorKind::Branch(destination) => {
-                self.line(format_args!("branch {}", format_destination(destination)));
+                self.line(format_args!(
+                    "branch {}",
+                    self.format_destination(destination)
+                ));
             }
             GenericLIRTerminatorKind::ConditionalBranch {
                 condition,
@@ -754,8 +757,8 @@ impl<'program> GenericLIRTreeDumper<'program> {
                 self.line(format_args!(
                     "branch_if {} then {} else {}",
                     value_name(*condition),
-                    format_destination(true_destination),
-                    format_destination(false_destination)
+                    self.format_destination(true_destination),
+                    self.format_destination(false_destination)
                 ));
             }
             GenericLIRTerminatorKind::SwitchEnum {
@@ -786,7 +789,7 @@ impl<'program> GenericLIRTreeDumper<'program> {
                             .join(" | ");
                         dumper.line(format_args!(
                             "case {cases} -> {}",
-                            format_destination(group.destination())
+                            dumper.format_destination(group.destination())
                         ));
                     }
                 });
@@ -795,6 +798,34 @@ impl<'program> GenericLIRTreeDumper<'program> {
                 self.line(format_args!("unreachable {}", value_name(*source)));
             }
         }
+    }
+
+    /// Renders one edge without erasing whether its values preexist the edge.
+    fn format_destination(&self, destination: &crate::GenericLIRBranchDestination) -> String {
+        let incoming = destination
+            .incoming()
+            .iter()
+            .map(|incoming| match incoming {
+                GenericLIRIncomingOperand::Value(value) => value_name(*value),
+                GenericLIRIncomingOperand::Payload(slot) => {
+                    let definition = self
+                        .program
+                        .enum_definition(slot.case().enumeration())
+                        .expect("a rendered payload slot retains its enum definition");
+                    let case = definition
+                        .case(slot.case())
+                        .expect("a rendered payload slot retains its exact enum case");
+                    format!(
+                        "payload {}.{}[{}]",
+                        self.declaration_name(definition.declaration()),
+                        case.name(),
+                        slot.ordinal()
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{}({incoming})", format_block_id(destination.target()))
     }
 
     fn render_binder(&self, binder: &GenericLIRBinder) -> String {
@@ -1370,14 +1401,4 @@ fn value_name(value: GenericLIRValueID) -> String {
 
 fn format_block_id(block: crate::GenericLIRBlockID) -> String {
     format!("block<{}>", block.index())
-}
-
-fn format_destination(destination: &crate::GenericLIRBranchDestination) -> String {
-    let arguments = destination
-        .arguments()
-        .iter()
-        .map(|argument| value_name(*argument))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{}({arguments})", format_block_id(destination.target()))
 }

@@ -21,10 +21,10 @@ use super::{
     MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
     MonomorphicLIRCallable, MonomorphicLIREnumID, MonomorphicLIRExternalCallable,
     MonomorphicLIRForeignFunctionID, MonomorphicLIRForeignSymbolContractID, MonomorphicLIRFunction,
-    MonomorphicLIRFunctionID, MonomorphicLIRInstruction, MonomorphicLIRInstructionKind,
-    MonomorphicLIRProgram, MonomorphicLIRStructID, MonomorphicLIRTargetIntegerType,
-    MonomorphicLIRTargetOperationKind, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
-    MonomorphicLIRValueID,
+    MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction,
+    MonomorphicLIRInstructionKind, MonomorphicLIRProgram, MonomorphicLIRStructID,
+    MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetOperationKind,
+    MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
 };
 use crate::{LIRForeignABIResult, LIRForeignABIValueType};
 
@@ -901,7 +901,7 @@ impl<'program> FunctionValidator<'program> {
                             );
                             previous_ordinal = Some(case.ordinal());
                         }
-                        self.validate_branch_destination(&group.destination);
+                        self.validate_enum_switch_destination(group);
                     }
                     assert_eq!(
                         seen_cases.len(),
@@ -939,15 +939,62 @@ impl<'program> FunctionValidator<'program> {
             .get(&destination.target)
             .expect("resolved branch destinations remain in the block inventory");
         assert_eq!(
-            destination.arguments.len(),
+            destination.incoming.len(),
             target.parameters.len(),
-            "a sealed branch supplies exactly one argument per target parameter"
+            "a sealed branch supplies exactly one operand per target parameter"
         );
-        for (argument, parameter) in destination.arguments.iter().zip(&target.parameters) {
+        for (incoming, parameter) in destination.incoming.iter().zip(&target.parameters) {
+            let MonomorphicLIRIncomingOperand::Value(argument) = incoming else {
+                panic!("an ordinary sealed edge carries only existing SSA values")
+            };
             assert_eq!(
                 self.get_definition(*argument).type_,
                 parameter.type_,
                 "a sealed branch argument has its target parameter's type"
+            );
+        }
+    }
+
+    /// Checks an exact enum edge that may produce selected payload slots.
+    fn validate_enum_switch_destination(&self, group: &super::MonomorphicLIREnumSwitchCaseGroup) {
+        let destination = &group.destination;
+        let target = self
+            .blocks
+            .get(&destination.target)
+            .expect("resolved enum-switch destinations remain in the block inventory");
+        assert_eq!(
+            destination.incoming.len(),
+            target.parameters.len(),
+            "a sealed enum-switch edge supplies one operand per target parameter",
+        );
+        let exact_case = (group.cases.len() == 1).then(|| group.cases[0]);
+        let mut previous_payload_ordinal = None;
+        for (incoming, parameter) in destination.incoming.iter().zip(&target.parameters) {
+            let incoming_type = match incoming {
+                MonomorphicLIRIncomingOperand::Value(value) => self.get_definition(*value).type_,
+                MonomorphicLIRIncomingOperand::Payload(slot_id) => {
+                    let case = exact_case.expect(
+                        "only a singleton exact-case sealed edge may produce payload values",
+                    );
+                    assert_eq!(
+                        slot_id.case(),
+                        case,
+                        "a sealed switch payload belongs to its selected exact case",
+                    );
+                    assert!(
+                        previous_payload_ordinal.is_none_or(|ordinal| ordinal < slot_id.ordinal()),
+                        "sealed switch payload operands retain declaration-slot order",
+                    );
+                    previous_payload_ordinal = Some(slot_id.ordinal());
+                    self.program
+                        .enum_payload_slot(*slot_id)
+                        .expect("a sealed switch payload names one exact local slot")
+                        .declared_type
+                }
+            };
+            assert_eq!(
+                incoming_type, parameter.type_,
+                "a sealed switch incoming operand has its target parameter's exact type",
             );
         }
     }
@@ -1385,7 +1432,7 @@ impl<'program> FunctionValidator<'program> {
             } => {
                 self.require_available_value(*scrutinee, use_location);
                 for group in case_groups {
-                    self.validate_branch_argument_uses(&group.destination, use_location);
+                    self.validate_enum_switch_incoming_uses(group, use_location);
                 }
             }
             MonomorphicLIRTerminatorKind::Unreachable { source } => {
@@ -1399,8 +1446,31 @@ impl<'program> FunctionValidator<'program> {
         destination: &MonomorphicLIRBranchDestination,
         use_location: ValueUseLocation,
     ) {
-        for argument in &destination.arguments {
-            self.require_available_value(*argument, use_location);
+        for incoming in &destination.incoming {
+            let MonomorphicLIRIncomingOperand::Value(value) = incoming else {
+                panic!("an ordinary sealed edge carries only existing SSA values")
+            };
+            self.require_available_value(*value, use_location);
+        }
+    }
+
+    /// Checks predecessor availability only for preexisting switch values.
+    fn validate_enum_switch_incoming_uses(
+        &self,
+        group: &super::MonomorphicLIREnumSwitchCaseGroup,
+        use_location: ValueUseLocation,
+    ) {
+        for incoming in &group.destination.incoming {
+            match incoming {
+                MonomorphicLIRIncomingOperand::Value(value) => {
+                    self.require_available_value(*value, use_location);
+                }
+                MonomorphicLIRIncomingOperand::Payload(_) => assert_eq!(
+                    group.cases.len(),
+                    1,
+                    "only a singleton exact-case sealed edge may produce payload values",
+                ),
+            }
         }
     }
 

@@ -13,7 +13,7 @@ use crate::{
     CanonicalSpecializationTermKind, CanonicalSpecializationValue,
     CanonicalSpecializationWitnessID, GenericLIRBindingName, GenericLIRDeclarationID,
     GenericLIRFunctionID, GenericLIRGenericID, GenericLIRProgram, MonomorphizationPlan,
-    PlannedCallable, PlannedExternalCallable, PlannedTerminatorClosure,
+    PlannedCallable, PlannedExternalCallable, PlannedIncomingOperand, PlannedTerminatorClosure,
 };
 
 /// Renders a stable, human-readable view of one specialization plan.
@@ -166,8 +166,9 @@ pub fn dump_monomorphization_plan(
                 enumeration.id().index(),
             )
             .expect("writing to a string cannot fail");
-            for cases in &switch.case_groups {
-                let cases = cases
+            for group in &switch.case_groups {
+                let cases = group
+                    .cases
                     .iter()
                     .map(|case| {
                         source
@@ -177,7 +178,29 @@ pub fn dump_monomorphization_plan(
                     })
                     .collect::<Vec<_>>()
                     .join(" | ");
-                writeln!(output, "    case {cases}").expect("writing to a string cannot fail");
+                let incoming = group
+                    .incoming
+                    .iter()
+                    .map(|incoming| match incoming {
+                        PlannedIncomingOperand::Value(value) => {
+                            format!("%{}", value.index())
+                        }
+                        PlannedIncomingOperand::Payload(slot) => {
+                            let case = source
+                                .case(slot.case())
+                                .expect("a rendered planned payload retains its source case");
+                            format!(
+                                "payload {}.{}[{}]",
+                                declaration_name(program, source.declaration()),
+                                case.name(),
+                                slot.ordinal()
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(output, "    case {cases}({incoming})")
+                    .expect("writing to a string cannot fail");
             }
         }
     }

@@ -298,7 +298,17 @@ fn assert_generic_destination(
     arguments: &[lace_ir::GenericLIRValueID],
 ) {
     assert_eq!(destination.target(), target.id());
-    assert_eq!(destination.arguments(), arguments);
+    let actual = destination
+        .incoming()
+        .iter()
+        .map(|incoming| {
+            let lace_ir::GenericLIRIncomingOperand::Value(value) = incoming else {
+                panic!("an ordinary loop edge carries only predecessor values")
+            };
+            *value
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, arguments);
 }
 
 fn monomorphic_branch_destination(block: &MonomorphicLIRBlock) -> &MonomorphicLIRBranchDestination {
@@ -314,7 +324,17 @@ fn assert_monomorphic_destination(
     arguments: &[lace_ir::MonomorphicLIRValueID],
 ) {
     assert_eq!(destination.target(), target.id());
-    assert_eq!(destination.arguments(), arguments);
+    let actual = destination
+        .incoming()
+        .iter()
+        .map(|incoming| {
+            let lace_ir::MonomorphicLIRIncomingOperand::Value(value) = incoming else {
+                panic!("an ordinary sealed loop edge carries only predecessor values")
+            };
+            *value
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, arguments);
 }
 
 fn generic_block_named<'function>(

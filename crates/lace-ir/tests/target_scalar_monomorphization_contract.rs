@@ -363,7 +363,7 @@ fn assert_merge_cfg(function: &MonomorphicLIRFunction, value_type: MonomorphicLI
         panic!("merge should retain its source conditional");
     };
     assert_eq!(*actual_condition, condition.value());
-    assert!(true_destination.arguments().is_empty());
+    assert!(true_destination.incoming().is_empty());
     let join = function
         .find_block(false_destination.target())
         .expect("the false edge should target the mutable-local join");
@@ -392,7 +392,7 @@ fn assert_destination(
     arguments: &[lace_ir::MonomorphicLIRValueID],
 ) {
     assert_eq!(destination.target(), target.id());
-    assert_eq!(destination.arguments(), arguments);
+    assert_eq!(existing_edge_values(destination), arguments);
 }
 
 fn assert_integer_constant(
@@ -468,6 +468,21 @@ fn only_function_named_with_return_type<'program>(
         );
     };
     function
+}
+
+fn existing_edge_values(
+    destination: &lace_ir::MonomorphicLIRBranchDestination,
+) -> Vec<lace_ir::MonomorphicLIRValueID> {
+    destination
+        .incoming()
+        .iter()
+        .map(|incoming| {
+            let lace_ir::MonomorphicLIRIncomingOperand::Value(value) = incoming else {
+                panic!("an ordinary scalar edge carries only predecessor values")
+            };
+            *value
+        })
+        .collect()
 }
 
 fn only_block(function: &MonomorphicLIRFunction) -> &MonomorphicLIRBlock {

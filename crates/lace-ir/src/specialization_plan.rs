@@ -34,9 +34,11 @@
 //! instance, root, executable body, or recursive body edge. Direct calls and
 //! positional witness targets therefore share one callable identity without
 //! making an external declaration masquerade as Lace-defined code.
-//! Branch arguments need no redundant type record: each argument names a
-//! definition whose closed type is already recorded in the same function
-//! closure, while the destination parameter records the required closed type.
+//! Incoming edges need no redundant type record. An existing-value operand
+//! names a definition whose closed type is already recorded in the same
+//! function closure; a payload operand names a slot whose closed type belongs
+//! to the reserved enum instance. In both cases the destination parameter
+//! records the required closed type independently.
 //!
 //! Structural tuple types remain recursive canonical terms. Closing a term is
 //! independent from runtime reachability because the same tuple shape can
@@ -58,10 +60,11 @@ use crate::{
     GenericLIRCompileTimeIntrinsic, GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind,
     GenericLIRCompileTimeTermType, GenericLIRConcreteValue, GenericLIRConformanceRequirementID,
     GenericLIRConformanceWitnessID, GenericLIRDeclarationID, GenericLIRDeclarationKind,
-    GenericLIREnumCaseID, GenericLIREnumID, GenericLIREvidence, GenericLIRFieldID,
-    GenericLIRForeignFunctionDeclarationID, GenericLIRFunction, GenericLIRFunctionID,
-    GenericLIRGenericID, GenericLIRImplementationID, GenericLIRInstructionKind,
-    GenericLIRKernelIntrinsic, GenericLIRProgram, GenericLIRProtocolConstructorID,
+    GenericLIREnumCaseID, GenericLIREnumID, GenericLIREnumPayloadSlotID, GenericLIREvidence,
+    GenericLIRFieldID, GenericLIRForeignFunctionDeclarationID, GenericLIRFunction,
+    GenericLIRFunctionID, GenericLIRGenericID, GenericLIRImplementationID,
+    GenericLIRIncomingOperand, GenericLIRInstructionKind, GenericLIRKernelIntrinsic,
+    GenericLIRProgram, GenericLIRProtocolConstructorID,
     GenericLIRRequirementImplementationReference, GenericLIRStructID,
     GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
     GenericLIRTargetOperationDeclarationID, GenericLIRTerminatorKind, GenericLIRType,
@@ -552,7 +555,28 @@ pub(crate) enum PlannedTerminatorClosure {
 pub(crate) struct PlannedEnumSwitchClosure {
     pub(crate) source_scrutinee: GenericLIRValueID,
     pub(crate) enumeration: PlannedEnumInstanceID,
-    pub(crate) case_groups: Vec<Vec<GenericLIREnumCaseID>>,
+    pub(crate) case_groups: Vec<PlannedEnumSwitchCaseGroup>,
+}
+
+/// One source case partition and its exact edge-value provenance.
+///
+/// Planning retains the source identities rather than rehoming them. The
+/// specialized draft consumes this closed contract alongside the reserved
+/// nominal enum instance, which prevents payload ordinals from being
+/// interpreted under an unrelated equal-shaped enum.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PlannedEnumSwitchCaseGroup {
+    pub(crate) cases: Vec<GenericLIREnumCaseID>,
+    pub(crate) incoming: Vec<PlannedIncomingOperand>,
+}
+
+/// The source-level origin of one planned switch destination parameter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PlannedIncomingOperand {
+    /// One SSA value available before the switch edge executes.
+    Value(GenericLIRValueID),
+    /// One exact payload slot produced by selecting the group's single case.
+    Payload(GenericLIREnumPayloadSlotID),
 }
 
 /// Exact nominal meaning retained for one reachable aggregate instruction.
@@ -2461,7 +2485,22 @@ impl<'program> Planner<'program> {
                         enumeration,
                         case_groups: case_groups
                             .iter()
-                            .map(|group| group.cases().to_vec())
+                            .map(|group| PlannedEnumSwitchCaseGroup {
+                                cases: group.cases().to_vec(),
+                                incoming: group
+                                    .destination()
+                                    .incoming()
+                                    .iter()
+                                    .map(|incoming| match incoming {
+                                        GenericLIRIncomingOperand::Value(value) => {
+                                            PlannedIncomingOperand::Value(*value)
+                                        }
+                                        GenericLIRIncomingOperand::Payload(slot) => {
+                                            PlannedIncomingOperand::Payload(*slot)
+                                        }
+                                    })
+                                    .collect(),
+                            })
                             .collect(),
                     })
                 }
@@ -3493,9 +3532,24 @@ impl MonomorphizationPlan {
                             planned.case_groups,
                             case_groups
                                 .iter()
-                                .map(|group| group.cases().to_vec())
+                                .map(|group| PlannedEnumSwitchCaseGroup {
+                                    cases: group.cases().to_vec(),
+                                    incoming: group
+                                        .destination()
+                                        .incoming()
+                                        .iter()
+                                        .map(|incoming| match incoming {
+                                            GenericLIRIncomingOperand::Value(value) => {
+                                                PlannedIncomingOperand::Value(*value)
+                                            }
+                                            GenericLIRIncomingOperand::Payload(slot) => {
+                                                PlannedIncomingOperand::Payload(*slot)
+                                            }
+                                        })
+                                        .collect(),
+                                })
                                 .collect::<Vec<_>>(),
-                            "a planned enum switch retains its exact runtime-possible case partition",
+                            "a planned enum switch retains its exact case partition and incoming provenance",
                         );
                         let enumeration = self
                             .enum_instance(planned.enumeration)

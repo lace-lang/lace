@@ -12,8 +12,8 @@ use std::fmt::Write;
 
 use crate::{
     MonomorphicLIRBlockID, MonomorphicLIRBranchDestination, MonomorphicLIRCallable,
-    MonomorphicLIRFunctionOrigin, MonomorphicLIRInstructionKind, MonomorphicLIRProgram,
-    MonomorphicLIRTerminatorKind, MonomorphicLIRType,
+    MonomorphicLIRFunctionOrigin, MonomorphicLIRIncomingOperand, MonomorphicLIRInstructionKind,
+    MonomorphicLIRProgram, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
 };
 
 /// Renders only facts owned by a sealed monomorphic program.
@@ -405,8 +405,12 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         .expect("writing to a string cannot fail");
                 }
                 MonomorphicLIRTerminatorKind::Branch(destination) => {
-                    writeln!(output, "    branch {}", format_destination(destination))
-                        .expect("writing to a string cannot fail");
+                    writeln!(
+                        output,
+                        "    branch {}",
+                        format_destination(program, destination)
+                    )
+                    .expect("writing to a string cannot fail");
                 }
                 MonomorphicLIRTerminatorKind::ConditionalBranch {
                     condition,
@@ -417,8 +421,8 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         output,
                         "    branch_if %{} then {} else {}",
                         condition.index(),
-                        format_destination(true_destination),
-                        format_destination(false_destination)
+                        format_destination(program, true_destination),
+                        format_destination(program, false_destination)
                     )
                     .expect("writing to a string cannot fail");
                 }
@@ -446,7 +450,7 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         writeln!(
                             output,
                             "      case {cases} -> {}",
-                            format_destination(group.destination()),
+                            format_destination(program, group.destination()),
                         )
                         .expect("writing to a string cannot fail");
                     }
@@ -465,14 +469,33 @@ fn format_block_id(id: MonomorphicLIRBlockID) -> String {
     format!("block<{}>", id.index())
 }
 
-fn format_destination(destination: &MonomorphicLIRBranchDestination) -> String {
-    let arguments = destination
-        .arguments()
+fn format_destination(
+    program: &MonomorphicLIRProgram,
+    destination: &MonomorphicLIRBranchDestination,
+) -> String {
+    let incoming = destination
+        .incoming()
         .iter()
-        .map(|argument| format!("%{}", argument.index()))
+        .map(|incoming| match incoming {
+            MonomorphicLIRIncomingOperand::Value(value) => format!("%{}", value.index()),
+            MonomorphicLIRIncomingOperand::Payload(slot) => {
+                let definition = program
+                    .enum_definition(slot.case().enumeration())
+                    .expect("a rendered payload slot belongs to its sealed enum");
+                let case = program
+                    .enum_case(slot.case())
+                    .expect("a rendered payload slot belongs to its exact case");
+                format!(
+                    "payload {}.{}[{}]",
+                    format_enum_reference(definition),
+                    case.name(),
+                    slot.ordinal()
+                )
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
-    format!("{}({arguments})", format_block_id(destination.target()))
+    format!("{}({incoming})", format_block_id(destination.target()))
 }
 
 fn format_type(program: &MonomorphicLIRProgram, type_: MonomorphicLIRType) -> String {

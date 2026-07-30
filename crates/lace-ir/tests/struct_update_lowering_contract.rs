@@ -410,7 +410,17 @@ fn assert_destination(
     expected_arguments: &[GenericLIRValueID],
 ) {
     assert_eq!(destination.target(), expected_block.id());
-    assert_eq!(destination.arguments(), expected_arguments);
+    let actual = destination
+        .incoming()
+        .iter()
+        .map(|incoming| {
+            let lace_ir::GenericLIRIncomingOperand::Value(value) = incoming else {
+                panic!("an ordinary struct-update edge carries only predecessor values")
+            };
+            *value
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected_arguments);
 }
 
 fn assert_return(block: &GenericLIRBlock, expected_value: GenericLIRValueID) {

@@ -13,7 +13,8 @@ use std::fmt::Write;
 use crate::specialization_plan_dump::{format_environment, format_term, format_witness};
 use crate::type_specialization::{
     materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedBranchDestination,
-    TypeSpecializedCallable, TypeSpecializedInstructionKind, TypeSpecializedTerminatorKind,
+    TypeSpecializedCallable, TypeSpecializedIncomingOperand, TypeSpecializedInstructionKind,
+    TypeSpecializedTerminatorKind,
 };
 use crate::{GenericLIRProgram, MonomorphizationPlan};
 
@@ -420,8 +421,12 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         .expect("writing to a string cannot fail");
                 }
                 TypeSpecializedTerminatorKind::Branch(destination) => {
-                    writeln!(output, "    branch {}", format_destination(destination))
-                        .expect("writing to a string cannot fail");
+                    writeln!(
+                        output,
+                        "    branch {}",
+                        format_destination(draft, destination)
+                    )
+                    .expect("writing to a string cannot fail");
                 }
                 TypeSpecializedTerminatorKind::ConditionalBranch {
                     condition,
@@ -432,8 +437,8 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         output,
                         "    branch_if %{} then {} else {}",
                         condition.index(),
-                        format_destination(true_destination),
-                        format_destination(false_destination)
+                        format_destination(draft, true_destination),
+                        format_destination(draft, false_destination)
                     )
                     .expect("writing to a string cannot fail");
                 }
@@ -466,7 +471,7 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         writeln!(
                             output,
                             "      case {cases} -> {}",
-                            format_destination(&group.destination),
+                            format_destination(draft, &group.destination),
                         )
                         .expect("writing to a string cannot fail");
                     }
@@ -582,15 +587,35 @@ fn format_block_id(index: usize) -> String {
     format!("block<{index}>")
 }
 
-fn format_destination(destination: &TypeSpecializedBranchDestination) -> String {
-    let arguments = destination
-        .arguments
+fn format_destination(
+    draft: &TypeSpecializationDraft<'_>,
+    destination: &TypeSpecializedBranchDestination,
+) -> String {
+    let incoming = destination
+        .incoming
         .iter()
-        .map(|argument| format!("%{}", argument.index()))
+        .map(|incoming| match incoming {
+            TypeSpecializedIncomingOperand::Value(value) => format!("%{}", value.index()),
+            TypeSpecializedIncomingOperand::Payload(slot) => {
+                let definition = draft
+                    .enum_definition(slot.case().enumeration())
+                    .expect("a rendered payload slot belongs to its specialized enum");
+                let case = draft
+                    .enum_case(slot.case())
+                    .expect("a rendered payload slot belongs to its exact case");
+                format!(
+                    "payload {}@enum<{}>.{}[{}]",
+                    enum_name(draft, definition.source),
+                    definition.id.index(),
+                    case.name,
+                    slot.ordinal()
+                )
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{}({arguments})",
+        "{}({incoming})",
         format_block_id(destination.target.index())
     )
 }
