@@ -11,9 +11,9 @@ use lace_lex::{LexedCodeBlock, TokenKind};
 use lace_literate::{chunk_code_block, resolve_scraps_in_document, DocumentCodeBlock, TokenRange};
 use lace_source::{BytePosition, SourceManager, Span};
 use lace_syntax::{
-    parse_resolved_statement_scrap_reference, BindingIntroducerSyntax, BindingPatternKindSyntax,
-    BindingStatementSyntax, DeclarationSyntax, EmptyArrayLiteralExpressionSyntax, ExpressionSyntax,
-    ModuleSyntax, ParseError, StatementSyntax, StatementTerminatorSyntax,
+    parse_resolved_statement_scrap_reference, ArrayLiteralExpressionSyntax,
+    BindingIntroducerSyntax, BindingPatternKindSyntax, BindingStatementSyntax, DeclarationSyntax,
+    ExpressionSyntax, ModuleSyntax, ParseError, StatementSyntax, StatementTerminatorSyntax,
 };
 
 #[test]
@@ -184,10 +184,10 @@ fn empty_array_binding_preserves_literal_tokens_and_statement_terminator() {
     else {
         panic!("the binding and following return should remain separate statements");
     };
-    let ExpressionSyntax::EmptyArrayLiteral(array) = binding.initializer() else {
+    let ExpressionSyntax::ArrayLiteral(array) = binding.initializer() else {
         panic!("the initializer should remain an empty array literal");
     };
-    let array: &EmptyArrayLiteralExpressionSyntax = array;
+    let array: &ArrayLiteralExpressionSyntax = array;
 
     assert_token(array.left_bracket(), TokenKind::LeftBracket, "[");
     assert_token(array.right_bracket(), TokenKind::RightBracket, "]");
@@ -223,7 +223,7 @@ fn binding_initializer_uses_the_ordinary_call_argument_expression_grammar() {
     let [argument] = call.arguments() else {
         panic!("the call should receive one ordinary empty-array expression");
     };
-    let ExpressionSyntax::EmptyArrayLiteral(array) = argument.expression() else {
+    let ExpressionSyntax::ArrayLiteral(array) = argument.expression() else {
         panic!("the call should receive one ordinary empty-array expression");
     };
 

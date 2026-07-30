@@ -162,22 +162,22 @@ fn empty_array_without_element_context_produces_one_actionable_diagnostic() {
 }
 
 #[test]
-fn contextual_empty_array_reports_only_the_unsupported_capability() {
+fn a_non_array_context_rejects_empty_array_meaning_without_an_inference_cascade() {
     let text = "func main() -> Int32 {\n    return []\n}\n";
     let module = parse_module(text);
     let error = check_module(module.kernel_input(), module.module())
-        .expect_err("context supplies a type, but contextual empty arrays are not implemented");
+        .expect_err("an empty Array literal is not an Int32 value");
     let [diagnostic] = error.diagnostics() else {
-        panic!("the unsupported contextual path should produce exactly one diagnostic");
+        panic!("the incompatible destination should produce exactly one diagnostic");
     };
 
     assert_eq!(
         diagnostic.message(),
-        "cannot check an empty array literal against `Int32` yet"
+        "cannot check an empty array literal against `Int32`"
     );
     assert_eq!(
         diagnostic.primary().message(),
-        "contextual empty-array elaboration is not implemented yet"
+        "the destination is not a fixed Array with a matching count"
     );
     assert!(!error.diagnostics().iter().any(|diagnostic| {
         diagnostic.message() == "cannot infer the element type of an empty array literal"

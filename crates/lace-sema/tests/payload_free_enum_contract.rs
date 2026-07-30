@@ -997,6 +997,12 @@ fn count_expression_calls(expression: &HIRExpression) -> usize {
             .map(|initializer| count_expression_calls(initializer.value()))
             .sum(),
         HIRExpression::Tuple(tuple) => tuple.elements().iter().map(count_expression_calls).sum(),
+        HIRExpression::Array(array) => array.elements().iter().map(count_expression_calls).sum(),
+        HIRExpression::ArrayCount(projection) => projection
+            .base()
+            .as_value()
+            .map(count_expression_calls)
+            .unwrap_or(0),
         HIRExpression::Match(expression) => {
             count_expression_calls(expression.scrutinee())
                 + expression

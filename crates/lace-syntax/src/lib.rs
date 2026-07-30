@@ -3658,8 +3658,8 @@ pub enum ExpressionSyntax {
     Parenthesized(Box<ParenthesizedExpressionSyntax>),
     /// A tuple expression, including the zero-element `()` form.
     Tuple(Box<TupleExpressionSyntax>),
-    /// An empty array literal expression.
-    EmptyArrayLiteral(Box<EmptyArrayLiteralExpressionSyntax>),
+    /// An array literal whose elements remain in written evaluation order.
+    ArrayLiteral(Box<ArrayLiteralExpressionSyntax>),
     /// An integer literal expression.
     IntegerLiteral(LiteralExpressionSyntax),
     /// A reserved `true` or `false` literal classified in expression context.
@@ -3705,7 +3705,7 @@ impl ExpressionSyntax {
         match self {
             ExpressionSyntax::Parenthesized(expression) => expression.span(),
             ExpressionSyntax::Tuple(expression) => expression.span(),
-            ExpressionSyntax::EmptyArrayLiteral(expression) => expression.span(),
+            ExpressionSyntax::ArrayLiteral(expression) => expression.span(),
             ExpressionSyntax::IntegerLiteral(expression)
             | ExpressionSyntax::StringLiteral(expression) => expression.span(),
             ExpressionSyntax::BooleanLiteral(expression) => expression.span(),
@@ -4239,19 +4239,24 @@ impl TypeAscriptionExpressionSyntax {
     }
 }
 
-/// Concrete syntax for the empty array literal `[]`.
+/// Concrete syntax for an array literal.
 ///
-/// The two delimiter tokens remain distinct so diagnostics and source tools
-/// retain their exact spelling and spans. Non-empty arrays and dictionaries do
-/// not yet have CST representations.
+/// Delimiters, elements, and commas remain distinct and in source order so
+/// semantic checking, diagnostics, and formatting can preserve the language's
+/// left-to-right initializer contract. An optional trailing comma contributes
+/// one more comma token without manufacturing an element. The empty form is
+/// represented by empty element and comma sequences rather than a separate
+/// syntax category.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EmptyArrayLiteralExpressionSyntax {
+pub struct ArrayLiteralExpressionSyntax {
     span: Span,
     left_bracket: SyntaxToken,
+    elements: Vec<ExpressionSyntax>,
+    comma_tokens: Vec<SyntaxToken>,
     right_bracket: SyntaxToken,
 }
 
-impl EmptyArrayLiteralExpressionSyntax {
+impl ArrayLiteralExpressionSyntax {
     /// Returns the source span from the opening through the closing bracket.
     pub fn span(&self) -> Span {
         self.span
@@ -4260,6 +4265,16 @@ impl EmptyArrayLiteralExpressionSyntax {
     /// Returns the opening `[` token.
     pub fn left_bracket(&self) -> &SyntaxToken {
         &self.left_bracket
+    }
+
+    /// Returns element expressions in written evaluation order.
+    pub fn elements(&self) -> &[ExpressionSyntax] {
+        &self.elements
+    }
+
+    /// Returns separators, including an optional trailing comma.
+    pub fn comma_tokens(&self) -> &[SyntaxToken] {
+        &self.comma_tokens
     }
 
     /// Returns the closing `]` token.
@@ -8450,9 +8465,9 @@ impl<'code> Parser<'code> {
                 }))
             }
             Some(TokenKind::LeftBracket) => self
-                .parse_empty_array_literal_expression()
+                .parse_array_literal_expression()
                 .map(Box::new)
-                .map(ExpressionSyntax::EmptyArrayLiteral),
+                .map(ExpressionSyntax::ArrayLiteral),
             Some(TokenKind::Identifier) => {
                 let name = self.consume_current_token()?;
                 if matches!(name.text(), "true" | "false") {
@@ -8760,23 +8775,65 @@ impl<'code> Parser<'code> {
         })))
     }
 
-    fn parse_empty_array_literal_expression(
+    /// Parses one source-faithful array initializer sequence.
+    ///
+    /// Each element uses the complete ordinary expression grammar. Commas and
+    /// the closing bracket are already structural expression boundaries, so
+    /// nested calls, tuples, arrays, and symbolic infix sequences remain owned
+    /// by their element. A colon in either the empty-dictionary position or
+    /// after one element diagnoses dictionary syntax explicitly rather than
+    /// misreporting an expression or missing array delimiter.
+    fn parse_array_literal_expression(
         &mut self,
-    ) -> Result<EmptyArrayLiteralExpressionSyntax, ParseError> {
+    ) -> Result<ArrayLiteralExpressionSyntax, ParseError> {
         let left_bracket =
             self.expect_token_kind(TokenKind::LeftBracket, "opening array bracket")?;
+        let mut elements = Vec::new();
+        let mut comma_tokens = Vec::new();
+
+        while self.current_token_kind() != Some(&TokenKind::RightBracket) {
+            if self.current_token_kind() == Some(&TokenKind::Colon) {
+                return Err(self.error_at_current(
+                    "dictionary literals are not implemented yet",
+                    "this colon cannot separate an array element from another expression",
+                ));
+            }
+            if self.is_at_end() {
+                return Err(self.error_at_current(
+                    "expected `]` to close array literal",
+                    "this array initializer sequence has no closing delimiter",
+                ));
+            }
+            elements.push(self.parse_expression()?);
+            if self.current_token_kind() == Some(&TokenKind::Colon) {
+                return Err(self.error_at_current(
+                    "dictionary literals are not implemented yet",
+                    "this colon cannot separate an array element from another expression",
+                ));
+            }
+            if self.current_token_kind() != Some(&TokenKind::Comma) {
+                break;
+            }
+            comma_tokens.push(self.consume_current_token()?);
+            if self.current_token_kind() == Some(&TokenKind::RightBracket) {
+                break;
+            }
+        }
+
         if self.current_token_kind() != Some(&TokenKind::RightBracket) {
             return Err(self.error_at_current(
-                "expected an empty array literal",
-                "the prototype currently supports only `[]`; non-empty array and dictionary literals are not implemented yet",
+                "expected `]` to close array literal",
+                "this array initializer sequence has no closing delimiter",
             ));
         }
         let right_bracket = self.consume_current_token()?;
         let span = span_between(left_bracket.span(), right_bracket.span());
 
-        Ok(EmptyArrayLiteralExpressionSyntax {
+        Ok(ArrayLiteralExpressionSyntax {
             span,
             left_bracket,
+            elements,
+            comma_tokens,
             right_bracket,
         })
     }
@@ -10497,15 +10554,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_empty_arrays_at_the_empty_literal_boundary() {
-        let error = parse_source("func main() { let _ = [1]\n}\n").unwrap_err();
-        let diagnostic = error.diagnostic();
+    fn nonempty_arrays_share_the_structural_literal_boundary() {
+        let module = parse_source("func main() { let _ = [1]\n}\n").unwrap();
+        let DeclarationSyntax::Function(function) = &module.declarations()[0] else {
+            panic!("module declaration should be a function");
+        };
+        let StatementSyntax::Binding(binding) = &function.body().statements()[0] else {
+            panic!("function body statement should be a binding");
+        };
+        let ExpressionSyntax::ArrayLiteral(array) = binding.initializer() else {
+            panic!("the initializer should retain one unified Array literal");
+        };
 
-        assert_eq!(diagnostic.message(), "expected an empty array literal");
-        assert_eq!(
-            diagnostic.primary().message(),
-            "the prototype currently supports only `[]`; non-empty array and dictionary literals are not implemented yet"
-        );
+        assert_eq!(array.elements().len(), 1);
     }
 
     #[test]

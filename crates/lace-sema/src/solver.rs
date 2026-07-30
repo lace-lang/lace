@@ -1701,6 +1701,23 @@ pub(super) enum CandidateConstraintOutcome {
     Poisoned,
 }
 
+/// Result of adding one exact requirement to the active inference root.
+///
+/// Unlike candidate outcomes, an accepted requirement mutates the root that
+/// will eventually authorize checked HIR publication. The four-way result
+/// keeps contextual constructs from treating an unsupported or poisoned
+/// relation as if it had solved their source question.
+pub(super) enum InferenceConstraintOutcome {
+    /// The requirement is proved or retained as an obligation for root solving.
+    Accepted,
+    /// Ground knowledge proves that the requirement cannot hold.
+    Refuted,
+    /// The current solver vocabulary cannot express a decisive requirement.
+    Indeterminate,
+    /// Recovery knowledge prevents this requirement from carrying meaning.
+    Poisoned,
+}
+
 /// Whether one candidate-owned term was constructed with its required type.
 ///
 /// This is a representation check, not a relation request: an API boundary
@@ -2599,6 +2616,33 @@ impl Solver {
             RelationEnforcement::Refuted => InferenceTypeConvertibility::Refuted,
             RelationEnforcement::Indeterminate => InferenceTypeConvertibility::Indeterminate,
             RelationEnforcement::Poisoned => InferenceTypeConvertibility::Poisoned,
+        })
+    }
+
+    /// Constrains two active-root type values to have exact identity.
+    ///
+    /// Contextual empty-array elaboration uses this relation to answer its
+    /// element-type question only after an Array destination has been selected.
+    /// Keeping the relation at the solver boundary prevents semantic checking
+    /// from manufacturing a solution by mutating existential storage directly.
+    pub(super) fn enforce_type_identity(
+        &mut self,
+        types: &TypeStore,
+        active: &ActiveInferenceRoot,
+        left: InferenceTerm,
+        right: InferenceTerm,
+        origin: InferenceOrigin,
+    ) -> Result<InferenceConstraintOutcome, SolverError> {
+        let enforcement = self
+            .open_world_mut(active)?
+            .enforce_type_identity(types, left.0, right.0, origin)?;
+        Ok(match enforcement {
+            RelationEnforcement::Proven(_) | RelationEnforcement::Deferred(_) => {
+                InferenceConstraintOutcome::Accepted
+            }
+            RelationEnforcement::Refuted => InferenceConstraintOutcome::Refuted,
+            RelationEnforcement::Indeterminate => InferenceConstraintOutcome::Indeterminate,
+            RelationEnforcement::Poisoned => InferenceConstraintOutcome::Poisoned,
         })
     }
 

@@ -89,6 +89,7 @@
 //! public checked representation, not alternate semantic models.
 
 mod argument_matching;
+mod arrays;
 mod assignment_checking;
 mod binding_checking;
 mod callable_instantiation;
@@ -116,6 +117,7 @@ mod kernel;
 mod local_scope;
 mod locals;
 mod modules;
+mod named_member_projection;
 mod nominal_instantiation;
 mod operator_association;
 mod operator_metadata;
@@ -131,7 +133,6 @@ mod query;
 mod semantic_database;
 mod solver;
 mod specialization;
-mod stored_field_projection;
 mod struct_checking;
 mod struct_construction;
 mod structs;
@@ -141,6 +142,7 @@ mod type_presentation;
 mod types;
 mod while_checking;
 
+pub use arrays::{HIRArrayCountBase, HIRArrayCountExpression, HIRArrayExpression};
 pub use compile_time::{
     CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm, CompileTimeNormalizationError,
     CompileTimeNormalizer, CompileTimeTerm, CompileTimeTermStore, CompileTimeTermStoreError,
@@ -229,6 +231,7 @@ pub use modules::{
     ProviderVisibilityContext, SemanticProgramCheckError, SemanticProgramInput,
     SemanticProgramInputError,
 };
+pub use named_member_projection::HIRStoredFieldProjectionExpression;
 pub use operator_metadata::{
     OperatorCallable, OperatorCallableRole, OperatorDeclaration, OperatorKey,
     OperatorMetadataLookupError, OperatorMetadataProvider, OperatorMetadataProviderSource,
@@ -254,7 +257,6 @@ pub use semantic_database::{
     SemanticQueryCyclePolicy,
 };
 pub use specialization::{GenericSpecializationError, SpecializationArgument};
-pub use stored_field_projection::HIRStoredFieldProjectionExpression;
 use struct_construction::StructConstructionCallee;
 pub use struct_construction::{HIRStructConstructionExpression, HIRStructFieldInitializer};
 use structs::StoredFieldSyntaxSpans;
@@ -633,6 +635,30 @@ impl CheckedTypeExpressionOccurrence {
     }
 }
 
+/// One successfully checked Array value with exact source provenance.
+///
+/// Inferred literals have no source expression interpreted as a type, so they
+/// cannot appear in [`CheckedTypeExpressionOccurrence`]. This separate fact
+/// gives downstream representation gates an honest exhaustive seam until
+/// generic LIR can represent Array values directly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CheckedArrayValueOccurrence {
+    span: Span,
+    checked_type: CheckedTypeTerm,
+}
+
+impl CheckedArrayValueOccurrence {
+    /// Returns the exact value expression that produced the Array.
+    pub fn span(self) -> Span {
+        self.span
+    }
+
+    /// Returns the canonical Array type of the checked value.
+    pub fn checked_type(self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+}
+
 /// Successful semantic output and the identity tables that give its HIR meaning.
 ///
 /// The current driver creates one checked program for each explicit compile
@@ -653,6 +679,7 @@ pub struct CheckedProgram {
     target_description: TargetDescription,
     types: TypeStore,
     checked_type_expressions: Vec<CheckedTypeExpressionOccurrence>,
+    checked_array_values: Vec<CheckedArrayValueOccurrence>,
     /// Canonical nominal naming retained for selected post-check materialization.
     ///
     /// Production semantic checking currently materializes every demanded type
@@ -743,6 +770,14 @@ impl CheckedProgram {
         &self,
     ) -> impl Iterator<Item = CheckedTypeExpressionOccurrence> + '_ {
         self.checked_type_expressions.iter().copied()
+    }
+
+    /// Iterates checked Array value expressions in semantic publication order.
+    ///
+    /// This inventory complements written type occurrences: a context-free
+    /// literal can infer Array meaning without any `Array<...>` source syntax.
+    pub fn checked_array_values(&self) -> impl Iterator<Item = CheckedArrayValueOccurrence> + '_ {
+        self.checked_array_values.iter().copied()
     }
 
     /// Returns the program-owned declaration inventory.
@@ -2195,6 +2230,10 @@ pub enum HIRExpression {
     EnumCaseConstruction(HIREnumCaseConstructionExpression),
     /// A structural product value whose children remain in evaluation order.
     Tuple(Box<HIRTupleExpression>),
+    /// A fixed-array value whose initializers remain in evaluation order.
+    Array(Box<HIRArrayExpression>),
+    /// An Array count projection that retains evaluation of its base.
+    ArrayCount(Box<HIRArrayCountExpression>),
     /// An exhaustive source-order-independent value choice over one nominal enum.
     Match(Box<HIRMatchExpression>),
 }
@@ -2216,6 +2255,8 @@ impl HIRExpression {
             HIRExpression::StructConstruction(expression) => expression.span(),
             HIRExpression::EnumCaseConstruction(expression) => expression.span(),
             HIRExpression::Tuple(expression) => expression.span(),
+            HIRExpression::Array(expression) => expression.span(),
+            HIRExpression::ArrayCount(expression) => expression.span(),
             HIRExpression::Match(expression) => expression.span(),
         }
     }
@@ -2236,6 +2277,8 @@ impl HIRExpression {
             HIRExpression::StructConstruction(expression) => expression.checked_type(),
             HIRExpression::EnumCaseConstruction(expression) => expression.checked_type(),
             HIRExpression::Tuple(expression) => expression.checked_type(),
+            HIRExpression::Array(expression) => expression.checked_type(),
+            HIRExpression::ArrayCount(expression) => expression.checked_type(),
             HIRExpression::Match(expression) => expression.checked_type(),
         }
     }
@@ -2261,6 +2304,8 @@ impl HIRExpression {
                 .iter()
                 .any(|initializer| initializer.value().contains_error()),
             Self::Tuple(expression) => expression.elements().iter().any(Self::contains_error),
+            Self::Array(expression) => expression.elements().iter().any(Self::contains_error),
+            Self::ArrayCount(expression) => expression.base().contains_error(),
             Self::Match(expression) => {
                 expression.scrutinee().contains_error()
                     || expression
@@ -2388,6 +2433,34 @@ fn summarize_hir_expression_control_flow(
                 ))
             })
             .then(&result_flow(expression.checked_type())),
+        HIRExpression::Array(expression) => expression
+            .elements()
+            .iter()
+            .fold(HIRControlFlowSummary::normal(), |summary, element| {
+                summary.then(&summarize_hir_expression_control_flow(
+                    types,
+                    enums,
+                    structs,
+                    declarations,
+                    semantic_database,
+                    element,
+                ))
+            })
+            .then(&result_flow(expression.checked_type())),
+        HIRExpression::ArrayCount(expression) => {
+            let base_flow = match expression.base() {
+                HIRArrayCountBase::Value(base) => summarize_hir_expression_control_flow(
+                    types,
+                    enums,
+                    structs,
+                    declarations,
+                    semantic_database,
+                    base,
+                ),
+                HIRArrayCountBase::Place(_) => HIRControlFlowSummary::normal(),
+            };
+            base_flow.then(&result_flow(expression.checked_type()))
+        }
         HIRExpression::Match(expression) => {
             let arm_flows = expression
                 .arms()
@@ -4416,6 +4489,7 @@ struct SemanticChecker<'syntax> {
     /// each consumer chooses the semantic diagnostic unit appropriate to its
     /// boundary rather than changing this lossless source inventory.
     checked_type_expressions: Vec<CheckedTypeExpressionOccurrence>,
+    checked_array_values: Vec<CheckedArrayValueOccurrence>,
     solver: solver::Solver,
     declarations: DeclarationIndex,
     enums: EnumStore,
@@ -4736,6 +4810,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             type_presentation,
             types,
             checked_type_expressions: Vec::new(),
+            checked_array_values: Vec::new(),
             solver,
             declarations,
             enums,
@@ -11291,6 +11366,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 target_description: self.target_description,
                 types: self.types,
                 checked_type_expressions: self.checked_type_expressions,
+                checked_array_values: self.checked_array_values,
                 type_presentation: self.type_presentation,
                 declarations: self.declarations,
                 enums: self.enums,
@@ -11883,8 +11959,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "non-empty tuple expressions in type annotations are not implemented yet",
                 "only the zero-element Unit type is part of the current semantic subset",
             ),
-            ExpressionSyntax::EmptyArrayLiteral(_) => (
-                "empty array literals in type annotations are not implemented yet",
+            ExpressionSyntax::ArrayLiteral(_) => (
+                "array literals in type annotations are not implemented yet",
                 "the syntax is valid, but this collection literal does not denote a type here",
             ),
             ExpressionSyntax::IntegerLiteral(_) | ExpressionSyntax::PrefixOperator(_) => (
@@ -14695,7 +14771,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::BooleanLiteral(_)
             | ExpressionSyntax::StringLiteral(_)
             | ExpressionSyntax::Tuple(_)
-            | ExpressionSyntax::EmptyArrayLiteral(_)
+            | ExpressionSyntax::ArrayLiteral(_)
             | ExpressionSyntax::Call(_)
             | ExpressionSyntax::UnsafeCall(_)
             | ExpressionSyntax::Match(_)
@@ -14976,6 +15052,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | HIRExpression::StructConstruction(_)
             | HIRExpression::EnumCaseConstruction(_)
             | HIRExpression::Tuple(_)
+            | HIRExpression::Array(_)
+            | HIRExpression::ArrayCount(_)
             | HIRExpression::Match(_)
             | HIRExpression::PlaceRead(_) => Some(SpecializationArgument::RuntimeOnly {
                 checked_type: expression.checked_type(),
@@ -15878,6 +15956,30 @@ impl<'program> HIRTreeDumper<'program> {
                 self.indented(|dumper| {
                     for element in expression.elements() {
                         dumper.dump_expression(element);
+                    }
+                });
+            }
+            HIRExpression::Array(expression) => {
+                self.line(format_args!(
+                    "array : {}",
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ));
+                self.indented(|dumper| {
+                    for element in expression.elements() {
+                        dumper.dump_expression(element);
+                    }
+                });
+            }
+            HIRExpression::ArrayCount(expression) => {
+                self.line(format_args!(
+                    "array count {} : {}",
+                    self.format_compile_time_normal_form(expression.count()),
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ));
+                self.indented(|dumper| match expression.base() {
+                    HIRArrayCountBase::Value(base) => dumper.dump_expression(base),
+                    HIRArrayCountBase::Place(place) => {
+                        dumper.line(format_args!("designate {}", dumper.format_place(place)));
                     }
                 });
             }

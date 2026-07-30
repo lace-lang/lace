@@ -21,10 +21,11 @@
 //! # Approach
 //!
 //! [`lower_checked_program`] first consults semantic runtime readiness for
-//! concrete non-generic structs. Nominal definitions then cross as one source
-//! inventory each. Direct definitions retain a closed canonical type; generic
-//! structs and enums retain one binder-bearing template whose eventual runtime
-//! shape depends on the exact application selected by a reachable use.
+//! concrete non-generic structs and the exhaustive fixed-array type/value
+//! inventories. Nominal definitions then cross as one source inventory each.
+//! Direct definitions retain a closed canonical type; generic structs and enums
+//! retain one binder-bearing template whose eventual runtime shape depends on
+//! the exact application selected by a reachable use.
 //! Enum construction and exact-case payload bindings cross through
 //! owner-qualified case and slot identities, while every SSA value preserves
 //! the direct or applied enum type needed to interpret those source identities.
@@ -127,20 +128,21 @@ pub fn lower_checked_program(
 /// deduplicating that identity produces one diagnostic without discarding its
 /// exact annotation or unsupported leaf.
 ///
-/// Array needs one additional source-type inventory pass. A fixed array can
+/// Array needs source-type and checked-value inventory passes. A fixed array can
 /// reach LIR through an executable signature, a nominal declaration, a generic
 /// classifier or requirement, or a specialization environment selected by an
 /// expression. Semantic checking records every successful source expression
-/// interpreted as a type, which gives this boundary one exhaustive seam instead
-/// of an open-ended list of downstream declaration and expression categories.
+/// interpreted as a type and every published Array value. Together those facts
+/// give this boundary an exhaustive seam instead of an open-ended list of
+/// downstream declaration and expression categories.
 ///
 fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
     let mut diagnosed_terminal_fields = HashSet::new();
     let mut diagnosed_array_types = HashSet::new();
     let mut diagnostics = Vec::new();
 
-    // Fixed arrays are already complete semantic data types, but checkpoint 1
-    // intentionally publishes no generic-LIR or execution surrogate for them.
+    // Fixed arrays are complete semantic data types, while generic LIR
+    // currently has no compact structural Array term or value instruction.
     // Filter for an exact Array meaning rather than recursively searching each
     // occurrence: nested source type expressions are recorded independently,
     // so this selects the narrowest written evidence and avoids blaming an
@@ -155,6 +157,19 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
         ) {
             continue;
         }
+        if !diagnosed_array_types.insert(occurrence.checked_type().type_id()) {
+            continue;
+        }
+        diagnostics.push(array_runtime_gap_diagnostic(
+            program,
+            occurrence.checked_type(),
+            occurrence.span(),
+        ));
+    }
+    // An inferred literal has no written type expression. Diagnose it through
+    // the checked value inventory, while sharing canonical type deduplication
+    // with annotations so one semantic Array identity still owns one remedy.
+    for occurrence in program.checked_array_values() {
         if !diagnosed_array_types.insert(occurrence.checked_type().type_id()) {
             continue;
         }
@@ -266,7 +281,7 @@ fn array_runtime_gap_diagnostic(
         format!("generic LIR cannot represent fixed-array runtime type `{name}`"),
         Label::new(
             span,
-            "a later compiler checkpoint must introduce the array representation",
+            "the compiler's generic IR has no fixed-array representation",
         ),
     )
     .with_note("semantic checking accepted this type; this is a compiler capability limitation")
@@ -3059,6 +3074,9 @@ impl<'program> Lowerer<'program> {
                 for element in tuple.elements() {
                     self.discover_expression(element);
                 }
+            }
+            HIRExpression::Array(_) | HIRExpression::ArrayCount(_) => {
+                unreachable!("Array HIR is rejected by checked-program readiness before discovery")
             }
             HIRExpression::Coercion(coercion) => {
                 self.discover_expression(coercion.operand());

@@ -1353,6 +1353,11 @@ impl CheckedFunctionCFGLowerer {
                 self.lower_tuple_element_projection(projection, lowerer)
             }
             HIRExpression::Tuple(tuple) => self.lower_tuple(tuple, lowerer),
+            HIRExpression::Array(_) | HIRExpression::ArrayCount(_) => {
+                unreachable!(
+                    "Array HIR is rejected by checked-program readiness before CFG lowering"
+                )
+            }
         };
 
         let semantic_flow = lowerer.program.expression_control_flow_summary(expression);

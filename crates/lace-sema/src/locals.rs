@@ -34,7 +34,7 @@
 use lace_source::Span;
 
 use super::{
-    local_scope::ReservedLocalBinding, stored_field_projection::CheckedStoredFieldSelection,
+    local_scope::ReservedLocalBinding, named_member_projection::CheckedStoredFieldSelection,
     CheckedTypeTerm, DeclRef, FieldID, HIRControlFlowSummary, HIRExpression, StoredFieldMutability,
     TypeStore,
 };

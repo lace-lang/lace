@@ -176,7 +176,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 let prechecked = if expression.member_is_positional() {
                     self.precheck_tuple_element_projection(inference_root, expression, environment)
                 } else {
-                    self.precheck_stored_field_projection(inference_root, expression, environment)
+                    self.precheck_named_member_projection(inference_root, expression, environment)
                 };
                 if prechecked.contains_error() {
                     return None;

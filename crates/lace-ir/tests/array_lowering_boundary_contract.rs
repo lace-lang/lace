@@ -3,8 +3,8 @@
 //! Semantic checking owns `Core.Array` before any executable representation
 //! exists. This contract prevents the source-level structural family from
 //! masquerading as an empty nominal product, tuple, or other already-supported
-//! runtime type. Lowering must fail atomically with a source diagnostic until a
-//! later checkpoint introduces an honest generic-LIR array representation.
+//! runtime type. Lowering fails atomically with a source diagnostic while the
+//! generic-LIR vocabulary has no honest compact Array representation.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -38,7 +38,7 @@ fn semantic_array_use_stops_at_the_generic_lir_readiness_boundary() {
     assert!(diagnostic
         .primary()
         .message()
-        .contains("later compiler checkpoint"));
+        .contains("generic IR has no fixed-array representation"));
     assert!(diagnostic
         .notes()
         .iter()
@@ -74,6 +74,48 @@ fn bracket_array_spelling_reaches_the_same_readiness_boundary() {
         diagnostic.primary().span().start().offset(),
         source.find("Array [4] Int32").unwrap(),
         "the complete bracket type expression should own the lowering remedy",
+    );
+}
+
+#[test]
+fn an_inferred_array_literal_reaches_the_same_readiness_boundary() {
+    let source = "func make() -> Unit {\n    let values = [1, 2]\n    return\n}\n";
+    let (checked, primary_source) = check_source(source);
+    let error = lace_ir::lower_checked_program(&checked)
+        .expect_err("an inferred Array value must not bypass representation readiness");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one inferred Array type should produce one readiness diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic LIR cannot represent fixed-array runtime type `Core.Array<2, Int>`",
+    );
+    assert_eq!(diagnostic.primary().span().source_id(), primary_source);
+    assert_eq!(
+        diagnostic.primary().span().start().offset(),
+        source.find("[1, 2]").unwrap(),
+        "the inferred literal should own the lowering remedy when no type annotation exists",
+    );
+}
+
+#[test]
+fn an_annotation_and_literal_of_one_array_type_share_one_readiness_diagnostic() {
+    let source = "func make() -> Unit {\n\
+                      let values: Array<2, Int32> = [1, 2]\n\
+                      return\n\
+                  }\n";
+    let (checked, _) = check_source(source);
+    let error = lace_ir::lower_checked_program(&checked)
+        .expect_err("one Array identity still lacks representation");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the annotation and value should share canonical diagnostic deduplication");
+    };
+
+    assert_eq!(
+        diagnostic.primary().span().start().offset(),
+        source.find("Array<2, Int32>").unwrap(),
+        "the explicit annotation should own the shared remedy",
     );
 }
 

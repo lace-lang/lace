@@ -1,4 +1,4 @@
-//! Semantic elaboration of nominal stored-field projection.
+//! Checked semantic elaboration of named member projection.
 //!
 //! Member access begins by checking its base exactly once. A base that already
 //! designates a place stays a place and gains one exact owner-qualified field
@@ -6,7 +6,10 @@
 //! split preserves local root/path/capability evidence for assignment without
 //! ever pretending that a call result or other temporary is writable storage.
 //!
-//! Named lookup is nominal and visibility-aware. The base's canonical
+//! Named lookup is an ordered dispatcher. The structural Array chapter first
+//! gets the opportunity to claim `count`; it retains value evaluation or place
+//! designation without manufacturing an aggregate read. All remaining names
+//! enter the nominal, visibility-aware field tier. The base's canonical
 //! `TypeData::Struct` identity selects one struct store, and the written member
 //! selects one visible `FieldID` within that owner. The checked signature is
 //! then joined by that exact identity to obtain the result type; spelling and
@@ -18,10 +21,10 @@ use lace_syntax::{ExpressionSyntax, MemberAccessExpressionSyntax};
 
 use super::nominal_instantiation::AppliedNominalInstantiationError;
 use super::{
-    declaration_visibility::IndexedDeclarationAvailability, elaboration::PrecheckedExpression,
-    solver::ActiveInferenceRoot, CheckedTypeTerm, FieldID, FunctionBodyEnvironment,
-    HIRErrorExpression, HIRExpression, HIRStoredFieldPlaceProjection, SemanticChecker,
-    StoredFieldMutability, StructStore, TypeData, TypeStore,
+    arrays::ArrayCountMemberResolution, declaration_visibility::IndexedDeclarationAvailability,
+    elaboration::PrecheckedExpression, solver::ActiveInferenceRoot, CheckedTypeTerm, FieldID,
+    FunctionBodyEnvironment, HIRErrorExpression, HIRExpression, HIRStoredFieldPlaceProjection,
+    SemanticChecker, StoredFieldMutability, StructStore, TypeData, TypeStore,
 };
 
 /// The exact checked facts selected for one stored-field edge.
@@ -150,12 +153,12 @@ impl HIRStoredFieldProjectionExpression {
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
-    /// Prechecks one member expression through the stored-field lookup tier.
+    /// Prechecks one named member through structural count then stored fields.
     ///
     /// Property fallback remains a separate normative member tier tracked by
     /// later implementation. Positional syntax is dispatched to structural tuple checking
-    /// before this nominal-field operation is entered.
-    pub(super) fn precheck_stored_field_projection(
+    /// before this named-member operation is entered.
+    pub(super) fn precheck_named_member_projection(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         expression: &MemberAccessExpressionSyntax,
@@ -163,7 +166,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) -> PrecheckedExpression {
         assert!(
             !expression.member_is_positional(),
-            "stored-field checking consumes only identifier member syntax"
+            "named-member checking consumes only identifier member syntax"
         );
         if let ExpressionSyntax::Identifier(base) = expression.base().unparenthesized() {
             let local_shadows = environment
@@ -175,20 +178,28 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .is_some()
             {
                 self.diagnose_unsupported_module_value_member_access(inference_root, expression);
-                return self.error_stored_field_projection(expression.span());
+                return self.error_named_member_projection(expression.span());
             }
         }
         let base = self.precheck_expression(inference_root, expression.base(), environment);
         if base.contains_error() {
-            return self.error_stored_field_projection(expression.span());
+            return self.error_named_member_projection(expression.span());
         }
+        let base = if expression.member().text() == "count" {
+            match self.precheck_array_count_member(inference_root, expression, base) {
+                ArrayCountMemberResolution::Claimed(result) => return result,
+                ArrayCountMemberResolution::ContinueNominal(base) => base,
+            }
+        } else {
+            base
+        };
 
         match base {
             PrecheckedExpression::Place(place) => {
                 let Some(selection) =
                     self.select_stored_field(inference_root, expression, place.stored_type())
                 else {
-                    return self.error_stored_field_projection(expression.span());
+                    return self.error_named_member_projection(expression.span());
                 };
                 let projection = HIRStoredFieldPlaceProjection::new(
                     expression.span(),
@@ -209,12 +220,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .filter(|base| !base.contains_error())
                     .map(HIRExpression::checked_type)
                 else {
-                    return self.error_stored_field_projection(expression.span());
+                    return self.error_named_member_projection(expression.span());
                 };
                 let Some(selection) =
                     self.select_stored_field(inference_root, expression, base_type)
                 else {
-                    return self.error_stored_field_projection(expression.span());
+                    return self.error_named_member_projection(expression.span());
                 };
                 let base = value.into_subexpression(self, inference_root);
                 PrecheckedExpression::Checked(HIRExpression::StoredFieldProjection(Box::new(
@@ -327,7 +338,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     }
 
     /// Produces typed error recovery after the owning projection diagnostic.
-    fn error_stored_field_projection(&self, span: Span) -> PrecheckedExpression {
+    fn error_named_member_projection(&self, span: Span) -> PrecheckedExpression {
         PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
             span,
             self.types.error(),

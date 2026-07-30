@@ -135,21 +135,21 @@ fn early_argument_rejection_recovers_a_later_empty_array_question() {
 }
 
 #[test]
-fn indeterminate_selection_recovers_its_empty_array_question() {
+fn non_array_overloads_reject_an_empty_array_without_leaking_its_type_question() {
     let module = parse_module(
         "func choose(value: Int) -> Int32 { return 0 }\n\
          func choose(value: Int32) -> Int32 { return value }\n\
          func caller() -> Int32 { return choose([]) }\n",
     );
     let error = check_module(module.kernel_input(), module.module())
-        .expect_err("the empty array cannot determine either overload");
+        .expect_err("an empty array is inapplicable to both scalar overloads");
     let [diagnostic] = error.diagnostics() else {
-        panic!("indeterminate selection should not leak an unsolved-question diagnostic");
+        panic!("candidate rejection should not leak an unsolved-question diagnostic");
     };
 
     assert_eq!(
         diagnostic.message(),
-        "overload resolution for `choose` needs more argument information"
+        "no overload of `choose` accepts these arguments"
     );
 }
 

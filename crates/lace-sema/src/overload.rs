@@ -616,6 +616,7 @@ impl ConversionQuality {
             | PreparedCoercion::UserDefined(_) => Self::UserDefined,
             PreparedCoercion::IntegerLiteral { .. }
             | PreparedCoercion::Tuple { .. }
+            | PreparedCoercion::Array { .. }
             | PreparedCoercion::Match { .. } => Self::ContextualMaterialization,
         }
     }
@@ -2699,9 +2700,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             PrecheckedExpression::Deferred(super::elaboration::DeferredExpression::String {
                 ..
             }) => "string literal".to_owned(),
-            PrecheckedExpression::Deferred(
-                super::elaboration::DeferredExpression::EmptyArray { .. },
-            ) => "empty array literal".to_owned(),
+            PrecheckedExpression::Deferred(super::elaboration::DeferredExpression::Array {
+                elements,
+                ..
+            }) => format!("{}-element array literal", elements.len()),
             PrecheckedExpression::Deferred(
                 super::elaboration::DeferredExpression::OverloadSet(overloads),
             ) => format!("overload set `{}`", overloads.name()),

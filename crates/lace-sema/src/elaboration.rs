@@ -43,8 +43,8 @@ use super::{
     },
     solver::{
         ActiveInferenceRoot, CandidateTypeConvertibility, GroundCandidateInferenceWorld,
-        InferenceDraftOwner, InferenceOrigin, InferenceTerm, RelationEnforcement,
-        SolutionPreference, SolvedInferenceRoot, SolverError, TypeConvertibilityEvidence,
+        InferenceDraftOwner, InferenceTerm, RelationEnforcement, SolvedInferenceRoot, SolverError,
+        TypeConvertibilityEvidence,
     },
     BuiltinType, CheckedTypeTerm, DeclRef, DirectCallSyntax, FunctionBodyEnvironment,
     HIRBooleanLiteralExpression, HIRCallAuthorization, HIRCoercionExpression, HIRErrorExpression,
@@ -230,10 +230,11 @@ pub(super) enum CheckedExpressionDraft {
         owner: InferenceDraftOwner,
         expression: HIRExpression,
     },
-    UnresolvedEmptyArray {
+    /// An Array whose nested or empty-literal type questions need root closure.
+    UnresolvedArray {
         owner: InferenceDraftOwner,
         span: Span,
-        element_type_question: InferenceTerm,
+        element_type_question: Option<InferenceTerm>,
     },
     /// A structural tuple whose child inference questions need root closure.
     ///
@@ -266,7 +267,7 @@ impl CheckedExpressionDraft {
     pub(super) fn known_expression(&self) -> Option<&HIRExpression> {
         match self {
             Self::Durable { expression, .. } => Some(expression),
-            Self::UnresolvedEmptyArray { .. }
+            Self::UnresolvedArray { .. }
             | Self::UnresolvedTuple { .. }
             | Self::UnresolvedMatch { .. } => None,
         }
@@ -296,7 +297,7 @@ impl CheckedExpressionDraft {
     ) -> Result<HIRExpression, SolverError> {
         let (owner, expression) = match self {
             Self::Durable { owner, expression } => (owner, expression),
-            Self::UnresolvedEmptyArray {
+            Self::UnresolvedArray {
                 owner,
                 span,
                 element_type_question,
@@ -377,10 +378,11 @@ impl PrecheckedExpression {
 /// its owning diagnostic during prechecking and becomes a checked HIR error
 /// value, so error recovery never masquerades as a third elaboration state.
 pub(super) enum DeferredExpression {
-    /// An empty array literal waiting for an expected element type.
-    EmptyArray {
+    /// An ordered array literal awaiting contextual or inferred element typing.
+    Array {
         span: Span,
-        element_type_question: InferenceTerm,
+        elements: Vec<PrecheckedExpression>,
+        element_type_question: Option<InferenceTerm>,
     },
     /// An integer literal waiting for a contextual integer type or defaulting
     /// to Lace's platform integer type during synthesis.
@@ -419,7 +421,7 @@ impl DeferredExpression {
     /// Returns the source span of the deferred syntax.
     fn span(&self) -> Span {
         match self {
-            Self::EmptyArray { span, .. }
+            Self::Array { span, .. }
             | Self::Integer { span, .. }
             | Self::String { span, .. }
             | Self::Tuple { span, .. } => *span,
@@ -456,6 +458,11 @@ pub(super) enum PreparedCoercion {
     /// cannot accidentally rebuild a different structural identity from
     /// element defaults.
     Tuple {
+        checked_type: CheckedTypeTerm,
+        elements: Vec<PreparedCoercion>,
+    },
+    /// Contextually checks every fixed-array initializer against one element type.
+    Array {
         checked_type: CheckedTypeTerm,
         elements: Vec<PreparedCoercion>,
     },
@@ -561,24 +568,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::Tuple(expression) => {
                 self.precheck_tuple_expression(inference_root, expression, environment)
             }
-            ExpressionSyntax::EmptyArrayLiteral(expression) => {
-                let classifier = self
-                    .solver
-                    .import_checked_type(&self.types, inference_root, self.types.type_classifier())
-                    .expect("the Type classifier belongs to this semantic program");
-                let element_type_question = self
-                    .solver
-                    .introduce_existential(
-                        inference_root,
-                        classifier,
-                        SolutionPreference::Least,
-                        InferenceOrigin::empty_array_element(expression.span()),
-                    )
-                    .expect("an empty-array element question belongs to the active statement");
-                PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
-                    span: expression.span(),
-                    element_type_question,
-                })
+            ExpressionSyntax::ArrayLiteral(expression) => {
+                self.precheck_array_literal(inference_root, expression, environment)
             }
             ExpressionSyntax::IntegerLiteral(expression) => {
                 PrecheckedExpression::Deferred(DeferredExpression::Integer {
@@ -650,7 +641,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 {
                     return case;
                 }
-                self.precheck_stored_field_projection(inference_root, expression, environment)
+                self.precheck_named_member_projection(inference_root, expression, environment)
             }
             ExpressionSyntax::FunctionType(expression) => {
                 self.emit_inference_diagnostic(
@@ -927,6 +918,20 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.resolve_deferred_call(inference_root, *call, Some(expected_type)),
                 );
             }
+            PrecheckedExpression::Deferred(DeferredExpression::Array {
+                span,
+                elements,
+                element_type_question,
+            }) => {
+                return self.coerce_array_expression(
+                    inference_root,
+                    span,
+                    elements,
+                    element_type_question,
+                    expected_type,
+                    visibility,
+                );
+            }
             PrecheckedExpression::Deferred(DeferredExpression::Tuple { span, elements }) => {
                 return self.coerce_tuple_expression(
                     inference_root,
@@ -1068,13 +1073,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &PrecheckedExpression,
     ) {
         match expression {
-            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
+            PrecheckedExpression::Deferred(DeferredExpression::Array {
+                elements,
                 element_type_question,
                 ..
             }) => {
-                self.solver
-                    .poison_existential(inference_root, *element_type_question)
-                    .expect("error-context recovery discharges the empty-array question");
+                self.recover_array_questions(inference_root, elements, *element_type_question);
             }
             PrecheckedExpression::Deferred(DeferredExpression::Call(call)) => {
                 self.recover_deferred_argument_questions(inference_root, call.arguments());
@@ -1119,6 +1123,17 @@ impl<'syntax> SemanticChecker<'syntax> {
         expected_type: CheckedTypeTerm,
         visibility: ProviderVisibilityContext,
     ) -> Result<CoercionPreparation, SolverError> {
+        if let PrecheckedExpression::Deferred(DeferredExpression::Array { elements, .. }) =
+            expression
+        {
+            return self.prepare_candidate_array_coercion(
+                inference_root,
+                candidate,
+                elements,
+                expected_type,
+                visibility,
+            );
+        }
         if let PrecheckedExpression::Deferred(DeferredExpression::Tuple { elements, .. }) =
             expression
         {
@@ -1367,7 +1382,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             PrecheckedExpression::Deferred(DeferredExpression::String { .. }) => {
                 CoercionPreparation::Refuted
             }
-            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray { .. })
+            PrecheckedExpression::Deferred(DeferredExpression::Array { .. })
             | PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(_))
             | PrecheckedExpression::Deferred(DeferredExpression::Call(_))
             | PrecheckedExpression::Deferred(DeferredExpression::Tuple { .. })
@@ -1460,6 +1475,24 @@ impl<'syntax> SemanticChecker<'syntax> {
                 is_negative,
                 checked_type,
                 target_contract,
+            ),
+            (
+                PrecheckedExpression::Deferred(DeferredExpression::Array {
+                    span,
+                    elements,
+                    element_type_question,
+                }),
+                PreparedCoercion::Array {
+                    checked_type,
+                    elements: plans,
+                },
+            ) => self.apply_prepared_array_coercion(
+                inference_root,
+                span,
+                elements,
+                element_type_question,
+                checked_type,
+                plans,
             ),
             (
                 PrecheckedExpression::Deferred(DeferredExpression::Tuple { span, elements }),
@@ -1697,7 +1730,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.emit_inference_diagnostic(inference_root, diagnostic);
     }
 
-    fn diagnose_failed_coercion(
+    pub(super) fn diagnose_failed_coercion(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         expression: PrecheckedExpression,
@@ -1736,19 +1769,24 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ),
                 "expression has the wrong type",
             ),
-            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
+            PrecheckedExpression::Deferred(DeferredExpression::Array {
+                elements,
                 element_type_question,
                 ..
             }) => {
-                self.solver
-                    .poison_existential(inference_root, *element_type_question)
-                    .expect("the contextual empty-array question belongs to this statement");
+                let is_empty = elements.is_empty();
+                self.recover_array_questions(
+                    inference_root,
+                    elements,
+                    *element_type_question,
+                );
                 (
                     format!(
-                        "cannot check an empty array literal against `{}` yet",
+                        "cannot check {} array literal against `{}`",
+                        if is_empty { "an empty" } else { "this" },
                         format_diagnostic_display(&self.types.display(expected_type))
                     ),
-                    "contextual empty-array elaboration is not implemented yet",
+                    "the destination is not a fixed Array with a matching count",
                 )
             }
             PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(_)) => (
@@ -1807,14 +1845,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                 owner,
                 HIRExpression::PlaceRead(Box::new(HIRPlaceReadExpression::new(place))),
             ),
-            PrecheckedExpression::Deferred(DeferredExpression::EmptyArray {
+            PrecheckedExpression::Deferred(DeferredExpression::Array {
                 span,
+                elements,
                 element_type_question,
-            }) => CheckedExpressionDraft::UnresolvedEmptyArray {
-                owner,
+            }) => self.synthesize_array_expression(
+                inference_root,
                 span,
+                elements,
                 element_type_question,
-            },
+            ),
             PrecheckedExpression::Deferred(DeferredExpression::Integer {
                 span,
                 magnitude_text,

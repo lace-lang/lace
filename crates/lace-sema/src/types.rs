@@ -1318,6 +1318,23 @@ impl TypeStore {
         self.tuple_type(tuple_type)
     }
 
+    /// Returns an owned snapshot of one canonical fixed-array descriptor.
+    ///
+    /// The complete checked term, rather than a raw descriptor handle, is the
+    /// public query boundary so callers cannot combine an Array identity from
+    /// one semantic program with another program's type store. `None` denotes
+    /// poison, a foreign term, or any non-Array type.
+    pub fn array_type_data(&self, type_term: CheckedTypeTerm) -> Option<ArrayTypeData> {
+        if type_term.contains_error() {
+            return None;
+        }
+        let TypeData::Array(array_type) = self.data(type_term.type_id())? else {
+            return None;
+        };
+
+        self.array_type(array_type)
+    }
+
     /// Resolves an owner-qualified tuple handle to its immutable structure.
     ///
     /// Returning a snapshot keeps cache-only interior mutability private and
