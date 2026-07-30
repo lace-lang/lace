@@ -96,6 +96,7 @@ mod compile_time;
 mod conformance_resolution;
 mod control_flow;
 mod convertibility;
+mod core;
 mod declaration_visibility;
 mod declarations;
 mod elaboration;
@@ -155,19 +156,23 @@ pub use control_flow::{
 pub use convertibility::{
     TypeConvertibilityClassification, TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
 };
+pub use core::{
+    CheckedCoreArrayConstructor, CheckedCoreRegistry, CoreArrayConstructorID, CoreStructuralType,
+};
 pub use declaration_visibility::DeclarationVisibility;
 pub use declarations::{
-    AliasDeclContent, BuiltinTypeDeclContent, DeclBinding, DeclContent, DeclContentKind, DeclName,
-    DeclOrigin, DeclRef, DeclarationIndex, DeclarationSelectionError, EnumDeclContent,
-    ForeignFunctionDeclContent, FunctionDeclContent, FunctionParameterDeclContent,
-    FunctionRequirementDeclContent, FunctionRequirementParameterDeclContent, GenericDeclContent,
-    GenericParameterDeclContent, ImplementationDeclContent, ImplementationKind,
-    ImplementationMemberError, IndexedSyntax, IndexedSyntaxKind, KernelIntrinsicDeclContent,
-    KernelStructuralTypeDeclContent, LookupCandidate, NameLookup, NamedDeclName, OverloadSet,
-    ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
-    StructDeclContent, SubstitutionEnvironment, SubstitutionEnvironmentError,
-    SynthesizedDeclOrigin, SynthesizedDeclRole, TargetCarrierDeclContent,
-    TargetOperationDeclContent, TargetPointerConstructorDeclContent,
+    AliasDeclContent, BuiltinTypeDeclContent, CoreStructuralTypeDeclContent, DeclBinding,
+    DeclContent, DeclContentKind, DeclName, DeclOrigin, DeclRef, DeclarationIndex,
+    DeclarationSelectionError, EnumDeclContent, ForeignFunctionDeclContent, FunctionDeclContent,
+    FunctionParameterDeclContent, FunctionRequirementDeclContent,
+    FunctionRequirementParameterDeclContent, GenericDeclContent, GenericParameterDeclContent,
+    ImplementationDeclContent, ImplementationKind, ImplementationMemberError, IndexedSyntax,
+    IndexedSyntaxKind, KernelIntrinsicDeclContent, KernelStructuralTypeDeclContent,
+    LookupCandidate, NameLookup, NamedDeclName, OverloadSet, ProtocolDeclContent,
+    ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin, StructDeclContent,
+    SubstitutionEnvironment, SubstitutionEnvironmentError, SynthesizedDeclOrigin,
+    SynthesizedDeclRole, TargetCarrierDeclContent, TargetOperationDeclContent,
+    TargetPointerConstructorDeclContent,
 };
 pub use enum_checking::{EnumCasePayloadSlot, EnumCaseSignature, EnumSignature};
 pub use enum_construction::{HIREnumCaseConstructionExpression, HIREnumCasePayloadInitializer};
@@ -196,11 +201,11 @@ pub use generic_constraints::{
     ConformanceEvidence, GenericConformanceRequirement, GenericConformanceRequirementRef,
 };
 pub use identity::{
-    ConformanceWitnessID, DeclBindingID, DeclContentID, EnumCaseID, EnumCasePayloadSlotID, EnumID,
-    FieldID, FunctionTypeID, ModuleID, ModuleProviderClosureID, OperatorDeclarationID,
-    OperatorMetadataProviderID, PrecedenceGroupID, ProtocolConstructorID, ProtocolPropositionID,
-    ScopeID, SemanticProgramID, StructConstructorID, StructID, SubstitutionEnvironmentID, SyntaxID,
-    TupleTypeID, TypeID,
+    ArrayTypeID, ConformanceWitnessID, DeclBindingID, DeclContentID, EnumCaseID,
+    EnumCasePayloadSlotID, EnumID, FieldID, FunctionTypeID, ModuleID, ModuleProviderClosureID,
+    OperatorDeclarationID, OperatorMetadataProviderID, PrecedenceGroupID, ProtocolConstructorID,
+    ProtocolPropositionID, ScopeID, SemanticProgramID, StructConstructorID, StructID,
+    SubstitutionEnvironmentID, SyntaxID, TupleTypeID, TypeID,
 };
 pub use kernel::{
     CheckedKernel, CheckedKernelIntrinsicParameter, CheckedKernelIntrinsicSignature,
@@ -252,6 +257,7 @@ pub use specialization::{GenericSpecializationError, SpecializationArgument};
 pub use stored_field_projection::HIRStoredFieldProjectionExpression;
 use struct_construction::StructConstructionCallee;
 pub use struct_construction::{HIRStructConstructionExpression, HIRStructFieldInitializer};
+use structs::StoredFieldSyntaxSpans;
 pub use structs::{
     MemberwiseConstructorParameterSignature, MemberwiseConstructorSignature,
     MemberwiseConstructorVisibility, MemberwiseConstructorVisibilityBlocker, StoredField,
@@ -268,7 +274,7 @@ pub use target_facilities::{
 };
 pub use tuples::{HIRTupleElementProjectionExpression, HIRTupleExpression};
 pub use types::{
-    BuiltinType, CallableEffects, CallableParameterSignature, EnumTypeData,
+    ArrayTypeData, BuiltinType, CallableEffects, CallableParameterSignature, EnumTypeData,
     ForeignObjectRepresentation, ForeignObjectTypeClassification, ForeignObjectTypeWitness,
     ForeignTypeID, FunctionTypeData, StructTypeData, TargetPointerTypeData, TrueSubtypeRelation,
     TrueSubtypeWitness, TupleTypeData, TypeData, TypeIdentityWitness, TypeProjectionError,
@@ -314,20 +320,20 @@ use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, BindingPatternKindSyntax, BindingPatternSyntax, BindingStatementSyntax,
-    BlockSyntax, CallExpressionSyntax, DeclarationSyntax, EnumBodyElementSyntax,
-    EnumCaseDeclarationSyntax, EnumDeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax,
-    ForeignFunctionDeclarationSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
-    FunctionSignatureSyntax, FunctionTypeExpressionSyntax, GenericApplicationExpressionSyntax,
-    GenericParameterSyntax, IdentifierExpressionSyntax, IfStatementSyntax,
-    ImplementationDeclarationSyntax, ImportDeclarationSyntax,
-    InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
-    KernelDeclarationSyntax, MemberAccessExpressionSyntax, ModuleSyntax, ParameterSyntax,
-    ParsedDeclarationScrapReference, ParsedEnumBodyScrapReference, ParsedStatementScrapReference,
-    ParsedStructBodyScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
-    ScrapReferenceSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
-    StoredFieldDeclarationSyntax, StoredFieldIntroducerSyntax, StructBodyElementSyntax,
-    StructDeclarationSyntax, TargetFacilityDeclarationSyntax, WhereClauseSyntax,
-    WhereConstraintSyntax,
+    BlockSyntax, CallExpressionSyntax, CoreTypeDeclarationSyntax, DeclarationSyntax,
+    EnumBodyElementSyntax, EnumCaseDeclarationSyntax, EnumDeclarationSyntax,
+    ExpressionStatementSyntax, ExpressionSyntax, ForeignFunctionDeclarationSyntax,
+    FunctionDeclarationSyntax, FunctionRequirementSyntax, FunctionSignatureSyntax,
+    FunctionTypeExpressionSyntax, GenericApplicationExpressionSyntax, GenericParameterSyntax,
+    IdentifierExpressionSyntax, IfStatementSyntax, ImplementationDeclarationSyntax,
+    ImportDeclarationSyntax, InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax,
+    InterfaceRequirementSyntax, KernelDeclarationSyntax, MemberAccessExpressionSyntax,
+    ModuleSyntax, ParameterSyntax, ParsedDeclarationScrapReference, ParsedEnumBodyScrapReference,
+    ParsedStatementScrapReference, ParsedStructBodyScrapReference, ReturnStatementSyntax,
+    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, SomeExpressionSyntax,
+    StatementSequenceSyntax, StatementSyntax, StoredFieldDeclarationSyntax,
+    StoredFieldIntroducerSyntax, StructBodyElementSyntax, StructDeclarationSyntax,
+    TargetFacilityDeclarationSyntax, WhereClauseSyntax, WhereConstraintSyntax,
 };
 use lace_target::{resolve_target, Target, TargetDescription};
 
@@ -602,6 +608,30 @@ pub fn check_semantic_program(
         .map_err(SemanticProgramCheckError::Semantic)
 }
 
+/// One successfully resolved source expression whose meaning is a type.
+///
+/// Semantic types are canonical and intentionally erase source presentation.
+/// This companion fact retains the provenance needed by downstream capability
+/// boundaries without coupling those boundaries to every HIR declaration kind
+/// that can contain a type expression.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CheckedTypeExpressionOccurrence {
+    span: Span,
+    checked_type: CheckedTypeTerm,
+}
+
+impl CheckedTypeExpressionOccurrence {
+    /// Returns the exact source expression that was interpreted as a type.
+    pub fn span(self) -> Span {
+        self.span
+    }
+
+    /// Returns the canonical checked meaning of this source expression.
+    pub fn checked_type(self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+}
+
 /// Successful semantic output and the identity tables that give its HIR meaning.
 ///
 /// The current driver creates one checked program for each explicit compile
@@ -621,6 +651,7 @@ pub fn check_semantic_program(
 pub struct CheckedProgram {
     target_description: TargetDescription,
     types: TypeStore,
+    checked_type_expressions: Vec<CheckedTypeExpressionOccurrence>,
     /// Canonical nominal naming retained for selected post-check materialization.
     ///
     /// Production semantic checking currently materializes every demanded type
@@ -636,6 +667,7 @@ pub struct CheckedProgram {
     semantic_database: SemanticDatabase,
     compile_time_terms: CompileTimeTermStore,
     kernel: CheckedKernel,
+    core: CheckedCoreRegistry,
     target_facilities: CheckedTargetFacilityRegistry,
     foreign_functions: ForeignFunctionStore,
     prelude: Option<CheckedPrelude>,
@@ -698,6 +730,18 @@ impl CheckedProgram {
     /// Returns the program-owned semantic type inventory and relation kernel.
     pub fn types(&self) -> &TypeStore {
         &self.types
+    }
+
+    /// Iterates successful source type-expression resolutions in check order.
+    ///
+    /// Each occurrence preserves both its checked meaning and the exact source
+    /// expression that produced it. Downstream capability gates can therefore
+    /// reject an otherwise valid semantic type without reconstructing syntax
+    /// ownership from selected HIR declaration categories.
+    pub fn checked_type_expressions(
+        &self,
+    ) -> impl Iterator<Item = CheckedTypeExpressionOccurrence> + '_ {
+        self.checked_type_expressions.iter().copied()
     }
 
     /// Returns the program-owned declaration inventory.
@@ -1067,6 +1111,11 @@ impl CheckedProgram {
     /// Returns the atomically validated compiler-kernel dependency.
     pub fn kernel(&self) -> &CheckedKernel {
         &self.kernel
+    }
+
+    /// Returns authenticated structural vocabulary from activated Core source.
+    pub fn core(&self) -> &CheckedCoreRegistry {
+        &self.core
     }
 
     /// Returns the atomically checked prelude dependency, when one was supplied.
@@ -4359,6 +4408,13 @@ struct SemanticChecker<'syntax> {
     /// Sole owner of canonical source-facing nominal type names.
     type_presentation: NominalTypePresentation,
     types: TypeStore,
+    /// Successful source type resolutions retained for downstream gates.
+    ///
+    /// The list is append-only during checking. Duplicate occurrences can
+    /// arise when a demand-driven query revisits the same source expression;
+    /// each consumer chooses the semantic diagnostic unit appropriate to its
+    /// boundary rather than changing this lossless source inventory.
+    checked_type_expressions: Vec<CheckedTypeExpressionOccurrence>,
     solver: solver::Solver,
     declarations: DeclarationIndex,
     enums: EnumStore,
@@ -4372,6 +4428,8 @@ struct SemanticChecker<'syntax> {
     compile_time_terms: CompileTimeTermStore,
     /// Complete source-backed kernel knowledge established before indexing.
     checked_kernel: Option<CheckedKernel>,
+    /// Authenticated Core structural families bound before ordinary type use.
+    checked_core: CheckedCoreRegistry,
     /// Complete target-type knowledge published only after component authentication.
     target_facilities: CheckedTargetFacilityRegistry,
     /// Foreign declarations published only after their whole batch validates.
@@ -4676,6 +4734,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             module_imports,
             type_presentation,
             types,
+            checked_type_expressions: Vec::new(),
             solver,
             declarations,
             enums,
@@ -4686,6 +4745,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             semantic_database: SemanticDatabase::new(),
             compile_time_terms: CompileTimeTermStore::new(),
             checked_kernel: None,
+            checked_core: CheckedCoreRegistry::empty(),
             target_facilities: CheckedTargetFacilityRegistry::empty(),
             foreign_functions: ForeignFunctionStore::new(program),
             compiler_prelude_roles: None,
@@ -5915,15 +5975,239 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
     }
 
+    /// Reserves the one structurally valid Core claim before ordinary indexing.
+    ///
+    /// Reservation prevents the source-shaped claim from also entering the
+    /// ordinary declaration path. It grants no structural meaning yet:
+    /// classifier authentication must wait until the Core and kernel
+    /// declaration scopes are both complete.
+    fn reserve_core_structural_type_claim(
+        &mut self,
+        environment_modules: &'syntax [EnvironmentModuleSyntaxInput<'syntax>],
+    ) -> Result<Option<core::StructurallyValidatedCoreArrayClaim<'syntax>>, SemanticError> {
+        let claim = match core::validate_core_structural_type_claims(
+            environment_modules,
+            &self.module_layout,
+        ) {
+            Ok(claim) => claim,
+            Err(diagnostics) => return Err(SemanticError { diagnostics }),
+        };
+        if let Some(claim) = claim {
+            let inserted = self
+                .claimed_declaration_spans
+                .insert((claim.module(), claim.declaration().span()));
+            assert!(
+                inserted,
+                "one structurally valid Core claim is reserved once"
+            );
+        }
+        Ok(claim)
+    }
+
+    /// Authenticates Core classifiers and publishes the exact structural identity.
+    ///
+    /// Ordinary declaration indexing has made kernel `Int` and `Type` available
+    /// by exact identity at this point. Only that evidence can turn the
+    /// provenance-and-shape-validated source claim into the checked Array
+    /// registry entry consumed by type elaboration.
+    fn authenticate_and_bind_core_structural_types(
+        &mut self,
+        claim: Option<core::StructurallyValidatedCoreArrayClaim<'syntax>>,
+        environment_modules: &[EnvironmentModuleSyntaxInput<'_>],
+    ) -> Result<(), SemanticError> {
+        if let Some(claim) = claim {
+            let core_scope = self
+                .declarations
+                .module_scope_for(claim.module())
+                .expect("an activated Core component retains its root scope");
+            let resolve_classifier = |parameter: &GenericParameterSyntax| {
+                let annotation = parameter.annotation()?;
+                let ExpressionSyntax::Identifier(identifier) =
+                    annotation.expression().unparenthesized()
+                else {
+                    return None;
+                };
+                match self
+                    .declarations
+                    .lookup(core_scope, identifier.name().text())
+                {
+                    NameLookup::Unique(candidate) => Some(candidate.declaration()),
+                    NameLookup::NotFound | NameLookup::Overloaded(_) => None,
+                }
+            };
+            let parameters = claim.parameters();
+            let count_classifier = resolve_classifier(&parameters[0]);
+            let element_classifier = resolve_classifier(&parameters[1]);
+            let kernel = self
+                .checked_kernel
+                .as_ref()
+                .expect("Core authentication follows kernel bootstrap")
+                .primitive_type_declarations();
+            let Some(authenticated) =
+                claim.authenticate_classifiers(count_classifier, element_classifier, kernel)
+            else {
+                let mismatched =
+                    if count_classifier != Some(kernel.declaration(KernelPrimitiveTypeRole::Int)) {
+                        &parameters[0]
+                    } else {
+                        &parameters[1]
+                    };
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    "Core.Array parameter classifiers must resolve to kernel `Int` and `Type`",
+                    Label::new(
+                        mismatched.span(),
+                        "this classifier does not select the required kernel declaration",
+                    ),
+                ));
+                return Err(SemanticError {
+                    diagnostics: std::mem::take(&mut self.diagnostics),
+                });
+            };
+
+            let constructor = self.declarations.bind_core_array_constructor(authenticated);
+            match self.declarations.lookup_direct(core_scope, "Array") {
+                NameLookup::Unique(candidate)
+                    if candidate.declaration() == constructor.declaration() => {}
+                NameLookup::Overloaded(overloads) => {
+                    let conflicting = overloads
+                        .candidates()
+                        .iter()
+                        .find(|candidate| candidate.declaration() != constructor.declaration())
+                        .expect("an overloaded Core.Array bucket contains another declaration");
+                    let conflict_span = self
+                        .diagnostic_name_span_for_declaration(conflicting.declaration())
+                        .expect("a conflicting Core declaration retains its name span");
+                    self.emit_diagnostic(
+                        Diagnostic::new(
+                            Severity::Error,
+                            "authenticated `Core.Array` conflicts with another Core declaration",
+                            Label::new(
+                                conflict_span,
+                                "no other declaration may use this structural-family name",
+                            ),
+                        )
+                        .with_secondary_label(Label::new(
+                            authenticated.declaration().type_claim().name().span(),
+                            "the authenticated structural claim is here",
+                        )),
+                    );
+                    return Err(SemanticError {
+                        diagnostics: std::mem::take(&mut self.diagnostics),
+                    });
+                }
+                NameLookup::NotFound | NameLookup::Unique(_) => {
+                    unreachable!(
+                        "binding an authenticated Core.Array claim publishes its exact declaration"
+                    )
+                }
+            }
+            self.checked_core
+                .insert_array(CheckedCoreArrayConstructor::from_validated(
+                    constructor,
+                    authenticated,
+                ));
+        }
+
+        self.checked_core.assert_complete_for_activated_roles(
+            environment_modules.iter().map(|module| module.role()),
+        );
+        Ok(())
+    }
+
+    /// Projects the authenticated Array binding under automatic Core policy.
+    ///
+    /// The projection reuses the Core binding in the primary root. A local
+    /// collision is rejected before insertion, and no adjacent Core vocabulary
+    /// is flattened through this deliberately family-specific seam.
+    fn project_automatic_core_array(
+        &mut self,
+        primary_scope: ScopeID,
+        automatic_environment_imports: &[EnvironmentModuleRole],
+    ) -> Result<(), SemanticError> {
+        if !automatic_environment_imports.contains(&EnvironmentModuleRole::Core) {
+            return Ok(());
+        }
+
+        let constructor = self
+            .checked_core
+            .array_constructor()
+            .expect("automatic Core policy follows complete Core authentication");
+        let constructor_declaration = constructor.declaration();
+        let constructor_name_span = constructor.name_span();
+        let mut has_array_collision = false;
+        match self.declarations.lookup_direct(primary_scope, "Array") {
+            NameLookup::NotFound => {}
+            NameLookup::Unique(existing) => {
+                has_array_collision = true;
+                let existing_span = self
+                    .diagnostic_name_span_for_declaration(existing.declaration())
+                    .expect("a primary source declaration retains a name span");
+                self.emit_diagnostic(
+                    Diagnostic::new(
+                        Severity::Error,
+                        "primary declaration `Array` conflicts with automatic `Core.Array`",
+                        Label::new(existing_span, "this declaration would hide Core.Array"),
+                    )
+                    .with_secondary_label(Label::new(
+                        constructor_name_span,
+                        "the authenticated structural family is declared here",
+                    )),
+                );
+            }
+            NameLookup::Overloaded(overloads) => {
+                has_array_collision = true;
+                let existing_span = overloads
+                    .candidates()
+                    .first()
+                    .and_then(|candidate| {
+                        self.diagnostic_name_span_for_declaration(candidate.declaration())
+                    })
+                    .expect("primary source overloads retain a name span");
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    "primary declarations named `Array` conflict with automatic `Core.Array`",
+                    Label::new(
+                        existing_span,
+                        "rename the primary declarations before using automatic Core",
+                    ),
+                ));
+            }
+        }
+        if has_array_collision {
+            return Err(SemanticError {
+                diagnostics: std::mem::take(&mut self.diagnostics),
+            });
+        }
+
+        let binding = self
+            .declarations
+            .content(constructor_declaration.content())
+            .expect("the Core constructor content resolves")
+            .binding();
+        self.declarations
+            .project_existing_binding(binding, primary_scope);
+        Ok(())
+    }
+
     /// Checks all admitted logical modules under one atomic semantic owner.
     ///
-    /// The orchestration order is an invariant: structurally authenticate every
-    /// target claim; allocate one HIR owner per logical module; provisionally
-    /// bind authenticated target types; index ordinary declarations and resolve
-    /// imports; canonically authenticate and bind target operations; then seal
-    /// metadata, demand semantic facts, and assemble the checked inventory. A
-    /// failed phase may leave checker-local target bindings or recovery state,
-    /// but can never publish a partial [`CheckedProgram`].
+    /// The orchestration order is an invariant:
+    ///
+    /// 1. validate and reserve Core and target claims without granting source
+    ///    spellings authority;
+    /// 2. allocate one HIR owner per logical module and provisionally bind
+    ///    authenticated target types needed by later annotations;
+    /// 3. index ordinary declarations, then authenticate Core classifiers and
+    ///    bind the exact structural-family registry entry;
+    /// 4. resolve imports and project the existing Array binding when automatic
+    ///    Core policy requests the narrow unqualified exception;
+    /// 5. canonically authenticate and bind target operations; and
+    /// 6. seal metadata, demand semantic facts, and assemble the checked
+    ///    inventory.
+    ///
+    /// A failed phase may leave checker-local privileged bindings or recovery
+    /// state, but can never publish a partial [`CheckedProgram`].
     fn check_modules(
         mut self,
         prelude: Option<PreludeSyntaxInput<'syntax>>,
@@ -5965,6 +6249,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
         self.type_presentation
             .register_module(self.module_layout.primary, primary.name().clone());
+
+        let structurally_validated_core =
+            self.reserve_core_structural_type_claim(environment_modules)?;
 
         let structurally_validated_target_facilities =
             match target_facilities::validate_target_facility_claims(
@@ -6111,11 +6398,18 @@ impl<'syntax> SemanticChecker<'syntax> {
         let primary_scope = self.declarations.module_scope();
         self.index_logical_module_chunks(self.module_layout.primary, primary);
 
+        self.authenticate_and_bind_core_structural_types(
+            structurally_validated_core,
+            environment_modules,
+        )?;
+
         self.resolve_module_imports(
             known_environment_modules,
             available_environment_modules,
             automatic_environment_imports,
         );
+
+        self.project_automatic_core_array(primary_scope, automatic_environment_imports)?;
 
         // Operation annotations now see the completed ordinary declaration
         // graph, including transparent aliases. The target-operation spans
@@ -6573,6 +6867,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 DeclarationSyntax::Kernel(kernel) => {
                     self.reject_untrusted_kernel_declaration(context, kernel);
                 }
+                DeclarationSyntax::CoreType(core_type) => {
+                    self.reject_untrusted_core_type_declaration(context, core_type);
+                }
                 DeclarationSyntax::TargetFacility(target_facility) => {
                     self.reject_untrusted_target_facility_declaration(context, target_facility);
                 }
@@ -6697,6 +6994,25 @@ impl<'syntax> SemanticChecker<'syntax> {
             Severity::Error,
             "`target` declarations require authenticated target-facility input",
             Label::new(syntax.prefix().target_token().span(), authority_failure),
+        ));
+    }
+
+    /// Rejects a Core-role claim not consumed by exact component authentication.
+    fn reject_untrusted_core_type_declaration(
+        &mut self,
+        context: DeclarationIndexingContext,
+        syntax: &CoreTypeDeclarationSyntax,
+    ) {
+        if !self.claim_declaration_span(context.declaration_scope, syntax.span()) {
+            return;
+        }
+        self.emit_diagnostic(Diagnostic::new(
+            Severity::Error,
+            "`core` declarations require the authenticated Core component",
+            Label::new(
+                syntax.prefix().core_token().span(),
+                "this source is not the compiler-selected Core component",
+            ),
         ));
     }
 
@@ -7067,9 +7383,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                         field_id,
                         StructFieldSource::new(syntax_id, state.expansion_path.clone()),
                         field.name().text().to_owned(),
-                        field.span(),
-                        field.name().span(),
-                        field.annotation().span(),
+                        StoredFieldSyntaxSpans::new(
+                            field.span(),
+                            field.name().span(),
+                            field.annotation().span(),
+                            field.annotation().expression().span(),
+                        ),
                         mutability,
                     );
 
@@ -7653,6 +7972,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Function(_)
             | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetOperation(_)
             | DeclContentKind::TargetPointerConstructor(_)
@@ -8506,6 +8826,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::FunctionRequirement(_)
             | DeclContentKind::FunctionRequirementParameter(_)
             | DeclContentKind::Implementation(_)
+            | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetPointerConstructor(_) => false,
         }
@@ -9156,14 +9477,14 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// member access whose unshadowed head resolves to a module uses exact
     /// direct-member type lookup; other member bases retain their ordinary
     /// value or unsupported type-member meaning. Generic application admits
-    /// source nominal struct declarations, the exact authenticated `Tuple`
-    /// family, and the target-owned `C.Ptr` constructor. Qualified source
-    /// nominal applications follow the same direct-module selection as their
-    /// non-generic counterparts; same-spelled declarations receive no compiler
-    /// privilege. Function types recursively preserve the same environment for
-    /// every parameter and result, including body-local and telescope
-    /// shadowing. Other expression categories remain explicit capability
-    /// diagnostics rather than being reinterpreted as types.
+    /// source nominal struct declarations, the exact authenticated `Tuple` and
+    /// `Core.Array` families, and the target-owned `C.Ptr` constructor.
+    /// Qualified source nominal applications follow the same direct-module
+    /// selection as their non-generic counterparts; same-spelled declarations
+    /// receive no compiler privilege. Function types recursively preserve the
+    /// same environment for every parameter and result, including body-local
+    /// and telescope shadowing. Other expression categories remain explicit
+    /// capability diagnostics rather than being reinterpreted as types.
     ///
     fn resolve_type_expression(
         &mut self,
@@ -9172,44 +9493,65 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: TypeExpressionResolutionEnvironment<'_>,
     ) -> CheckedTypeTerm {
         let expression = expression.unparenthesized();
-        if matches!(expression, ExpressionSyntax::Tuple(tuple) if tuple.elements().is_empty()) {
-            return self.types.unit();
-        }
-
-        match expression {
-            ExpressionSyntax::Tuple(tuple) => {
-                self.resolve_tuple_type_elements(inference_root, tuple.elements(), environment)
-            }
-            ExpressionSyntax::Identifier(identifier) => {
-                if let Some(local) = environment.active_local_type_shadow(identifier.name().text())
-                {
-                    return self.diagnose_local_type_shadow(inference_root, identifier, local);
+        let checked = if matches!(
+            expression,
+            ExpressionSyntax::Tuple(tuple) if tuple.elements().is_empty()
+        ) {
+            self.types.unit()
+        } else {
+            match expression {
+                ExpressionSyntax::Tuple(tuple) => {
+                    self.resolve_tuple_type_elements(inference_root, tuple.elements(), environment)
                 }
-                self.resolve_type_identifier_in_environment(inference_root, identifier, environment)
+                ExpressionSyntax::Identifier(identifier) => {
+                    if let Some(local) =
+                        environment.active_local_type_shadow(identifier.name().text())
+                    {
+                        self.diagnose_local_type_shadow(inference_root, identifier, local)
+                    } else {
+                        self.resolve_type_identifier_in_environment(
+                            inference_root,
+                            identifier,
+                            environment,
+                        )
+                    }
+                }
+                ExpressionSyntax::FunctionType(function_type) => self
+                    .resolve_function_type_expression(inference_root, function_type, environment),
+                ExpressionSyntax::MemberAccess(member) => {
+                    match self.select_qualified_type_member(
+                        inference_root,
+                        member,
+                        expression,
+                        environment,
+                    ) {
+                        Some(selection) => self.project_qualified_module_type_member(
+                            inference_root,
+                            selection,
+                            member,
+                        ),
+                        None => self.types.error(),
+                    }
+                }
+                ExpressionSyntax::GenericApplication(application) => self
+                    .resolve_generic_type_application(
+                        inference_root,
+                        application,
+                        expression,
+                        environment,
+                    ),
+                _ => self.diagnose_unsupported_type_expression(inference_root, expression),
             }
-            ExpressionSyntax::FunctionType(function_type) => {
-                self.resolve_function_type_expression(inference_root, function_type, environment)
-            }
-            ExpressionSyntax::MemberAccess(member) => {
-                let Some(selection) = self.select_qualified_type_member(
-                    inference_root,
-                    member,
-                    expression,
-                    environment,
-                ) else {
-                    return self.types.error();
-                };
-                self.project_qualified_module_type_member(inference_root, selection, member)
-            }
-            ExpressionSyntax::GenericApplication(application) => self
-                .resolve_generic_type_application(
-                    inference_root,
-                    application,
-                    expression,
-                    environment,
-                ),
-            _ => self.diagnose_unsupported_type_expression(inference_root, expression),
+        };
+
+        if !checked.contains_error() {
+            self.checked_type_expressions
+                .push(CheckedTypeExpressionOccurrence {
+                    span: expression.span(),
+                    checked_type: checked,
+                });
         }
+        checked
     }
 
     /// Resolves and canonicalizes one written structural tuple type.
@@ -9453,6 +9795,17 @@ impl<'syntax> SemanticChecker<'syntax> {
         selection: QualifiedTypeMemberSelection,
         member: &MemberAccessExpressionSyntax,
     ) -> CheckedTypeTerm {
+        if self.is_authenticated_array_family_declaration(selection.declaration) {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "structural type family `Core.Array` requires count and element arguments",
+                    Label::new(member.span(), "write `Core.Array<N, T>`"),
+                ),
+            );
+            return self.types.error();
+        }
         if self
             .target_facilities
             .pointer_constructor()
@@ -9563,6 +9916,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                         environment,
                     );
                 }
+                if self.is_authenticated_array_family_declaration(candidate.declaration()) {
+                    return self.resolve_array_type_application(
+                        inference_root,
+                        application,
+                        environment,
+                    );
+                }
                 if let Some(structure) = self.generic_struct_source(candidate.declaration()) {
                     return self.resolve_nominal_type_application(
                         inference_root,
@@ -9611,6 +9971,9 @@ impl<'syntax> SemanticChecker<'syntax> {
         ) else {
             return self.types.error();
         };
+        if self.is_authenticated_array_family_declaration(selection.declaration) {
+            return self.resolve_array_type_application(inference_root, application, environment);
+        }
         if let Some(structure) = self.generic_struct_source(selection.declaration) {
             let spelling = format!("{}.{}", selection.module_spelling, member.member().text());
             return self.resolve_nominal_type_application(
@@ -9726,6 +10089,228 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.types
             .intern_target_pointer_type(constructor_id, witness)
             .expect("authenticated constructor and pointee evidence share one semantic owner")
+    }
+
+    /// Resolves the exact authenticated fixed-array family.
+    ///
+    /// Array is a compiler-known structural family, not a source generic or a
+    /// nominal declaration. Its two arguments therefore cross a deliberately
+    /// narrow boundary: the count is either a concrete non-negative `Int` or a
+    /// rigid `Int` parameter, and the element must denote runtime data. Both
+    /// the projected `Array` spelling and qualified `Core.Array` spelling reach
+    /// this operation only after lookup selected the registry's exact
+    /// declaration identity.
+    fn resolve_array_type_application(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        application: &GenericApplicationExpressionSyntax,
+        environment: TypeExpressionResolutionEnvironment<'_>,
+    ) -> CheckedTypeTerm {
+        if application.arguments().len() != 2 {
+            self.diagnose_wrong_generic_argument_count(
+                inference_root,
+                application,
+                "Core.Array",
+                2,
+            );
+            return self.types.error();
+        }
+
+        let count = match self.resolve_array_count_argument(
+            inference_root,
+            &application.arguments()[0],
+            environment,
+        ) {
+            Some(count) => count,
+            None => return self.types.error(),
+        };
+        let element_syntax = &application.arguments()[1];
+        let element = self.resolve_type_expression(inference_root, element_syntax, environment);
+        if element.contains_error() {
+            return self.types.error();
+        }
+        if !self.types.is_data_type(element) {
+            let element_name = format_diagnostic_display(&self.types.display(element));
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "Core.Array requires a runtime data type as its element",
+                    Label::new(
+                        element_syntax.span(),
+                        format!("`{element_name}` does not classify runtime data values"),
+                    ),
+                ),
+            );
+            return self.types.error();
+        }
+
+        let constructor = self
+            .checked_core
+            .array_constructor()
+            .expect("an authenticated Array application retains its Core registry entry")
+            .id();
+        self.types
+            .intern_array_type(constructor, count, element, &mut self.compile_time_terms)
+            .expect("authenticated Array arguments share one semantic program")
+    }
+
+    /// Normalizes the count slot admitted by the initial fixed-array surface.
+    ///
+    /// Supporting concrete source integers and exact rigid `Int` parameters is
+    /// sufficient for canonical fixed-array identity and generic forwarding.
+    /// More general compile-time arithmetic remains an independent expression
+    /// elaboration concern; rejecting it here avoids inventing a second,
+    /// Array-specific evaluator.
+    fn resolve_array_count_argument(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &ExpressionSyntax,
+        environment: TypeExpressionResolutionEnvironment<'_>,
+    ) -> Option<CompileTimeNormalForm> {
+        if matches!(
+            expression.unparenthesized(),
+            ExpressionSyntax::IntegerLiteral(_) | ExpressionSyntax::PrefixOperator(_)
+        ) {
+            let value = self.decode_source_signed_integer(inference_root, expression)?;
+            if value < 0 {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "Core.Array count must be non-negative",
+                        Label::new(expression.span(), "this count is less than zero"),
+                    ),
+                );
+                return None;
+            }
+            let Some(layout) = self.target_description.lace_data_layout() else {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "Core.Array count requires a target-selected `Int` layout",
+                        Label::new(
+                            expression.span(),
+                            "the active target has no authenticated Lace data layout",
+                        ),
+                    ),
+                );
+                return None;
+            };
+            let Some(value) = self.types.int_value(value, layout.int()) else {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "Core.Array count is outside the target `Int` range",
+                        Label::new(
+                            expression.span(),
+                            "this count cannot be represented by the active target",
+                        ),
+                    ),
+                );
+                return None;
+            };
+            return Some(CompileTimeNormalForm::Concrete(value));
+        }
+
+        if let ExpressionSyntax::Identifier(identifier) = expression.unparenthesized() {
+            // Array's value argument participates in the same sequential
+            // lexical lookup as a type argument. An active body local is a
+            // runtime place, not permission to fall through to an outer rigid
+            // parameter with the same spelling.
+            //
+            if let Some(local) = environment.active_local_type_shadow(identifier.name().text()) {
+                if !local.stored_type.contains_error() {
+                    let name = identifier.name().text();
+                    let stored_type =
+                        format_diagnostic_display(&self.types.display(local.stored_type));
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "local binding `{name}` is not a compile-time Core.Array count"
+                            ),
+                            Label::new(
+                                identifier.span(),
+                                format!(
+                                    "this name resolves to a local place storing `{stored_type}`"
+                                ),
+                            ),
+                        )
+                        .with_secondary_label(Label::new(
+                            local.introduction_span,
+                            "the local binding is introduced here",
+                        )),
+                    );
+                }
+                return None;
+            }
+
+            if let NameLookup::Unique(candidate) = self
+                .declarations
+                .lookup(environment.starting_scope(), identifier.name().text())
+            {
+                if let Some(parameter) = environment
+                    .generic_parameters()
+                    .iter()
+                    .find(|parameter| {
+                        parameter.declaration().content() == candidate.declaration().content()
+                    })
+                    .copied()
+                {
+                    if parameter.declared_type() == self.types.int() {
+                        let CompileTimeTerm::RigidParameter(declaration) = parameter.term() else {
+                            unreachable!(
+                                "an unspecialized generic value parameter retains a rigid term"
+                            )
+                        };
+                        self.types
+                            .register_rigid_parameter_name(declaration, identifier.name().text())
+                            .expect("the visible rigid parameter shares this semantic program");
+                        return Some(CompileTimeNormalForm::Neutral(
+                            NeutralCompileTimeTerm::RigidParameter(declaration),
+                        ));
+                    }
+                    let actual =
+                        format_diagnostic_display(&self.types.display(parameter.declared_type()));
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            "Core.Array count must have compile-time type `Int`",
+                            Label::new(
+                                expression.span(),
+                                format!("this rigid parameter has type `{actual}`"),
+                            ),
+                        ),
+                    );
+                    return None;
+                }
+            }
+        }
+
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                "Core.Array count must be a compile-time `Int`",
+                Label::new(
+                    expression.span(),
+                    "use a non-negative integer or a rigid `Int` parameter",
+                ),
+            ),
+        );
+        None
+    }
+
+    /// Returns whether lookup selected the registry-authenticated Array family.
+    fn is_authenticated_array_family_declaration(&self, declaration: DeclRef) -> bool {
+        self.checked_core
+            .array_constructor()
+            .is_some_and(|constructor| constructor.declaration() == declaration)
     }
 
     /// Applies one source generic whose wrapped content is a nominal type.
@@ -9981,6 +10566,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Function(_)
             | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetOperation(_)
             | DeclContentKind::TargetPointerConstructor(_)
@@ -10404,7 +10990,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ),
             )
             .with_note(
-                "add a type annotation that provides the array element type, such as `let _: Array<_, Int> = []`",
+                "add a type annotation that provides the array element type, such as `let _: Array<0, Int> = []`",
             ),
         );
     }
@@ -10539,6 +11125,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             Ok(CheckedProgram {
                 target_description: self.target_description,
                 types: self.types,
+                checked_type_expressions: self.checked_type_expressions,
                 type_presentation: self.type_presentation,
                 declarations: self.declarations,
                 enums: self.enums,
@@ -10552,6 +11139,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 kernel: self
                     .checked_kernel
                     .expect("a successful semantic check requires a complete kernel"),
+                core: self.checked_core,
                 target_facilities: self.target_facilities,
                 foreign_functions: self.foreign_functions,
                 prelude,
@@ -10798,7 +11386,6 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .binding(*parameter_binding)
                     .expect("an indexed function parameter binding should resolve")
                     .outermost_content();
-
                 HIRParameter {
                     declaration: DeclRef::new(parameter_content, declaration.substitutions()),
                     span: parameter.span(),
@@ -11001,6 +11588,20 @@ impl<'syntax> SemanticChecker<'syntax> {
                     Label::new(
                         identifier.span(),
                         "write `Tuple<>` for Unit or supply one type per tuple element",
+                    ),
+                ),
+            );
+            return self.types.error();
+        }
+        if self.is_authenticated_array_family_declaration(declaration) {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "structural type family `Core.Array` requires count and element arguments",
+                    Label::new(
+                        identifier.span(),
+                        "write `Array<N, T>` or `Core.Array<N, T>`",
                     ),
                 ),
             );
@@ -12350,6 +12951,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .is_some_and(|inner| matches!(inner.kind(), DeclContentKind::Function(_))),
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
             | DeclContentKind::Enum(_)
@@ -12447,6 +13049,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .map(|parameter| (parameter.declaration, parameter.declared_type)),
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
             | DeclContentKind::Enum(_)
@@ -14046,6 +14649,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Function(_)
             | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
+            | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetOperation(_)
             | DeclContentKind::Generic(_)
@@ -14269,9 +14873,12 @@ impl<'syntax> SemanticChecker<'syntax> {
             | GenericSpecializationError::ArgumentTypeNormalization { argument_index, .. }
             | GenericSpecializationError::PoisonedArgumentType { argument_index, .. }
             | GenericSpecializationError::ArgumentTypeMismatch { argument_index, .. }
-            | GenericSpecializationError::TypeRelationFailed { argument_index, .. } => {
-                Some(*argument_index)
-            }
+            | GenericSpecializationError::TypeRelationFailed { argument_index, .. }
+            | GenericSpecializationError::NegativeCallableArrayCount { argument_index, .. }
+            | GenericSpecializationError::CallableArrayElementIsNotDataType {
+                argument_index,
+                ..
+            } => Some(*argument_index),
             GenericSpecializationError::ForeignDeclaration { .. }
             | GenericSpecializationError::NotGeneric { .. }
             | GenericSpecializationError::MissingGenericSignature { .. }
@@ -14433,6 +15040,38 @@ impl<'syntax> SemanticChecker<'syntax> {
                     ),
                 )
             }
+            GenericSpecializationError::NegativeCallableArrayCount {
+                argument_index,
+                ..
+            } => Diagnostic::new(
+                Severity::Error,
+                "fixed-array element count must be non-negative",
+                Label::new(
+                    argument
+                        .expect("negative array counts identify a generic argument")
+                        .span(),
+                    format!(
+                        "generic argument {} makes an array count negative",
+                        argument_index + 1,
+                    ),
+                ),
+            ),
+            GenericSpecializationError::CallableArrayElementIsNotDataType {
+                argument_index,
+                ..
+            } => Diagnostic::new(
+                Severity::Error,
+                "fixed-array element must be a data type",
+                Label::new(
+                    argument
+                        .expect("invalid array elements identify a generic argument")
+                        .span(),
+                    format!(
+                        "generic argument {} is not valid array element data",
+                        argument_index + 1,
+                    ),
+                ),
+            ),
             _ => Diagnostic::new(
                 Severity::Error,
                 format!("could not specialize generic `{generic_name}`"),
@@ -14498,6 +15137,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::FunctionRequirementParameter(_)
             | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
             | DeclContentKind::Enum(_)
@@ -16650,6 +17290,7 @@ mod tests {
                 | DeclarationSyntax::Interface(_)
                 | DeclarationSyntax::Implementation(_)
                 | DeclarationSyntax::Kernel(_)
+                | DeclarationSyntax::CoreType(_)
                 | DeclarationSyntax::TargetFacility(_)
                 | DeclarationSyntax::Operator(_)
                 | DeclarationSyntax::PrecedenceGroup(_)

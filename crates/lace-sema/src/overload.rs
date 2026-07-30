@@ -1469,6 +1469,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::FunctionRequirementParameter(_)
             | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetCarrier(_)
             | DeclContentKind::TargetPointerConstructor(_) => {
@@ -1645,6 +1646,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                         .instantiate_callable(self.specialization_context(), &callable_signature)
                     {
                         Ok(prepared) => prepared,
+                        Err(CallableSpecializationInstantiationError::Refuted(error)) => {
+                            let argument_span = error
+                                .argument_index()
+                                .and_then(|index| explicit_generic_arguments.argument_span(index));
+                            self.close_unselected_candidate(candidate);
+                            return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                                declaration,
+                                reason: CandidateRejectionReason::GenericSpecialization {
+                                    error,
+                                    argument_span,
+                                },
+                            }));
+                        }
                         Err(CallableSpecializationInstantiationError::Capability(_)) => {
                             self.close_unselected_candidate(candidate);
                             return CandidateDisposition::Indeterminate;
@@ -2479,6 +2493,14 @@ impl<'syntax> SemanticChecker<'syntax> {
             .instantiate_callable(self.specialization_context(), callable_signature)
         {
             Ok(specialization) => specialization,
+            Err(CallableSpecializationInstantiationError::Refuted(error)) => {
+                return InferredGenericPreparation::Refuted(
+                    CandidateRejectionReason::GenericSpecialization {
+                        error,
+                        argument_span: None,
+                    },
+                );
+            }
             Err(CallableSpecializationInstantiationError::Capability(_)) => {
                 return InferredGenericPreparation::Indeterminate;
             }
@@ -3151,6 +3173,38 @@ impl<'syntax> SemanticChecker<'syntax> {
                     ),
                 )
             }
+            GenericSpecializationError::NegativeCallableArrayCount {
+                argument_index,
+                ..
+            } => Diagnostic::new(
+                Severity::Error,
+                "fixed-array element count must be non-negative",
+                Label::new(
+                    explicit
+                        .argument_span(*argument_index)
+                        .expect("negative array counts identify a generic argument"),
+                    format!(
+                        "generic argument {} makes an array count negative",
+                        argument_index + 1,
+                    ),
+                ),
+            ),
+            GenericSpecializationError::CallableArrayElementIsNotDataType {
+                argument_index,
+                ..
+            } => Diagnostic::new(
+                Severity::Error,
+                "fixed-array element must be a data type",
+                Label::new(
+                    explicit
+                        .argument_span(*argument_index)
+                        .expect("invalid array elements identify a generic argument"),
+                    format!(
+                        "generic argument {} is not valid array element data",
+                        argument_index + 1,
+                    ),
+                ),
+            ),
             _ => Diagnostic::new(
                 Severity::Error,
                 format!("could not specialize generic `{}`", callee.name()),

@@ -6,7 +6,7 @@
 //! structural addresses because their identity is already determined by a
 //! small value. Interned indexes give nominal struct applications, nominal
 //! enums, symbolic generic-parameter types, and recursively structural
-//! function and tuple types canonical identities.
+//! function, tuple, and authenticated fixed-array types canonical identities.
 //!
 //! This module deliberately separates three questions that superficially look
 //! similar. A checked type term *denotes* a type. Projecting the most specific
@@ -28,10 +28,11 @@ use crate::compile_time::{
     CheckedTypeTerm, CompileTimeNormalForm, CompileTimeTerm, CompileTimeTermStore, ConcreteValue,
     NeutralCompileTimeTerm,
 };
+use crate::core::CoreArrayConstructorID;
 use crate::declarations::{DeclRef, EnumTypeSelection, StructTypeSelection};
 use crate::identity::{
-    EnumID, FunctionTypeID, ProtocolPropositionID, SemanticProgramID, StructID, TupleTypeID,
-    TypeAddress, TypeID,
+    ArrayTypeID, EnumID, FunctionTypeID, ProtocolPropositionID, SemanticProgramID, StructID,
+    TupleTypeID, TypeAddress, TypeID,
 };
 use crate::target_facilities::{TargetCarrier, TargetPointerConstructorID};
 use crate::type_presentation::CanonicalTypeName;
@@ -117,6 +118,13 @@ pub enum TypeData {
     /// structural identity. The empty sequence is represented only by the
     /// canonical built-in Unit type.
     Tuple(TupleTypeID),
+    /// One structurally interned application of authenticated `Core.Array`.
+    ///
+    /// The descriptor retains normalized count and element meaning only.
+    /// Source declaration identity authenticates entry into this variant but is
+    /// not an additional equality axis: one checked program has exactly one
+    /// admitted array family.
+    Array(ArrayTypeID),
     /// One nominal struct application in this semantic program.
     ///
     /// The compact descriptor retains both the source definition and the exact
@@ -155,6 +163,34 @@ pub enum TypeData {
 pub struct TargetPointerTypeData {
     constructor: TargetPointerConstructorID,
     pointee: TypeID,
+}
+
+/// Canonical structural meaning of one fixed-array type.
+///
+/// `count` may remain neutral while checking a generic declaration. Concrete
+/// counts have already been proven non-negative. `element` is a checked runtime
+/// data type and preserves its own compile-time term so rigid type parameters
+/// survive normalization and presentation without nominal expansion.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ArrayTypeData {
+    count: CompileTimeNormalForm,
+    element: CheckedTypeTerm,
+}
+
+impl ArrayTypeData {
+    fn new(count: CompileTimeNormalForm, element: CheckedTypeTerm) -> Self {
+        Self { count, element }
+    }
+
+    /// Returns the normalized compile-time element count.
+    pub fn count(&self) -> &CompileTimeNormalForm {
+        &self.count
+    }
+
+    /// Returns the canonical element type.
+    pub fn element(&self) -> CheckedTypeTerm {
+        self.element
+    }
 }
 
 /// Canonical semantic identity of one nominal struct application.
@@ -485,6 +521,11 @@ pub enum TypeStoreError {
         /// The checked type rejected at that position.
         element_type: Box<CheckedTypeTerm>,
     },
+    /// The fixed-array element belongs to this program but is not runtime data.
+    ArrayElementIsNotDataType {
+        /// The checked type rejected as the element.
+        element_type: Box<CheckedTypeTerm>,
+    },
     /// The universe tower exceeded its finite level representation.
     UniverseLevelOverflow(UniverseLevelOverflow),
 }
@@ -498,6 +539,9 @@ impl fmt::Display for TypeStoreError {
             }
             Self::TupleElementIsNotDataType { ordinal, .. } => {
                 write!(formatter, "tuple element {ordinal} is not a data type")
+            }
+            Self::ArrayElementIsNotDataType { .. } => {
+                formatter.write_str("fixed-array element is not a data type")
             }
             Self::UniverseLevelOverflow(error) => error.fmt(formatter),
         }
@@ -620,6 +664,8 @@ pub struct TypeStore {
     enum_types_by_term: HashMap<CompileTimeTerm, EnumTypeData>,
     enum_types_by_normal_form: HashMap<CompileTimeNormalForm, EnumTypeData>,
     enum_type_names: HashMap<EnumTypeData, CanonicalTypeName>,
+    array_types_by_term: HashMap<CompileTimeTerm, ArrayTypeID>,
+    array_types_by_normal_form: HashMap<CompileTimeNormalForm, ArrayTypeID>,
 }
 
 /// Mutually indexed storage for canonical type identities and descriptors.
@@ -637,6 +683,8 @@ struct TypeInterner {
     function_type_addresses: HashMap<FunctionTypeData, FunctionTypeID>,
     tuple_types: Vec<TupleTypeData>,
     tuple_type_addresses: HashMap<TupleTypeData, TupleTypeID>,
+    array_types: Vec<ArrayTypeData>,
+    array_type_addresses: HashMap<ArrayTypeData, ArrayTypeID>,
 }
 
 impl TypeStore {
@@ -653,6 +701,8 @@ impl TypeStore {
             enum_types_by_term: HashMap::new(),
             enum_types_by_normal_form: HashMap::new(),
             enum_type_names: HashMap::new(),
+            array_types_by_term: HashMap::new(),
+            array_types_by_normal_form: HashMap::new(),
         }
     }
 
@@ -746,6 +796,27 @@ impl TypeStore {
         declaration: DeclRef,
         source_name: &str,
     ) -> Result<CheckedTypeTerm, TypeProjectionError> {
+        self.register_rigid_parameter_name(declaration, source_name)?;
+
+        let type_id = self.intern(TypeData::RigidParameterType(declaration));
+        Ok(CheckedTypeTerm::new(
+            CompileTimeTerm::RigidParameter(declaration),
+            type_id,
+        ))
+    }
+
+    /// Retains source presentation for one checked rigid value parameter.
+    ///
+    /// Registration alone does not classify the parameter as a type. Fixed
+    /// arrays need this narrower operation because their count may be a rigid
+    /// `Int` value whose canonical diagnostic spelling still needs its source
+    /// name. [`Self::rigid_parameter_type`] layers type-valued meaning on top
+    /// only after its caller has separately proven that classifier.
+    pub(crate) fn register_rigid_parameter_name(
+        &mut self,
+        declaration: DeclRef,
+        source_name: &str,
+    ) -> Result<(), TypeProjectionError> {
         self.validate_declaration(declaration)
             .map_err(|declaration| TypeProjectionError::ForeignRigidDeclaration { declaration })?;
 
@@ -757,12 +828,7 @@ impl TypeStore {
                 entry.insert(source_name.to_owned());
             }
         }
-
-        let type_id = self.intern(TypeData::RigidParameterType(declaration));
-        Ok(CheckedTypeTerm::new(
-            CompileTimeTerm::RigidParameter(declaration),
-            type_id,
-        ))
+        Ok(())
     }
 
     /// Returns whether a raw type identity belongs to this store's program.
@@ -1123,16 +1189,42 @@ impl TypeStore {
         ))
     }
 
-    /// Projects an already-normalized generic application to a known type.
+    /// Projects an already-normalized type value to its canonical checked type.
     ///
-    /// Speculative generic-call matching may instantiate a callable signature
-    /// without mutating declaration or type stores. This reverse map lets such
-    /// matching recover an applied nominal type that was canonically interned
-    /// earlier by an annotation or construction.
-    pub(crate) fn project_type_normal_form(
+    /// Concrete type values carry their semantic identity directly. Structural
+    /// and nominal applications use the reverse maps populated when they were
+    /// interned. A non-type value, rigid value parameter, unknown application,
+    /// or foreign identity returns `None`; this operation never extends the
+    /// store. Speculative checking and downstream representation-readiness
+    /// analysis can therefore inspect normalized arguments without repeating
+    /// elaboration.
+    pub fn project_type_normal_form(
         &self,
         normal: &CompileTimeNormalForm,
     ) -> Option<CheckedTypeTerm> {
+        if let CompileTimeNormalForm::Concrete(value) = normal {
+            let type_id = value.as_type_value()?;
+            self.data(type_id)?;
+            return Some(CheckedTypeTerm::new(
+                CompileTimeTerm::Concrete(*value),
+                type_id,
+            ));
+        }
+        if let Some(array) = self.array_types_by_normal_form.get(normal).copied() {
+            let index = *self
+                .interner
+                .borrow()
+                .addresses
+                .get(&TypeData::Array(array))?;
+            let term = self
+                .array_types_by_term
+                .iter()
+                .find_map(|(term, candidate)| (*candidate == array).then_some(*term))?;
+            return Some(CheckedTypeTerm::new(
+                term,
+                self.type_id(TypeAddress::Interned(index)),
+            ));
+        }
         if let Some(data) = self.struct_types_by_normal_form.get(normal).copied() {
             let index = *self
                 .interner
@@ -1243,6 +1335,173 @@ impl TypeStore {
             .cloned()
     }
 
+    /// Canonicalizes one authenticated fixed-array application.
+    ///
+    /// The caller has already established the exact Core constructor identity
+    /// and count category. This boundary validates program ownership and the
+    /// element's data-type contract, then interns only normalized structural
+    /// meaning. The source constructor remains in the reified compile-time term
+    /// so normalization can substitute rigid arguments without treating Array
+    /// as nominal or constructible.
+    pub(crate) fn intern_array_type(
+        &mut self,
+        constructor: CoreArrayConstructorID,
+        count: CompileTimeNormalForm,
+        element: CheckedTypeTerm,
+        terms: &mut CompileTimeTermStore,
+    ) -> Result<CheckedTypeTerm, TypeStoreError> {
+        if !constructor.belongs_to_program(self.program) {
+            return Err(TypeStoreError::ForeignRigidDeclaration {
+                declaration: constructor.declaration(),
+            });
+        }
+        let constructor = constructor.declaration();
+        self.validate_declaration(constructor)
+            .map_err(|declaration| TypeStoreError::ForeignRigidDeclaration { declaration })?;
+        self.validate_checked_type(element)?;
+        if !self.is_data_type(element) {
+            return Err(TypeStoreError::ArrayElementIsNotDataType {
+                element_type: Box::new(element),
+            });
+        }
+
+        let data = ArrayTypeData::new(count.clone(), element);
+        let array = {
+            let mut interner = self.interner.borrow_mut();
+            if let Some(array) = interner.array_type_addresses.get(&data) {
+                *array
+            } else {
+                let array = ArrayTypeID::new(self.program, interner.array_types.len());
+                interner.array_types.push(data);
+                interner
+                    .array_type_addresses
+                    .insert(ArrayTypeData::new(count.clone(), element), array);
+                array
+            }
+        };
+        let type_id = self.intern(TypeData::Array(array));
+        let count_term = terms
+            .intern_normal_form(&count)
+            .expect("a checked array count forms a valid compile-time term");
+        let term = terms
+            .specialization(constructor, [count_term, element.as_compile_time_term()])
+            .expect("an authenticated Array application has fixed arity");
+        let normal = CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+            declaration: constructor,
+            arguments: [
+                count,
+                self.normal_form_for_registered_type(element)
+                    .expect("a checked array element retains canonical normal form"),
+            ]
+            .into(),
+        });
+        match self.array_types_by_term.entry(term) {
+            Entry::Occupied(existing) => assert_eq!(*existing.get(), array),
+            Entry::Vacant(entry) => {
+                entry.insert(array);
+            }
+        }
+        match self.array_types_by_normal_form.entry(normal) {
+            Entry::Occupied(existing) => assert_eq!(*existing.get(), array),
+            Entry::Vacant(entry) => {
+                entry.insert(array);
+            }
+        }
+
+        Ok(CheckedTypeTerm::new(term, type_id))
+    }
+
+    /// Resolves one owner-qualified fixed-array descriptor.
+    pub fn array_type(&self, array: ArrayTypeID) -> Option<ArrayTypeData> {
+        if !array.belongs_to(self.program) {
+            return None;
+        }
+        self.interner
+            .borrow()
+            .array_types
+            .get(array.index())
+            .cloned()
+    }
+
+    /// Recovers the authenticated constructor that formed one checked array.
+    ///
+    /// Array descriptors intentionally contain only structural meaning. The
+    /// exact Core provenance remains in the registered specialization normal
+    /// form, where this read-only query can recover it without manufacturing
+    /// authority from a declaration name. Callable specialization uses this
+    /// proof when a selected substitution needs to publish a new closed array.
+    pub(crate) fn array_constructor(
+        &self,
+        checked: CheckedTypeTerm,
+    ) -> Option<CoreArrayConstructorID> {
+        let TypeData::Array(expected_array) = self.data(checked.type_id())? else {
+            return None;
+        };
+        let normal = self.normal_form_for_registered_type(checked)?;
+        let CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+            declaration,
+            arguments,
+        }) = normal
+        else {
+            return None;
+        };
+        if arguments.len() != 2
+            || self
+                .array_types_by_normal_form
+                .get(&CompileTimeNormalForm::Neutral(
+                    NeutralCompileTimeTerm::Specialization {
+                        declaration,
+                        arguments,
+                    },
+                ))
+                != Some(&expected_array)
+        {
+            return None;
+        }
+        Some(CoreArrayConstructorID::new(declaration))
+    }
+
+    fn normal_form_for_registered_type(
+        &self,
+        checked: CheckedTypeTerm,
+    ) -> Option<CompileTimeNormalForm> {
+        match checked.as_compile_time_term() {
+            CompileTimeTerm::Concrete(value) => Some(CompileTimeNormalForm::Concrete(value)),
+            CompileTimeTerm::RigidParameter(declaration) => Some(CompileTimeNormalForm::Neutral(
+                NeutralCompileTimeTerm::RigidParameter(declaration),
+            )),
+            term @ CompileTimeTerm::Compound(_) => self
+                .array_types_by_term
+                .get(&term)
+                .and_then(|array| {
+                    self.array_types_by_normal_form
+                        .iter()
+                        .find_map(|(normal, candidate)| {
+                            (*candidate == *array).then(|| normal.clone())
+                        })
+                })
+                .or_else(|| {
+                    self.struct_types_by_term.get(&term).and_then(|structure| {
+                        self.struct_types_by_normal_form
+                            .iter()
+                            .find_map(|(normal, candidate)| {
+                                (*candidate == *structure).then(|| normal.clone())
+                            })
+                    })
+                })
+                .or_else(|| {
+                    self.enum_types_by_term.get(&term).and_then(|enumeration| {
+                        self.enum_types_by_normal_form
+                            .iter()
+                            .find_map(|(normal, candidate)| {
+                                (*candidate == *enumeration).then(|| normal.clone())
+                            })
+                    })
+                }),
+            CompileTimeTerm::Error { type_id } => Some(CompileTimeNormalForm::Poisoned { type_id }),
+        }
+    }
+
     /// Returns whether a checked term denotes a canonical function type.
     ///
     pub fn is_function_type(&self, type_term: CheckedTypeTerm) -> bool {
@@ -1263,13 +1522,13 @@ impl TypeStore {
     /// Returns whether this semantic type describes values that may be stored in a place.
     ///
     /// Data-ness is a property of the denoted type, not of place access. The
-    /// bootstrap scalar types, structural tuples, nominal structs and enums,
-    /// authenticated target carriers, and a rigid parameter proven to denote a
-    /// type are data types. Function values do not enter this storage-capable
-    /// set until the prototype has a first-class representation. Classifiers,
-    /// universes, and protocol propositions instead describe compile-time or
-    /// evidence terms and cannot become a local's stored type merely by
-    /// appearing in a binding initializer.
+    /// bootstrap scalar types, structural tuples and fixed arrays, nominal
+    /// structs and enums, authenticated target carriers, and a rigid parameter
+    /// proven to denote a type are data types. Function values do not enter
+    /// this storage-capable set until the prototype has a first-class
+    /// representation. Classifiers, universes, and protocol propositions
+    /// instead describe compile-time or evidence terms and cannot become a
+    /// local's stored type merely by appearing in a binding initializer.
     ///
     pub fn is_data_type(&self, type_term: CheckedTypeTerm) -> bool {
         if type_term.contains_error() {
@@ -1282,6 +1541,7 @@ impl TypeStore {
                 TypeData::Builtin(
                     BuiltinType::Unit | BuiltinType::Bool | BuiltinType::Int | BuiltinType::Int32
                 ) | TypeData::Tuple(_)
+                    | TypeData::Array(_)
                     | TypeData::Struct(_)
                     | TypeData::Enum(_)
                     | TypeData::TargetCarrier(_)
@@ -1328,6 +1588,7 @@ impl TypeStore {
             TypeData::ProtocolProposition(_) => Ok(self.protocol_classifier()),
             TypeData::Function(_) => Ok(self.type_classifier()),
             TypeData::Tuple(_) => Ok(self.type_classifier()),
+            TypeData::Array(_) => Ok(self.type_classifier()),
             TypeData::Struct(_) => Ok(self.type_classifier()),
             TypeData::Enum(_) => Ok(self.type_classifier()),
             TypeData::TargetCarrier(_) => Ok(self.type_classifier()),
@@ -1380,6 +1641,21 @@ impl TypeStore {
                 ))
             }
             CompileTimeTerm::Compound(_) => {
+                if let Some(array) = self.array_types_by_term.get(&term).copied() {
+                    let Some(index) = self
+                        .interner
+                        .borrow()
+                        .addresses
+                        .get(&TypeData::Array(array))
+                        .copied()
+                    else {
+                        return Err(TypeProjectionError::NotAType);
+                    };
+                    return Ok(CheckedTypeTerm::new(
+                        term,
+                        self.type_id(TypeAddress::Interned(index)),
+                    ));
+                }
                 if let Some(application) = self.struct_types_by_term.get(&term).copied() {
                     let Some(index) = self
                         .interner
@@ -1515,6 +1791,7 @@ impl TypeStore {
             | TypeData::ProtocolProposition(_)
             | TypeData::Function(_)
             | TypeData::Tuple(_)
+            | TypeData::Array(_)
             | TypeData::Struct(_)
             | TypeData::Enum(_) => {
                 return Ok(ForeignObjectTypeClassification::NotRepresentable);
@@ -1630,6 +1907,12 @@ impl TypeStore {
                 );
             }
             CompileTimeTerm::Compound(_) => match self.data(type_term.type_id()) {
+                Some(TypeData::Array(array)) => assert_eq!(
+                    self.array_types_by_term
+                        .get(&type_term.as_compile_time_term()),
+                    Some(&array),
+                    "an array checked type carries its canonical structural application term",
+                ),
                 Some(TypeData::Struct(application)) => assert_eq!(
                     self.struct_type_terms.get(&application),
                     Some(&type_term.as_compile_time_term()),
@@ -1640,9 +1923,7 @@ impl TypeStore {
                     Some(&type_term.as_compile_time_term()),
                     "an applied enum checked type carries its canonical specialization term",
                 ),
-                _ => unreachable!(
-                    "only canonical applied nominal types may retain compound type terms"
-                ),
+                _ => unreachable!("only canonical applied types may retain compound type terms"),
             },
             CompileTimeTerm::Error { type_id } => self.validate_type_id(type_id)?,
         }
@@ -1659,6 +1940,34 @@ pub struct TypeDisplay<'store> {
 }
 
 impl TypeDisplay<'_> {
+    fn fmt_array_count(&self, formatter: &mut dyn fmt::Write) -> fmt::Result {
+        let Some(TypeData::Array(array)) = self.store.data(self.type_term.type_id()) else {
+            return formatter.write_str("<foreign-count>");
+        };
+        let Some(array) = self.store.array_type(array) else {
+            return formatter.write_str("<foreign-count>");
+        };
+        match array.count() {
+            CompileTimeNormalForm::Concrete(value) => {
+                let Some((_, _, value)) = value.as_signed_integer() else {
+                    return formatter.write_str("<invalid-count>");
+                };
+                write!(formatter, "{value}")
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(parameter)) => {
+                formatter.write_str(
+                    self.store
+                        .rigid_parameter_names
+                        .get(parameter)
+                        .map(String::as_str)
+                        .unwrap_or("<rigid-count>"),
+                )
+            }
+            CompileTimeNormalForm::Neutral(_) => formatter.write_str("<symbolic-count>"),
+            CompileTimeNormalForm::Poisoned { .. } => formatter.write_str("<error>"),
+        }
+    }
+
     /// Renders recursive function structure through the diagnostic formatter.
     ///
     /// The descriptor is cloned before recursion so no interner borrow remains
@@ -1772,6 +2081,21 @@ impl DiagnosticDisplay for TypeDisplay<'_> {
             Some(TypeData::ProtocolProposition(_)) => formatter.write_str("<protocol-proposition>"),
             Some(TypeData::Function(_)) => self.fmt_function_type_diagnostic(formatter),
             Some(TypeData::Tuple(_)) => self.fmt_tuple_type_diagnostic(formatter),
+            Some(TypeData::Array(array)) => {
+                formatter.write_str("Core.Array<")?;
+                let mut count = String::new();
+                self.fmt_array_count(&mut count)?;
+                formatter.write_str(&count)?;
+                formatter.write_str(", ")?;
+                let data = self
+                    .store
+                    .array_type(array)
+                    .expect("a same-program array descriptor resolves");
+                self.store
+                    .display(data.element())
+                    .fmt_diagnostic(formatter)?;
+                formatter.write_str(">")
+            }
             Some(TypeData::Struct(structure)) => formatter.write_str(
                 self.store
                     .struct_type_names
@@ -1817,6 +2141,17 @@ impl fmt::Display for TypeDisplay<'_> {
             Some(TypeData::ProtocolProposition(_)) => formatter.write_str("<protocol-proposition>"),
             Some(TypeData::Function(_)) => self.fmt_function_type(formatter),
             Some(TypeData::Tuple(_)) => self.fmt_tuple_type(formatter),
+            Some(TypeData::Array(array)) => {
+                formatter.write_str("Core.Array<")?;
+                self.fmt_array_count(formatter)?;
+                formatter.write_str(", ")?;
+                let data = self
+                    .store
+                    .array_type(array)
+                    .expect("a same-program array descriptor resolves");
+                write!(formatter, "{}", self.store.display(data.element()))?;
+                formatter.write_str(">")
+            }
             Some(TypeData::Struct(structure)) => formatter.write_str(
                 self.store
                     .struct_type_names

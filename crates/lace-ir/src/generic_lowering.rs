@@ -120,20 +120,56 @@ pub fn lower_checked_program(
 /// Returns diagnostics for checked constructs generic LIR cannot represent.
 ///
 /// Struct readiness remains transitive: several enclosing structs may report
-/// the same unsupported type contained by one terminal field. Tuple layers are
-/// transparent in the retained nominal field path, so the leaf need not be the
-/// field's exact declared type. The terminal [`lace_sema::FieldID`] is still
-/// the source fact that needs a remedy; deduplicating that identity produces
-/// one diagnostic without discarding its exact annotation or unsupported leaf.
+/// the same unsupported type contained by one terminal field. Structural
+/// layers are transparent in the retained nominal field path, so the leaf need
+/// not be the field's exact declared type. The terminal
+/// [`lace_sema::FieldID`] is still the source fact that needs a remedy;
+/// deduplicating that identity produces one diagnostic without discarding its
+/// exact annotation or unsupported leaf.
+///
+/// Array needs one additional source-type inventory pass. A fixed array can
+/// reach LIR through an executable signature, a nominal declaration, a generic
+/// classifier or requirement, or a specialization environment selected by an
+/// expression. Semantic checking records every successful source expression
+/// interpreted as a type, which gives this boundary one exhaustive seam instead
+/// of an open-ended list of downstream declaration and expression categories.
 ///
 fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
     let mut diagnosed_terminal_fields = HashSet::new();
+    let mut diagnosed_array_types = HashSet::new();
     let mut diagnostics = Vec::new();
+
+    // Fixed arrays are already complete semantic data types, but checkpoint 1
+    // intentionally publishes no generic-LIR or execution surrogate for them.
+    // Filter for an exact Array meaning rather than recursively searching each
+    // occurrence: nested source type expressions are recorded independently,
+    // so this selects the narrowest written evidence and avoids blaming an
+    // enclosing tuple, function, or nominal application. Canonical type
+    // identity is the diagnostic unit. Repeating the same unsupported type in
+    // a result, field, or call argument should not cascade the same capability
+    // error; the first checked source occurrence owns its one remedy.
+    for occurrence in program.checked_type_expressions() {
+        if !matches!(
+            program.types().data(occurrence.checked_type().type_id()),
+            Some(TypeData::Array(_))
+        ) {
+            continue;
+        }
+        if !diagnosed_array_types.insert(occurrence.checked_type().type_id()) {
+            continue;
+        }
+        diagnostics.push(array_runtime_gap_diagnostic(
+            program,
+            occurrence.checked_type(),
+            occurrence.span(),
+        ));
+    }
 
     for definition in program.structs().definitions() {
         let signature = program
             .struct_signature(definition.id())
             .expect("every checked struct must retain one rigid source signature");
+
         let content = program
             .declarations()
             .content(signature.declaration().content())
@@ -170,6 +206,11 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
                     definition.id(),
                     "struct runtime readiness must retain the queried root identity"
                 );
+                if first_array_type(program, gap.unsupported_type()).is_some() {
+                    // The exact source Array expression was diagnosed by the
+                    // exhaustive type-expression inventory above.
+                    continue;
+                }
                 let terminal_field = *gap
                     .field_path()
                     .last()
@@ -208,6 +249,101 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
     }
 
     diagnostics
+}
+
+/// Builds the one source-facing capability diagnostic for an Array occurrence.
+///
+/// All readiness inventories share this wording so source position, rather
+/// than declaration category, is the only distinction a user must interpret.
+fn array_runtime_gap_diagnostic(
+    program: &CheckedProgram,
+    array: CheckedTypeTerm,
+    span: Span,
+) -> Diagnostic {
+    let name = format_diagnostic_display(&program.types().display(array));
+    Diagnostic::new(
+        Severity::Error,
+        format!("generic LIR cannot represent fixed-array runtime type `{name}`"),
+        Label::new(
+            span,
+            "a later compiler checkpoint must introduce the array representation",
+        ),
+    )
+    .with_note("semantic checking accepted this type; this is a compiler capability limitation")
+}
+
+/// Finds the first structural array nested in one checked type.
+///
+/// This is a readiness query, not a layout traversal. Recursive nominal fields
+/// retain their existing source-anchored readiness owner; only structural
+/// wrappers that can hide Array directly need to be traversed here.
+fn first_array_type(program: &CheckedProgram, checked: CheckedTypeTerm) -> Option<CheckedTypeTerm> {
+    first_array_type_with_visited(program, checked, &mut HashSet::new())
+}
+
+/// Traverses representation-bearing structural children and nominal arguments.
+///
+/// Nominal fields and payloads remain opaque because their declarations are
+/// scanned independently with better source provenance. Canonical generic
+/// arguments are different: they specialize the nominal identity itself and
+/// are copied by generic LIR even when the source template contains only a
+/// rigid parameter. Following those normalized type arguments closes the
+/// `Box<Array<...>>` escape without recursively walking declaration graphs.
+fn first_array_type_with_visited(
+    program: &CheckedProgram,
+    checked: CheckedTypeTerm,
+    visited: &mut HashSet<TypeID>,
+) -> Option<CheckedTypeTerm> {
+    if !visited.insert(checked.type_id()) {
+        return None;
+    }
+    match program.types().data(checked.type_id())? {
+        TypeData::Array(_) => Some(checked),
+        TypeData::Tuple(tuple) => program
+            .types()
+            .tuple_type(tuple)?
+            .elements()
+            .iter()
+            .find_map(|element| first_array_type_with_visited(program, *element, visited)),
+        TypeData::Function(function) => {
+            let function = program.types().function_type(function)?;
+            function
+                .parameters()
+                .iter()
+                .find_map(|parameter| {
+                    first_array_type_with_visited(program, parameter.checked_type(), visited)
+                })
+                .or_else(|| first_array_type_with_visited(program, function.result_type(), visited))
+        }
+        TypeData::Struct(structure) => {
+            first_array_in_nominal_arguments(program, structure.declaration(), visited)
+        }
+        TypeData::Enum(enumeration) => {
+            first_array_in_nominal_arguments(program, enumeration.declaration(), visited)
+        }
+        TypeData::Error
+        | TypeData::Builtin(_)
+        | TypeData::Universe(_)
+        | TypeData::ProtocolProposition(_)
+        | TypeData::TargetCarrier(_)
+        | TypeData::TargetPointer(_)
+        | TypeData::RigidParameterType(_) => None,
+    }
+}
+
+/// Finds Array in the exact substitution frame selecting a nominal application.
+fn first_array_in_nominal_arguments(
+    program: &CheckedProgram,
+    declaration: DeclRef,
+    visited: &mut HashSet<TypeID>,
+) -> Option<CheckedTypeTerm> {
+    let environment = program
+        .declarations()
+        .substitution_environment(declaration.substitutions())?;
+    environment.arguments().iter().find_map(|argument| {
+        let checked = program.types().project_type_normal_form(argument)?;
+        first_array_type_with_visited(program, checked, visited)
+    })
 }
 
 type RequirementKey = (DeclContentID, usize);
@@ -985,6 +1121,10 @@ impl<'program> Lowerer<'program> {
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::KernelIntrinsic(_) => {}
+            DeclContentKind::CoreStructuralType(structural) => panic!(
+                "Core structural type family {:?} entered executable generic-LIR reachability",
+                structural.structural_type(),
+            ),
             DeclContentKind::KernelStructuralType(structural) => panic!(
                 "kernel structural type family {:?} entered executable generic-LIR reachability",
                 structural.role(),
@@ -1419,6 +1559,9 @@ impl<'program> Lowerer<'program> {
                         .declaration_span_for_binding(key)
                         .expect("kernel binding retains its trusted declaration span"),
                 },
+                DeclOrigin::Core(_) => {
+                    unreachable!("Core structural type declarations have no generic-LIR form")
+                }
                 DeclOrigin::TargetFacility(_) => {
                     unreachable!("target-facility bindings never enter executable generic LIR")
                 }
@@ -1490,6 +1633,9 @@ impl<'program> Lowerer<'program> {
                 DeclContentKind::KernelStructuralType(_) => unreachable!(
                     "kernel structural type declarations are checked-HIR metadata only"
                 ),
+                DeclContentKind::CoreStructuralType(_) => {
+                    unreachable!("Core structural type declarations are checked-HIR metadata only")
+                }
                 DeclContentKind::ForeignFunction(foreign) => {
                     GenericLIRDeclarationKind::ForeignFunction(
                         *self
@@ -2196,6 +2342,9 @@ impl<'program> Lowerer<'program> {
                     descriptor,
                     GenericLIRCompileTimeTermKind::TupleType { elements },
                 )
+            }
+            TypeData::Array(_) => {
+                unreachable!("fixed arrays must be rejected by the generic-LIR readiness boundary")
             }
             TypeData::TargetPointer(pointer) => {
                 let constructor = *self

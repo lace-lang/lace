@@ -247,7 +247,7 @@ fn an_activated_target_component_requires_one_parsed_source_chunk() {
     assert_eq!(
         input.validate(),
         Err(
-            SemanticProgramInputError::ActivatedTargetRoleHasNoSourceChunk {
+            SemanticProgramInputError::ActivatedEnvironmentRoleHasNoSourceChunk {
                 role: EnvironmentModuleRole::C,
             }
         ),

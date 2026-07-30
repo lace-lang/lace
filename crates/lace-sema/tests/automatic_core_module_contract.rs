@@ -2,10 +2,11 @@
 //!
 //! `Core` is compiler-distributed source, but it enters semantic checking
 //! through the same logical-module and checked-import machinery as every other
-//! module. Automatic policy makes only the namespace visible. Qualified
-//! `Core.Result` uses therefore retain the environment module's exact enum,
-//! case, and payload identities, while bare `Result` remains absent from the
-//! primary lexical scope.
+//! module. Automatic policy makes the namespace visible and deliberately
+//! projects only the authenticated structural `Core.Array` family as a bare
+//! binding. Qualified `Core.Result` uses therefore retain the environment
+//! module's exact enum, case, and payload identities, while bare `Result`
+//! remains absent from the primary lexical scope.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -13,11 +14,13 @@ mod kernel_environment;
 use kernel_environment::parse_standard_kernel;
 use lace_frontend_test_support::parse_plain_module;
 use lace_sema::{
-    check_semantic_program, CheckedModuleImportProvenance, CheckedProgram, EnvironmentModuleRole,
-    EnvironmentModuleSyntaxInput, HIRDeclaration, HIREnumCaseConstructionExpression, HIRExpression,
-    HIRFunction, HIRMatchPattern, HIRStatement, KernelSyntaxInput, KnownEnvironmentModule,
-    LogicalModuleSyntaxInput, ModuleSyntaxInput, NameLookup, ParsedScrapSyntaxInput,
-    PreludeSyntaxInput, SemanticProgramCheckError, SemanticProgramInput, TypeConvertibilityWitness,
+    check_semantic_program, CheckedModuleImportProvenance, CheckedProgram, CompileTimeNormalForm,
+    DeclContentKind, EnvironmentModuleRole, EnvironmentModuleSyntaxInput, HIRDeclaration,
+    HIREnumCaseConstructionExpression, HIRExpression, HIRFunction, HIRGenericDeclaration,
+    HIRMatchPattern, HIRStatement, KernelSyntaxInput, KnownEnvironmentModule,
+    LogicalModuleSyntaxInput, ModuleSyntaxInput, NameLookup, NeutralCompileTimeTerm,
+    ParsedScrapSyntaxInput, PreludeSyntaxInput, SemanticProgramCheckError, SemanticProgramInput,
+    StructCopyableClosureMembership, StructID, TypeConvertibilityWitness, TypeData,
     EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::SourceManager;
@@ -151,6 +154,378 @@ fn unqualified_result_is_rejected_even_though_core_is_automatic() {
 }
 
 #[test]
+fn automatic_core_projects_only_the_exact_array_family_as_a_bare_binding() {
+    let checked = check_with_automatic_core(
+        "func bare(value: Array<3, Int32>) -> Core.Array<3, Int32> { return value }\n\
+         func qualified(value: Core.Array<3, Int32>) -> Array<3, Int32> { return value }\n",
+    )
+    .expect("bare and qualified fixed-array spellings should check");
+    let bare = function_named(&checked, "bare");
+    let qualified = function_named(&checked, "qualified");
+    let bare_parameter = bare.parameters()[0].checked_type();
+
+    assert_eq!(bare_parameter, bare.return_type());
+    assert_eq!(bare_parameter, qualified.parameters()[0].checked_type());
+    assert_eq!(bare_parameter, qualified.return_type());
+    assert_eq!(
+        checked.types().display(bare_parameter).to_string(),
+        "Core.Array<3, Int32>",
+    );
+    assert!(matches!(
+        checked.types().data(bare_parameter.type_id()),
+        Some(TypeData::Array(_))
+    ));
+    assert!(
+        !matches!(
+            checked
+                .declarations()
+                .lookup(checked.module_scope(), "Array"),
+            NameLookup::NotFound
+        ),
+        "automatic policy should expose one deliberate bare Array binding",
+    );
+    assert_eq!(
+        checked
+            .declarations()
+            .lookup(checked.module_scope(), "Result"),
+        NameLookup::NotFound,
+        "the Array exception must not flatten adjacent Core declarations",
+    );
+}
+
+#[test]
+fn fixed_array_identity_is_structural_and_forwards_rigid_arguments() {
+    let checked = check_with_automatic_core(
+        "func forward<N: Int, T: Type>(value: Array<N, T>) -> Core.Array<N, T> {\n\
+             return value\n\
+         }\n",
+    )
+    .expect("rigid array count and element arguments should forward");
+    let generic = generic_named(&checked, "forward");
+    let function = inner_function(generic);
+    let parameter_type = function.parameters()[0].checked_type();
+    let TypeData::Array(array) = checked
+        .types()
+        .data(parameter_type.type_id())
+        .expect("the rigid application should resolve")
+    else {
+        panic!("the authenticated family must not become a nominal struct");
+    };
+    let data = checked
+        .types()
+        .array_type(array)
+        .expect("the structural descriptor should belong to this program");
+
+    assert_eq!(parameter_type, function.return_type());
+    assert!(matches!(
+        data.count(),
+        CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(_))
+    ));
+    assert!(matches!(
+        checked.types().data(data.element().type_id()),
+        Some(TypeData::RigidParameterType(_))
+    ));
+    assert_eq!(
+        checked.types().display(parameter_type).to_string(),
+        "Core.Array<N, T>",
+    );
+}
+
+#[test]
+fn fixed_arrays_retain_structural_presentation_inside_nominal_arguments() {
+    let checked = check_with_automatic_core(
+        "struct Box<T: Type> { let value: T }\n\
+         func preserve(value: Box<Array<2, Int32>>) -> Box<Array<2, Int32>> {\n\
+             return value\n\
+         }\n",
+    )
+    .expect("a structural Array argument should receive canonical nominal presentation");
+    let preserve = function_named(&checked, "preserve");
+
+    assert_eq!(
+        checked
+            .types()
+            .display(preserve.parameters()[0].checked_type())
+            .to_string(),
+        "Box<Core.Array<2, Int32>>",
+    );
+    assert_eq!(
+        preserve.parameters()[0].checked_type(),
+        preserve.return_type(),
+    );
+}
+
+#[test]
+fn fixed_array_rejects_negative_counts_and_non_data_elements() {
+    let negative =
+        check_with_automatic_core("func bad(value: Array<-1, Int32>) -> Unit { return }\n")
+            .expect_err("a concrete fixed-array count must be nonnegative");
+    let SemanticProgramCheckError::Semantic(negative) = negative else {
+        panic!("valid syntax should fail during semantic checking");
+    };
+    assert!(negative
+        .diagnostics()
+        .iter()
+        .any(|diagnostic| diagnostic.message().contains("non-negative")));
+
+    let element = check_with_automatic_core("func bad(value: Array<3, Type>) -> Unit { return }\n")
+        .expect_err("an array element must be a runtime data type");
+    let SemanticProgramCheckError::Semantic(element) = element else {
+        panic!("valid syntax should fail during semantic checking");
+    };
+    assert!(element
+        .diagnostics()
+        .iter()
+        .any(|diagnostic| diagnostic.message().contains("data type")));
+}
+
+#[test]
+fn callable_substitution_materializes_new_arrays_and_rechecks_their_counts() {
+    let source_prefix = "enum Never {}\n\
+                         func make<N: Int, T: Type>(never: Never) -> Array<N, T> {\n\
+                             return match never {}\n\
+                         }\n";
+    let positive = format!(
+        "{source_prefix}\
+         func use(never: Never) -> Unit {{\n\
+             let _ = make<3, Int32>(never)\n\
+         }}\n",
+    );
+    check_with_automatic_core(&positive)
+        .expect("selected callable substitution should publish a new closed array type");
+
+    let negative = format!(
+        "{source_prefix}\
+         func use(never: Never) -> Unit {{\n\
+             let _ = make<-1, Int32>(never)\n\
+         }}\n",
+    );
+    let error = check_with_automatic_core(&negative)
+        .expect_err("callable substitution must recheck a newly concrete array count");
+    let SemanticProgramCheckError::Semantic(error) = error else {
+        panic!("valid syntax should fail during semantic checking");
+    };
+    let [diagnostic] = error.diagnostics() else {
+        panic!("a negative substituted count should receive one focused diagnostic");
+    };
+    assert!(diagnostic.message().contains("non-negative"));
+    assert_eq!(
+        &negative[diagnostic.primary().span().start().offset()
+            ..diagnostic.primary().span().end().offset()],
+        "-1",
+        "the invalid generic argument should be the primary source location",
+    );
+
+    let non_data = format!(
+        "{source_prefix}\
+         func use(never: Never) -> Unit {{\n\
+             let _ = make<3, Func () -> Unit>(never)\n\
+         }}\n",
+    );
+    let error = check_with_automatic_core(&non_data)
+        .expect_err("callable substitution must recheck a newly concrete array element");
+    let SemanticProgramCheckError::Semantic(error) = error else {
+        panic!("valid syntax should fail during semantic checking");
+    };
+    let [diagnostic] = error.diagnostics() else {
+        panic!("a non-data substituted element should receive one focused diagnostic");
+    };
+    assert!(diagnostic.message().contains("data type"));
+    assert_eq!(
+        &non_data[diagnostic.primary().span().start().offset()
+            ..diagnostic.primary().span().end().offset()],
+        "Func () -> Unit",
+        "the invalid generic argument should be the primary source location",
+    );
+
+    let nested_non_data = "enum Never {}\n\
+                           func make<A: Type, B: Type>(never: Never) -> Array<1, Tuple<A, B>> {\n\
+                               return match never {}\n\
+                           }\n\
+                           func use(never: Never) -> Unit {\n\
+                               let _ = make<Int32, Func (Int32) -> Int32>(never)\n\
+                           }\n";
+    let error = check_with_automatic_core(nested_non_data)
+        .expect_err("nested element structure must retain the causal generic slot");
+    let SemanticProgramCheckError::Semantic(error) = error else {
+        panic!("valid syntax should fail during semantic checking");
+    };
+    let [diagnostic] = error.diagnostics() else {
+        panic!("a nested non-data element should receive one focused diagnostic");
+    };
+    assert!(diagnostic.message().contains("data type"));
+    assert_eq!(
+        &nested_non_data[diagnostic.primary().span().start().offset()
+            ..diagnostic.primary().span().end().offset()],
+        "Func (Int32) -> Int32",
+        "the invalid second argument, not the first rigid child, owns the error",
+    );
+}
+
+#[test]
+fn a_body_local_cannot_fall_through_to_a_rigid_array_count() {
+    let source = "func bad<N: Int>(input: Array<N, Int32>) -> Unit {\n\
+                      let N = 1\n\
+                      let copy: Array<N, Int32> = input\n\
+                      return\n\
+                  }\n";
+    let error = check_with_automatic_core(source)
+        .expect_err("the active local must shadow the outer rigid count parameter");
+    let SemanticProgramCheckError::Semantic(error) = error else {
+        panic!("valid syntax should fail during semantic checking");
+    };
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the local category error should own annotation recovery");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "local binding `N` is not a compile-time Core.Array count",
+    );
+    assert_eq!(
+        diagnostic.primary().span().start().offset(),
+        source.rfind("N, Int32").unwrap(),
+        "the shadowed count argument should own the primary label",
+    );
+    let [introduction] = diagnostic.secondary_labels() else {
+        panic!("the diagnostic should identify the active runtime binding");
+    };
+    assert_eq!(
+        introduction.span().start().offset(),
+        source.find("N = 1").unwrap(),
+    );
+}
+
+#[test]
+fn arrays_are_transparent_to_conservative_struct_containment() {
+    for (source, closing_annotation, expected_note) in [
+        (
+            "struct Direct { let next: Array<1, Direct> }\n",
+            "Array<1, Direct>",
+            "containment cycle: Direct -> Direct",
+        ),
+        (
+            "struct Left { let right: Array<1, Right> }\n\
+             struct Right { let left: Array<1, Left> }\n",
+            "Array<1, Left>",
+            "containment cycle: Left -> Right -> Left",
+        ),
+        (
+            "struct Zero { let next: Array<0, Zero> }\n",
+            "Array<0, Zero>",
+            "containment cycle: Zero -> Zero",
+        ),
+    ] {
+        let error = check_with_automatic_core(source)
+            .expect_err("an Array wrapper must not hide recursive by-value containment");
+        let SemanticProgramCheckError::Semantic(error) = error else {
+            panic!("valid syntax should fail during semantic checking");
+        };
+        let [diagnostic] = error.diagnostics() else {
+            panic!("one cyclic component should produce one focused diagnostic");
+        };
+
+        assert_eq!(
+            diagnostic.message(),
+            "recursive by-value struct containment"
+        );
+        assert_eq!(
+            diagnostic.primary().span().start().offset(),
+            source.rfind(closing_annotation).unwrap(),
+        );
+        assert!(diagnostic
+            .notes()
+            .iter()
+            .any(|note| note.message() == expected_note));
+    }
+}
+
+#[test]
+fn array_copyability_recurses_only_when_an_element_is_logically_present() {
+    let checked = check_with_automatic_core(
+        "struct GenericBox<T: Type> { let value: T }\n\
+         struct CopyableElements { let values: Array<2, Int32> }\n\
+         struct DeferredElements { let values: Array<1, GenericBox<Int32>> }\n\
+         struct EmptyDeferredElements { let values: Array<0, GenericBox<Int32>> }\n",
+    )
+    .expect("array copyability should remain independent of runtime representation");
+
+    assert_eq!(
+        checked
+            .struct_copyable_closure_membership(direct_struct_named(&checked, "CopyableElements",)),
+        Some(&StructCopyableClosureMembership::Member),
+    );
+    assert!(matches!(
+        checked
+            .struct_copyable_closure_membership(direct_struct_named(&checked, "DeferredElements",)),
+        Some(StructCopyableClosureMembership::Outside(_)),
+    ));
+    assert_eq!(
+        checked.struct_copyable_closure_membership(direct_struct_named(
+            &checked,
+            "EmptyDeferredElements",
+        )),
+        Some(&StructCopyableClosureMembership::Member),
+        "an empty product requires no copyability evidence for its element",
+    );
+}
+
+#[test]
+fn a_zero_count_array_accepts_an_uninhabited_data_element() {
+    let checked = check_with_automatic_core(
+        // The prototype has not bound the reference's canonical `Never` yet;
+        // this empty enum supplies the same uninhabited data-type property.
+        "enum Never {}\n\
+         func accept_zero(value: Array<0, Never>) -> Unit { return }\n\
+         func accept_one(value: Array<1, Never>) -> Unit { return }\n",
+    )
+    .expect("zero elements require no inhabitant of the element data type");
+    let zero = function_named(&checked, "accept_zero").parameters()[0].checked_type();
+    let one = function_named(&checked, "accept_one").parameters()[0].checked_type();
+
+    assert!(
+        !checked.type_is_statically_uninhabited(zero),
+        "an empty product is inhabited even when its element type is not",
+    );
+    assert!(
+        checked.type_is_statically_uninhabited(one),
+        "a nonempty array needs an inhabitant for its element type",
+    );
+}
+
+#[test]
+fn a_primary_array_declaration_cannot_impersonate_or_hide_core_array() {
+    let error = check_with_automatic_core(
+        "struct Array<N: Int, T: Type> {}\n\
+         func bad(value: Array<3, Int32>) -> Unit { return }\n",
+    )
+    .expect_err("the automatic structural family must not be silently shadowed");
+    let SemanticProgramCheckError::Semantic(error) = error else {
+        panic!("valid syntax should fail during semantic checking");
+    };
+    assert!(error.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message().contains("Array") && diagnostic.message().contains("Core")
+    }));
+}
+
+#[test]
+fn a_core_claim_outside_the_core_component_has_no_authority() {
+    let error = check_with_automatic_core(
+        "core(array_type) type Forged<N: Int, T>;\n\
+         func use() -> Unit { return }\n",
+    )
+    .expect_err("a user component cannot make a privileged Core claim");
+    let SemanticProgramCheckError::Semantic(error) = error else {
+        panic!("valid claim syntax should fail during semantic checking");
+    };
+    assert!(error.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message().contains("core")
+            && diagnostic.message().contains("Core")
+            && diagnostic.message().contains("component")
+    }));
+}
+
+#[test]
 fn equal_core_source_receives_distinct_enum_and_case_identities_per_program_owner() {
     let first = check_with_automatic_core(QUALIFIED_RESULT_SOURCE)
         .expect("the first semantic owner should check");
@@ -215,6 +590,21 @@ fn check_with_automatic_core(
     )
 }
 
+fn direct_struct_named(program: &CheckedProgram, name: &str) -> StructID {
+    let NameLookup::Unique(candidate) = program.declarations().lookup(program.module_scope(), name)
+    else {
+        panic!("`{name}` should resolve to one primary declaration");
+    };
+    let content = program
+        .declarations()
+        .content(candidate.declaration().content())
+        .expect("the named primary declaration should resolve");
+    let DeclContentKind::Struct(structure) = content.kind() else {
+        panic!("`{name}` should denote a direct struct declaration");
+    };
+    structure.struct_id()
+}
+
 fn core_result(program: &CheckedProgram) -> lace_sema::EnumID {
     let core = program
         .environment_module(EnvironmentModuleRole::Core)
@@ -241,6 +631,28 @@ fn function_named<'program>(
             HIRDeclaration::Function(_) | HIRDeclaration::Generic(_) => None,
         })
         .unwrap_or_else(|| panic!("checked HIR should contain `{expected_name}`"))
+}
+
+fn generic_named<'program>(
+    program: &'program CheckedProgram,
+    expected_name: &str,
+) -> &'program HIRGenericDeclaration {
+    program
+        .primary_hir_module()
+        .declarations()
+        .iter()
+        .find_map(|declaration| match declaration {
+            HIRDeclaration::Generic(generic) if generic.name() == expected_name => Some(generic),
+            HIRDeclaration::Function(_) | HIRDeclaration::Generic(_) => None,
+        })
+        .unwrap_or_else(|| panic!("checked HIR should contain generic `{expected_name}`"))
+}
+
+fn inner_function(generic: &HIRGenericDeclaration) -> &HIRFunction {
+    let HIRDeclaration::Function(function) = generic.inner_declaration() else {
+        panic!("the generic wrapper should contain function content");
+    };
+    function
 }
 
 fn returned_construction(function: &HIRFunction) -> &HIREnumCaseConstructionExpression {

@@ -157,7 +157,7 @@ fn empty_array_without_element_context_produces_one_actionable_diagnostic() {
     };
     assert_eq!(
         note.message(),
-        "add a type annotation that provides the array element type, such as `let _: Array<_, Int> = []`"
+        "add a type annotation that provides the array element type, such as `let _: Array<0, Int> = []`"
     );
 }
 

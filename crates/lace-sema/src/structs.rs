@@ -277,6 +277,37 @@ impl StoredFieldMutability {
     }
 }
 
+/// Exact source extents retained for one indexed stored field.
+///
+/// Grouping these related coordinates makes it impossible for callers to
+/// confuse source identity, spelling, annotation, and type-expression data
+/// with the field's semantic owner or mutability. The annotation includes its
+/// punctuation, while `type_expression` is the narrow remediation site used by
+/// diagnostics that concern only the declared type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StoredFieldSyntaxSpans {
+    declaration: Span,
+    name: Span,
+    annotation: Span,
+    type_expression: Span,
+}
+
+impl StoredFieldSyntaxSpans {
+    pub(crate) fn new(
+        declaration: Span,
+        name: Span,
+        annotation: Span,
+        type_expression: Span,
+    ) -> Self {
+        Self {
+            declaration,
+            name,
+            annotation,
+            type_expression,
+        }
+    }
+}
+
 /// Indexed source meaning for one stored field of a nominal struct.
 ///
 /// The identity carries owner and ordinal; the remaining data preserves the
@@ -292,6 +323,7 @@ pub struct StoredField {
     span: Span,
     name_span: Span,
     annotation_span: Span,
+    type_expression_span: Span,
     mutability: StoredFieldMutability,
 }
 
@@ -300,18 +332,17 @@ impl StoredField {
         id: FieldID,
         source: StructFieldSource,
         name: String,
-        span: Span,
-        name_span: Span,
-        annotation_span: Span,
+        syntax: StoredFieldSyntaxSpans,
         mutability: StoredFieldMutability,
     ) -> Self {
         Self {
             id,
             source,
             name,
-            span,
-            name_span,
-            annotation_span,
+            span: syntax.declaration,
+            name_span: syntax.name,
+            annotation_span: syntax.annotation,
+            type_expression_span: syntax.type_expression,
             mutability,
         }
     }
@@ -350,6 +381,15 @@ impl StoredField {
     ///
     pub fn annotation_span(&self) -> Span {
         self.annotation_span
+    }
+
+    /// Returns the exact source extent of the type expression after `:`.
+    ///
+    /// This narrower provenance supports type-relationship and downstream
+    /// capability diagnostics, while [`Self::annotation_span`] retains the
+    /// complete colon-prefixed annotation for presentation-level consumers.
+    pub fn type_expression_span(&self) -> Span {
+        self.type_expression_span
     }
 
     /// Returns whether the field was introduced with `let` or `var` semantics.
@@ -759,11 +799,12 @@ impl StructSignature {
 ///
 /// Gap values are published semantic evidence, so an owner-safe list of field
 /// identities is insufficient: every edge must be actual by-value containment,
-/// possibly through tuple layers, and the terminal field must contain the
-/// retained checked type through tuple structure alone. Tuple ordinals remain
-/// intentionally absent from this public evidence. Centralizing the proof here
-/// gives runtime-readiness and copyability gaps the same path invariant while
-/// leaving their distinct closure policies in semantic checking.
+/// possibly through transparent structural-product layers, and the terminal
+/// field must contain the retained checked type through those layers alone.
+/// Tuple ordinals and array element positions remain intentionally absent from
+/// this public evidence. Centralizing the proof here gives runtime-readiness
+/// and copyability gaps the same path invariant while leaving their distinct
+/// closure policies in semantic checking.
 ///
 fn assert_checked_struct_field_path(
     structures: &StructStore,
@@ -780,9 +821,9 @@ fn assert_checked_struct_field_path(
     );
 
     // Interpret each field through its owner's identity-ordered signature.
-    // A tuple-transparent nonterminal field must contain the next owner by
-    // value; the last field must similarly contain the reported terminal type
-    // without crossing another nominal boundary.
+    // A structurally transparent nonterminal field must contain the next owner
+    // by value; the last field must similarly contain the reported terminal
+    // type without crossing another nominal boundary.
     //
     for (position, field) in field_path.iter().copied().enumerate() {
         let signature = &signatures[field.owner().index()];
@@ -805,17 +846,21 @@ fn assert_checked_struct_field_path(
         if let Some(next_field) = field_path.get(position + 1) {
             let next_signature = &signatures[next_field.owner().index()];
             assert!(
-                type_contains_through_tuples(
+                type_contains_through_structural_products(
                     types,
                     field_signature.checked_type(),
                     next_signature.checked_type(),
                 ),
-                "each nonterminal field must contain the next path owner by value through tuple structure"
+                "each nonterminal field must contain the next path owner by value through structural products"
             );
         } else {
             assert!(
-                type_contains_through_tuples(types, field_signature.checked_type(), terminal_type,),
-                "the terminal field must contain the retained checked type through tuple structure"
+                type_contains_through_structural_products(
+                    types,
+                    field_signature.checked_type(),
+                    terminal_type,
+                ),
+                "the terminal field must contain the retained checked type through structural products"
             );
         }
     }
@@ -827,13 +872,13 @@ fn assert_checked_struct_field_path(
     );
 }
 
-/// Returns whether tuple-only descent reaches one exact checked type.
+/// Returns whether structural-product-only descent reaches one exact checked type.
 ///
 /// Nominal structs are opaque to this helper because each nominal transition
 /// must remain explicit in the public `FieldID` path. Pointer pointees are
 /// likewise excluded: they are not by-value containment.
 ///
-fn type_contains_through_tuples(
+fn type_contains_through_structural_products(
     types: &TypeStore,
     containing_type: CheckedTypeTerm,
     sought_type: CheckedTypeTerm,
@@ -842,27 +887,34 @@ fn type_contains_through_tuples(
         return true;
     }
 
-    let Some(TypeData::Tuple(tuple)) = types.data(containing_type.type_id()) else {
-        return false;
-    };
-    let tuple = types
-        .tuple_type(tuple)
-        .expect("a checked tuple field retains program-owned structure");
-    tuple
-        .elements()
-        .iter()
-        .any(|element| type_contains_through_tuples(types, *element, sought_type))
+    match types.data(containing_type.type_id()) {
+        Some(TypeData::Tuple(tuple)) => {
+            let tuple = types
+                .tuple_type(tuple)
+                .expect("a checked tuple field retains program-owned structure");
+            tuple.elements().iter().any(|element| {
+                type_contains_through_structural_products(types, *element, sought_type)
+            })
+        }
+        Some(TypeData::Array(array)) => {
+            let array = types
+                .array_type(array)
+                .expect("a checked array field retains program-owned structure");
+            type_contains_through_structural_products(types, array.element(), sought_type)
+        }
+        _ => false,
+    }
 }
 
 /// A root-to-leaf path to the first field type outside runtime readiness.
 ///
 /// `field_path` starts with a field owned by `root` and proceeds through nested
-/// by-value struct fields toward the unsupported leaf. Tuple layers between
-/// those fields are transparent and add no path identity. The terminal field
-/// contains the retained checked type through tuple structure alone, even when
-/// that type is valid Lace source surface; a later lowering diagnostic can
-/// therefore explain the current backend gap without reclassifying the source
-/// declaration as ill-typed.
+/// by-value struct fields toward the unsupported leaf. Structural-product
+/// layers between those fields are transparent and add no path identity. The
+/// terminal field contains the retained checked type through those layers
+/// alone, even when that type is valid Lace source surface; a later lowering
+/// diagnostic can therefore explain the current backend gap without
+/// reclassifying the source declaration as ill-typed.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StructRuntimeGap {
@@ -876,8 +928,8 @@ impl StructRuntimeGap {
     ///
     /// `signatures` must contain every local struct in identity order. Each
     /// nonterminal field must contain the next path owner's nominal type
-    /// through tuple structure, and the final field must similarly contain
-    /// `unsupported_type`.
+    /// through structural-product layers, and the final field must similarly
+    /// contain `unsupported_type`.
     ///
     pub(crate) fn new(
         structures: &StructStore,
@@ -944,7 +996,8 @@ impl StructRuntimeGap {
     /// Returns owner-qualified field edges from the root toward the unsupported leaf.
     ///
     /// The path is always nonempty. Its final identity selects the field whose
-    /// checked type contains [`Self::unsupported_type`] through tuple structure.
+    /// checked type contains [`Self::unsupported_type`] through transparent
+    /// structural-product layers.
     ///
     pub fn field_path(&self) -> &[FieldID] {
         &self.field_path
@@ -1118,8 +1171,8 @@ impl StructCopyableClosureGap {
     ///
     /// `signatures` must contain every local struct in identity order. Each
     /// nonterminal field must contain the next path owner's nominal type
-    /// through tuple structure, and the final field must similarly contain
-    /// `outside_type`.
+    /// through structural-product layers, and the final field must similarly
+    /// contain `outside_type`.
     ///
     pub(crate) fn new(
         structures: &StructStore,
@@ -1186,7 +1239,7 @@ impl StructCopyableClosureGap {
     /// Returns field edges from the root to the first type outside the initial copyable closure.
     ///
     /// The path is always nonempty, and its final field contains
-    /// [`Self::outside_type`] through tuple structure.
+    /// [`Self::outside_type`] through transparent structural-product layers.
     ///
     pub fn field_path(&self) -> &[FieldID] {
         &self.field_path
@@ -1839,9 +1892,7 @@ mod tests {
             FieldID::new(structure, 0),
             StructFieldSource::new(SyntaxID::new(program, 1), vec![outer, inner]),
             "y".to_owned(),
-            spans[6],
-            spans[7],
-            spans[8],
+            StoredFieldSyntaxSpans::new(spans[6], spans[7], spans[8], spans[8]),
             StoredFieldMutability::Mutable,
         );
         store
@@ -2247,9 +2298,7 @@ mod tests {
                 )],
             ),
             "secret".to_owned(),
-            spans[6],
-            spans[6],
-            spans[6],
+            StoredFieldSyntaxSpans::new(spans[6], spans[6], spans[6], spans[6]),
             StoredFieldMutability::Immutable,
         );
         structures
@@ -2387,9 +2436,7 @@ mod tests {
             FieldID::new(structure, 0),
             StructFieldSource::new(field_syntax, Vec::new()),
             field_name.to_owned(),
-            span,
-            span,
-            span,
+            StoredFieldSyntaxSpans::new(span, span, span, span),
             StoredFieldMutability::Immutable,
         );
         store
@@ -2417,9 +2464,7 @@ mod tests {
             FieldID::new(structure, ordinal),
             StructFieldSource::new(SyntaxID::new(program, syntax_index), Vec::new()),
             name.to_owned(),
-            span,
-            span,
-            span,
+            StoredFieldSyntaxSpans::new(span, span, span, span),
             mutability,
         )
     }

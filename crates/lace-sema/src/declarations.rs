@@ -38,6 +38,7 @@ use lace_syntax::{
     StoredFieldDeclarationSyntax, StructDeclarationSyntax,
 };
 
+use crate::core::{AuthenticatedCoreArrayClaim, CoreArrayConstructorID, CoreStructuralType};
 use crate::foreign_functions::{ForeignFunctionID, ValidatedForeignFunctionDraft};
 use crate::kernel::{
     CheckedKernelIntrinsicClaim, ValidatedKernelPrimitiveTypeClaim,
@@ -95,6 +96,8 @@ pub enum IndexedSyntaxKind {
     KernelStructuralTypeDeclaration,
     /// A trusted compiler-kernel intrinsic callable declaration occurrence.
     KernelFunctionDeclaration,
+    /// An authenticated Core structural type-family declaration occurrence.
+    CoreStructuralTypeDeclaration,
     /// An authenticated target-owned carrier type declaration occurrence.
     TargetCarrierDeclaration,
     /// The authenticated target-owned `C.Ptr` constructor occurrence.
@@ -325,6 +328,8 @@ pub enum DeclOrigin {
     Synthesized(SynthesizedDeclOrigin),
     /// The declaration was bound from exact trusted compiler-kernel syntax.
     Kernel(SyntaxID),
+    /// The declaration was authenticated from the exact Core environment component.
+    Core(SyntaxID),
     /// The declaration was authenticated from a compiler-owned target component.
     TargetFacility(SyntaxID),
 }
@@ -428,6 +433,8 @@ pub enum DeclContentKind {
     BuiltinType(BuiltinTypeDeclContent),
     /// A compiler-owned structural type family named by trusted kernel source.
     KernelStructuralType(KernelStructuralTypeDeclContent),
+    /// A structural type family authenticated from compiler-distributed Core source.
+    CoreStructuralType(CoreStructuralTypeDeclContent),
     /// An irreducible callable supplied by the compiler's semantic kernel.
     KernelIntrinsic(KernelIntrinsicDeclContent),
     /// A target-owned carrier authenticated from an exact environment component.
@@ -1181,6 +1188,25 @@ impl BuiltinTypeDeclContent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KernelStructuralTypeDeclContent {
     role: KernelStructuralTypeRole,
+}
+
+/// Declaration content for one authenticated Core structural type family.
+///
+/// The closed role lets later type application distinguish this content from
+/// nominal structs and from unauthenticated declarations with the same
+/// spelling. The checked Core registry separately retains the exact completed
+/// declaration reference because content cannot contain its own identity
+/// before append-only binding allocates it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CoreStructuralTypeDeclContent {
+    structural_type: CoreStructuralType,
+}
+
+impl CoreStructuralTypeDeclContent {
+    /// Returns the closed structural family role.
+    pub fn structural_type(self) -> CoreStructuralType {
+        self.structural_type
+    }
 }
 
 impl KernelStructuralTypeDeclContent {
@@ -2022,6 +2048,7 @@ impl DeclarationIndex {
             DeclOrigin::Source(syntax)
             | DeclOrigin::Prelude(syntax)
             | DeclOrigin::Kernel(syntax)
+            | DeclOrigin::Core(syntax)
             | DeclOrigin::TargetFacility(syntax) => syntax,
             DeclOrigin::Synthesized(_) => return None,
         };
@@ -2044,6 +2071,7 @@ impl DeclarationIndex {
             DeclOrigin::Source(_)
             | DeclOrigin::Prelude(_)
             | DeclOrigin::Kernel(_)
+            | DeclOrigin::Core(_)
             | DeclOrigin::TargetFacility(_) => binding_data
                 .name()
                 .written_span()
@@ -4262,6 +4290,80 @@ impl DeclarationIndex {
         self.reference_to_content(content_id)
     }
 
+    /// Binds the fully authenticated Core array family in its component scope.
+    ///
+    /// The declaration content stores only the closed structural role. The
+    /// exact self-reference cannot exist until this append-only insertion has
+    /// allocated content identity, so the returned constructor identity is
+    /// retained by [`crate::CheckedCoreRegistry`] after binding.
+    pub(crate) fn bind_core_array_constructor(
+        &mut self,
+        claim: AuthenticatedCoreArrayClaim<'_>,
+    ) -> CoreArrayConstructorID {
+        let module = claim.module();
+        let syntax = claim.declaration();
+        let type_claim = syntax.type_claim();
+        let containing_scope = self
+            .module_scope_for(module)
+            .expect("an authenticated Core module retains its root scope");
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: claim.code_block_index(),
+                span: syntax.span(),
+            },
+            kind: IndexedSyntaxKind::CoreStructuralTypeDeclaration,
+        });
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::Core(syntax_id),
+            module,
+            name: DeclName::named(type_claim.name().text(), Some(type_claim.name().span())),
+            containing_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::CoreStructuralType(CoreStructuralTypeDeclContent {
+                structural_type: CoreStructuralType::Array,
+            }),
+        });
+        self.insert_binding_into_scope(binding_id);
+        CoreArrayConstructorID::new(self.reference_to_content(content_id))
+    }
+
+    /// Projects one exact existing binding into another same-program scope.
+    ///
+    /// This operation deliberately creates no alias and changes no declaration
+    /// ownership. It is reserved for the one language-specified automatic
+    /// `Core.Array` projection; callers must diagnose collisions before entry.
+    pub(crate) fn project_existing_binding(
+        &mut self,
+        binding: DeclBindingID,
+        destination: ScopeID,
+    ) {
+        assert!(
+            binding.belongs_to(self.program) && destination.belongs_to(self.program),
+            "a projected binding and destination must share one semantic program",
+        );
+        let name = self
+            .binding(binding)
+            .and_then(|binding| binding.name().text())
+            .expect("only a named existing binding may be projected")
+            .to_owned();
+        let bucket = self.scopes[destination.index()]
+            .names
+            .entry(name)
+            .or_default();
+        assert!(
+            !bucket.contains(&binding),
+            "one exact binding may enter a destination scope once",
+        );
+        bucket.push(binding);
+    }
+
     /// Binds one fully authenticated `C.Ptr` claim into its exact module.
     ///
     /// The claim carries both structural validation and the exact kernel-`Type`
@@ -4575,6 +4677,7 @@ impl DeclarationIndex {
                         DeclOrigin::Source(_)
                         | DeclOrigin::Prelude(_)
                         | DeclOrigin::Kernel(_)
+                        | DeclOrigin::Core(_)
                         | DeclOrigin::TargetFacility(_) => {
                             assert!(
                                 name.written_span().is_some(),

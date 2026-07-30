@@ -701,6 +701,13 @@ impl Error for CompileTimeNormalizationError {
 pub(crate) enum CheckedTypeNormalizationError {
     /// Evaluation of the checked type term itself failed.
     Normalization(CompileTimeNormalizationError),
+    /// Substitution made a previously rigid fixed-array count negative.
+    NegativeArrayCount {
+        count: i128,
+        source_parameter: Option<DeclRef>,
+    },
+    /// Substitution made a previously abstract array element cease to be data.
+    ArrayElementIsNotDataType { source_parameter: Option<DeclRef> },
     /// A concrete or rigid normal form did not denote a type in this owner.
     TypeProjection {
         normal: CompileTimeNormalForm,
@@ -718,6 +725,12 @@ impl fmt::Display for CheckedTypeNormalizationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Normalization(source) => source.fmt(formatter),
+            Self::NegativeArrayCount { .. } => {
+                formatter.write_str("fixed-array element count must be non-negative")
+            }
+            Self::ArrayElementIsNotDataType { .. } => {
+                formatter.write_str("fixed-array element must be a data type")
+            }
             Self::TypeProjection { source, .. } => source.fmt(formatter),
             Self::TypeConstruction { source } => source.fmt(formatter),
             Self::UnsupportedNormalForm { .. } => formatter.write_str(
@@ -731,6 +744,7 @@ impl Error for CheckedTypeNormalizationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Normalization(source) => Some(source),
+            Self::NegativeArrayCount { .. } | Self::ArrayElementIsNotDataType { .. } => None,
             Self::TypeProjection { source, .. } => Some(source),
             Self::TypeConstruction { source } => Some(source),
             Self::UnsupportedNormalForm { .. } => None,
@@ -836,12 +850,13 @@ impl<'a> CompileTimeNormalizer<'a> {
     /// edge, but their descriptors can contain rigid children. They are
     /// recursively instantiated and re-interned before the atomic normalization
     /// path so a substitution cannot leave stale binders hidden behind a
-    /// concrete `TypeID`. Poison preserves the program's ordinary error type.
-    /// A normalized nominal application projects through the type store when
-    /// that exact application already has canonical identity. Other compound
-    /// neutral structure remains a deliberate capability boundary until
-    /// candidate selection can materialize it without publishing state for
-    /// rejected overloads.
+    /// concrete `TypeID`. Authenticated fixed arrays and applied nominal types
+    /// similarly normalize the arguments that determine their identity. An
+    /// exact application already present in the type store projects back to its
+    /// canonical type; otherwise its compound normal form remains a deliberate
+    /// capability boundary until candidate selection can materialize it without
+    /// publishing state for rejected overloads. Poison preserves the program's
+    /// ordinary error type.
     ///
     pub(crate) fn normalize_checked_type(
         &self,
@@ -886,9 +901,9 @@ impl<'a> CompileTimeNormalizer<'a> {
 
         let normal = if matches!(
             self.types.data(checked_type.type_id()),
-            Some(TypeData::Struct(_) | TypeData::Enum(_))
+            Some(TypeData::Array(_) | TypeData::Struct(_) | TypeData::Enum(_))
         ) {
-            self.normalize_nominal_checked_type(checked_type, environment)?
+            self.normalize_applied_checked_type(checked_type, environment)?
         } else {
             self.normalize(checked_type.as_compile_time_term(), environment)
                 .map_err(CheckedTypeNormalizationError::Normalization)?
@@ -926,7 +941,7 @@ impl<'a> CompileTimeNormalizer<'a> {
         })
     }
 
-    /// Normalizes type-valued arguments hidden beneath one nominal application.
+    /// Normalizes type-valued arguments hidden beneath one applied type.
     ///
     /// A tuple or function type has a concrete outer `TypeID` even while its
     /// descriptor contains rigid children. When such a type is passed as a
@@ -939,7 +954,7 @@ impl<'a> CompileTimeNormalizer<'a> {
     /// normal form, allowing speculative clients to prepare dependencies
     /// without publishing either one. Non-type generic arguments continue
     /// through ordinary compile-time normalization.
-    fn normalize_nominal_checked_type(
+    fn normalize_applied_checked_type(
         &self,
         checked_type: CheckedTypeTerm,
         environment: &NormalizationEnvironment,

@@ -2,21 +2,23 @@
 //!
 //! Generic telescope solving produces canonical compile-time arguments before
 //! overload ranking knows which candidate will win. Substituting those
-//! arguments can expose a function, tuple, or applied nominal type that has no
-//! durable `TypeID` yet. Publishing that identity during preparation would let
-//! rejected candidates change later program meaning; refusing the type would
-//! instead make valid calls depend on an unrelated earlier annotation.
+//! arguments can expose a function, tuple, authenticated fixed array, or
+//! applied nominal type that has no durable `TypeID` yet. Publishing that
+//! identity during preparation would let rejected candidates change later
+//! program meaning; refusing the type would instead make valid calls depend on
+//! an unrelated earlier annotation.
 //!
 //! This module bridges those constraints with a **prepared checked type**: a
 //! typed tree containing existing checked leaves and immutable recipes for
 //! pending structure. Preparation only reads the normalizer, declaration
 //! graph, semantic facts, and type-store reverse maps. Ranking projects a tree
 //! to an existing checked type only when every dependency is already durable.
-//! After selection, one consuming materializer walks nested nominal recipes
-//! dependency-first and then invokes the existing declaration, compile-time
-//! term, and type interners. The durable callable query runs only after that
-//! commit and can therefore recover the exact concrete signature.
+//! After selection, one consuming materializer walks nested structural and
+//! nominal recipes dependency-first and then invokes the existing declaration,
+//! compile-time term, and type interners. The durable callable query runs only
+//! after that commit and can therefore recover the exact concrete signature.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 
@@ -54,6 +56,8 @@ pub(crate) enum PreparedCheckedType {
     },
     /// A nonempty tuple type whose normalized elements may still be pending.
     Tuple(Box<[PreparedCheckedType]>),
+    /// An authenticated fixed array awaiting selected-candidate commit.
+    Array(Box<PreparedArrayType>),
     /// A validated applied nominal type awaiting selected-candidate commit.
     AppliedNominal(Box<PreparedAppliedNominalType>),
 }
@@ -193,7 +197,39 @@ impl PreparedCallableSpecialization {
                             },
                         ))
                     }
+                    CheckedTypeNormalizationError::NegativeArrayCount {
+                        count,
+                        source_parameter: Some(parameter),
+                    } if let Some(argument_index) =
+                        generic_parameter_index(context, generic, parameter) =>
+                    {
+                        CallableSpecializationInstantiationError::Refuted(Box::new(
+                            GenericSpecializationError::NegativeCallableArrayCount {
+                                generic,
+                                parameter,
+                                argument_index,
+                                count,
+                            },
+                        ))
+                    }
+                    CheckedTypeNormalizationError::ArrayElementIsNotDataType {
+                        source_parameter: Some(parameter),
+                    } if let Some(argument_index) =
+                        generic_parameter_index(context, generic, parameter) =>
+                    {
+                        CallableSpecializationInstantiationError::Refuted(Box::new(
+                            GenericSpecializationError::CallableArrayElementIsNotDataType {
+                                generic,
+                                parameter,
+                                argument_index,
+                            },
+                        ))
+                    }
                     source @ (CheckedTypeNormalizationError::Normalization(_)
+                    | CheckedTypeNormalizationError::NegativeArrayCount { .. }
+                    | CheckedTypeNormalizationError::ArrayElementIsNotDataType {
+                        ..
+                    }
                     | CheckedTypeNormalizationError::TypeProjection { .. }
                     | CheckedTypeNormalizationError::TypeConstruction { .. }) => {
                         CallableSpecializationInstantiationError::Invariant {
@@ -292,6 +328,8 @@ impl PreparedCallableSpecialization {
 /// Failure to produce a typed prepared callable from checked structural facts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CallableSpecializationInstantiationError {
+    /// A concrete source argument violates a structural callable contract.
+    Refuted(Box<GenericSpecializationError>),
     /// The normalized shape is a deliberate unsupported compiler capability.
     Capability(Box<GenericSpecializationError>),
     /// Canonical normalization or projection violated checked-program facts.
@@ -304,13 +342,21 @@ pub(crate) enum CallableSpecializationInstantiationError {
 impl fmt::Display for CallableSpecializationInstantiationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Capability(error) => error.fmt(formatter),
+            Self::Refuted(error) | Self::Capability(error) => error.fmt(formatter),
             Self::Invariant { generic, source } => write!(
                 formatter,
                 "callable specialization for {generic:?} violated checked-type normalization invariants: {source}"
             ),
         }
     }
+}
+
+/// One authenticated fixed-array application prepared without interning it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PreparedArrayType {
+    constructor: crate::CoreArrayConstructorID,
+    count: CompileTimeNormalForm,
+    element: PreparedCheckedType,
 }
 
 /// Failure after selection while publishing one prepared callable.
@@ -322,7 +368,7 @@ impl fmt::Display for CallableSpecializationInstantiationError {
 pub(crate) enum CallableMaterializationError {
     /// The existing generic specialization interner rejected a sealed recipe.
     Specialization(Box<GenericSpecializationError>),
-    /// A prepared function or tuple combined types from incompatible owners.
+    /// A prepared function, tuple, or fixed array could not be constructed.
     TypeConstruction(TypeStoreError),
     /// The declaration graph rejected a validated nominal type selection.
     InvalidAppliedNominalSelection {
@@ -384,6 +430,23 @@ enum PreparedNominalSource {
 }
 
 impl PreparedCheckedType {
+    /// Returns whether every possible materialization is runtime data.
+    ///
+    /// Nominal applications and arrays are data by construction. Function
+    /// types are classifiers rather than data, while tuples preserve the
+    /// ordinary element-wise data contract. This pure predicate lets array
+    /// substitution reject a non-data element before candidate selection.
+    fn denotes_data_type(&self, types: &TypeStore) -> bool {
+        match self {
+            Self::Existing { checked_type, .. } => types.is_data_type(*checked_type),
+            Self::Function { .. } => false,
+            Self::Tuple(elements) => elements
+                .iter()
+                .all(|element| element.denotes_data_type(types)),
+            Self::Array(_) | Self::AppliedNominal(_) => true,
+        }
+    }
+
     /// Finds this exact type when every dependency already has canonical identity.
     ///
     /// The lookup is deliberately read-only: a miss keeps the candidate
@@ -414,6 +477,7 @@ impl PreparedCheckedType {
                     .collect::<Option<Vec<_>>>()?;
                 types.find_tuple_type(elements)
             }
+            Self::Array(array) => array.find_existing(types),
             Self::AppliedNominal(application) => application.find_existing(types),
         }
     }
@@ -442,6 +506,7 @@ impl PreparedCheckedType {
                     )),
                 ))
             }
+            Self::Array(array) => array.find_existing_with_normal(types),
             Self::AppliedNominal(application) => application.find_existing_with_normal(types),
         }
     }
@@ -495,6 +560,7 @@ impl PreparedCheckedType {
                     .intern_tuple_type(elements)
                     .map_err(CallableMaterializationError::TypeConstruction)
             }
+            Self::Array(array) => (*array).materialize(presentation, types, declarations, terms),
             Self::AppliedNominal(application) => {
                 (*application).materialize(presentation, types, declarations, terms)
             }
@@ -528,6 +594,9 @@ impl PreparedCheckedType {
             Self::AppliedNominal(application) => {
                 (*application).materialize_with_normal(presentation, types, declarations, terms)
             }
+            Self::Array(array) => {
+                (*array).materialize_with_normal(presentation, types, declarations, terms)
+            }
             recipe @ (Self::Function { .. } | Self::Tuple(_)) => {
                 let checked_type = recipe.materialize(presentation, types, declarations, terms)?;
                 Ok((
@@ -538,6 +607,68 @@ impl PreparedCheckedType {
                 ))
             }
         }
+    }
+}
+
+impl PreparedArrayType {
+    /// Reassembles the exact structural normal when the element already exists.
+    fn find_existing_with_normal(
+        &self,
+        types: &TypeStore,
+    ) -> Option<(CheckedTypeTerm, CompileTimeNormalForm)> {
+        let (_, element) = self.element.find_existing_with_normal(types)?;
+        let normal = CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+            declaration: self.constructor.declaration(),
+            arguments: [self.count.clone(), element].into(),
+        });
+        Some((types.project_type_normal_form(&normal)?, normal))
+    }
+
+    /// Finds a previously published array without extending the type store.
+    fn find_existing(&self, types: &TypeStore) -> Option<CheckedTypeTerm> {
+        self.find_existing_with_normal(types)
+            .map(|(checked_type, _)| checked_type)
+    }
+
+    /// Commits the element first, then publishes one authenticated array.
+    fn materialize_with_normal(
+        self,
+        presentation: &NominalTypePresentation,
+        types: &mut TypeStore,
+        declarations: &mut DeclarationIndex,
+        terms: &mut CompileTimeTermStore,
+    ) -> Result<(CheckedTypeTerm, CompileTimeNormalForm), CallableMaterializationError> {
+        let (element, element_normal) =
+            self.element
+                .materialize_with_normal(presentation, types, declarations, terms)?;
+        let normal = CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+            declaration: self.constructor.declaration(),
+            arguments: [self.count.clone(), element_normal].into(),
+        });
+        if let Some(existing) = types.project_type_normal_form(&normal) {
+            return Ok((existing, normal));
+        }
+        let checked = types
+            .intern_array_type(self.constructor, self.count, element, terms)
+            .map_err(CallableMaterializationError::TypeConstruction)?;
+        assert_eq!(
+            types.project_type_normal_form(&normal),
+            Some(checked),
+            "selected array materialization publishes its exact canonical normal form",
+        );
+        Ok((checked, normal))
+    }
+
+    /// Publishes one selected array and discards its compile-time witness.
+    fn materialize(
+        self,
+        presentation: &NominalTypePresentation,
+        types: &mut TypeStore,
+        declarations: &mut DeclarationIndex,
+        terms: &mut CompileTimeTermStore,
+    ) -> Result<CheckedTypeTerm, CallableMaterializationError> {
+        self.materialize_with_normal(presentation, types, declarations, terms)
+            .map(|(checked_type, _)| checked_type)
     }
 }
 
@@ -725,6 +856,63 @@ fn prepare_checked_type(
         normal,
         CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization { .. })
     );
+    if let Some(TypeData::Array(array_id)) = context.types().data(checked_type.type_id()) {
+        let array = context
+            .types()
+            .array_type(array_id)
+            .expect("a checked array identity retains its structural descriptor");
+        let constructor = context
+            .types()
+            .array_constructor(checked_type)
+            .expect("a checked array retains authenticated Core provenance");
+        let CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+            declaration,
+            arguments,
+        }) = &normal
+        else {
+            return Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal });
+        };
+        if *declaration != constructor.declaration() || arguments.len() != 2 {
+            return Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal });
+        }
+        match &arguments[0] {
+            CompileTimeNormalForm::Concrete(value) => {
+                let Some((_, _, count)) = value.as_signed_integer() else {
+                    return Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal });
+                };
+                if count < 0 {
+                    return Err(CheckedTypeNormalizationError::NegativeArrayCount {
+                        count,
+                        source_parameter: rigid_parameter_from_normal(array.count()),
+                    });
+                }
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(_)) => {}
+            CompileTimeNormalForm::Poisoned { .. } => {
+                return Ok(PreparedCheckedType::Existing {
+                    checked_type: context.types().error(),
+                    normal: Some(normal),
+                });
+            }
+            CompileTimeNormalForm::Neutral(
+                NeutralCompileTimeTerm::IntrinsicApplication { .. }
+                | NeutralCompileTimeTerm::Specialization { .. },
+            ) => {
+                return Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal });
+            }
+        }
+        let element = prepare_checked_type(context, array.element(), environment)?;
+        if !element.denotes_data_type(context.types()) {
+            return Err(CheckedTypeNormalizationError::ArrayElementIsNotDataType {
+                source_parameter: non_data_source_parameter(context, array.element(), &element),
+            });
+        }
+        return Ok(PreparedCheckedType::Array(Box::new(PreparedArrayType {
+            constructor,
+            count: arguments[0].clone(),
+            element,
+        })));
+    }
     if let (true, Some(TypeData::Struct(struct_type))) = (
         is_generic_application,
         context.types().data(checked_type.type_id()),
@@ -806,6 +994,129 @@ fn prepare_checked_type(
         checked_type: projected,
         normal: Some(normal),
     })
+}
+
+/// Finds the written telescope slot represented by one rigid declaration.
+fn generic_parameter_index(
+    context: SpecializationContext<'_>,
+    generic: DeclRef,
+    parameter: DeclRef,
+) -> Option<usize> {
+    let record = context
+        .semantic_database()
+        .record(SemanticQuery::GenericSignature(generic))?;
+    let SemanticFact::GenericSignature(signature) = record.fact() else {
+        unreachable!("a generic-signature query stores its matching fact")
+    };
+    signature
+        .parameters()
+        .iter()
+        .position(|candidate| candidate.declaration() == parameter)
+}
+
+/// Projects the rigid parameter named directly by one array-count normal.
+fn rigid_parameter_from_normal(normal: &CompileTimeNormalForm) -> Option<DeclRef> {
+    let CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(parameter)) = normal
+    else {
+        return None;
+    };
+    Some(*parameter)
+}
+
+/// Finds the rigid parameter whose substitution made a prepared type non-data.
+///
+/// Structural preparation preserves child order, so this walk compares the
+/// original and prepared trees in lockstep and skips children that remain
+/// valid data. Merely selecting the first rigid parameter from the original
+/// type would blame `A` when `Tuple<A, B>` failed because only `B` became a
+/// function. The returned declaration therefore identifies the actual source
+/// argument responsible for the failed array-element contract.
+fn non_data_source_parameter(
+    context: SpecializationContext<'_>,
+    original: CheckedTypeTerm,
+    prepared: &PreparedCheckedType,
+) -> Option<DeclRef> {
+    if prepared.denotes_data_type(context.types()) {
+        return None;
+    }
+    if let CompileTimeTerm::RigidParameter(parameter) = original.as_compile_time_term() {
+        return Some(parameter);
+    }
+    match prepared {
+        PreparedCheckedType::Tuple(prepared_elements) => {
+            let original_tuple = context.types().tuple_type_data(original)?;
+            debug_assert_eq!(original_tuple.elements().len(), prepared_elements.len());
+            original_tuple
+                .elements()
+                .iter()
+                .zip(prepared_elements.iter())
+                .find_map(|(original, prepared)| {
+                    non_data_source_parameter(context, *original, prepared)
+                })
+        }
+        PreparedCheckedType::Function { .. } | PreparedCheckedType::Existing { .. } => {
+            first_rigid_parameter_in_type(context, original, &mut HashSet::new())
+        }
+        PreparedCheckedType::Array(_) | PreparedCheckedType::AppliedNominal(_) => None,
+    }
+}
+
+/// Finds a rigid type argument nested beneath one original checked type.
+fn first_rigid_parameter_in_type(
+    context: SpecializationContext<'_>,
+    checked_type: CheckedTypeTerm,
+    visited: &mut HashSet<crate::TypeID>,
+) -> Option<DeclRef> {
+    if let CompileTimeTerm::RigidParameter(parameter) = checked_type.as_compile_time_term() {
+        return Some(parameter);
+    }
+    if !visited.insert(checked_type.type_id()) {
+        return None;
+    }
+    if let Some(function) = context.types().function_type_data(checked_type) {
+        return function
+            .parameters()
+            .iter()
+            .find_map(|parameter| {
+                first_rigid_parameter_in_type(context, parameter.checked_type(), visited)
+            })
+            .or_else(|| first_rigid_parameter_in_type(context, function.result_type(), visited));
+    }
+    if let Some(tuple) = context.types().tuple_type_data(checked_type) {
+        return tuple
+            .elements()
+            .iter()
+            .find_map(|element| first_rigid_parameter_in_type(context, *element, visited));
+    }
+    match context.types().data(checked_type.type_id())? {
+        TypeData::Array(array) => {
+            let array = context.types().array_type(array)?;
+            first_rigid_parameter_in_type(context, array.element(), visited)
+        }
+        TypeData::Struct(application) => context
+            .declarations()
+            .substitution_environment(application.declaration().substitutions())?
+            .arguments()
+            .iter()
+            .filter_map(|argument| project_prepared_type_argument(context.types(), argument))
+            .find_map(|argument| first_rigid_parameter_in_type(context, argument, visited)),
+        TypeData::Enum(application) => context
+            .declarations()
+            .substitution_environment(application.declaration().substitutions())?
+            .arguments()
+            .iter()
+            .filter_map(|argument| project_prepared_type_argument(context.types(), argument))
+            .find_map(|argument| first_rigid_parameter_in_type(context, argument, visited)),
+        TypeData::Error
+        | TypeData::Builtin(_)
+        | TypeData::Universe(_)
+        | TypeData::Function(_)
+        | TypeData::Tuple(_)
+        | TypeData::ProtocolProposition(_)
+        | TypeData::TargetCarrier(_)
+        | TypeData::TargetPointer(_)
+        | TypeData::RigidParameterType(_) => None,
+    }
 }
 
 /// Validates one normalized application against its source nominal template.

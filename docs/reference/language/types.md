@@ -486,6 +486,14 @@ Collection Types
 `Array<N, T>` is an ordered collection of `N` elements of type `T`, where `N` is a non-negative integer and `T` is the element type.
 Arrays are value types.
 
+`Array` is the exact structural family declared by the compiler-distributed
+Core component as `core(array_type) type Array<N: Int, T>;`. The claim has
+authority only after the compiler authenticates both its role and Core
+provenance. Automatic Core policy makes that exact declaration available as
+both `Array` and `Core.Array`; these spellings do not create distinct families.
+A user declaration named `Array` is unrelated and cannot impersonate the
+structural family.
+
 ```
 let rgb: Array<3, Float> = [0.2, 0.5, 0.8]
 let matrix: Array<3, Array<3, Float>> = [[1,0,0], [0,1,0], [0,0,1]]
@@ -493,6 +501,11 @@ let matrix: Array<3, Array<3, Float>> = [[1,0,0], [0,1,0], [0,0,1]]
 
 The count `N` is a compile-time value of type `Int`, must be nonnegative, and is
 part of the type: `Array<3, Float>` and `Array<4, Float>` are distinct types.
+When `N` is a rigid `Int` parameter, it remains symbolic until substitution;
+any substitution that makes it concrete performs the same non-negativity
+check. `T` must denote a runtime data type. Canonical equality follows the
+normalized ordered pair `(N, T)`, and canonical diagnostics always present the
+family as `Core.Array<N, T>`.
 The array's `count` is an `Int` value equal to `N`.
 
 When an array literal appears in a context without a specific element-count
@@ -920,13 +933,15 @@ func demonstrate_copy_independence() -> Int32
 The initial executable *copyable-type closure* contains `Unit`, `Bool`, `Int`,
 `Int32`, the
 authenticated target-integer carriers `C.Int`, `C.Size`, and `POSIX.SSize`, the
-opaque C pointer carriers `C.RawPtr` and every admitted `C.Ptr<T>`, and every
+opaque C pointer carriers `C.RawPtr` and every admitted `C.Ptr<T>`, every
 nonempty structural tuple whose elements all recursively belong to that
-closure, and every struct whose fields all recursively belong to that closure.
-The empty tuple is `Unit`. Pointer copyability is independent of `T`: copying
-an opaque pointer duplicates only the carrier value, not the foreign object it
-designates, and grants no ownership, lifetime, aliasing, nullability, or access
-guarantee.
+closure, every fixed array whose count is zero or whose element recursively
+belongs to that closure, and every struct whose fields all recursively belong
+to that closure. The empty tuple is `Unit`. A zero-count array is an empty
+product and requires no copyability evidence for its element type. Pointer
+copyability is independent of `T`: copying an opaque pointer duplicates only
+the carrier value, not the foreign object it designates, and grants no
+ownership, lifetime, aliasing, nullability, or access guarantee.
 
 When a value-required local initializer, assignment right-hand side, ordinary
 by-value argument, or by-value return uses a readable place containing one of

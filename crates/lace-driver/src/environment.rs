@@ -16,9 +16,12 @@
 //! Kernel bootstrap, ordinary prelude loading, module availability, automatic
 //! imports, runtime contracts, provider selections, executable linking, and
 //! profile native inputs do not imply one another. Both test profiles know,
-//! make available, and automatically import one ordinary `Core` namespace.
-//! Its generic `Result` declaration remains source metadata until a reachable
-//! use demands a closed application.
+//! make available, and automatically import one `Core` namespace. Its generic
+//! `Result` declaration remains source metadata until a reachable use demands
+//! a closed application. The authenticated `core(array_type)` declaration is
+//! the one narrow exception to ordinary namespace-only visibility: automatic
+//! Core policy projects that exact existing binding as bare `Array` without
+//! flattening any adjacent declaration.
 //! When the target description publishes their ABI capabilities, the hosted
 //! profile additionally makes the C and POSIX source shells available. It also
 //! selects an executable-link provider; neither difference makes those optional

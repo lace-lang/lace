@@ -552,6 +552,19 @@ pub enum GenericSpecializationError {
         generic: DeclRef,
         normal: CompileTimeNormalForm,
     },
+    /// Substitution made an array count in the callable contract negative.
+    NegativeCallableArrayCount {
+        generic: DeclRef,
+        parameter: DeclRef,
+        argument_index: usize,
+        count: i128,
+    },
+    /// Substitution made an array element in the callable contract non-data.
+    CallableArrayElementIsNotDataType {
+        generic: DeclRef,
+        parameter: DeclRef,
+        argument_index: usize,
+    },
     /// The declaration arena rejected the fully prepared substitution frame.
     ///
     /// The declaration layer rechecks ownership and structural frame
@@ -599,7 +612,11 @@ impl GenericSpecializationError {
             | Self::ArgumentTypeNormalization { argument_index, .. }
             | Self::PoisonedArgumentType { argument_index, .. }
             | Self::ArgumentTypeMismatch { argument_index, .. }
-            | Self::TypeRelationFailed { argument_index, .. } => Some(*argument_index),
+            | Self::TypeRelationFailed { argument_index, .. }
+            | Self::NegativeCallableArrayCount { argument_index, .. }
+            | Self::CallableArrayElementIsNotDataType { argument_index, .. } => {
+                Some(*argument_index)
+            }
             Self::ForeignDeclaration { .. }
             | Self::NotGeneric { .. }
             | Self::MissingGenericSignature { .. }
@@ -729,6 +746,16 @@ impl fmt::Display for GenericSpecializationError {
             Self::CallableTypeInstantiation { .. } => formatter.write_str(
                 "specializing this callable requires unsupported prepared type structure",
             ),
+            Self::NegativeCallableArrayCount { argument_index, .. } => write!(
+                formatter,
+                "generic argument {} makes a fixed-array count negative",
+                argument_index + 1,
+            ),
+            Self::CallableArrayElementIsNotDataType { argument_index, .. } => write!(
+                formatter,
+                "generic argument {} makes a fixed-array element cease to be a data type",
+                argument_index + 1,
+            ),
             Self::InvalidSpecializationEnvironment { .. } => formatter.write_str(
                 "checked generic arguments do not form a valid substitution environment",
             ),
@@ -751,6 +778,8 @@ impl Error for GenericSpecializationError {
             | Self::MissingGenericSignature { .. }
             | Self::WrongArgumentCount { .. }
             | Self::CallableTypeInstantiation { .. }
+            | Self::NegativeCallableArrayCount { .. }
+            | Self::CallableArrayElementIsNotDataType { .. }
             | Self::WrongEvidenceCount { .. }
             | Self::InvalidRequirementProposition { .. }
             | Self::InvalidConformanceEvidence { .. }

@@ -185,13 +185,16 @@ impl StructContainmentGraph {
     }
 }
 
-/// Collects nominal children reached through transparent tuple structure.
+/// Collects nominal children reached through transparent structural products.
 ///
-/// Tuples contribute no nominal edge identity of their own, so every nested
-/// struct reached through one stored field retains that owning `FieldID`.
-/// Element preorder is significant: it defines deterministic traversal and
-/// cycle-witness choice without exposing tuple ordinals in field-path evidence.
-/// Target pointer pointees deliberately remain outside this by-value walk.
+/// Tuples and fixed arrays contribute no nominal edge identity of their own, so
+/// every nested struct reached through one stored field retains that owning
+/// `FieldID`. Array count does not weaken this source-language rule: the
+/// reference deliberately keeps by-value containment conservative even for a
+/// zero-count product. Element preorder is significant for tuples because it
+/// defines deterministic traversal and cycle-witness choice without exposing
+/// structural ordinals in field-path evidence. Target pointer pointees
+/// deliberately remain outside this by-value walk.
 ///
 fn collect_struct_containment_edges(
     types: &TypeStore,
@@ -226,6 +229,19 @@ fn collect_struct_containment_edges(
                     edges,
                 );
             }
+        }
+        Some(TypeData::Array(array)) => {
+            let array = types
+                .array_type(array)
+                .expect("a checked array type retains program-owned structure");
+            collect_struct_containment_edges(
+                types,
+                array.element(),
+                field,
+                structure_count,
+                deferred_generic,
+                edges,
+            );
         }
         _ => {}
     }
@@ -732,21 +748,18 @@ impl<'syntax> SemanticChecker<'syntax> {
         );
     }
 
-    /// Recovers the exact type-expression extent for one indexed field.
+    /// Returns the exact type-expression extent for one indexed field.
     ///
-    /// [`StoredField::annotation_span`] deliberately retains the complete
-    /// colon annotation for general source provenance. Type-relationship
-    /// diagnostics should underline only the written type, so the checker-local
-    /// syntax inventory remains the authoritative source for this narrower span.
+    /// The checked store retains this narrow provenance independently of the
+    /// complete colon annotation, so this diagnostic path is the same one later
+    /// lowering capability checks can consume after checker-local syntax has
+    /// gone away.
     ///
     fn struct_field_type_expression_span(&self, field: FieldID) -> Span {
-        let indexed = &self.indexed_structs[field.owner().index()];
-        let indexed_field = &indexed.fields[field.ordinal()];
-        assert_eq!(
-            indexed_field.id, field,
-            "checker-local field syntax must preserve store-owned identity"
-        );
-        indexed_field.syntax.annotation().expression().span()
+        self.structs
+            .field(field)
+            .expect("a checked containment edge retains its indexed field")
+            .type_expression_span()
     }
 }
 
@@ -987,9 +1000,10 @@ fn classify_copyable_structure(
     let mut first_gap = None;
     let mut has_poisoned_dependency = signature.contains_error();
 
-    // Traverse fields in declaration order and tuple elements in preorder.
-    // Tuple structure is transparent to the public field path, but each
-    // element participates recursively in the copyability proof.
+    // Traverse fields in declaration order and structural elements in
+    // preorder. Tuple and Array structure is transparent to the public field
+    // path, but each logically present element participates recursively in the
+    // copyability proof.
     //
     for field in signature.fields() {
         match classify_copyable_type(
@@ -1107,6 +1121,35 @@ fn classify_copyable_type(
             },
             StructCopyableClosureMembership::Poisoned => CopyableTypeMembership::Poisoned,
         },
+        Some(TypeData::Array(array)) => {
+            let array = types
+                .array_type(array)
+                .expect("copyability classification follows a program-owned array");
+            let count_is_zero = matches!(
+                array.count(),
+                CompileTimeNormalForm::Concrete(value)
+                    if value
+                        .as_signed_integer()
+                        .is_some_and(|(_, _, count)| count == 0)
+            );
+            if count_is_zero {
+                // Copying the empty product requires no copy operation for an
+                // element. This differs intentionally from conservative
+                // containment-cycle detection, which ignores count so source
+                // validity cannot depend on a refined layout proof.
+                CopyableTypeMembership::Member
+            } else {
+                classify_copyable_type(
+                    array.element(),
+                    graph,
+                    cyclic,
+                    types,
+                    structures,
+                    memo,
+                    active,
+                )
+            }
+        }
         Some(TypeData::Tuple(tuple)) => {
             let tuple = types
                 .tuple_type(tuple)

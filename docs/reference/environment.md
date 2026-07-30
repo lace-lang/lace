@@ -155,8 +155,16 @@ Prototype Test Profiles
 
 The prototype represents two deliberately test-scoped profiles.
 Both admit only the compiler-neutral `host` target, supply the compiler-owned Lace kernel source for later semantic authentication, supply the ordinary Lace prelude, and make one compiler-distributed `Core` module available and automatically imported.
-`Core` is ordinary Lace source containing target-independent language vocabulary.
-Its automatic import is a checked namespace edge: source may write qualified names such as `Core.Result`, but automatic policy does not make `Result` visible without qualification or grant the module kernel authority or prelude membership.
+`Core` is Lace source containing target-independent language vocabulary.
+Most Core declarations remain ordinary declarations. A declaration headed by
+`core(role)` is instead a compiler claim whose authority requires both a
+recognized role and exact activated Core-component provenance; copying the same
+text into another module grants no structural-type meaning.
+Its automatic import is ordinarily a checked namespace edge: source may write qualified names such as `Core.Result`, but automatic policy does not make `Result` visible without qualification or grant the module kernel authority or prelude membership.
+The fixed-array family is one deliberate exception. Automatic Core policy also
+projects the exact authenticated `Core.Array` binding into the primary module
+under the bare name `Array`. This projection creates no second declaration and
+flattens no other Core vocabulary.
 Both profiles leave their runtime-contract, runtime-provider, profile-prefix-native-input, and profile-suffix-native-input inventories empty.
 
 | Axis | `minimal-host-test` | `hosted-native-test` |
@@ -182,11 +190,21 @@ Native-input preflight and process creation later produce the corresponding link
 The provider may use the toolchain's ordinary startup and system-library defaults, but it contributes no typed native input and creates no source-level C or libc dependency.
 
 The initial `Core` source is `stdlib/core.lace`.
-It declares the generic enum `Result<Value, Error>` with the positional cases `Success(Value)` and `Failure(Error)`.
-These cases use ordinary enum construction and matching; the component receives no compiler-only checking or lowering behavior.
+It declares the generic enum `Result<Value, Error>` with the positional cases `Success(Value)` and `Failure(Error)`, and claims the structural family
+`core(array_type) type Array<N: Int, T>;`.
+The `Result` cases use ordinary enum construction and matching; that declaration
+receives no compiler-only checking or lowering behavior. Semantic checking
+authenticates the array claim's exact declaration against Core provenance and
+makes applications denote the fixed-array type described under
+[Array](./language/types.md#array). The claim declares no value constructor,
+fields, allocation behavior, or runtime provider. A same-spelled user
+declaration remains unrelated and cannot acquire this meaning.
 It adds no runtime contract or provider, native input, foreign symbol, executable-link capability, or source-level libc dependency.
 The driver loads it because automatic-import policy places its role in the initial activation set, not merely because the compiler knows its catalog name or the profile makes it available.
 Primary source may consequently qualify `Core` declarations without writing an import, while the checked import graph still records the exact automatic edge.
+It may additionally write either `Array<N, T>` or `Core.Array<N, T>` for the
+same canonical structural type. No comparable bare binding is introduced for
+`Result` or other Core declarations.
 Checking an unused `Core.Result` template may retain ordinary semantic or Generic-LIR metadata, but availability alone does not make any closed application, monomorphic definition, LLVM type, runtime dependency, foreign symbol, or native input reachable.
 
 `C` is an ordinary foreign module and `POSIX` is an ordinary platform module.

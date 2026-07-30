@@ -156,7 +156,7 @@ impl ModuleSyntax {
 /// A declaration syntax node.
 ///
 /// Most cases appear in every declaration context. Whole-module imports,
-/// foreign functions, and compiler-bound kernel and target-facility
+/// foreign functions, and compiler-bound kernel, Core-role, and target-facility
 /// declarations have narrower placement rules enforced by the parser entry
 /// point that admits them.
 ///
@@ -191,6 +191,13 @@ pub enum DeclarationSyntax {
     /// compiler-owned input domain.
     ///
     Kernel(Box<KernelDeclarationSyntax>),
+    /// A compiler-bound Core type claim headed by `core(role)`.
+    ///
+    /// The CST records the claim without authenticating either its role or its
+    /// containing source. Only later environment-aware semantic checking may
+    /// associate the declaration with compiler-owned Core behavior.
+    ///
+    CoreType(Box<CoreTypeDeclarationSyntax>),
     /// A compiler-bound declaration headed by `target(role)`.
     ///
     /// The CST preserves a target-facility claim without interpreting its role
@@ -217,6 +224,7 @@ impl DeclarationSyntax {
             DeclarationSyntax::PrecedenceGroup(precedence) => precedence.span(),
             DeclarationSyntax::Struct(structure) => structure.span(),
             DeclarationSyntax::Kernel(kernel) => kernel.span(),
+            DeclarationSyntax::CoreType(core_type) => core_type.span(),
             DeclarationSyntax::TargetFacility(target_facility) => target_facility.span(),
             DeclarationSyntax::ScrapReference(reference) => reference.span(),
         }
@@ -904,6 +912,148 @@ impl KernelFunctionSignatureSyntax {
     ///
     pub fn return_type(&self) -> &ReturnTypeClauseSyntax {
         &self.return_type
+    }
+}
+
+// ## Compiler-Known Core Types
+//
+// Core source should remain ordinary, inspectable Lace source even when one of
+// its declarations carries a structural type-family role which ordinary source
+// cannot express. The `core(role) type Name<...>;` form is the narrow bridge:
+// it declares no fields or constructors and grants no authority by itself.
+// Syntax preserves the source claim; semantic checking must later pair its
+// exact identity with trusted Core-module provenance before the role has any
+// effect.
+
+/// Concrete syntax for one compiler-bound Core type-role claim.
+///
+/// Unlike a target-facility declaration, the initial Core contract has no
+/// callable form and therefore needs no declaration-kind sum. Keeping that
+/// restriction in the CST prevents `core(role) func ...` from acquiring a
+/// misleading well-formed representation while leaving room to introduce a
+/// separately designed form if Core ever needs one.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoreTypeDeclarationSyntax {
+    span: Span,
+    prefix: CoreTypeDeclarationPrefixSyntax,
+    type_claim: CoreTypeClaimSyntax,
+}
+
+impl CoreTypeDeclarationSyntax {
+    /// Returns the source extent from `core` through the required semicolon.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the source-exact prefix naming the claimed Core role.
+    ///
+    pub fn prefix(&self) -> &CoreTypeDeclarationPrefixSyntax {
+        &self.prefix
+    }
+
+    /// Returns the complete bodyless type claim following the prefix.
+    ///
+    pub fn type_claim(&self) -> &CoreTypeClaimSyntax {
+        &self.type_claim
+    }
+}
+
+/// The `core(role)` prefix of a compiler-bound Core type declaration.
+///
+/// The role is retained as an identifier-shaped token. Parsing neither maps
+/// the spelling to a compiler role nor checks that the declaration came from
+/// the exact compiler-contributed Core component. This separation is what
+/// keeps copied `core(...)` source from becoming self-authenticating.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoreTypeDeclarationPrefixSyntax {
+    span: Span,
+    core_token: SyntaxToken,
+    left_parenthesis: SyntaxToken,
+    role: SyntaxToken,
+    right_parenthesis: SyntaxToken,
+}
+
+impl CoreTypeDeclarationPrefixSyntax {
+    /// Returns the source extent from `core` through the closing parenthesis.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `core` introducer.
+    ///
+    pub fn core_token(&self) -> &SyntaxToken {
+        &self.core_token
+    }
+
+    /// Returns the opening parenthesis before the role spelling.
+    ///
+    pub fn left_parenthesis(&self) -> &SyntaxToken {
+        &self.left_parenthesis
+    }
+
+    /// Returns the identifier-shaped Core-role spelling.
+    ///
+    pub fn role(&self) -> &SyntaxToken {
+        &self.role
+    }
+
+    /// Returns the closing parenthesis after the role spelling.
+    ///
+    pub fn right_parenthesis(&self) -> &SyntaxToken {
+        &self.right_parenthesis
+    }
+}
+
+/// Concrete syntax following a `core(role)` prefix.
+///
+/// The optional generic binder uses the ordinary generic-parameter CST. Syntax
+/// preserves all written names and annotations but deliberately does not
+/// validate a role-specific name, arity, or parameter classifier. The claim is
+/// bodyless and explicitly terminated so it cannot accidentally imply ordinary
+/// stored fields, source construction, or structural semantics.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoreTypeClaimSyntax {
+    span: Span,
+    type_token: SyntaxToken,
+    name: SyntaxToken,
+    generic_parameters: Option<GenericParameterClauseSyntax>,
+    terminator: SyntaxToken,
+}
+
+impl CoreTypeClaimSyntax {
+    /// Returns the source extent from `type` through the required semicolon.
+    ///
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `type` declaration-kind token.
+    ///
+    pub fn type_token(&self) -> &SyntaxToken {
+        &self.type_token
+    }
+
+    /// Returns the declared Core type name.
+    ///
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the written generic binder, when present.
+    ///
+    pub fn generic_parameters(&self) -> Option<&GenericParameterClauseSyntax> {
+        self.generic_parameters.as_ref()
+    }
+
+    /// Returns the required explicit semicolon.
+    ///
+    pub fn terminator(&self) -> &SyntaxToken {
+        &self.terminator
     }
 }
 
@@ -5058,6 +5208,12 @@ impl<'code> Parser<'code> {
                 .map(Box::new)
                 .map(DeclarationSyntax::Kernel);
         }
+        if self.current_token_is_contextual_identifier("core") {
+            return self
+                .parse_core_type_declaration()
+                .map(Box::new)
+                .map(DeclarationSyntax::CoreType);
+        }
         if self.current_token_is_contextual_identifier("target") {
             return self
                 .parse_target_facility_declaration()
@@ -5378,6 +5534,63 @@ impl<'code> Parser<'code> {
     /// missing token cannot blur the end of a compiler-significant contract.
     fn expect_kernel_declaration_terminator(&mut self) -> Result<SyntaxToken, ParseError> {
         self.expect_token_kind(TokenKind::Semicolon, "`;` after kernel declaration")
+    }
+
+    /// Preserves one bodyless compiler-bound Core type-role claim.
+    ///
+    /// This parser owns only the closed source shape. It intentionally accepts
+    /// arbitrary identifier-shaped roles, names, and generic binders so that
+    /// syntax remains source-faithful and role-aware semantic authentication
+    /// can report contract mismatches at their exact tokens. In particular, a
+    /// parsed claim does not establish that its input came from Core.
+    fn parse_core_type_declaration(&mut self) -> Result<CoreTypeDeclarationSyntax, ParseError> {
+        let core_token =
+            self.expect_contextual_identifier("core", "the contextual `core` introducer")?;
+        let left_parenthesis =
+            self.expect_token_kind(TokenKind::LeftParenthesis, "`(` after `core`")?;
+        let role = self.expect_user_defined_name("Core role")?;
+        let right_parenthesis =
+            self.expect_token_kind(TokenKind::RightParenthesis, "`)` after Core role")?;
+        let prefix_span = span_between(core_token.span(), right_parenthesis.span());
+        let prefix = CoreTypeDeclarationPrefixSyntax {
+            span: prefix_span,
+            core_token,
+            left_parenthesis,
+            role,
+            right_parenthesis,
+        };
+
+        if !self.current_token_is_contextual_identifier("type") {
+            return Err(self.error_at_current(
+                "expected contextual `type` after this Core prefix",
+                "the initial Core-role form can claim only a bodyless type",
+            ));
+        }
+        let type_token =
+            self.expect_contextual_identifier("type", "the contextual `type` declaration kind")?;
+        let name = self.expect_user_defined_name("Core type name")?;
+        let generic_parameters = if self.current_token_starts_with_opening_angle() {
+            Some(self.parse_generic_parameter_clause()?)
+        } else {
+            None
+        };
+        let terminator =
+            self.expect_token_kind(TokenKind::Semicolon, "`;` after Core type declaration")?;
+        let type_span = span_between(type_token.span(), terminator.span());
+        let type_claim = CoreTypeClaimSyntax {
+            span: type_span,
+            type_token,
+            name,
+            generic_parameters,
+            terminator,
+        };
+        let span = span_between(prefix.span(), type_claim.span());
+
+        Ok(CoreTypeDeclarationSyntax {
+            span,
+            prefix,
+            type_claim,
+        })
     }
 
     /// Preserves one complete compiler-bound target-facility claim.

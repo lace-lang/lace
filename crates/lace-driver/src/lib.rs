@@ -2238,6 +2238,7 @@ fn activate_environment_component_closure(
                 | DeclarationSyntax::PrecedenceGroup(_)
                 | DeclarationSyntax::Struct(_)
                 | DeclarationSyntax::Kernel(_)
+                | DeclarationSyntax::CoreType(_)
                 | DeclarationSyntax::TargetFacility(_)
                 | DeclarationSyntax::ScrapReference(_) => None,
             })
@@ -2700,9 +2701,10 @@ fn collect_scrap_references_in_declarations(
     for declaration in declarations {
         match declaration {
             // Alias values and import names have no literate scrap-reference
-            // form. Foreign, kernel, and target-facility signatures likewise
-            // contain no scrap form; each is also bodyless.
+            // form. Foreign, kernel, Core-role, and target-facility signatures
+            // likewise contain no scrap form; each is also bodyless.
             DeclarationSyntax::Alias(_)
+            | DeclarationSyntax::CoreType(_)
             | DeclarationSyntax::Foreign(_)
             | DeclarationSyntax::Import(_)
             | DeclarationSyntax::Kernel(_)
@@ -4282,10 +4284,11 @@ mod tests {
     fn a_kernel_claim_in_an_environment_component_is_internal_but_unprivileged() {
         let copied_claim =
             "kernel(checked_add_int32) func __lace_checked_add_int32(left: Int32, right: Int32) -> Int32;\n";
+        let core = format!("core(array_type) type Array<N: Int, T>;\n{copied_claim}");
         let (failure, compiler_sources) = compile_hir_with_environment_source(
             EMBEDDED_KERNEL_SOURCE.to_owned(),
             EMBEDDED_PRELUDE_SOURCE.to_owned(),
-            copied_claim.to_owned(),
+            core,
             "func main() -> Int32 { return 0 }\n",
         );
         let [environment_source] = compiler_sources.environment.as_slice() else {

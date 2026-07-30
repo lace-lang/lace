@@ -26,6 +26,7 @@ use lace_source::SourceManager;
 use lace_syntax::OperatorFixity;
 
 const ENVIRONMENT_NAME: &str = "Core";
+const CORE_ARRAY_CLAIM: &str = "core(array_type) type Array<N: Int, T>;\n";
 
 #[test]
 fn inherited_prelude_operator_selects_the_sibling_local_callable() {
@@ -501,6 +502,7 @@ fn check_siblings(
     let prelude_text = format!("{EMBEDDED_PRELUDE_SOURCE}\n{prelude_suffix}");
     let prelude = parse_plain_module(&mut sources, EMBEDDED_PRELUDE_SOURCE_NAME, prelude_text)
         .expect("the embedded prelude extension should parse");
+    let environment_text = format!("{environment_text}\n{CORE_ARRAY_CLAIM}");
     let environment =
         parse_plain_module(&mut sources, "provider-environment.lace", environment_text)
             .expect("the environment fixture should parse");

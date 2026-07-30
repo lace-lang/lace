@@ -118,6 +118,32 @@ pub struct TupleTypeID {
     index: usize,
 }
 
+/// Identifies one canonical fixed-array descriptor in a semantic revision.
+///
+/// Array identity is structural in its normalized count and element type, but
+/// that recursive pair cannot be embedded directly in [`TypeID`]. This
+/// owner-qualified handle addresses the immutable descriptor interned by the
+/// matching type store; it confers no storage layout or executable readiness.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ArrayTypeID {
+    program: SemanticProgramID,
+    index: usize,
+}
+
+impl ArrayTypeID {
+    pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
+        Self { program, index }
+    }
+
+    pub(crate) fn belongs_to(self, program: SemanticProgramID) -> bool {
+        self.program == program
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self.index
+    }
+}
+
 impl TupleTypeID {
     pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
         Self { program, index }

@@ -232,6 +232,24 @@ impl<'program> InhabitationAnalysis<'program> {
                     .expect("a checked tuple type belongs to this semantic owner");
                 InhabitationRule::Product(tuple.elements().into())
             }
+            Some(TypeData::Array(array)) => {
+                let array = self
+                    .types
+                    .array_type(array)
+                    .expect("a checked array type belongs to this semantic owner");
+                let concrete_count = match array.count() {
+                    crate::CompileTimeNormalForm::Concrete(value) => {
+                        value.as_signed_integer().map(|(_, _, value)| value)
+                    }
+                    crate::CompileTimeNormalForm::Neutral(_)
+                    | crate::CompileTimeNormalForm::Poisoned { .. } => None,
+                };
+                match concrete_count {
+                    Some(0) => InhabitationRule::Product(Box::new([])),
+                    Some(_) => InhabitationRule::Product(Box::new([array.element()])),
+                    None => InhabitationRule::ConservativePossibility,
+                }
+            }
             Some(TypeData::Struct(application)) => self
                 .struct_signature(application.structure())
                 .filter(|signature| signature.checked_type() == checked_type)

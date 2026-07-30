@@ -1,0 +1,452 @@
+//! Authentication and checked identity for compiler-known Core type families.
+//!
+//! Core remains ordinary Lace source, but a small number of its declarations
+//! need structural semantics that cannot be derived from ordinary source
+//! declarations. A parsed `core(role)` prefix is deliberately insufficient:
+//! any source can copy those tokens. This module combines the exact claim with
+//! the compiler-selected [`EnvironmentModuleRole::Core`] component and that
+//! component's preallocated [`ModuleID`] before declaration indexing may mint a
+//! privileged identity.
+//!
+//! The initial registry contains only the fixed-array constructor. Its identity
+//! denotes a structural type family, not a nominal struct or a physical
+//! representation. Later type elaboration may consume that identity without
+//! consulting the `Array` spelling, while this checkpoint keeps representation
+//! and lowering outside the Core-source authentication boundary.
+
+use lace_diagnostics::{Diagnostic, Label, Severity};
+use lace_source::Span;
+use lace_syntax::{CoreTypeDeclarationSyntax, DeclarationSyntax};
+
+use crate::kernel::KernelPrimitiveTypeDeclarations;
+use crate::modules::{EnvironmentModuleRole, EnvironmentModuleSyntaxInput, SemanticModuleLayout};
+use crate::{DeclRef, KernelPrimitiveTypeRole, ModuleID, SemanticProgramID};
+
+/// Closed compiler meaning of an authenticated Core structural type family.
+///
+/// This enum is intentionally separate from both nominal declaration kinds and
+/// kernel structural families. Core supplies ordinary source vocabulary, while
+/// this value is the semantic role that exact source was authenticated to fill.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CoreStructuralType {
+    /// The `Core.Array<N, T>` fixed-array family.
+    Array,
+}
+
+impl CoreStructuralType {
+    /// Returns the exact role spelling admitted in compiler-distributed Core source.
+    pub const fn role_name(self) -> &'static str {
+        match self {
+            Self::Array => "array_type",
+        }
+    }
+
+    /// Returns the declaration name required by this role.
+    pub const fn declaration_name(self) -> &'static str {
+        match self {
+            Self::Array => "Array",
+        }
+    }
+}
+
+/// Exact program-owned identity of the authenticated Core array constructor.
+///
+/// The private constructor ensures that neither a same-named ordinary generic
+/// nor a copied `core(array_type)` claim can manufacture this identity. The
+/// retained declaration is the generic binding exposed by both qualified Core
+/// lookup and the automatic-policy projection into the primary root.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CoreArrayConstructorID(DeclRef);
+
+impl CoreArrayConstructorID {
+    pub(crate) fn new(declaration: DeclRef) -> Self {
+        Self(declaration)
+    }
+
+    /// Returns the exact authenticated generic declaration.
+    pub fn declaration(self) -> DeclRef {
+        self.0
+    }
+
+    /// Returns whether this identity belongs to one semantic program revision.
+    pub(crate) fn belongs_to_program(self, program: SemanticProgramID) -> bool {
+        self.0.belongs_to_program(program)
+    }
+}
+
+/// Checked source and binder evidence for `Core.Array`.
+///
+/// Effective parameter classifiers are intentionally not copied here. The
+/// source contract requires `N: Int` and admits either ordinary omitted-`Type`
+/// sugar or the exact `T: Type` spelling for the element parameter. Later
+/// generic-signature checking remains the authority for normalized classifier
+/// terms.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckedCoreArrayConstructor {
+    id: CoreArrayConstructorID,
+    module: ModuleID,
+    name_span: Span,
+    count_parameter_name: Box<str>,
+    count_parameter_span: Span,
+    count_annotation_span: Span,
+    element_parameter_name: Box<str>,
+    element_parameter_span: Span,
+}
+
+impl CheckedCoreArrayConstructor {
+    pub(crate) fn from_validated(
+        id: CoreArrayConstructorID,
+        claim: AuthenticatedCoreArrayClaim<'_>,
+    ) -> Self {
+        let parameters = claim
+            .declaration()
+            .type_claim()
+            .generic_parameters()
+            .expect("a validated array claim retains its generic binder")
+            .parameters();
+        let count_annotation = parameters[0]
+            .annotation()
+            .expect("a validated array count retains its written classifier");
+        Self {
+            id,
+            module: claim.module(),
+            name_span: claim.declaration().type_claim().name().span(),
+            count_parameter_name: parameters[0].name().text().into(),
+            count_parameter_span: parameters[0].span(),
+            count_annotation_span: count_annotation.span(),
+            element_parameter_name: parameters[1].name().text().into(),
+            element_parameter_span: parameters[1].span(),
+        }
+    }
+
+    /// Returns the authenticated program-owned constructor identity.
+    pub fn id(&self) -> CoreArrayConstructorID {
+        self.id
+    }
+
+    /// Returns the declaration selected by qualified and projected lookup.
+    pub fn declaration(&self) -> DeclRef {
+        self.id.declaration()
+    }
+
+    /// Returns the closed structural role carried by this entry.
+    pub const fn structural_type(&self) -> CoreStructuralType {
+        CoreStructuralType::Array
+    }
+
+    /// Returns the exact compiler-selected Core module that owns the claim.
+    pub fn module(&self) -> ModuleID {
+        self.module
+    }
+
+    /// Returns the source span of the required `Array` name.
+    pub fn name_span(&self) -> Span {
+        self.name_span
+    }
+
+    /// Returns the two source binder names in telescope order.
+    pub fn parameter_names(&self) -> [&str; 2] {
+        [&self.count_parameter_name, &self.element_parameter_name]
+    }
+
+    /// Returns the source span of the `N` binder.
+    pub fn count_parameter_span(&self) -> Span {
+        self.count_parameter_span
+    }
+
+    /// Returns the written `N: Int` annotation span.
+    pub fn count_annotation_span(&self) -> Span {
+        self.count_annotation_span
+    }
+
+    /// Returns the source span of the Type-classified `T` binder.
+    pub fn element_parameter_span(&self) -> Span {
+        self.element_parameter_span
+    }
+}
+
+/// Complete authenticated Core structural-type knowledge for one program.
+///
+/// Absence is valid only when the Core component is not activated. An activated
+/// Core component must contribute exactly one valid array role before a
+/// [`crate::CheckedProgram`] can publish this registry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckedCoreRegistry {
+    array_constructor: Option<CheckedCoreArrayConstructor>,
+}
+
+impl CheckedCoreRegistry {
+    pub(crate) fn empty() -> Self {
+        Self {
+            array_constructor: None,
+        }
+    }
+
+    pub(crate) fn insert_array(&mut self, constructor: CheckedCoreArrayConstructor) {
+        assert!(
+            self.array_constructor.replace(constructor).is_none(),
+            "one authenticated Core array constructor is published once",
+        );
+    }
+
+    pub(crate) fn assert_complete_for_activated_roles(
+        &self,
+        activated_roles: impl IntoIterator<Item = EnvironmentModuleRole>,
+    ) {
+        let core_is_activated = activated_roles
+            .into_iter()
+            .any(|role| role == EnvironmentModuleRole::Core);
+        assert_eq!(
+            self.array_constructor.is_some(),
+            core_is_activated,
+            "the checked Core registry must be complete exactly when Core is activated",
+        );
+    }
+
+    /// Returns the authenticated array constructor when Core is activated.
+    pub fn array_constructor(&self) -> Option<&CheckedCoreArrayConstructor> {
+        self.array_constructor.as_ref()
+    }
+}
+
+/// A source claim authorized for the dedicated declaration-binding seam.
+///
+/// Construction is private to [`validate_core_structural_type_claims`], which
+/// proves exact component identity, role, name, arity, binder names, and
+/// classifier presence before returning this provisional capability. Exact
+/// classifier identity still requires ordinary lookup against the checked
+/// kernel before declaration binding.
+#[derive(Clone, Copy)]
+pub(crate) struct StructurallyValidatedCoreArrayClaim<'syntax> {
+    module: ModuleID,
+    code_block_index: usize,
+    declaration: &'syntax CoreTypeDeclarationSyntax,
+}
+
+impl<'syntax> StructurallyValidatedCoreArrayClaim<'syntax> {
+    pub(crate) fn module(self) -> ModuleID {
+        self.module
+    }
+
+    pub(crate) fn code_block_index(self) -> usize {
+        self.code_block_index
+    }
+
+    pub(crate) fn declaration(self) -> &'syntax CoreTypeDeclarationSyntax {
+        self.declaration
+    }
+
+    pub(crate) fn parameters(self) -> &'syntax [lace_syntax::GenericParameterSyntax] {
+        self.declaration
+            .type_claim()
+            .generic_parameters()
+            .expect("a structurally valid array claim retains its binder")
+            .parameters()
+    }
+
+    /// Proves both effective classifiers against exact kernel declarations.
+    ///
+    /// `None` authenticates `T` only when its annotation is omitted, because
+    /// that source form has the ordinary implicit-`Type` meaning. A written
+    /// annotation for either parameter must resolve to the corresponding
+    /// kernel declaration; a copied spelling or unrelated alias cannot grant
+    /// the claim authority.
+    pub(crate) fn authenticate_classifiers(
+        self,
+        resolved_count_classifier: Option<DeclRef>,
+        resolved_element_classifier: Option<DeclRef>,
+        kernel: KernelPrimitiveTypeDeclarations,
+    ) -> Option<AuthenticatedCoreArrayClaim<'syntax>> {
+        let parameters = self.parameters();
+        let count_is_exact = parameters[0].annotation().is_some()
+            && resolved_count_classifier == Some(kernel.declaration(KernelPrimitiveTypeRole::Int));
+        let element_is_exact = match (parameters[1].annotation(), resolved_element_classifier) {
+            (None, None) => true,
+            (Some(_), Some(actual)) => actual == kernel.declaration(KernelPrimitiveTypeRole::Type),
+            (None, Some(_)) | (Some(_), None) => false,
+        };
+        (count_is_exact && element_is_exact)
+            .then_some(AuthenticatedCoreArrayClaim { validated: self })
+    }
+}
+
+/// A complete Core array claim authorized for declaration binding.
+///
+/// This wrapper has no general constructor. It exists only after provenance,
+/// structure, and both kernel-classifier identities have been proven.
+#[derive(Clone, Copy)]
+pub(crate) struct AuthenticatedCoreArrayClaim<'syntax> {
+    validated: StructurallyValidatedCoreArrayClaim<'syntax>,
+}
+
+impl<'syntax> AuthenticatedCoreArrayClaim<'syntax> {
+    pub(crate) fn module(self) -> ModuleID {
+        self.validated.module()
+    }
+
+    pub(crate) fn code_block_index(self) -> usize {
+        self.validated.code_block_index()
+    }
+
+    pub(crate) fn declaration(self) -> &'syntax CoreTypeDeclarationSyntax {
+        self.validated.declaration()
+    }
+}
+
+/// Validates the complete Core structural-type inventory without binding it.
+///
+/// A recognized malformed claim occupies the required role for completeness
+/// accounting, avoiding a secondary missing-role cascade. Unknown roles remain
+/// errors and do not satisfy `array_type`. The operation is non-publishing:
+/// only a wholly diagnostic-free result may cross into declaration indexing.
+pub(crate) fn validate_core_structural_type_claims<'syntax>(
+    environment_modules: &'syntax [EnvironmentModuleSyntaxInput<'syntax>],
+    module_layout: &SemanticModuleLayout,
+) -> Result<Option<StructurallyValidatedCoreArrayClaim<'syntax>>, Vec<Diagnostic>> {
+    let Some(environment) = environment_modules
+        .iter()
+        .find(|module| module.role() == EnvironmentModuleRole::Core)
+    else {
+        return Ok(None);
+    };
+    let module = module_layout
+        .environment_id(EnvironmentModuleRole::Core)
+        .expect("an activated Core component has one preallocated module identity");
+    let mut first_claim_span = None;
+    let mut validated = None;
+    let mut diagnostics = Vec::new();
+
+    for chunk in environment.module().chunks() {
+        for declaration in chunk.module().declarations() {
+            let DeclarationSyntax::CoreType(declaration) = declaration else {
+                continue;
+            };
+            let role_name = declaration.prefix().role().text();
+            if role_name != CoreStructuralType::Array.role_name() {
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    format!("unknown Core structural type role `{role_name}`"),
+                    Label::new(
+                        declaration.prefix().role().span(),
+                        "the initial Core vocabulary admits only `array_type`",
+                    ),
+                ));
+                continue;
+            }
+
+            if let Some(first) = first_claim_span {
+                diagnostics.push(
+                    Diagnostic::new(
+                        Severity::Error,
+                        "duplicate Core structural type role `array_type`",
+                        Label::new(declaration.span(), "this role was already claimed"),
+                    )
+                    .with_secondary_label(Label::new(first, "the first claim is here")),
+                );
+                continue;
+            }
+            first_claim_span = Some(declaration.span());
+
+            if validate_array_claim_shape(declaration, &mut diagnostics) {
+                validated = Some(StructurallyValidatedCoreArrayClaim {
+                    module,
+                    code_block_index: chunk.code_block_index(),
+                    declaration,
+                });
+            }
+        }
+    }
+
+    if first_claim_span.is_none() {
+        let component_span = environment
+            .module()
+            .chunks()
+            .first()
+            .expect("an activated environment module has source syntax")
+            .module()
+            .span();
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "compiler Core component is missing structural type role `array_type`",
+            Label::new(
+                component_span,
+                "this component must declare `core(array_type) type Array<N: Int, T>;`",
+            ),
+        ));
+    }
+
+    if diagnostics.is_empty() {
+        Ok(validated)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+/// Validates the source-exact contract owned by the array role.
+///
+/// This is deliberately stricter than generic-parameter sugar in ordinary
+/// declarations: `N` must visibly carry a classifier annotation, while `T` may
+/// use ordinary omitted-`Type` sugar. Exact declaration identities denoted by
+/// written annotations are deliberately deferred to the second authentication
+/// gate, where kernel lookup is available.
+fn validate_array_claim_shape(
+    declaration: &CoreTypeDeclarationSyntax,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let mut valid = true;
+    let type_claim = declaration.type_claim();
+    if type_claim.name().text() != CoreStructuralType::Array.declaration_name() {
+        valid = false;
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "Core structural type role `array_type` must declare `Array`",
+            Label::new(type_claim.name().span(), "expected `Array` for this role"),
+        ));
+    }
+
+    let Some(parameters) = type_claim.generic_parameters() else {
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "Core.Array requires exactly two generic parameters",
+            Label::new(type_claim.name().span(), "add the binder `<N: Int, T>`"),
+        ));
+        return false;
+    };
+    if parameters.parameters().len() != 2 {
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "Core.Array requires exactly two generic parameters",
+            Label::new(parameters.span(), "write the exact binder `<N: Int, T>`"),
+        ));
+        return false;
+    }
+
+    let count = &parameters.parameters()[0];
+    if count.name().text() != "N" {
+        valid = false;
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "Core.Array first parameter must be named `N`",
+            Label::new(count.name().span(), "expected the count binder `N`"),
+        ));
+    }
+    if count.annotation().is_none() {
+        valid = false;
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "Core.Array `N` requires a written classifier",
+            Label::new(count.span(), "write this parameter as `N: Int`"),
+        ));
+    }
+
+    let element = &parameters.parameters()[1];
+    if element.name().text() != "T" {
+        valid = false;
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "Core.Array second parameter must be named `T`",
+            Label::new(element.name().span(), "expected the element binder `T`"),
+        ));
+    }
+    valid
+}

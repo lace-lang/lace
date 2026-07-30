@@ -182,6 +182,7 @@ fn collect_effective_module_imports<'syntax>(
             | DeclarationSyntax::PrecedenceGroup(_)
             | DeclarationSyntax::Struct(_)
             | DeclarationSyntax::Kernel(_)
+            | DeclarationSyntax::CoreType(_)
             | DeclarationSyntax::TargetFacility(_) => {}
         }
     }
@@ -418,13 +419,9 @@ impl<'syntax> SemanticProgramInput<'syntax> {
             }
         }
         for module in self.environment_modules {
-            if matches!(
-                module.role(),
-                EnvironmentModuleRole::C | EnvironmentModuleRole::POSIX
-            ) && module.module().chunks().is_empty()
-            {
+            if module.module().chunks().is_empty() {
                 return Err(
-                    SemanticProgramInputError::ActivatedTargetRoleHasNoSourceChunk {
+                    SemanticProgramInputError::ActivatedEnvironmentRoleHasNoSourceChunk {
                         role: module.role(),
                     },
                 );
@@ -616,8 +613,8 @@ mod target_capability_tests {
 pub enum SemanticProgramInputError {
     /// More than one syntax component claims the same activated role.
     DuplicateActivatedRole { role: EnvironmentModuleRole },
-    /// A target-bearing component has no parsed source coordinate to authenticate.
-    ActivatedTargetRoleHasNoSourceChunk { role: EnvironmentModuleRole },
+    /// An activated component has no parsed source coordinate to authenticate.
+    ActivatedEnvironmentRoleHasNoSourceChunk { role: EnvironmentModuleRole },
     /// More than one known-catalog entry claims the same role.
     DuplicateKnownRole { role: EnvironmentModuleRole },
     /// One source-facing module name identifies two different known roles.
@@ -659,9 +656,9 @@ impl fmt::Display for SemanticProgramInputError {
                 "environment role `{}` is activated more than once",
                 role.stable_name(),
             ),
-            Self::ActivatedTargetRoleHasNoSourceChunk { role } => write!(
+            Self::ActivatedEnvironmentRoleHasNoSourceChunk { role } => write!(
                 formatter,
-                "activated target environment role `{}` has no parsed source chunk",
+                "activated environment role `{}` has no parsed source chunk",
                 role.stable_name(),
             ),
             Self::DuplicateKnownRole { role } => write!(
@@ -1261,7 +1258,9 @@ impl ModuleName {
 /// automatic in both compiler test profiles. C and POSIX identify
 /// explicit-import component shells made conditionally available by the hosted
 /// test profile when its selected target supplies the corresponding ABI facts.
-/// Every exact source input remains ordinary and unprivileged.
+/// Their source declarations remain ordinary except where a separately
+/// authenticated compiler-owned role, such as Core's structural Array claim,
+/// grants one narrowly specified semantic privilege.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum EnvironmentModuleRole {
     /// Exact role of the compiler-distributed ordinary Core module.

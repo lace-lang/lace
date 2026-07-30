@@ -269,6 +269,17 @@ impl NominalTypePresentation {
                 declaration,
                 arguments,
             }) => {
+                // A normalized type-valued specialization is not necessarily
+                // nominal. In particular, Core.Array retains the same neutral
+                // term shape while its canonical checked descriptor carries
+                // structural identity. Prefer an already-registered semantic
+                // type before interpreting the declaration as a source generic;
+                // the nominal application currently being named is not yet
+                // registered, while every nested argument necessarily is.
+                //
+                if let Some(checked_type) = types.project_type_normal_form(normal) {
+                    return types.display(checked_type).to_string();
+                }
                 let constructor = self.constructor_from_generic(declarations, *declaration);
                 self.nominal_name(types, declarations, constructor, arguments)
                     .as_str()
