@@ -476,7 +476,7 @@ impl TargetEnvironmentCapabilities {
 
     const fn provides(self, role: EnvironmentModuleRole) -> bool {
         match role {
-            EnvironmentModuleRole::TestCore => true,
+            EnvironmentModuleRole::Core => true,
             EnvironmentModuleRole::C => self.c_abi,
             EnvironmentModuleRole::POSIX => self.posix_abi,
         }
@@ -530,7 +530,7 @@ fn find_missing_target_capability_diagnostic_for_capabilities(
     let required_abi = match known.role() {
         EnvironmentModuleRole::C => "C ABI",
         EnvironmentModuleRole::POSIX => "POSIX ABI",
-        EnvironmentModuleRole::TestCore => return None,
+        EnvironmentModuleRole::Core => return None,
     };
 
     Some(MissingTargetCapabilityDiagnostic {
@@ -565,7 +565,7 @@ mod target_capability_tests {
     fn target_capabilities_reject_inconsistent_available_roles() {
         assert!(validate_available_role_target_capability(
             NO_FOREIGN_ABIS,
-            EnvironmentModuleRole::TestCore,
+            EnvironmentModuleRole::Core,
             UNAUDITED_CONFIGURATION,
         )
         .is_ok());
@@ -1257,14 +1257,15 @@ impl ModuleName {
 
 /// Compiler-selected role of an environment module.
 ///
-/// `TestCore` is exercised by both compiler test profiles. C and POSIX identify
+/// `Core` identifies target-independent ordinary language vocabulary and is
+/// automatic in both compiler test profiles. C and POSIX identify
 /// explicit-import component shells made conditionally available by the hosted
-/// test profile when its selected target supplies the corresponding ABI facts;
-/// their exact source inputs remain ordinary and unprivileged.
+/// test profile when its selected target supplies the corresponding ABI facts.
+/// Every exact source input remains ordinary and unprivileged.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum EnvironmentModuleRole {
-    /// Exact role of the compiler-distributed automatic test core component.
-    TestCore,
+    /// Exact role of the compiler-distributed ordinary Core module.
+    Core,
     /// Exact role of the compiler-distributed C interoperability module.
     C,
     /// Exact role of the compiler-distributed POSIX platform module.
@@ -1279,7 +1280,7 @@ impl EnvironmentModuleRole {
     /// import diagnostics must use the [`ModuleName`] retained in the catalog.
     pub const fn stable_name(self) -> &'static str {
         match self {
-            Self::TestCore => "test-core",
+            Self::Core => "core",
             Self::C => "c",
             Self::POSIX => "posix",
         }
@@ -1288,7 +1289,7 @@ impl EnvironmentModuleRole {
     /// Returns the architecture class independently of this exact role.
     pub const fn kind(self) -> EnvironmentModuleKind {
         match self {
-            Self::TestCore => EnvironmentModuleKind::Core,
+            Self::Core => EnvironmentModuleKind::Core,
             Self::C => EnvironmentModuleKind::Foreign,
             Self::POSIX => EnvironmentModuleKind::Platform,
         }

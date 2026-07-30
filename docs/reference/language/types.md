@@ -1006,14 +1006,17 @@ See [Declarations](./declarations.md#enum-declarations).
 
 ### Result Types
 
-`Result<Value, Error>` is an ordinary generic nominal enum in a core module. It
-represents an explicit success-or-error value; it is not hidden compiler
-control flow and does not require `raise`, `try`, or `catch`. The core
-declaration's exact case names and a profile's choice to import it automatically
-are specified with the library and environment APIs rather than by this general
-type contract.
+`Core.Result<Value, Error>` is an ordinary generic nominal enum with two
+positional cases: `Success(Value)` and `Failure(Error)`. It represents an
+explicit success-or-error value; it is not hidden compiler control flow and
+does not require `raise`, `try`, or `catch`. An environment profile may import
+the `Core` namespace automatically without importing `Result` as an unqualified
+name. Construction consequently uses the ordinary qualified forms
+`Core.Result<Value, Error>.Success(value)` and
+`Core.Result<Value, Error>.Failure(error)` unless source explicitly brings the
+declaration into scope through another supported import mechanism.
 
-`Result<T, Never>` remains nominally distinct from `T`. There is no
+`Core.Result<T, Never>` remains nominally distinct from `T`. There is no
 definitional equality or general implicit conversion between them. An
 implementation may eventually give them the same internal layout or calling
 convention because the error alternative is uninhabited, but Lace currently

@@ -40,7 +40,7 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         MAIN,
         EnvironmentProfile::HostedNativeTest,
     );
-    assert_activated_roles(&pure, &[EnvironmentModuleRole::TestCore]);
+    assert_activated_roles(&pure, &[EnvironmentModuleRole::Core]);
     let pure_program = &pure.checked_programs()[0];
     assert!(pure_program
         .environment_module(EnvironmentModuleRole::C)
@@ -55,10 +55,7 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         &format!("import C\n{MAIN}"),
         EnvironmentProfile::HostedNativeTest,
     );
-    assert_activated_roles(
-        &c,
-        &[EnvironmentModuleRole::TestCore, EnvironmentModuleRole::C],
-    );
+    assert_activated_roles(&c, &[EnvironmentModuleRole::Core, EnvironmentModuleRole::C]);
     let c_program = &c.checked_programs()[0];
     assert_eq!(c_program.target_facilities().carriers().count(), 3);
     assert!(c_program
@@ -74,10 +71,7 @@ fn hosted_activation_follows_only_explicit_first_demand() {
     );
     assert_activated_roles(
         &posix,
-        &[
-            EnvironmentModuleRole::TestCore,
-            EnvironmentModuleRole::POSIX,
-        ],
+        &[EnvironmentModuleRole::Core, EnvironmentModuleRole::POSIX],
     );
     let posix_program = &posix.checked_programs()[0];
     assert_eq!(posix_program.target_facilities().carriers().count(), 1);
@@ -95,7 +89,7 @@ fn hosted_activation_follows_only_explicit_first_demand() {
     assert_activated_roles(
         &both,
         &[
-            EnvironmentModuleRole::TestCore,
+            EnvironmentModuleRole::Core,
             EnvironmentModuleRole::C,
             EnvironmentModuleRole::POSIX,
         ],
@@ -211,7 +205,7 @@ fn duplicate_imports_load_one_component_and_retain_each_written_origin() {
 
     assert_activated_roles(
         &compiled,
-        &[EnvironmentModuleRole::TestCore, EnvironmentModuleRole::C],
+        &[EnvironmentModuleRole::Core, EnvironmentModuleRole::C],
     );
     let program = &compiled.checked_programs()[0];
     let c = program
@@ -325,7 +319,7 @@ fn unused_target_metadata_leaves_llvm_and_native_dependencies_unchanged() {
     assert_activated_roles(
         &hosted_imported,
         &[
-            EnvironmentModuleRole::TestCore,
+            EnvironmentModuleRole::Core,
             EnvironmentModuleRole::C,
             EnvironmentModuleRole::POSIX,
         ],
@@ -406,7 +400,7 @@ fn empty_user_source_remains_primary_and_does_not_activate_optional_modules() {
         EnvironmentProfile::HostedNativeTest,
     );
 
-    assert_activated_roles(&compiled, &[EnvironmentModuleRole::TestCore]);
+    assert_activated_roles(&compiled, &[EnvironmentModuleRole::Core]);
     let program = &compiled.checked_programs()[0];
     assert_eq!(
         program.primary_module().provenance(),

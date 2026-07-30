@@ -84,11 +84,8 @@ fn unavailable_artifact_input_retains_target_layers_request_and_cleanup_safe_evi
     let sandbox = tempfile::tempdir().expect("driver link-failure sandbox");
     let source_path = sandbox.path().join("main.lace");
     let output_path = sandbox.path().join("program");
-    fs::write(
-        &source_path,
-        "func main() -> Int32\n{\n    return TestCore.answer()\n}\n",
-    )
-    .expect("write Lace source that reaches the automatic core component");
+    fs::write(&source_path, "func main() -> Int32\n{\n    return 0\n}\n")
+        .expect("write Lace source that reaches native-input preflight");
 
     let failure = compile_source_files_with_options(
         [&source_path],

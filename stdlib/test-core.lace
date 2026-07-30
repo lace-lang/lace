@@ -1,5 +1,0 @@
-// An ordinary compiler-distributed module used to exercise automatic imports.
-func answer() -> Int32
-{
-    return 17
-}

@@ -25,7 +25,7 @@ use lace_sema::{
 use lace_source::SourceManager;
 use lace_syntax::OperatorFixity;
 
-const ENVIRONMENT_NAME: &str = "TestCore";
+const ENVIRONMENT_NAME: &str = "Core";
 
 #[test]
 fn inherited_prelude_operator_selects_the_sibling_local_callable() {
@@ -36,8 +36,8 @@ fn inherited_prelude_operator_selects_the_sibling_local_callable() {
     let checked = check_siblings("", environment_source, primary_source)
         .expect("each inherited operator occurrence should select its owner-local overload");
     let environment = checked
-        .environment_module(EnvironmentModuleRole::TestCore)
-        .expect("the test-core environment module should be checked");
+        .environment_module(EnvironmentModuleRole::Core)
+        .expect("the core environment module should be checked");
     let primary = checked.primary_module();
     let environment_hir = environment
         .hir()
@@ -90,8 +90,8 @@ fn an_environment_only_precedence_bridge_does_not_order_primary_operators() {
     )
     .expect("an environment-only relation path should not affect its sibling");
     let environment = checked
-        .environment_module(EnvironmentModuleRole::TestCore)
-        .expect("the test-core environment module should be checked");
+        .environment_module(EnvironmentModuleRole::Core)
+        .expect("the core environment module should be checked");
     let environment_closure = module_closure(&checked, environment.id());
     let primary_closure = module_closure(&checked, checked.primary_module().id());
     let metadata = checked.operator_metadata();
@@ -152,8 +152,8 @@ fn opposing_sibling_precedence_paths_do_not_form_a_program_wide_cycle() {
     )
     .expect("opposing paths in sibling closures should remain independently acyclic");
     let environment = checked
-        .environment_module(EnvironmentModuleRole::TestCore)
-        .expect("the test-core environment module should be checked");
+        .environment_module(EnvironmentModuleRole::Core)
+        .expect("the core environment module should be checked");
     let environment_closure = module_closure(&checked, environment.id());
     let primary_closure = module_closure(&checked, checked.primary_module().id());
     let metadata = checked.operator_metadata();
@@ -210,8 +210,8 @@ fn identical_sibling_conformances_supply_owner_local_evidence() {
     let checked = check_siblings(prelude_suffix, environment_source, primary_source)
         .expect("same-shaped conformances in sibling modules should not be ambiguous");
     let environment = checked
-        .environment_module(EnvironmentModuleRole::TestCore)
-        .expect("the test-core environment module should be checked");
+        .environment_module(EnvironmentModuleRole::Core)
+        .expect("the core environment module should be checked");
     let primary = checked.primary_module();
     let environment_call = returned_call(function_named(
         environment
@@ -271,8 +271,8 @@ fn identical_sibling_conversion_providers_retain_owner_local_evidence() {
     let checked = check_siblings("", environment_source, primary_source)
         .expect("same-shaped sibling conversions should remain independent");
     let environment = checked
-        .environment_module(EnvironmentModuleRole::TestCore)
-        .expect("the test-core environment module should be checked");
+        .environment_module(EnvironmentModuleRole::Core)
+        .expect("the core environment module should be checked");
     let primary = checked.primary_module();
     let environment_conversion = returned_user_defined_conversion(function_named(
         environment
@@ -320,8 +320,8 @@ fn opposite_conversion_edges_in_sibling_modules_do_not_form_a_cycle() {
     let checked = check_siblings("", environment_source, primary_source)
         .expect("conversion-cycle analysis should not combine sibling provider inventories");
     let environment = checked
-        .environment_module(EnvironmentModuleRole::TestCore)
-        .expect("the test-core environment module should be checked");
+        .environment_module(EnvironmentModuleRole::Core)
+        .expect("the core environment module should be checked");
     let primary = checked.primary_module();
 
     assert_conversion_owner(
@@ -455,8 +455,8 @@ fn prelude_operator_conformance_and_conversion_providers_reach_both_siblings() {
         .prelude_module()
         .expect("the structured fixture supplies a checked prelude");
     let environment = checked
-        .environment_module(EnvironmentModuleRole::TestCore)
-        .expect("the test-core environment module should be checked");
+        .environment_module(EnvironmentModuleRole::Core)
+        .expect("the core environment module should be checked");
     let primary = checked.primary_module();
 
     for (module, prefix) in [(environment, "environment"), (primary, "primary")] {
@@ -509,14 +509,14 @@ fn check_siblings(
     let environment_chunks = [ModuleSyntaxInput::new(0, environment.module())];
     let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];
     let environment_modules = [EnvironmentModuleSyntaxInput::new(
-        EnvironmentModuleRole::TestCore,
+        EnvironmentModuleRole::Core,
         LogicalModuleSyntaxInput::new(ENVIRONMENT_NAME, &environment_chunks),
     )];
     let catalog = [KnownEnvironmentModule::new(
-        EnvironmentModuleRole::TestCore,
+        EnvironmentModuleRole::Core,
         ENVIRONMENT_NAME,
     )];
-    let available = [EnvironmentModuleRole::TestCore];
+    let available = [EnvironmentModuleRole::Core];
 
     check_semantic_program(
         KernelSyntaxInput::new(kernel.module()),

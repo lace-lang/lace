@@ -4061,9 +4061,9 @@ mod tests {
         assert_eq!(embedded_kernel.source_id().index(), 0);
         assert_eq!(prelude_source.name(), EMBEDDED_PRELUDE_SOURCE_NAME);
         assert_eq!(embedded_prelude.source_id().index(), 1);
-        assert_eq!(embedded_environment.role(), EnvironmentModuleRole::TestCore);
-        assert_eq!(embedded_environment.name().as_str(), "TestCore");
-        assert_eq!(environment_source.name(), "<lace-test-core>");
+        assert_eq!(embedded_environment.role(), EnvironmentModuleRole::Core);
+        assert_eq!(embedded_environment.name().as_str(), "Core");
+        assert_eq!(environment_source.name(), "<lace-core>");
         assert_eq!(embedded_environment.source_id().index(), 2);
         assert_eq!(compiled.inputs()[0].source_id().index(), 3);
         assert!(kernel_source
@@ -4292,11 +4292,7 @@ mod tests {
             panic!("the substituted profile should activate exactly one environment source");
         };
 
-        assert_compiler_semantic_failure(
-            &failure,
-            environment_source.source_id,
-            "<lace-test-core>",
-        );
+        assert_compiler_semantic_failure(&failure, environment_source.source_id, "<lace-core>");
         let [diagnostic] = failure.diagnostics() else {
             panic!("the copied environment claim should diagnose exactly once");
         };
@@ -4451,24 +4447,32 @@ mod tests {
             .primitive_type_declarations()
             .declaration(lace_sema::KernelPrimitiveTypeRole::Int32);
         let first_core = compiled.checked_programs()[0]
-            .environment_module(EnvironmentModuleRole::TestCore)
+            .environment_module(EnvironmentModuleRole::Core)
             .expect("the first program should instantiate the automatic core");
         let second_core = compiled.checked_programs()[1]
-            .environment_module(EnvironmentModuleRole::TestCore)
+            .environment_module(EnvironmentModuleRole::Core)
             .expect("the second program should instantiate the automatic core");
 
         assert_ne!(first_role, second_role);
         assert_ne!(first_int32, second_int32);
         assert_ne!(first_core.id(), second_core.id());
+        let [first_result] = first_core
+            .hir()
+            .expect("first Core HIR should exist")
+            .nominal_enums()
+        else {
+            panic!("the first Core instance should contain exactly Result");
+        };
+        let [second_result] = second_core
+            .hir()
+            .expect("second Core HIR should exist")
+            .nominal_enums()
+        else {
+            panic!("the second Core instance should contain exactly Result");
+        };
         assert_ne!(
-            direct_hir_functions(first_core.hir().expect("first core HIR should exist"))
-                .next()
-                .expect("the test core should contain its answer function")
-                .declaration(),
-            direct_hir_functions(second_core.hir().expect("second core HIR should exist"))
-                .next()
-                .expect("the test core should contain its answer function")
-                .declaration(),
+            first_result, second_result,
+            "each checked program owns an exact Core.Result identity",
         );
         assert_eq!(compiled.inputs().len(), 2);
         assert_eq!(compiled.parsed_module_chunks().len(), 2);
@@ -5552,11 +5556,19 @@ mod tests {
             .enums()
             .definitions()
             .collect::<Vec<_>>();
-        let [direction, empty] = enum_definitions.as_slice() else {
-            panic!("payload-free enum HIR should retain both nominal definitions")
-        };
-        assert_eq!(direction.name(), "Direction");
-        assert_eq!(empty.name(), "Empty");
+        let direction = enum_definitions
+            .iter()
+            .find(|definition| definition.name() == "Direction")
+            .expect("payload-free enum HIR should retain Direction");
+        let empty = enum_definitions
+            .iter()
+            .find(|definition| definition.name() == "Empty")
+            .expect("payload-free enum HIR should retain Empty");
+        assert_ne!(
+            direction.id(),
+            empty.id(),
+            "the two primary-source enums retain distinct nominal identities",
+        );
         let hir = enum_result.hir_dump();
         for expected in [
             "match statement Direction",
@@ -6906,7 +6918,7 @@ mod tests {
                     "target(posix_ssize) type SSize;\n\
                      import C\n",
                 ),
-                EnvironmentModuleRole::TestCore => component,
+                EnvironmentModuleRole::Core => component,
             })
             .collect::<Vec<_>>();
         let compiled = compile_hir_with_component_catalog(
@@ -6922,7 +6934,7 @@ mod tests {
                 .map(EmbeddedEnvironmentModule::role)
                 .collect::<Vec<_>>(),
             [
-                EnvironmentModuleRole::TestCore,
+                EnvironmentModuleRole::Core,
                 EnvironmentModuleRole::C,
                 EnvironmentModuleRole::POSIX,
             ],
@@ -6947,7 +6959,7 @@ mod tests {
             [
                 program.prelude_module().expect("prelude").id(),
                 program
-                    .environment_module(EnvironmentModuleRole::TestCore)
+                    .environment_module(EnvironmentModuleRole::Core)
                     .expect("automatic core")
                     .id(),
                 c.id(),
@@ -7179,14 +7191,14 @@ mod tests {
         prelude_source: String,
         user_source: &str,
     ) -> (CompileFailure, RegisteredCompilerSources) {
-        let test_core = component_for_role(
+        let core = component_for_role(
             compiler_environment_component_catalog(),
-            EnvironmentModuleRole::TestCore,
+            EnvironmentModuleRole::Core,
         );
         compile_hir_with_environment_source(
             kernel_source,
             prelude_source,
-            test_core.source().to_owned(),
+            core.source().to_owned(),
             user_source,
         )
     }
@@ -7202,17 +7214,17 @@ mod tests {
         fs::write(&path, user_source).unwrap();
 
         let mut source_manager = SourceManager::new();
-        let test_core = component_for_role(
+        let core = component_for_role(
             compiler_environment_component_catalog(),
-            EnvironmentModuleRole::TestCore,
+            EnvironmentModuleRole::Core,
         );
         let mut compiler_sources = RegisteredCompilerSources {
             kernel: source_manager.add_source(EMBEDDED_KERNEL_SOURCE_NAME, kernel_source),
             prelude: source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, prelude_source),
             environment: vec![RegisteredEnvironmentModuleSource {
-                descriptor: test_core,
+                descriptor: core,
                 source_id: source_manager
-                    .add_source(test_core.virtual_source_name(), environment_source),
+                    .add_source(core.virtual_source_name(), environment_source),
             }],
         };
         let compile_attempt = compile_validated_source_files(

@@ -16,7 +16,9 @@
 //! Kernel bootstrap, ordinary prelude loading, module availability, automatic
 //! imports, runtime contracts, provider selections, executable linking, and
 //! profile native inputs do not imply one another. Both test profiles know,
-//! make available, and automatically import one ordinary `TestCore` module.
+//! make available, and automatically import one ordinary `Core` namespace.
+//! Its generic `Result` declaration remains source metadata until a reachable
+//! use demands a closed application.
 //! When the target description publishes their ABI capabilities, the hosted
 //! profile additionally makes the C and POSIX source shells available. It also
 //! selects an executable-link provider; neither difference makes those optional
@@ -136,7 +138,7 @@ impl EnvironmentProfile {
             prelude_component: PreludeEnvironmentComponent::OrdinaryLacePrelude,
             known_environment_modules: known_environment_modules(),
             available_module_roles,
-            automatically_imported_module_roles: vec![EnvironmentModuleRole::TestCore],
+            automatically_imported_module_roles: vec![EnvironmentModuleRole::Core],
             required_runtime_contracts: Vec::new(),
             runtime_provider_selections: Vec::new(),
             executable_link_provider_selection,
@@ -147,15 +149,15 @@ impl EnvironmentProfile {
 
     /// Gets source-module availability from profile and target policy.
     ///
-    /// `TestCore` is target-independent. The hosted profile permits C and
-    /// POSIX modules only when the target description supplies the facts that
-    /// semantic checking will later use for their declarations.
+    /// Core vocabulary is target-independent. The hosted profile permits C
+    /// and POSIX modules only when the target description supplies the facts
+    /// that semantic checking will later use for their declarations.
     fn get_available_module_roles_for_capabilities(
         self,
         has_c_abi: bool,
         has_posix_abi: bool,
     ) -> Vec<EnvironmentModuleRole> {
-        let mut available = vec![EnvironmentModuleRole::TestCore];
+        let mut available = vec![EnvironmentModuleRole::Core];
         if self != Self::HostedNativeTest {
             return available;
         }
@@ -526,20 +528,17 @@ mod tests {
         assert_eq!(
             EnvironmentProfile::HostedNativeTest
                 .get_available_module_roles_for_capabilities(false, false),
-            [EnvironmentModuleRole::TestCore]
+            [EnvironmentModuleRole::Core]
         );
         assert_eq!(
             EnvironmentProfile::HostedNativeTest
                 .get_available_module_roles_for_capabilities(true, false),
-            [EnvironmentModuleRole::TestCore, EnvironmentModuleRole::C]
+            [EnvironmentModuleRole::Core, EnvironmentModuleRole::C]
         );
         assert_eq!(
             EnvironmentProfile::HostedNativeTest
                 .get_available_module_roles_for_capabilities(false, true),
-            [
-                EnvironmentModuleRole::TestCore,
-                EnvironmentModuleRole::POSIX
-            ]
+            [EnvironmentModuleRole::Core, EnvironmentModuleRole::POSIX]
         );
     }
 

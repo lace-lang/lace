@@ -154,16 +154,17 @@ Prototype Test Profiles
 -----------------------
 
 The prototype represents two deliberately test-scoped profiles.
-Both admit only the compiler-neutral `host` target, supply the compiler-owned Lace kernel source for later semantic authentication, supply the ordinary Lace prelude, and make one compiler-distributed `TestCore` module available and automatically imported.
-`TestCore` is ordinary Lace source used to exercise the environment boundary; its automatic visibility is a checked module edge and grants neither kernel authority nor prelude membership.
+Both admit only the compiler-neutral `host` target, supply the compiler-owned Lace kernel source for later semantic authentication, supply the ordinary Lace prelude, and make one compiler-distributed `Core` module available and automatically imported.
+`Core` is ordinary Lace source containing target-independent language vocabulary.
+Its automatic import is a checked namespace edge: source may write qualified names such as `Core.Result`, but automatic policy does not make `Result` visible without qualification or grant the module kernel authority or prelude membership.
 Both profiles leave their runtime-contract, runtime-provider, profile-prefix-native-input, and profile-suffix-native-input inventories empty.
 
 | Axis | `minimal-host-test` | `hosted-native-test` |
 |---|---|---|
-| Known module catalog | `TestCore`, `C`, `POSIX` | `TestCore`, `C`, `POSIX` |
-| Available modules | `TestCore` | `TestCore`, plus `C` and `POSIX` when the selected target publishes their ABI capabilities |
-| Automatic imports | `TestCore` | `TestCore` |
-| Initial activation without written imports | `TestCore` | `TestCore` |
+| Known module catalog | `Core`, `C`, `POSIX` | `Core`, `C`, `POSIX` |
+| Available modules | `Core` | `Core`, plus `C` and `POSIX` when the selected target publishes their ABI capabilities |
+| Automatic imports | `Core` | `Core` |
+| Initial activation without written imports | `Core` | `Core` |
 | Runtime contracts and providers | none | none |
 | Profile native inputs | none | none |
 | Executable-link provider | none | hosted compiler driver |
@@ -180,10 +181,13 @@ Environment resolution uses the exact `LACE_LINKER` operating-system string when
 Native-input preflight and process creation later produce the corresponding link evidence.
 The provider may use the toolchain's ordinary startup and system-library defaults, but it contributes no typed native input and creates no source-level C or libc dependency.
 
-The `TestCore` component contributes only ordinary Lace declarations.
+The initial `Core` source is `stdlib/core.lace`.
+It declares the generic enum `Result<Value, Error>` with the positional cases `Success(Value)` and `Failure(Error)`.
+These cases use ordinary enum construction and matching; the component receives no compiler-only checking or lowering behavior.
 It adds no runtime contract or provider, native input, foreign symbol, executable-link capability, or source-level libc dependency.
 The driver loads it because automatic-import policy places its role in the initial activation set, not merely because the compiler knows its catalog name or the profile makes it available.
-Primary source may consequently qualify `TestCore` declarations without writing an import, while the checked import graph still records the exact automatic edge.
+Primary source may consequently qualify `Core` declarations without writing an import, while the checked import graph still records the exact automatic edge.
+Checking an unused `Core.Result` template may retain ordinary semantic or Generic-LIR metadata, but availability alone does not make any closed application, monomorphic definition, LLVM type, runtime dependency, foreign symbol, or native input reachable.
 
 `C` is an ordinary foreign module and `POSIX` is an ordinary platform module.
 `hosted-native-test` makes each available for explicit import only when the independently selected target publishes the corresponding audited ABI capability, and imports neither automatically.

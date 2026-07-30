@@ -252,7 +252,7 @@ fn environment_catalog_and_availability_are_retained_without_activation() {
         .environment_module(EnvironmentModuleRole::C)
         .is_none());
     assert_eq!(
-        EnvironmentModuleRole::TestCore.kind(),
+        EnvironmentModuleRole::Core.kind(),
         EnvironmentModuleKind::Core
     );
     assert_eq!(

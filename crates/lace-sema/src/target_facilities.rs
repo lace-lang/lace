@@ -948,7 +948,7 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
         let target_supports_role = match role {
             EnvironmentModuleRole::C => target_description.c_abi().is_some(),
             EnvironmentModuleRole::POSIX => target_description.posix_abi().is_some(),
-            EnvironmentModuleRole::TestCore => true,
+            EnvironmentModuleRole::Core => true,
         };
         assert!(
             target_supports_role,
@@ -1323,7 +1323,7 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
 
 fn module_role_name(role: EnvironmentModuleRole) -> &'static str {
     match role {
-        EnvironmentModuleRole::TestCore => "TestCore",
+        EnvironmentModuleRole::Core => "Core",
         EnvironmentModuleRole::C => "C",
         EnvironmentModuleRole::POSIX => "POSIX",
     }

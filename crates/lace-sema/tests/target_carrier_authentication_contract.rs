@@ -273,7 +273,7 @@ fn check_target_component(
     let module_name = match role {
         EnvironmentModuleRole::C => "C",
         EnvironmentModuleRole::POSIX => "POSIX",
-        EnvironmentModuleRole::TestCore => "TestCore",
+        EnvironmentModuleRole::Core => "Core",
     };
     let environment_modules = [EnvironmentModuleSyntaxInput::new(
         role,

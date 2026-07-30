@@ -77,22 +77,22 @@ fn compiler_distribution_under_a_non_target_module_role_grants_no_authority() {
     let source = "target(c_int) type Int;\n";
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
-    let test_core = parse_plain_module(&mut sources, "<lace-test-core>", source)
+    let core = parse_plain_module(&mut sources, "<lace-core>", source)
         .expect("the compiler-distributed claim should parse structurally");
     let primary = parse_plain_module(&mut sources, "primary.lace", "")
         .expect("the empty primary module should parse");
-    let test_core_source_id = test_core.source_id();
-    let test_core_chunks = [ModuleSyntaxInput::new(0, test_core.module())];
+    let core_source_id = core.source_id();
+    let core_chunks = [ModuleSyntaxInput::new(0, core.module())];
     let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];
     let environment_modules = [EnvironmentModuleSyntaxInput::new(
-        EnvironmentModuleRole::TestCore,
-        LogicalModuleSyntaxInput::new("TestCore", &test_core_chunks),
+        EnvironmentModuleRole::Core,
+        LogicalModuleSyntaxInput::new("Core", &core_chunks),
     )];
     let known_modules = [KnownEnvironmentModule::new(
-        EnvironmentModuleRole::TestCore,
-        "TestCore",
+        EnvironmentModuleRole::Core,
+        "Core",
     )];
-    let available_modules = [EnvironmentModuleRole::TestCore];
+    let available_modules = [EnvironmentModuleRole::Core];
     let failure = check_semantic_program(
         KernelSyntaxInput::new(kernel.module()),
         SemanticProgramInput::new(
@@ -112,7 +112,7 @@ fn compiler_distribution_under_a_non_target_module_role_grants_no_authority() {
         panic!("the non-target environment role should produce one focused diagnostic");
     };
 
-    assert_target_facility_authority_diagnostic(diagnostic, test_core_source_id, 0);
+    assert_target_facility_authority_diagnostic(diagnostic, core_source_id, 0);
 }
 
 #[test]

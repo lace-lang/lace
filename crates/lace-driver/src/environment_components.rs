@@ -60,11 +60,11 @@ impl CompilerEnvironmentModuleSource {
     }
 }
 
-const TEST_CORE: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
-    role: EnvironmentModuleRole::TestCore,
-    module_name: "TestCore",
-    virtual_source_name: "<lace-test-core>",
-    source: include_str!("../../../stdlib/test-core.lace"),
+const CORE: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
+    role: EnvironmentModuleRole::Core,
+    module_name: "Core",
+    virtual_source_name: "<lace-core>",
+    source: include_str!("../../../stdlib/core.lace"),
 };
 
 const C: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
@@ -81,7 +81,7 @@ const POSIX: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
     source: include_str!("../../../stdlib/posix.lace"),
 };
 
-const COMPONENT_CATALOG: &[CompilerEnvironmentModuleSource] = &[TEST_CORE, C, POSIX];
+const COMPONENT_CATALOG: &[CompilerEnvironmentModuleSource] = &[CORE, C, POSIX];
 
 /// Returns the physical component catalog in stable role order.
 pub(crate) const fn compiler_environment_component_catalog(
@@ -133,12 +133,12 @@ mod tests {
             .expect("the minimal test profile should admit the host target");
         assert_eq!(
             resolved.available_module_roles(),
-            &[EnvironmentModuleRole::TestCore],
+            &[EnvironmentModuleRole::Core],
             "the component is independently available before activation demand",
         );
         assert_eq!(
-            component_for_role(COMPONENT_CATALOG, EnvironmentModuleRole::TestCore),
-            TEST_CORE,
+            component_for_role(COMPONENT_CATALOG, EnvironmentModuleRole::Core),
+            CORE,
         );
         assert_eq!(
             component_for_role(COMPONENT_CATALOG, EnvironmentModuleRole::C),

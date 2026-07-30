@@ -63,9 +63,9 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
                 .collect::<Vec<_>>(),
             [
                 (
-                    EnvironmentModuleRole::TestCore,
+                    EnvironmentModuleRole::Core,
                     EnvironmentModuleKind::Core,
-                    "TestCore",
+                    "Core",
                 ),
                 (
                     EnvironmentModuleRole::C,
@@ -81,7 +81,7 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
         );
         assert_eq!(
             resolved.automatically_imported_module_roles(),
-            &[EnvironmentModuleRole::TestCore]
+            &[EnvironmentModuleRole::Core]
         );
         assert!(resolved.required_runtime_contracts().is_empty());
         assert!(resolved.runtime_provider_selections().is_empty());
@@ -91,9 +91,9 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
 
     assert_eq!(
         minimal.available_module_roles(),
-        &[EnvironmentModuleRole::TestCore],
+        &[EnvironmentModuleRole::Core],
     );
-    let mut expected_hosted_modules = vec![EnvironmentModuleRole::TestCore];
+    let mut expected_hosted_modules = vec![EnvironmentModuleRole::Core];
     if target_description.c_abi().is_some() {
         expected_hosted_modules.push(EnvironmentModuleRole::C);
     }

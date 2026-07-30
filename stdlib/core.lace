@@ -1,0 +1,9 @@
+// The Core module publishes target-independent language vocabulary as ordinary
+// Lace source. Keeping these declarations unprivileged ensures that module
+// visibility, generic checking, specialization, and reachability apply exactly
+// as they do to declarations from any other source module.
+enum Result<Value, Error>
+{
+    case Success(Value)
+    case Failure(Error)
+}
