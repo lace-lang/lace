@@ -1692,7 +1692,6 @@ mod tests {
         let scope = checked.module_scope();
         let witness = match checked
             .resolve_conformance(
-                &terms,
                 checked
                     .provider_visibility_context(scope)
                     .expect("the specialization test scope belongs to the checked program"),
@@ -1749,7 +1748,6 @@ mod tests {
         let frame_count = checked.declarations().substitution_environment_count();
         let other_witness = match checked
             .resolve_conformance(
-                &terms,
                 checked
                     .provider_visibility_context(checked.module_scope())
                     .expect("the module scope belongs to the checked program"),

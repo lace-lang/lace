@@ -104,7 +104,7 @@ pub enum ConformanceResolution {
 /// A compiler capability that prevented a trustworthy conformance answer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConformanceResolutionCapability {
-    /// A neutral intrinsic or specialization requires structural solver-term import and reification that the initial atomic matcher cannot perform.
+    /// A compound value lacks the durable type identity needed for read-only import into a candidate world.
     CompoundCompileTimeArgument { argument_index: usize },
     /// A generic parameter's declared type has structural compile-time form that the candidate solver cannot yet import.
     GenericParameterDeclaredType { parameter_index: usize },
@@ -372,15 +372,17 @@ impl CheckedProgram {
     /// A successful unique answer commits only the selected candidate's prepared implementation specialization, requirement map, and canonical witness.
     /// Unsatisfied and ambiguous answers leave those stores unchanged.
     ///
-    /// `terms` supplies the compound-term owner used by semantic normalization.
-    /// The initial matcher accepts atomic concrete and rigid arguments, while reporting compound patterns as an explicit capability boundary.
+    /// Compound terms are normalized through this checked program's retained
+    /// DAG. Accepting an arbitrary external store here would make a selected
+    /// compound type argument impossible to normalize during generic-provider
+    /// specialization even though the type belongs to this exact program.
     pub fn resolve_conformance(
         &mut self,
-        terms: &CompileTimeTermStore,
         visibility: ProviderVisibilityContext,
         proposition: ProtocolPropositionID,
     ) -> Result<ConformanceResolution, ConformanceResolutionError> {
-        match self.prepare_ground_conformance_resolution(terms, visibility, proposition)? {
+        let prepared = self.prepare_ground_conformance_resolution(visibility, proposition)?;
+        match prepared {
             PreparedGroundConformanceResolution::Unsatisfied => {
                 Ok(ConformanceResolution::Unsatisfied)
             }
@@ -405,14 +407,17 @@ impl CheckedProgram {
     /// uninterned structural recipe. Call-site constraint integration closes
     /// candidate-local inference before using the latter path, so the durable
     /// proposition is still published only with a selected witness.
-    pub(crate) fn prepare_ground_conformance_resolution(
+    fn prepare_ground_conformance_resolution(
         &self,
-        terms: &CompileTimeTermStore,
         visibility: ProviderVisibilityContext,
         proposition: ProtocolPropositionID,
     ) -> Result<PreparedGroundConformanceResolution, ConformanceResolutionError> {
         self.conformance_resolution_context()
-            .prepare_ground_conformance_resolution(terms, visibility, proposition)
+            .prepare_ground_conformance_resolution(
+                &self.compile_time_terms,
+                visibility,
+                proposition,
+            )
     }
 
     /// Prepares conformance evidence for one uninterned canonical proposition.
@@ -742,20 +747,20 @@ impl ConformanceResolutionContext<'_> {
                     detail: "flexible term entered structural telescope validation".into(),
                 });
             };
-            match Self::classify_atomic_argument(argument, parameter_index) {
-                AtomicArgumentComparison::Equal => {}
-                AtomicArgumentComparison::Poisoned => {
+            match self.classify_ground_argument(argument, parameter_index) {
+                ConformanceArgumentComparison::Equal => {}
+                ConformanceArgumentComparison::Poisoned => {
                     return Err(ConformanceResolutionError::PoisonedPrerequisite);
                 }
-                AtomicArgumentComparison::Unsupported(capability) => {
+                ConformanceArgumentComparison::Unsupported(capability) => {
                     return Err(ConformanceResolutionError::UnsupportedCapability { capability });
                 }
-                AtomicArgumentComparison::Different => {
+                ConformanceArgumentComparison::Different => {
                     unreachable!("classifying one argument does not compare two values")
                 }
             }
             let candidate_argument = self
-                .import_atomic_argument(&mut world, argument, None)
+                .import_ground_argument(&mut world, argument, None)
                 .map_err(|source| Self::flexible_goal_invariant_error(&source))?;
             let expected = match world.import_candidate_type_value(
                 self.types,
@@ -1041,21 +1046,13 @@ impl ConformanceResolutionContext<'_> {
             .zip(goal.arguments.iter())
             .enumerate()
         {
-            let pattern_might_be_local = matches!(
-                pattern_argument,
-                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(parameter))
-                    if own_generic_parameters
-                        .is_none_or(|parameters| parameters.contains(parameter))
-            );
-            if pattern_might_be_local {
-                continue;
-            }
             let ConformanceGoalArgument::Ground(goal_argument) = goal_argument else {
                 continue;
             };
-            if matches!(
-                Self::compare_atomic_arguments(pattern_argument, goal_argument, argument_index,),
-                AtomicArgumentComparison::Different
+            if Self::unavailable_pattern_definitely_differs(
+                pattern_argument,
+                goal_argument,
+                own_generic_parameters,
             ) {
                 return Self::refuted_candidate(
                     implementation,
@@ -1837,20 +1834,23 @@ impl ConformanceResolutionContext<'_> {
         }
 
         let own_signature = candidate.own_generic_signature.clone();
-        let local_types = own_signature
+        let local_parameter_indexes = own_signature
             .as_ref()
             .map(|signature| {
-                let mut types = HashMap::with_capacity(signature.parameters().len() * 2);
-                for parameter in signature.parameters() {
+                let mut indexes = HashMap::with_capacity(signature.parameters().len() * 2);
+                for (parameter_index, parameter) in signature.parameters().iter().enumerate() {
                     let template = parameter.declaration();
                     let contextual =
                         DeclRef::new(template.content(), implementation.substitutions());
-                    types.insert(template, parameter.declared_type());
-                    types.insert(contextual, parameter.declared_type());
+                    indexes.insert(template, parameter_index);
+                    indexes.insert(contextual, parameter_index);
                 }
-                types
+                indexes
             })
             .unwrap_or_default();
+        let mut ground_bindings = own_signature.as_ref().map_or_else(Vec::new, |signature| {
+            vec![None; signature.parameters().len()]
+        });
 
         // Capability gaps and poison are provisional until every argument has
         // had an opportunity to prove the candidate inapplicable.
@@ -1861,20 +1861,16 @@ impl ConformanceResolutionContext<'_> {
             .zip(goal.arguments.iter())
             .enumerate()
         {
-            let is_local = matches!(
-                pattern_argument,
-                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(parameter))
-                    if local_types.contains_key(parameter)
-            );
             let comparison = match goal_argument {
-                ConformanceGoalArgument::Ground(goal_argument) if is_local => {
-                    Self::classify_atomic_argument(goal_argument, argument_index)
-                }
-                ConformanceGoalArgument::Ground(goal_argument) => {
-                    Self::compare_atomic_arguments(pattern_argument, goal_argument, argument_index)
-                }
+                ConformanceGoalArgument::Ground(goal_argument) => self.compare_ground_pattern(
+                    pattern_argument,
+                    goal_argument,
+                    &local_parameter_indexes,
+                    &mut ground_bindings,
+                    argument_index,
+                ),
                 ConformanceGoalArgument::Parent(_) => {
-                    Self::classify_atomic_argument(pattern_argument, argument_index)
+                    self.classify_ground_argument(pattern_argument, argument_index)
                 }
             };
             if let Some(disposition) = Self::observe_candidate_argument_comparison(
@@ -1972,6 +1968,41 @@ impl ConformanceResolutionContext<'_> {
             }
         }
 
+        // Structural matching records each provider-local substitution without
+        // allocating solver structure. Only after the complete pattern has
+        // matched do those authenticated ground values enter this candidate's
+        // isolated world and constrain its generic telescope.
+        for (parameter_index, binding) in ground_bindings.iter().enumerate() {
+            let Some(binding) = binding else {
+                continue;
+            };
+            let ground = self.import_ground_argument(&mut world, &binding.normal, None)?;
+            match world.enforce_term_identity(
+                self.types,
+                requested_locals[parameter_index],
+                ground,
+                origin,
+            )? {
+                CandidateConstraintOutcome::Accepted => {}
+                CandidateConstraintOutcome::Refuted => {
+                    return Ok(Self::refuted_candidate(
+                        implementation,
+                        ConformanceCandidateRejectionReason::DifferentArgument {
+                            argument_index: binding.argument_index,
+                        },
+                    ));
+                }
+                CandidateConstraintOutcome::Indeterminate => {
+                    return Ok(ConformanceCandidateDisposition::Indeterminate(
+                        ConformanceCandidateIndeterminacy::InferenceBoundary { implementation },
+                    ));
+                }
+                CandidateConstraintOutcome::Poisoned => {
+                    return Ok(ConformanceCandidateDisposition::Poisoned);
+                }
+            }
+        }
+
         for (argument_index, (pattern_argument, goal_argument)) in pattern
             .arguments()
             .iter()
@@ -1985,19 +2016,13 @@ impl ConformanceResolutionContext<'_> {
                 _ => None,
             };
             let (left, right) = match goal_argument {
-                ConformanceGoalArgument::Ground(goal_argument) => {
-                    let Some(local) = local else {
-                        continue;
-                    };
-                    let goal_term = self.import_atomic_argument(&mut world, goal_argument, None)?;
-                    (local, goal_term)
-                }
+                ConformanceGoalArgument::Ground(_) => continue,
                 ConformanceGoalArgument::Parent(parent) => {
                     let parent = world.import_parent_term(*parent)?;
                     let pattern = if let Some(local) = local {
                         local
                     } else {
-                        self.import_atomic_argument(&mut world, pattern_argument, None)?
+                        self.import_ground_argument(&mut world, pattern_argument, None)?
                     };
                     (pattern, parent)
                 }
@@ -2188,22 +2213,210 @@ impl ConformanceResolutionContext<'_> {
         )))
     }
 
-    fn classify_atomic_argument(
+    /// Classifies one canonical goal value for read-only candidate import.
+    ///
+    /// A normalized type application is deliberately neutral rather than
+    /// concrete. The type store nevertheless owns its exact semantic identity,
+    /// so projection is the authority for admitting that application as a
+    /// ground candidate term. Other compound computations remain outside this
+    /// boundary until they can provide the same durable typing proof.
+    fn classify_ground_argument(
+        &self,
         argument: &CompileTimeNormalForm,
         argument_index: usize,
-    ) -> AtomicArgumentComparison {
+    ) -> ConformanceArgumentComparison {
+        if Self::normal_form_contains_poison(argument) {
+            return ConformanceArgumentComparison::Poisoned;
+        }
+        if self.types.project_type_normal_form(argument).is_some() {
+            return ConformanceArgumentComparison::Equal;
+        }
         match argument {
             CompileTimeNormalForm::Concrete(_)
             | CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(_)) => {
-                AtomicArgumentComparison::Equal
+                ConformanceArgumentComparison::Equal
             }
             CompileTimeNormalForm::Neutral(
                 NeutralCompileTimeTerm::IntrinsicApplication { .. }
                 | NeutralCompileTimeTerm::Specialization { .. },
-            ) => AtomicArgumentComparison::Unsupported(
+            ) => ConformanceArgumentComparison::Unsupported(
                 ConformanceResolutionCapability::CompoundCompileTimeArgument { argument_index },
             ),
-            CompileTimeNormalForm::Poisoned { .. } => AtomicArgumentComparison::Poisoned,
+            CompileTimeNormalForm::Poisoned { .. } => ConformanceArgumentComparison::Poisoned,
+        }
+    }
+
+    /// Matches one provider pattern against one durable ground argument.
+    ///
+    /// Provider-local rigid parameters are the only bindable leaves. Every
+    /// other leaf and compound head retains exact canonical identity. Binding
+    /// agreement is established here, before solver constraints, because two
+    /// unequal ground compound handles are conservatively indeterminate to the
+    /// general solver rather than proof of inequality.
+    fn compare_ground_pattern(
+        &self,
+        pattern: &CompileTimeNormalForm,
+        goal: &CompileTimeNormalForm,
+        local_parameter_indexes: &HashMap<DeclRef, usize>,
+        bindings: &mut [Option<GroundPatternBinding>],
+        argument_index: usize,
+    ) -> ConformanceArgumentComparison {
+        if Self::normal_form_contains_poison(pattern) || Self::normal_form_contains_poison(goal) {
+            return ConformanceArgumentComparison::Poisoned;
+        }
+        if let CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(parameter)) =
+            pattern
+        {
+            if let Some(parameter_index) = local_parameter_indexes.get(parameter).copied() {
+                let classification = self.classify_ground_argument(goal, argument_index);
+                if classification != ConformanceArgumentComparison::Equal {
+                    return classification;
+                }
+                let binding = &mut bindings[parameter_index];
+                return match binding {
+                    Some(existing) if existing.normal != *goal => {
+                        ConformanceArgumentComparison::Different
+                    }
+                    Some(_) => ConformanceArgumentComparison::Equal,
+                    empty @ None => {
+                        *empty = Some(GroundPatternBinding {
+                            normal: goal.clone(),
+                            argument_index,
+                        });
+                        ConformanceArgumentComparison::Equal
+                    }
+                };
+            }
+        }
+
+        match (pattern, goal) {
+            (CompileTimeNormalForm::Concrete(pattern), CompileTimeNormalForm::Concrete(goal)) => {
+                if pattern == goal {
+                    ConformanceArgumentComparison::Equal
+                } else {
+                    ConformanceArgumentComparison::Different
+                }
+            }
+            (
+                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(pattern)),
+                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(goal)),
+            ) => {
+                if pattern == goal {
+                    ConformanceArgumentComparison::Equal
+                } else {
+                    ConformanceArgumentComparison::Different
+                }
+            }
+            (
+                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+                    declaration: pattern_declaration,
+                    arguments: pattern_arguments,
+                }),
+                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+                    declaration: goal_declaration,
+                    arguments: goal_arguments,
+                }),
+            ) => {
+                if pattern_declaration != goal_declaration
+                    || pattern_arguments.len() != goal_arguments.len()
+                {
+                    return ConformanceArgumentComparison::Different;
+                }
+                let children =
+                    pattern_arguments
+                        .iter()
+                        .zip(goal_arguments.iter())
+                        .map(|(pattern, goal)| {
+                            self.compare_ground_pattern(
+                                pattern,
+                                goal,
+                                local_parameter_indexes,
+                                bindings,
+                                argument_index,
+                            )
+                        });
+                let comparison = Self::combine_argument_comparisons(children);
+                if comparison == ConformanceArgumentComparison::Equal {
+                    self.classify_ground_argument(goal, argument_index)
+                } else {
+                    comparison
+                }
+            }
+            (
+                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
+                    intrinsic: pattern_intrinsic,
+                    arguments: pattern_arguments,
+                }),
+                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
+                    intrinsic: goal_intrinsic,
+                    arguments: goal_arguments,
+                }),
+            ) => {
+                if pattern_intrinsic != goal_intrinsic
+                    || pattern_arguments.len() != goal_arguments.len()
+                {
+                    return ConformanceArgumentComparison::Different;
+                }
+                let children =
+                    pattern_arguments
+                        .iter()
+                        .zip(goal_arguments.iter())
+                        .map(|(pattern, goal)| {
+                            self.compare_ground_pattern(
+                                pattern,
+                                goal,
+                                local_parameter_indexes,
+                                bindings,
+                                argument_index,
+                            )
+                        });
+                let comparison = Self::combine_argument_comparisons(children);
+                if comparison == ConformanceArgumentComparison::Equal {
+                    self.classify_ground_argument(goal, argument_index)
+                } else {
+                    comparison
+                }
+            }
+            (CompileTimeNormalForm::Poisoned { .. }, _)
+            | (_, CompileTimeNormalForm::Poisoned { .. }) => {
+                ConformanceArgumentComparison::Poisoned
+            }
+            _ => ConformanceArgumentComparison::Different,
+        }
+    }
+
+    /// Preserves provisional poison/capability failures while seeking a proof
+    /// of inapplicability in later children.
+    fn combine_argument_comparisons(
+        comparisons: impl IntoIterator<Item = ConformanceArgumentComparison>,
+    ) -> ConformanceArgumentComparison {
+        let mut provisional = None;
+        for comparison in comparisons {
+            match comparison {
+                ConformanceArgumentComparison::Equal => {}
+                ConformanceArgumentComparison::Different => {
+                    return ConformanceArgumentComparison::Different;
+                }
+                ConformanceArgumentComparison::Poisoned => {
+                    provisional = Some(ConformanceArgumentComparison::Poisoned);
+                }
+                unsupported @ ConformanceArgumentComparison::Unsupported(_) => {
+                    provisional.get_or_insert(unsupported);
+                }
+            }
+        }
+        provisional.unwrap_or(ConformanceArgumentComparison::Equal)
+    }
+
+    fn normal_form_contains_poison(argument: &CompileTimeNormalForm) -> bool {
+        match argument {
+            CompileTimeNormalForm::Concrete(_)
+            | CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(_)) => false,
+            CompileTimeNormalForm::Neutral(
+                NeutralCompileTimeTerm::IntrinsicApplication { arguments, .. }
+                | NeutralCompileTimeTerm::Specialization { arguments, .. },
+            ) => arguments.iter().any(Self::normal_form_contains_poison),
+            CompileTimeNormalForm::Poisoned { .. } => true,
         }
     }
 
@@ -2212,31 +2425,34 @@ impl ConformanceResolutionContext<'_> {
         provisional: &mut Option<ProvisionalCandidateFailure>,
         implementation: DeclRef,
         argument_index: usize,
-        comparison: AtomicArgumentComparison,
+        comparison: ConformanceArgumentComparison,
     ) -> Option<ConformanceCandidateDisposition> {
         match comparison {
-            AtomicArgumentComparison::Equal => None,
-            AtomicArgumentComparison::Different => Some(Self::refuted_candidate(
+            ConformanceArgumentComparison::Equal => None,
+            ConformanceArgumentComparison::Different => Some(Self::refuted_candidate(
                 implementation,
                 ConformanceCandidateRejectionReason::DifferentArgument { argument_index },
             )),
-            AtomicArgumentComparison::Poisoned => {
+            ConformanceArgumentComparison::Poisoned => {
                 *provisional = Some(ProvisionalCandidateFailure::Poisoned);
                 None
             }
-            AtomicArgumentComparison::Unsupported(capability) => {
+            ConformanceArgumentComparison::Unsupported(capability) => {
                 provisional.get_or_insert(ProvisionalCandidateFailure::Unsupported(capability));
                 None
             }
         }
     }
 
-    fn import_atomic_argument(
+    fn import_ground_argument(
         &self,
         world: &mut CandidateInferenceWorld,
         argument: &CompileTimeNormalForm,
         expected_type: Option<CheckedTypeTerm>,
     ) -> Result<CandidateInferenceTerm, SolverError> {
+        if let Some(checked_type) = self.types.project_type_normal_form(argument) {
+            return world.import_type_value(self.types, checked_type);
+        }
         match argument {
             CompileTimeNormalForm::Concrete(value) => {
                 let term = CompileTimeTerm::Concrete(*value);
@@ -2295,37 +2511,82 @@ impl ConformanceResolutionContext<'_> {
             .filter(|signature| signature.declaration().content() == declaration.content())
     }
 
-    fn compare_atomic_arguments(
+    /// Returns only a mismatch that remains certain without candidate facts.
+    ///
+    /// An unavailable generic parameter is a wildcard at any depth. Poison,
+    /// unsupported structure, and an unknown parameter inventory are therefore
+    /// conservative, but exact compound heads and non-local leaves can still
+    /// prove an unrelated candidate inapplicable.
+    fn unavailable_pattern_definitely_differs(
         pattern: &CompileTimeNormalForm,
         goal: &CompileTimeNormalForm,
-        argument_index: usize,
-    ) -> AtomicArgumentComparison {
-        if matches!(pattern, CompileTimeNormalForm::Poisoned { .. })
-            || matches!(goal, CompileTimeNormalForm::Poisoned { .. })
+        own_generic_parameters: Option<&[DeclRef]>,
+    ) -> bool {
+        if let CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(parameter)) =
+            pattern
         {
-            return AtomicArgumentComparison::Poisoned;
+            if own_generic_parameters.is_none_or(|parameters| parameters.contains(parameter)) {
+                return false;
+            }
         }
-        if matches!(
-            pattern,
-            CompileTimeNormalForm::Neutral(
-                NeutralCompileTimeTerm::IntrinsicApplication { .. }
-                    | NeutralCompileTimeTerm::Specialization { .. }
-            )
-        ) || matches!(
-            goal,
-            CompileTimeNormalForm::Neutral(
-                NeutralCompileTimeTerm::IntrinsicApplication { .. }
-                    | NeutralCompileTimeTerm::Specialization { .. }
-            )
-        ) {
-            return AtomicArgumentComparison::Unsupported(
-                ConformanceResolutionCapability::CompoundCompileTimeArgument { argument_index },
-            );
-        }
-        if pattern == goal {
-            AtomicArgumentComparison::Equal
-        } else {
-            AtomicArgumentComparison::Different
+
+        match (pattern, goal) {
+            (CompileTimeNormalForm::Poisoned { .. }, _)
+            | (_, CompileTimeNormalForm::Poisoned { .. }) => false,
+            (CompileTimeNormalForm::Concrete(pattern), CompileTimeNormalForm::Concrete(goal)) => {
+                pattern != goal
+            }
+            (
+                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(pattern)),
+                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(goal)),
+            ) => pattern != goal,
+            (
+                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+                    declaration: pattern_declaration,
+                    arguments: pattern_arguments,
+                }),
+                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+                    declaration: goal_declaration,
+                    arguments: goal_arguments,
+                }),
+            ) => {
+                pattern_declaration != goal_declaration
+                    || pattern_arguments.len() != goal_arguments.len()
+                    || pattern_arguments
+                        .iter()
+                        .zip(goal_arguments.iter())
+                        .any(|(pattern, goal)| {
+                            Self::unavailable_pattern_definitely_differs(
+                                pattern,
+                                goal,
+                                own_generic_parameters,
+                            )
+                        })
+            }
+            (
+                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
+                    intrinsic: pattern_intrinsic,
+                    arguments: pattern_arguments,
+                }),
+                CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
+                    intrinsic: goal_intrinsic,
+                    arguments: goal_arguments,
+                }),
+            ) => {
+                pattern_intrinsic != goal_intrinsic
+                    || pattern_arguments.len() != goal_arguments.len()
+                    || pattern_arguments
+                        .iter()
+                        .zip(goal_arguments.iter())
+                        .any(|(pattern, goal)| {
+                            Self::unavailable_pattern_definitely_differs(
+                                pattern,
+                                goal,
+                                own_generic_parameters,
+                            )
+                        })
+            }
+            _ => true,
         }
     }
 
@@ -2490,11 +2751,22 @@ impl ConformanceCommitContext<'_> {
     }
 }
 
-enum AtomicArgumentComparison {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConformanceArgumentComparison {
     Equal,
     Different,
     Poisoned,
     Unsupported(ConformanceResolutionCapability),
+}
+
+/// One exact substitution discovered while matching a provider pattern.
+///
+/// The source proposition argument is retained for a precise rejection reason
+/// if the candidate-local solver later discovers a contradictory telescope.
+#[derive(Clone)]
+struct GroundPatternBinding {
+    normal: CompileTimeNormalForm,
+    argument_index: usize,
 }
 
 enum ProvisionalCandidateFailure {
@@ -2546,15 +2818,14 @@ mod tests {
             .proposition()
             .expect("the concrete conformance should retain its proposition");
         let visibility = visibility_at(&checked, checked.module_scope());
-        let terms = CompileTimeTermStore::new();
         let environments_before = checked.declarations.substitution_environment_count();
         let witnesses_before = checked.protocols.witness_count();
 
         let first = checked
-            .prepare_ground_conformance_resolution(&terms, visibility, proposition)
+            .prepare_ground_conformance_resolution(visibility, proposition)
             .expect("ground preparation should select the generic template");
         let second = checked
-            .prepare_ground_conformance_resolution(&terms, visibility, proposition)
+            .prepare_ground_conformance_resolution(visibility, proposition)
             .expect("repeated preparation should remain independent");
         assert_eq!(
             checked.declarations.substitution_environment_count(),
@@ -2788,7 +3059,7 @@ mod tests {
                 &mut provisional,
                 implementation,
                 0,
-                AtomicArgumentComparison::Unsupported(
+                ConformanceArgumentComparison::Unsupported(
                     ConformanceResolutionCapability::CompoundCompileTimeArgument {
                         argument_index: 0
                     },
@@ -2800,7 +3071,7 @@ mod tests {
             &mut provisional,
             implementation,
             1,
-            AtomicArgumentComparison::Different,
+            ConformanceArgumentComparison::Different,
         );
 
         assert!(matches!(
@@ -3377,7 +3648,7 @@ mod tests {
         let before = durable_resolution_counts(&checked);
 
         let existing = checked
-            .prepare_ground_conformance_resolution(&terms, visibility, proposition)
+            .prepare_ground_conformance_resolution(visibility, proposition)
             .expect("the existing proposition should select the generic template");
         let structural = checked
             .prepare_structural_conformance_resolution(

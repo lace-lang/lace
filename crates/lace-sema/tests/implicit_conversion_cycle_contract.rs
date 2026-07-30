@@ -132,6 +132,28 @@ fn a_longer_component_is_one_order_independent_cycle_diagnostic() {
 }
 
 #[test]
+fn a_compound_ground_cycle_is_quarantined_as_one_component() {
+    let source = "struct Box<T: Type> { let value: T }\n\
+         implement ImplicitlyConvertibleTo<Unit> for Box<Int> {\n\
+             func convert_implicitly(this) -> Unit {}\n\
+         }\n\
+         implement ImplicitlyConvertibleTo<Box<Int>> for Unit {\n\
+             func convert_implicitly(this) -> Box<Int> { return Box<Int>(value: 0) }\n\
+         }\n";
+    let fixture = Fixture::new(source);
+    let error = expect_semantic_error(
+        fixture.check(),
+        "Box<Int>-to-Unit-to-Box<Int> should be quarantined as one concrete cycle",
+    );
+    let implementation_starts = source
+        .match_indices("implement ")
+        .map(|(start, _)| start)
+        .collect::<Vec<_>>();
+
+    assert_conversion_cycle(&fixture, &error, &implementation_starts, 0);
+}
+
+#[test]
 fn a_generic_direct_provider_cannot_define_itself_through_its_own_conversion() {
     let source = "implement<T: Type> ImplicitlyConvertibleTo<Int> for T {\n\
              func convert_implicitly(this) -> Int { return this }\n\

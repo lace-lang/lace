@@ -433,6 +433,68 @@ fn overload_applicability_uses_literal_cardinality_and_contextual_elements() {
 }
 
 #[test]
+fn a_nonarray_destination_converts_an_independently_synthesized_array() {
+    let checked = check(
+        "implement ImplicitlyConvertibleTo<Unit> for Array<1, Int> {\n\
+             func convert_implicitly(this) -> Unit {}\n\
+         }\n\
+         func adapted() -> Unit { return [1] }\n",
+    );
+    let HIRExpression::Coercion(conversion) =
+        returned_expression(function_named(&checked, "adapted"))
+    else {
+        panic!("the non-Array return context should retain user-defined conversion HIR");
+    };
+    let TypeConvertibilityWitness::UserDefined(witness) = conversion.witness() else {
+        panic!("the synthesized Array should use the visible user-defined conversion");
+    };
+    let HIRExpression::Array(array) = strip_identity_coercions(conversion.operand()) else {
+        panic!("whole-value conversion should wrap the independently synthesized Array");
+    };
+
+    assert_array_type(&checked, array.checked_type(), 1, checked.types().int());
+    assert_eq!(witness.source_type(), array.checked_type());
+    assert_eq!(witness.destination_type(), checked.types().unit());
+    assert_eq!(conversion.checked_type(), checked.types().unit());
+    assert!(checked
+        .protocols()
+        .witness(witness.conformance_witness())
+        .is_some());
+}
+
+#[test]
+fn a_call_candidate_converts_its_compound_array_result() {
+    let checked = check(
+        "implement ImplicitlyConvertibleTo<Unit> for Array<1, Int> {\n\
+             func convert_implicitly(this) -> Unit {}\n\
+         }\n\
+         func produce() -> Array<1, Int> { return [1] }\n\
+         func adapted() -> Unit { return produce() }\n",
+    );
+    let HIRExpression::Coercion(conversion) =
+        returned_expression(function_named(&checked, "adapted"))
+    else {
+        panic!("the call result should retain its whole-value conversion");
+    };
+    let TypeConvertibilityWitness::UserDefined(witness) = conversion.witness() else {
+        panic!("the compound call result should use the visible declared conversion");
+    };
+    let HIRExpression::Call(call) = conversion.operand() else {
+        panic!("the selected call should remain the conversion operand");
+    };
+
+    assert_eq!(call.callee_name(), "produce");
+    assert_array_type(&checked, call.checked_type(), 1, checked.types().int());
+    assert_eq!(witness.source_type(), call.checked_type());
+    assert_eq!(witness.destination_type(), checked.types().unit());
+    assert_eq!(conversion.checked_type(), checked.types().unit());
+    assert!(checked
+        .protocols()
+        .witness(witness.conformance_witness())
+        .is_some());
+}
+
+#[test]
 fn non_array_destinations_follow_context_free_synthesis_and_recover_once() {
     let mismatch = check_error("func bad() -> Unit { return [1] }\n");
     let [diagnostic] = mismatch.diagnostics() else {

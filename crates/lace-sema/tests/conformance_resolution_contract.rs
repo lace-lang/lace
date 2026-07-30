@@ -10,16 +10,23 @@
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
 
-use kernel_environment::StandardKernelModule;
 use std::collections::HashSet;
 
+use kernel_environment::{parse_standard_kernel, StandardKernelModule};
+use lace_frontend_test_support::parse_plain_module;
+use lace_source::SourceManager;
+
 use lace_sema::{
-    check_module, CheckedProgram, CompileTimeNormalForm, CompileTimeTermStore,
+    check_module, check_semantic_program, CheckedProgram, CompileTimeNormalForm,
     ConformanceResolution, ConformanceResolutionError, ConformanceTemplate, ConformanceWitnessID,
-    DeclContentKind, DeclRef, ImplementationKind, ImplementationSignature, NameLookup,
-    ProtocolPropositionID, RequirementImplementationProvenance, ScopeID, SemanticFact,
+    DeclContentKind, DeclRef, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
+    ImplementationKind, ImplementationSignature, KnownEnvironmentModule, LogicalModuleSyntaxInput,
+    ModuleSyntaxInput, NameLookup, ParsedScrapSyntaxInput, ProtocolPropositionID,
+    RequirementImplementationProvenance, ScopeID, SemanticFact, SemanticProgramInput,
     SemanticQuery, SpecializedProtocolSignature,
 };
+
+const CORE_SOURCE: &str = include_str!("../../../stdlib/core.lace");
 
 #[test]
 fn a_unique_marker_conformance_interns_one_canonical_witness() {
@@ -29,11 +36,10 @@ fn a_unique_marker_conformance_interns_one_canonical_witness() {
     );
     let implementation = only_conformance_implementation(&checked, "Marker");
     let proposition = conformance_proposition(&checked, implementation);
-    let terms = CompileTimeTermStore::new();
 
     assert_eq!(checked.protocols().witness_count(), 0);
-    let first = unique_witness(resolve_at_module(&mut checked, &terms, proposition));
-    let second = unique_witness(resolve_at_module(&mut checked, &terms, proposition));
+    let first = unique_witness(resolve_at_module(&mut checked, proposition));
+    let second = unique_witness(resolve_at_module(&mut checked, proposition));
 
     assert_eq!(
         first, second,
@@ -74,8 +80,7 @@ fn a_non_marker_witness_records_the_exact_requirement_map_and_direct_provenance(
         template_mapping.provenance(),
         RequirementImplementationProvenance::DirectMember
     );
-    let terms = CompileTimeTermStore::new();
-    let witness_id = unique_witness(resolve_at_module(&mut checked, &terms, proposition));
+    let witness_id = unique_witness(resolve_at_module(&mut checked, proposition));
 
     let witness = checked.protocols().witness(witness_id).unwrap();
     let [mapping] = witness.requirement_implementations() else {
@@ -111,10 +116,9 @@ fn a_nested_candidate_is_absent_from_module_visibility() {
     );
     let implementation = only_conformance_implementation(&checked, "Marker");
     let proposition = conformance_proposition(&checked, implementation);
-    let terms = CompileTimeTermStore::new();
 
     assert_eq!(
-        resolve_at_module(&mut checked, &terms, proposition),
+        resolve_at_module(&mut checked, proposition),
         ConformanceResolution::Unsatisfied
     );
     assert_eq!(checked.protocols().witness_count(), 0);
@@ -154,10 +158,9 @@ fn within_owner_nested_overlays_accumulate_without_scope_distance_ranking() {
     let nested_implementation = *nested_implementation;
     let proposition = conformance_proposition(&checked, module_implementation);
     let nested_visibility = containing_scope(&checked, nested_implementation);
-    let terms = CompileTimeTermStore::new();
 
     assert_ambiguous(
-        resolve(&mut checked, &terms, nested_visibility, proposition),
+        resolve(&mut checked, nested_visibility, proposition),
         [module_implementation, nested_implementation],
     );
     assert_eq!(
@@ -166,7 +169,7 @@ fn within_owner_nested_overlays_accumulate_without_scope_distance_ranking() {
         "ambiguity must not commit either candidate"
     );
 
-    let selected = unique_witness(resolve_at_module(&mut checked, &terms, proposition));
+    let selected = unique_witness(resolve_at_module(&mut checked, proposition));
     assert_eq!(
         checked
             .protocols()
@@ -208,12 +211,8 @@ fn a_concrete_template_and_generic_catch_all_are_ambiguous() {
         })
         .expect("one implementation should state the concrete proposition");
     let proposition = conformance_proposition(&checked, concrete);
-    let terms = CompileTimeTermStore::new();
 
-    assert_ambiguous(
-        resolve_at_module(&mut checked, &terms, proposition),
-        conformances,
-    );
+    assert_ambiguous(resolve_at_module(&mut checked, proposition), conformances);
     assert_eq!(checked.protocols().witness_count(), 0);
 }
 
@@ -259,8 +258,7 @@ fn a_generic_type_template_specializes_its_implementation_and_requirement_map() 
         template_mapping.provenance(),
         RequirementImplementationProvenance::DirectMember
     );
-    let terms = CompileTimeTermStore::new();
-    let witness_id = unique_witness(resolve_at_module(&mut checked, &terms, proposition));
+    let witness_id = unique_witness(resolve_at_module(&mut checked, proposition));
 
     let witness = checked.protocols().witness(witness_id).unwrap();
     let generic_header = implementation_signature(&checked, generic);
@@ -345,8 +343,7 @@ fn a_generic_value_template_infers_an_int32_interface_argument() {
         .unwrap()
         .arguments()
         .to_vec();
-    let terms = CompileTimeTermStore::new();
-    let witness_id = unique_witness(resolve_at_module(&mut checked, &terms, proposition));
+    let witness_id = unique_witness(resolve_at_module(&mut checked, proposition));
 
     let witness = checked.protocols().witness(witness_id).unwrap();
     let frame = checked
@@ -397,9 +394,8 @@ fn a_dependent_value_parameter_uses_the_inferred_type_parameter() {
         .expect("the ground proposition should remain interned")
         .arguments()
         .to_vec();
-    let terms = CompileTimeTermStore::new();
 
-    let witness_id = unique_witness(resolve_at_module(&mut checked, &terms, proposition));
+    let witness_id = unique_witness(resolve_at_module(&mut checked, proposition));
     let witness = checked.protocols().witness(witness_id).unwrap();
     let frame = checked
         .declarations()
@@ -415,6 +411,243 @@ fn a_dependent_value_parameter_uses_the_inferred_type_parameter() {
 }
 
 #[test]
+fn concrete_compound_applications_match_exact_constructors_and_children() {
+    let mut checked = check_with_core(
+        "interface Marker {}\n\
+         struct Box<T: Type> {}\n\
+         struct Twin<T: Type> {}\n\
+         implement Marker for Array<1, Int> {}\n\
+         implement Marker for Box<Array<1, Int>> {}\n\
+         implement Unit {\n\
+             implement Marker for Array<2, Int> {}\n\
+             implement Marker for Array<1, Int32> {}\n\
+             implement Marker for Twin<Array<1, Int>> {}\n\
+         }\n",
+    );
+    let conformances = conformance_implementations(&checked, "Marker");
+    let (visible, hidden): (Vec<_>, Vec<_>) =
+        conformances.into_iter().partition(|implementation| {
+            containing_scope(&checked, *implementation) == checked.module_scope()
+        });
+    assert_eq!(visible.len(), 2);
+    assert_eq!(hidden.len(), 3);
+
+    for implementation in visible {
+        let proposition = conformance_proposition(&checked, implementation);
+        let witness = unique_witness(resolve_at_module(&mut checked, proposition));
+        assert_eq!(
+            checked
+                .protocols()
+                .witness(witness)
+                .unwrap()
+                .implementation(),
+            implementation,
+            "an exact compound proposition should select its declaring provider",
+        );
+    }
+    for implementation in hidden {
+        let proposition = conformance_proposition(&checked, implementation);
+        assert_eq!(
+            resolve_at_module(&mut checked, proposition),
+            ConformanceResolution::Unsatisfied,
+            "count, child-type, and nominal-constructor identity must remain exact",
+        );
+    }
+}
+
+#[test]
+fn a_generic_array_pattern_infers_its_atomic_children() {
+    let mut checked = check_with_core(
+        "interface Marker {}\n\
+         implement<N: Int, T: Type> Marker for Array<N, T> {}\n\
+         implement Unit {\n\
+             implement Marker for Array<1, Int> {}\n\
+         }\n",
+    );
+    let conformances = conformance_implementations(&checked, "Marker");
+    let generic = *conformances
+        .iter()
+        .find(|implementation| {
+            !implementation_signature(&checked, **implementation)
+                .parameters()
+                .is_empty()
+        })
+        .expect("one compound provider should abstract over N and T");
+    let ground = *conformances
+        .iter()
+        .find(|implementation| {
+            implementation_signature(&checked, **implementation)
+                .parameters()
+                .is_empty()
+        })
+        .expect("one hidden provider should state the ground Array proposition");
+    let proposition = conformance_proposition(&checked, ground);
+    let witness_id = unique_witness(resolve_at_module(&mut checked, proposition));
+    let witness = checked.protocols().witness(witness_id).unwrap();
+    let frame = checked
+        .declarations()
+        .substitution_environment(witness.substitutions())
+        .expect("generic Array selection should intern its inferred frame");
+
+    assert_eq!(frame.generic(), Some(generic));
+    let [CompileTimeNormalForm::Concrete(count), element] = frame.arguments() else {
+        panic!("the Array provider should infer N and T in declaration order")
+    };
+    assert_eq!(
+        count.as_signed_integer(),
+        Some((checked.types().int().type_id(), 64, 1)),
+        "the Array provider's N should infer the exact canonical count",
+    );
+    assert_eq!(
+        checked.types().project_type_normal_form(element),
+        Some(checked.types().int()),
+        "the Array provider's T should infer the exact canonical Int type",
+    );
+}
+
+#[test]
+fn a_generic_nominal_pattern_infers_a_compound_local() {
+    let mut checked = check_with_core(
+        "interface Marker {}\n\
+         struct Box<T: Type> {}\n\
+         implement<T: Type> Marker for Box<T> {}\n\
+         implement Unit {\n\
+             implement Marker for Box<Array<1, Int>> {}\n\
+         }\n",
+    );
+    let conformances = conformance_implementations(&checked, "Marker");
+    let generic = *conformances
+        .iter()
+        .find(|implementation| {
+            !implementation_signature(&checked, **implementation)
+                .parameters()
+                .is_empty()
+        })
+        .expect("one nominal provider should abstract over T");
+    let ground = *conformances
+        .iter()
+        .find(|implementation| {
+            implementation_signature(&checked, **implementation)
+                .parameters()
+                .is_empty()
+        })
+        .expect("one hidden provider should state the nested ground proposition");
+    let proposition = conformance_proposition(&checked, ground);
+    let witness_id = unique_witness(resolve_at_module(&mut checked, proposition));
+    let witness = checked.protocols().witness(witness_id).unwrap();
+    let frame = checked
+        .declarations()
+        .substitution_environment(witness.substitutions())
+        .expect("generic Box selection should intern its inferred frame");
+
+    assert_eq!(frame.generic(), Some(generic));
+    let [compound] = frame.arguments() else {
+        panic!("the Box provider should infer one compound T")
+    };
+    let inferred = checked
+        .types()
+        .project_type_normal_form(compound)
+        .expect("Box's T should infer the canonical nested Array type");
+    let array = checked
+        .types()
+        .array_type_data(inferred)
+        .expect("the inferred compound local should remain an Array application");
+    let CompileTimeNormalForm::Concrete(count) = array.count() else {
+        panic!("the nested Array count should remain a concrete Int value")
+    };
+    assert_eq!(
+        count.as_signed_integer(),
+        Some((checked.types().int().type_id(), 64, 1)),
+    );
+    assert_eq!(array.element(), checked.types().int());
+}
+
+#[test]
+fn a_repeated_generic_local_rejects_different_compound_bindings() {
+    let mut checked = check_with_core(
+        "interface Paired<T: Type> {}\n\
+         struct Box<T: Type> {}\n\
+         implement<T: Type> Paired<T> for T {}\n\
+         implement Unit {\n\
+             implement Paired<Array<1, Int>> for Box<Int> {}\n\
+         }\n",
+    );
+    let conformances = conformance_implementations(&checked, "Paired");
+    let generic = *conformances
+        .iter()
+        .find(|implementation| {
+            !implementation_signature(&checked, **implementation)
+                .parameters()
+                .is_empty()
+        })
+        .expect("one module provider should repeat its generic T");
+    let ground = *conformances
+        .iter()
+        .find(|implementation| {
+            implementation_signature(&checked, **implementation)
+                .parameters()
+                .is_empty()
+        })
+        .expect("one hidden provider should state the unequal compound bindings");
+    assert_eq!(containing_scope(&checked, generic), checked.module_scope());
+    assert_ne!(containing_scope(&checked, ground), checked.module_scope());
+    let proposition = conformance_proposition(&checked, ground);
+
+    assert_eq!(
+        resolve_at_module(&mut checked, proposition),
+        ConformanceResolution::Unsatisfied,
+        "one generic local cannot bind to both Box<Int> and Array<1, Int>",
+    );
+}
+
+#[test]
+fn overlapping_compound_providers_are_ambiguous_and_inert_in_both_orders() {
+    let declarations = [
+        "implement<T: Type> Marker for Array<1, T> {}\n",
+        "implement Marker for Array<1, Int> {}\n",
+    ];
+
+    for source in [
+        format!(
+            "interface Marker {{}}\n{}{}",
+            declarations[0], declarations[1]
+        ),
+        format!(
+            "interface Marker {{}}\n{}{}",
+            declarations[1], declarations[0]
+        ),
+    ] {
+        let mut checked = check_with_core(&source);
+        let conformances = conformance_implementations(&checked, "Marker");
+        let concrete = *conformances
+            .iter()
+            .find(|implementation| {
+                implementation_signature(&checked, **implementation)
+                    .parameters()
+                    .is_empty()
+            })
+            .expect("one compound provider should state the concrete proposition");
+        let proposition = conformance_proposition(&checked, concrete);
+        let before = (
+            checked.declarations().substitution_environment_count(),
+            checked.protocols().proposition_count(),
+            checked.protocols().witness_count(),
+        );
+
+        assert_ambiguous(resolve_at_module(&mut checked, proposition), conformances);
+        assert_eq!(
+            (
+                checked.declarations().substitution_environment_count(),
+                checked.protocols().proposition_count(),
+                checked.protocols().witness_count(),
+            ),
+            before,
+            "ambiguous compound probes must publish no substitutions, propositions, or witnesses",
+        );
+    }
+}
+
+#[test]
 fn an_unconstrained_generic_candidate_is_rejected_without_affecting_selection() {
     let mut alone = check(
         "interface Marker {}\n\
@@ -422,9 +655,8 @@ fn an_unconstrained_generic_candidate_is_rejected_without_affecting_selection() 
     );
     let unconstrained = only_conformance_implementation(&alone, "Marker");
     let proposition = conformance_proposition(&alone, unconstrained);
-    let terms = CompileTimeTermStore::new();
     assert_eq!(
-        resolve_at_module(&mut alone, &terms, proposition),
+        resolve_at_module(&mut alone, proposition),
         ConformanceResolution::Unsatisfied
     );
     assert_eq!(alone.protocols().witness_count(), 0);
@@ -444,7 +676,7 @@ fn an_unconstrained_generic_candidate_is_rejected_without_affecting_selection() 
         })
         .expect("one candidate should need no inference");
     let proposition = conformance_proposition(&mixed, concrete);
-    let selected = unique_witness(resolve_at_module(&mut mixed, &terms, proposition));
+    let selected = unique_witness(resolve_at_module(&mut mixed, proposition));
     assert_eq!(mixed.protocols().witness_count(), 1);
     assert_eq!(
         mixed
@@ -466,8 +698,7 @@ fn plain_implementations_never_enter_conformance_selection() {
     );
     let conformance = only_conformance_implementation(&checked, "Marker");
     let proposition = conformance_proposition(&checked, conformance);
-    let terms = CompileTimeTermStore::new();
-    let witness_id = unique_witness(resolve_at_module(&mut checked, &terms, proposition));
+    let witness_id = unique_witness(resolve_at_module(&mut checked, proposition));
 
     assert_eq!(checked.declarations().implementation_bindings().len(), 2);
     assert_eq!(
@@ -498,13 +729,12 @@ fn visibility_contexts_cannot_cross_programs_and_foreign_propositions_are_reject
     let foreign_visibility = second
         .provider_visibility_context(foreign_scope)
         .expect("the second program owns its module visibility context");
-    let terms = CompileTimeTermStore::new();
 
     assert_eq!(first.provider_visibility_context(foreign_scope), None);
     let witnesses_before = first.protocols().witness_count();
     let substitutions_before = first.declarations().substitution_environment_count();
     assert_eq!(
-        first.resolve_conformance(&terms, foreign_visibility, first_proposition),
+        first.resolve_conformance(foreign_visibility, first_proposition),
         Err(ConformanceResolutionError::UnknownVisibilityScope {
             scope: foreign_scope,
         })
@@ -520,7 +750,7 @@ fn visibility_contexts_cannot_cross_programs_and_foreign_propositions_are_reject
         .provider_visibility_context(first_scope)
         .expect("the first program owns its module scope");
     assert_eq!(
-        first.resolve_conformance(&terms, visibility, second_proposition),
+        first.resolve_conformance(visibility, second_proposition),
         Err(ConformanceResolutionError::UnknownProtocolProposition {
             proposition: second_proposition,
         })
@@ -542,18 +772,13 @@ fn assert_concrete_overlap(text: &str) {
         proposition,
         "both declarations should prove the same canonical proposition"
     );
-    let terms = CompileTimeTermStore::new();
 
-    assert_ambiguous(
-        resolve_at_module(&mut checked, &terms, proposition),
-        conformances,
-    );
+    assert_ambiguous(resolve_at_module(&mut checked, proposition), conformances);
     assert_eq!(checked.protocols().witness_count(), 0);
 }
 
 fn resolve(
     checked: &mut CheckedProgram,
-    terms: &CompileTimeTermStore,
     scope: ScopeID,
     proposition: ProtocolPropositionID,
 ) -> ConformanceResolution {
@@ -561,17 +786,16 @@ fn resolve(
         .provider_visibility_context(scope)
         .expect("the requested conformance scope belongs to the checked program");
     checked
-        .resolve_conformance(terms, visibility, proposition)
+        .resolve_conformance(visibility, proposition)
         .expect("the public resolver should compute a language-level answer")
 }
 
 fn resolve_at_module(
     checked: &mut CheckedProgram,
-    terms: &CompileTimeTermStore,
     proposition: ProtocolPropositionID,
 ) -> ConformanceResolution {
     let scope = checked.module_scope();
-    resolve(checked, terms, scope, proposition)
+    resolve(checked, scope, proposition)
 }
 
 fn unique_witness(resolution: ConformanceResolution) -> ConformanceWitnessID {
@@ -710,6 +934,40 @@ fn check(text: &str) -> CheckedProgram {
     let module = parse_module(text);
     check_module(module.kernel_input(), module.module())
         .expect("the conformance fixture should check parametrically")
+}
+
+fn check_with_core(text: &str) -> CheckedProgram {
+    let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
+    let core = parse_plain_module(&mut sources, "<lace-core>", CORE_SOURCE)
+        .expect("the compiler-distributed Core source should parse");
+    let primary = parse_plain_module(&mut sources, file!(), text)
+        .expect("the compound conformance source should parse");
+    let core_chunks = [ModuleSyntaxInput::new(0, core.module())];
+    let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];
+    let environments = [EnvironmentModuleSyntaxInput::new(
+        EnvironmentModuleRole::Core,
+        LogicalModuleSyntaxInput::new("Core", &core_chunks),
+    )];
+    let catalog = [KnownEnvironmentModule::new(
+        EnvironmentModuleRole::Core,
+        "Core",
+    )];
+    let roles = [EnvironmentModuleRole::Core];
+
+    check_semantic_program(
+        lace_sema::KernelSyntaxInput::new(kernel.module()),
+        SemanticProgramInput::new(
+            None,
+            &environments,
+            LogicalModuleSyntaxInput::new("application", &primary_chunks),
+            ParsedScrapSyntaxInput::empty(),
+        )
+        .with_known_environment_modules(&catalog)
+        .with_available_environment_modules(&roles)
+        .with_automatic_environment_imports(&roles),
+    )
+    .expect("the compound conformance fixture should check parametrically")
 }
 
 fn parse_module(text: &str) -> StandardKernelModule {

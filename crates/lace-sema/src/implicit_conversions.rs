@@ -10,7 +10,7 @@
 //!
 //! The implementation has two deliberately independent halves:
 //!
-//! 1. A visibility-scoped graph records concrete declaration edges, rejects
+//! 1. A visibility-scoped graph records closed declaration edges, rejects
 //!    strongly connected components, and quarantines every provider belonging
 //!    to a diagnosed component.
 //! 2. A guarded use-site operation asks conformance resolution for exactly the
@@ -32,15 +32,15 @@ use crate::conformance_resolution::{
 };
 use crate::solver::ActiveInferenceRoot;
 use crate::{
-    BuiltinType, CheckedTypeTerm, CompileTimeNormalForm, CompileTimeNormalizer, CompileTimeTerm,
+    BuiltinType, CheckedTypeTerm, CompileTimeNormalForm, CompileTimeNormalizer,
     ConformanceResolutionCapability, ConformanceResolutionError, DeclOrigin, DeclRef,
     ImplementationKind, NeutralCompileTimeTerm, ProviderVisibilityContext, ScopeID,
     SemanticChecker, SemanticFact, SemanticQuery,
 };
 
-// ## Concrete Declaration Graph
+// ## Closed-Type Declaration Graph
 
-/// One fully concrete conversion relationship contributed by a conformance.
+/// One closed conversion relationship contributed by a conformance.
 ///
 /// Both endpoints denote exact semantic type values, and the provider has no
 /// unresolved declaration parameters. Generic templates do not enter this
@@ -51,13 +51,13 @@ use crate::{
 /// because the declaration edge is what participates in graph cycles and owns
 /// the source span used to diagnose one.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) struct ConcreteImplicitConversionEdge {
+pub(super) struct ClosedTypeImplicitConversionEdge {
     source_type: CheckedTypeTerm,
     destination_type: CheckedTypeTerm,
     provider: DeclRef,
 }
 
-impl ConcreteImplicitConversionEdge {
+impl ClosedTypeImplicitConversionEdge {
     /// Forms an edge after normalization and compiler-role validation.
     pub(super) fn new(
         source_type: CheckedTypeTerm,
@@ -87,7 +87,7 @@ impl ConcreteImplicitConversionEdge {
     }
 }
 
-/// One diagnosed strongly connected component of concrete conversion edges.
+/// One diagnosed strongly connected component of closed-type conversion edges.
 ///
 /// `types` uses deterministic first-edge-appearance order for stable notes.
 /// `edges` retains every declaration wholly inside the component, rather than
@@ -97,14 +97,14 @@ impl ConcreteImplicitConversionEdge {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct CyclicImplicitConversionComponent {
     types: Box<[CheckedTypeTerm]>,
-    edges: Box<[ConcreteImplicitConversionEdge]>,
+    edges: Box<[ClosedTypeImplicitConversionEdge]>,
 }
 
 impl CyclicImplicitConversionComponent {
     /// Records one component already proven cyclic by graph construction.
     pub(super) fn new(
         types: impl Into<Box<[CheckedTypeTerm]>>,
-        edges: impl Into<Box<[ConcreteImplicitConversionEdge]>>,
+        edges: impl Into<Box<[ClosedTypeImplicitConversionEdge]>>,
     ) -> Self {
         let types = types.into();
         let edges = edges.into();
@@ -121,7 +121,7 @@ impl CyclicImplicitConversionComponent {
     }
 
     /// Returns every declaration edge internal to the component.
-    pub(super) fn edges(&self) -> &[ConcreteImplicitConversionEdge] {
+    pub(super) fn edges(&self) -> &[ClosedTypeImplicitConversionEdge] {
         &self.edges
     }
 }
@@ -157,7 +157,7 @@ impl ImplicitConversionProviderQuarantine {
     }
 }
 
-/// Immutable concrete conversion knowledge for one exact provider visibility context.
+/// Immutable closed-type conversion knowledge for one exact provider visibility context.
 ///
 /// Construction starts from the context's complete provider-module closure and
 /// within-owner lexical overlay. The graph is rebuilt and cached for that full
@@ -171,7 +171,7 @@ impl ImplicitConversionProviderQuarantine {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ImplicitConversionGraph {
     _visibility_scope: ScopeID,
-    admissible_edges: Box<[ConcreteImplicitConversionEdge]>,
+    admissible_edges: Box<[ClosedTypeImplicitConversionEdge]>,
     cyclic_components: Box<[CyclicImplicitConversionComponent]>,
     quarantine: ImplicitConversionProviderQuarantine,
 }
@@ -180,7 +180,7 @@ impl ImplicitConversionGraph {
     /// Assembles one already-validated visibility-scoped graph fact.
     pub(super) fn new(
         visibility_scope: ScopeID,
-        admissible_edges: impl Into<Box<[ConcreteImplicitConversionEdge]>>,
+        admissible_edges: impl Into<Box<[ClosedTypeImplicitConversionEdge]>>,
         cyclic_components: impl Into<Box<[CyclicImplicitConversionComponent]>>,
         quarantine: ImplicitConversionProviderQuarantine,
     ) -> Self {
@@ -199,7 +199,7 @@ impl ImplicitConversionGraph {
     }
 
     /// Returns the acyclic edges available for explanatory path search.
-    pub(super) fn admissible_edges(&self) -> &[ConcreteImplicitConversionEdge] {
+    pub(super) fn admissible_edges(&self) -> &[ClosedTypeImplicitConversionEdge] {
         &self.admissible_edges
     }
 
@@ -228,7 +228,7 @@ impl ImplicitConversionGraph {
 /// edges are removed, the retained graph is a DAG.
 pub(super) fn compute_implicit_conversion_graph(
     visibility_scope: ScopeID,
-    edges: &[ConcreteImplicitConversionEdge],
+    edges: &[ClosedTypeImplicitConversionEdge],
 ) -> ImplicitConversionGraph {
     let topology = IndexedConversionTopology::new(edges);
     let cyclic_vertex_components = topology.cyclic_vertex_components();
@@ -299,14 +299,14 @@ pub(super) fn compute_implicit_conversion_graph(
 /// meaning. This view instead interns vertices by first edge appearance and
 /// preserves input edge order in every adjacency list.
 struct IndexedConversionTopology<'edges> {
-    edges: &'edges [ConcreteImplicitConversionEdge],
+    edges: &'edges [ClosedTypeImplicitConversionEdge],
     types: Vec<CheckedTypeTerm>,
     endpoints: Vec<(usize, usize)>,
     outgoing_edges: Vec<Vec<usize>>,
 }
 
 impl<'edges> IndexedConversionTopology<'edges> {
-    fn new(edges: &'edges [ConcreteImplicitConversionEdge]) -> Self {
+    fn new(edges: &'edges [ClosedTypeImplicitConversionEdge]) -> Self {
         let mut types = Vec::<CheckedTypeTerm>::new();
         let mut endpoints = Vec::with_capacity(edges.len());
         for edge in edges {
@@ -455,12 +455,12 @@ impl<'graph, 'edges> StronglyConnectedComponentSearch<'graph, 'edges> {
 /// involved types and label the provider declarations in a diagnostic.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct KnownImplicitConversionPath {
-    edges: Box<[ConcreteImplicitConversionEdge]>,
+    edges: Box<[ClosedTypeImplicitConversionEdge]>,
 }
 
 impl KnownImplicitConversionPath {
     /// Records a validated transitive route after exact direct lookup failed.
-    pub(super) fn new(edges: impl Into<Box<[ConcreteImplicitConversionEdge]>>) -> Self {
+    pub(super) fn new(edges: impl Into<Box<[ClosedTypeImplicitConversionEdge]>>) -> Self {
         let edges = edges.into();
         assert!(
             edges.len() >= 2,
@@ -477,7 +477,7 @@ impl KnownImplicitConversionPath {
     }
 
     /// Returns the declaration edges in traversal order for diagnostics.
-    pub(super) fn edges(&self) -> &[ConcreteImplicitConversionEdge] {
+    pub(super) fn edges(&self) -> &[ClosedTypeImplicitConversionEdge] {
         &self.edges
     }
 
@@ -687,7 +687,7 @@ pub(super) enum DirectImplicitConversionResolution {
 // ## Checker Integration
 
 impl SemanticChecker<'_> {
-    /// Demands immutable concrete conversion knowledge for one checked use site.
+    /// Demands immutable closed-type conversion knowledge for one checked use site.
     ///
     /// Conformance resolution supplies the complete owner-selected module
     /// closure plus its within-owner lexical overlay. Building from that one
@@ -721,13 +721,16 @@ impl SemanticChecker<'_> {
         graph
     }
 
-    /// Extracts concrete edges from one complete visible provider inventory.
+    /// Extracts closed type edges from one complete visible provider inventory.
     ///
     /// The provider will read only completed implementation signatures and
-    /// conformance templates. Concrete compiler-role propositions become
-    /// edges; generic propositions remain outside the static graph. SCC
-    /// analysis computes a quarantine for this exact visibility context, while
-    /// diagnostic emission remains the surrounding query's responsibility.
+    /// conformance templates. Exact normalized endpoints become edges when the
+    /// type store can authenticate both as already-registered checked types;
+    /// generic propositions remain outside the static graph. This admits
+    /// structural and nominal applications without flattening their identity
+    /// or publishing speculative types. SCC analysis computes a quarantine for
+    /// this exact visibility context, while diagnostic emission remains the
+    /// surrounding query's responsibility.
     fn compute_implicit_conversion_graph(
         &self,
         visibility_scope: ScopeID,
@@ -781,19 +784,18 @@ impl SemanticChecker<'_> {
             if !requirement_is_mapped {
                 continue;
             }
-            let [CompileTimeNormalForm::Concrete(source), CompileTimeNormalForm::Concrete(destination)] =
-                proposition.arguments()
-            else {
+            let [source, destination] = proposition.arguments() else {
                 continue;
             };
-            let (Some(source_type), Some(destination_type)) =
-                (source.as_type_value(), destination.as_type_value())
-            else {
+            let (Some(source_type), Some(destination_type)) = (
+                self.types.project_type_normal_form(source),
+                self.types.project_type_normal_form(destination),
+            ) else {
                 continue;
             };
-            edges.push(ConcreteImplicitConversionEdge::new(
-                CheckedTypeTerm::new(CompileTimeTerm::Concrete(*source), source_type),
-                CheckedTypeTerm::new(CompileTimeTerm::Concrete(*destination), destination_type),
+            edges.push(ClosedTypeImplicitConversionEdge::new(
+                source_type,
+                destination_type,
                 template.declaration(),
             ));
         }
@@ -818,7 +820,7 @@ impl SemanticChecker<'_> {
             for provider in component
                 .edges()
                 .iter()
-                .map(ConcreteImplicitConversionEdge::provider)
+                .map(ClosedTypeImplicitConversionEdge::provider)
             {
                 if !providers.contains(&provider) {
                     providers.push(provider);
@@ -1292,8 +1294,8 @@ mod tests {
             source_type: CheckedTypeTerm,
             destination_type: CheckedTypeTerm,
             provider_index: usize,
-        ) -> ConcreteImplicitConversionEdge {
-            ConcreteImplicitConversionEdge::new(
+        ) -> ClosedTypeImplicitConversionEdge {
+            ClosedTypeImplicitConversionEdge::new(
                 source_type,
                 destination_type,
                 self.provider(provider_index),
@@ -1301,10 +1303,10 @@ mod tests {
         }
     }
 
-    fn providers(edges: &[ConcreteImplicitConversionEdge]) -> Vec<DeclRef> {
+    fn providers(edges: &[ClosedTypeImplicitConversionEdge]) -> Vec<DeclRef> {
         edges
             .iter()
-            .map(ConcreteImplicitConversionEdge::provider)
+            .map(ClosedTypeImplicitConversionEdge::provider)
             .collect()
     }
 

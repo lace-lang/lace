@@ -1222,19 +1222,16 @@ impl<'syntax> SemanticChecker<'syntax> {
             CandidateTypeConvertibility::Indeterminate => CoercionPreparation::Indeterminate,
             CandidateTypeConvertibility::Poisoned => CoercionPreparation::Poisoned,
         };
-        Ok(if matches!(preparation, CoercionPreparation::Refuted) {
-            self.prepare_user_defined_checked_types(
-                Some(inference_root),
-                visibility,
-                source_type,
-                expected_type,
-            )
-        } else {
-            preparation
-        })
+        Ok(self.prepare_user_defined_checked_type_fallback(
+            Some(inference_root),
+            visibility,
+            source_type,
+            expected_type,
+            preparation,
+        ))
     }
 
-    /// Extends a definite built-in refutation with one exact prelude query.
+    /// Extends a non-proven built-in relation with one exact prelude query.
     fn prepare_user_defined_fallback(
         &mut self,
         parent_root: Option<&ActiveInferenceRoot>,
@@ -1243,17 +1240,56 @@ impl<'syntax> SemanticChecker<'syntax> {
         expected_type: CheckedTypeTerm,
         preparation: CoercionPreparation,
     ) -> CoercionPreparation {
-        let should_probe = matches!(preparation, CoercionPreparation::Refuted)
-            || (matches!(preparation, CoercionPreparation::Indeterminate)
-                && !self.active_implicit_conversion_providers.is_empty());
-        if !should_probe {
-            return preparation;
-        }
         let Some(source_type) = expression.value_source_type() else {
             return preparation;
         };
 
-        self.prepare_user_defined_checked_types(parent_root, visibility, source_type, expected_type)
+        self.prepare_user_defined_checked_type_fallback(
+            parent_root,
+            visibility,
+            source_type,
+            expected_type,
+            preparation,
+        )
+    }
+
+    /// Extends one non-proven checked-type relation with an exact prelude query.
+    ///
+    /// A checked compound type can be semantically closed even when the
+    /// general solver conservatively classifies its non-identity relation as
+    /// indeterminate. Direct conformance resolution has the stronger
+    /// canonical-normal-form matcher needed to decide that case, so both
+    /// expression coercion and overload-result comparison must admit the same
+    /// exact declared conversion. If no declaration applies, the original
+    /// indeterminacy remains authoritative rather than becoming a refutation.
+    fn prepare_user_defined_checked_type_fallback(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        visibility: ProviderVisibilityContext,
+        source_type: CheckedTypeTerm,
+        expected_type: CheckedTypeTerm,
+        preparation: CoercionPreparation,
+    ) -> CoercionPreparation {
+        let preserve_indeterminate = matches!(&preparation, CoercionPreparation::Indeterminate);
+        let should_probe = matches!(
+            &preparation,
+            CoercionPreparation::Refuted | CoercionPreparation::Indeterminate
+        );
+        if !should_probe {
+            return preparation;
+        }
+
+        let fallback = self.prepare_user_defined_checked_types(
+            parent_root,
+            visibility,
+            source_type,
+            expected_type,
+        );
+        if preserve_indeterminate && matches!(fallback, CoercionPreparation::Refuted) {
+            preparation
+        } else {
+            fallback
+        }
     }
 
     /// Probes only `Source: ImplicitlyConvertibleTo<Destination>`.
