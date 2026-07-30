@@ -28,6 +28,7 @@
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{ExpressionSyntax, InfixOperatorSequenceExpressionSyntax};
+use lace_target::{LaceIntegerLayout, TargetDescription};
 
 use super::{
     implicit_conversions::{
@@ -35,10 +36,7 @@ use super::{
         DirectImplicitConversionResolution, KnownImplicitConversionPath,
         PreparedDirectImplicitConversion,
     },
-    integer_literals::{
-        decode_int32_literal_value, decode_integer_literal_magnitude, Int32LiteralDecodeError,
-        IntegerLiteralMagnitudeError,
-    },
+    integer_literals::{decode_signed_integer_literal_value, IntegerLiteralMagnitudeError},
     operator_association::{associate_infix_operator_sequence, AssociatedInfixExpression},
     overload::{
         DeferredCall, DeferredOverloadSet, InfixOperatorCallSource, OperatorCallEnvironment,
@@ -54,6 +52,172 @@ use super::{
     HIRUnitExpression, ProviderVisibilityContext, SemanticChecker, TargetIntegerLiteralContract,
     TypeConvertibilityClassification, TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
 };
+
+/// Exact integer range selected by contextual semantic meaning.
+///
+/// The context is chosen from authenticated type identity before a decoded
+/// mathematical value is admitted to HIR. Ordinary Lace `Int` deliberately
+/// carries optional target evidence here: a malformed source spelling still
+/// owns the first diagnostic even on a target whose Lace layout is unavailable.
+#[derive(Clone, Copy)]
+enum IntegerLiteralRangeContext {
+    Int32,
+    Int { layout: Option<LaceIntegerLayout> },
+    Target(TargetIntegerLiteralContract),
+}
+
+impl IntegerLiteralRangeContext {
+    /// Explains why the source magnitude cannot enter the compiler carrier.
+    ///
+    /// Current `Int32`, Lace `Int`, and target-carrier widths fit inside
+    /// `i128`, so an overflow is also outside their contextual ranges. A future
+    /// wider carrier instead receives an honest compiler-capability diagnostic.
+    fn carrier_overflow_failure(
+        self,
+        target: TargetDescription,
+        is_negative: bool,
+    ) -> IntegerLiteralFailure {
+        match self {
+            Self::Int32 => IntegerLiteralFailure::outside_int32_range(),
+            Self::Int {
+                layout: Some(layout),
+            } => IntegerLiteralFailure::outside_int_range(target, layout),
+            Self::Target(contract) => {
+                IntegerLiteralFailure::outside_target_range(target, contract, is_negative)
+            }
+            Self::Int { layout: None } => IntegerLiteralFailure::compiler_carrier_overflow(),
+        }
+    }
+
+    /// Applies the selected contextual range to one decoded mathematical value.
+    fn admit(
+        self,
+        target: TargetDescription,
+        value: i128,
+        is_negative: bool,
+    ) -> Result<i128, IntegerLiteralFailure> {
+        match self {
+            Self::Int32 => i32::try_from(value)
+                .map(i128::from)
+                .map_err(|_| IntegerLiteralFailure::outside_int32_range()),
+            Self::Int {
+                layout: Some(layout),
+            } if layout.contains_i128(value) => Ok(value),
+            Self::Int {
+                layout: Some(layout),
+            } => Err(IntegerLiteralFailure::outside_int_range(target, layout)),
+            Self::Int { layout: None } => Err(IntegerLiteralFailure::missing_int_layout()),
+            Self::Target(contract) if contract.layout().contains_i128(value) => Ok(value),
+            Self::Target(contract) => Err(IntegerLiteralFailure::outside_target_range(
+                target,
+                contract,
+                is_negative,
+            )),
+        }
+    }
+}
+
+/// Reader-facing failure produced before integer HIR publication.
+///
+/// Keeping messages and notes in one representation prevents source decoding
+/// and range admission from drifting into subtly different diagnostics for the
+/// same contextual contract.
+struct IntegerLiteralFailure {
+    message: String,
+    label: String,
+    note: Option<String>,
+}
+
+impl IntegerLiteralFailure {
+    fn invalid_spelling() -> Self {
+        Self {
+            message: "invalid integer literal spelling".to_owned(),
+            label: "this literal does not follow Lace's radix and separator rules".to_owned(),
+            note: None,
+        }
+    }
+
+    fn compiler_carrier_overflow() -> Self {
+        Self {
+            message: "integer literal exceeds the compiler's current mathematical carrier"
+                .to_owned(),
+            label: "this integer cannot yet be represented for range checking".to_owned(),
+            note: None,
+        }
+    }
+
+    fn missing_int_layout() -> Self {
+        Self {
+            message: "the selected target has no audited Lace `Int` layout".to_owned(),
+            label: "this default `Int` literal cannot be checked for the selected target"
+                .to_owned(),
+            note: None,
+        }
+    }
+
+    fn outside_int32_range() -> Self {
+        Self {
+            message: "integer literal is outside the `Int32` range".to_owned(),
+            label: "this literal cannot be represented as `Int32`".to_owned(),
+            note: None,
+        }
+    }
+
+    fn outside_int_range(target: TargetDescription, layout: LaceIntegerLayout) -> Self {
+        Self {
+            message: "integer literal is outside the `Int` range".to_owned(),
+            label: "this literal cannot be represented as `Int`".to_owned(),
+            note: Some(format!(
+                "the selected target `{}` gives Lace `Int` a signed {}-bit layout",
+                target.configuration(),
+                layout.bit_width(),
+            )),
+        }
+    }
+
+    fn outside_target_range(
+        target: TargetDescription,
+        contract: TargetIntegerLiteralContract,
+        is_negative: bool,
+    ) -> Self {
+        let qualified_name = contract.carrier().qualified_name();
+        let maximum = if is_negative {
+            None
+        } else {
+            contract.maximum_non_negative_magnitude()
+        };
+        let note = maximum
+            .map(|maximum| {
+                format!(
+                    "on target `{}`, non-negative `{qualified_name}` literal magnitudes may not exceed {maximum}",
+                    target.configuration(),
+                )
+            })
+            .unwrap_or_else(|| {
+                format!(
+                    "the selected `{qualified_name}` carrier has a {}-bit ABI layout on target `{}`",
+                    contract.layout().bit_width(),
+                    target.configuration(),
+                )
+            });
+        Self {
+            message: format!("integer literal is outside the `{qualified_name}` range"),
+            label: format!("this literal cannot be represented as `{qualified_name}`"),
+            note: Some(note),
+        }
+    }
+
+    /// Forms the sole structured diagnostic for this failed source literal.
+    fn into_diagnostic(self, span: Span) -> Diagnostic {
+        let diagnostic =
+            Diagnostic::new(Severity::Error, self.message, Label::new(span, self.label));
+        if let Some(note) = self.note {
+            diagnostic.with_note(note)
+        } else {
+            diagnostic
+        }
+    }
+}
 
 /// Checked expression meaning retained until its inference island is solved.
 ///
@@ -220,7 +384,11 @@ pub(super) enum DeferredExpression {
     },
     /// An integer literal waiting for a contextual integer type or defaulting
     /// to Lace's platform integer type during synthesis.
-    Integer { span: Span, text: String },
+    Integer {
+        span: Span,
+        magnitude_text: String,
+        is_negative: bool,
+    },
     /// A string literal waiting for the future bootstrap `String` type.
     String {
         span: Span,
@@ -415,7 +583,18 @@ impl<'syntax> SemanticChecker<'syntax> {
             ExpressionSyntax::IntegerLiteral(expression) => {
                 PrecheckedExpression::Deferred(DeferredExpression::Integer {
                     span: expression.span(),
-                    text: expression.token().text().to_owned(),
+                    magnitude_text: expression.token().text().to_owned(),
+                    is_negative: false,
+                })
+            }
+            ExpressionSyntax::PrefixOperator(expression) => {
+                let ExpressionSyntax::IntegerLiteral(literal) = expression.operand() else {
+                    unreachable!("the parser admits prefix minus only before an integer literal")
+                };
+                PrecheckedExpression::Deferred(DeferredExpression::Integer {
+                    span: expression.span(),
+                    magnitude_text: literal.token().text().to_owned(),
+                    is_negative: true,
                 })
             }
             ExpressionSyntax::BooleanLiteral(expression) => {
@@ -1248,7 +1427,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 )
             }
             (
-                PrecheckedExpression::Deferred(DeferredExpression::Integer { span, text }),
+                PrecheckedExpression::Deferred(DeferredExpression::Integer {
+                    span,
+                    magnitude_text,
+                    is_negative,
+                }),
                 PreparedCoercion::IntegerLiteral {
                     checked_type,
                     target_contract,
@@ -1256,7 +1439,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             ) => self.materialize_integer_literal(
                 inference_root,
                 span,
-                text,
+                magnitude_text,
+                is_negative,
                 checked_type,
                 target_contract,
             ),
@@ -1614,18 +1798,21 @@ impl<'syntax> SemanticChecker<'syntax> {
                 span,
                 element_type_question,
             },
-            PrecheckedExpression::Deferred(DeferredExpression::Integer { span, text }) => {
-                CheckedExpressionDraft::durable(
-                    owner,
-                    self.materialize_integer_literal(
-                        inference_root,
-                        span,
-                        text,
-                        self.types.int(),
-                        None,
-                    ),
-                )
-            }
+            PrecheckedExpression::Deferred(DeferredExpression::Integer {
+                span,
+                magnitude_text,
+                is_negative,
+            }) => CheckedExpressionDraft::durable(
+                owner,
+                self.materialize_integer_literal(
+                    inference_root,
+                    span,
+                    magnitude_text,
+                    is_negative,
+                    self.types.int(),
+                    None,
+                ),
+            ),
             PrecheckedExpression::Deferred(DeferredExpression::String { span, .. }) => {
                 self.emit_inference_diagnostic(
                     inference_root,
@@ -1676,126 +1863,70 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    /// Decodes and validates one source magnitude before publishing checked HIR.
+    /// Completes one source integer through four explicit semantic phases.
     ///
-    /// The caller supplies either built-in integer meaning or the authenticated
-    /// target contract captured by coercion preparation. Checked HIR stores the
-    /// positive magnitude as `i128`; target range checking nevertheless follows
-    /// the selected ABI layout exactly, including unsigned `C.Size`. A failure
-    /// emits exactly one selected-type diagnostic and returns a typed error so
-    /// neither this statement nor downstream lowering produces a cascade.
+    /// First authenticated type identity selects the contextual range. Source
+    /// decoding then produces a signed mathematical value without publishing
+    /// HIR. Range admission validates that value against the selected Lace or
+    /// foreign contract. Only a successful value reaches HIR publication;
+    /// either earlier failure emits one diagnostic and publishes a typed error
+    /// expression so downstream stages cannot observe unchecked integer data.
     ///
     fn materialize_integer_literal(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         span: Span,
-        text: String,
+        magnitude_text: String,
+        is_negative: bool,
         checked_type: CheckedTypeTerm,
         target_contract: Option<TargetIntegerLiteralContract>,
     ) -> HIRExpression {
-        let is_int32 = self.types.is_builtin(checked_type, BuiltinType::Int32);
-        assert!(
-            is_int32
-                || self.types.is_builtin(checked_type, BuiltinType::Int)
-                || target_contract.is_some(),
-            "contextual integer materialization receives authenticated integer meaning",
-        );
-
-        let value = if let Some(contract) = target_contract {
-            let qualified_name = contract.carrier().qualified_name();
-            let maximum = contract.maximum_non_negative_magnitude();
-            match decode_integer_literal_magnitude(&text) {
-                Ok(value) if maximum.is_some_and(|maximum| value > maximum) => Err((
-                    format!("integer literal is outside the `{qualified_name}` range"),
-                    format!("this literal cannot be represented as `{qualified_name}`"),
-                    Some(format!(
-                        "on target `{}`, non-negative `{qualified_name}` literal magnitudes may not exceed {}",
-                        self.target_description.configuration(),
-                        maximum.expect("the range guard established a maximum"),
-                    )),
-                )),
-                Ok(value) => Ok(value),
-                Err(IntegerLiteralMagnitudeError::InvalidSpelling) => Err((
-                    "invalid integer literal spelling".to_owned(),
-                    "this literal does not follow Lace's radix and separator rules".to_owned(),
-                    None,
-                )),
-                Err(IntegerLiteralMagnitudeError::ExceedsPrototypeCarrier)
-                    if maximum.is_some() =>
-                {
-                    Err((
-                        format!("integer literal is outside the `{qualified_name}` range"),
-                        format!("this literal cannot be represented as `{qualified_name}`"),
-                        Some(format!(
-                            "on target `{}`, non-negative `{qualified_name}` literal magnitudes may not exceed {}",
-                            self.target_description.configuration(),
-                            maximum.expect("this branch requires a finite i128 maximum"),
-                        )),
-                    ))
-                }
-                Err(IntegerLiteralMagnitudeError::ExceedsPrototypeCarrier) => {
-                    let signedness = match contract.layout().signedness() {
-                        lace_target::IntegerSignedness::Signed => "signed",
-                        lace_target::IntegerSignedness::Unsigned => "unsigned",
-                    };
-                    Err((
-                        format!(
-                            "`{qualified_name}` integer literal magnitude exceeds compiler capability"
-                        ),
-                        "checked HIR cannot yet retain or range-check this positive magnitude"
-                            .to_owned(),
-                        Some(format!(
-                            "the selected `{qualified_name}` carrier has a {signedness} {}-bit ABI layout on target `{}`; exact representability requires a wider compiler magnitude",
-                            contract.layout().bit_width(),
-                            self.target_description.configuration(),
-                        )),
-                    ))
-                }
-            }
-        } else if is_int32 {
-            match decode_int32_literal_value(&text) {
-                Ok(value) => Ok(i128::from(value)),
-                Err(Int32LiteralDecodeError::InvalidSpelling) => Err((
-                    "invalid integer literal spelling".to_owned(),
-                    "this literal does not follow Lace's radix and separator rules".to_owned(),
-                    None,
-                )),
-                Err(Int32LiteralDecodeError::OutsideInt32Range) => Err((
-                    "integer literal is outside the `Int32` range".to_owned(),
-                    "this literal cannot be represented as `Int32`".to_owned(),
-                    None,
-                )),
-            }
+        // Phase 1: select range authority from already-authenticated meaning.
+        let range_context = if let Some(contract) = target_contract {
+            IntegerLiteralRangeContext::Target(contract)
+        } else if self.types.is_builtin(checked_type, BuiltinType::Int32) {
+            IntegerLiteralRangeContext::Int32
         } else {
-            match decode_integer_literal_magnitude(&text) {
-                Ok(value) => Ok(value),
-                Err(IntegerLiteralMagnitudeError::InvalidSpelling) => Err((
-                    "invalid integer literal spelling".to_owned(),
-                    "this literal does not follow Lace's radix and separator rules".to_owned(),
-                    None,
-                )),
-                Err(IntegerLiteralMagnitudeError::ExceedsPrototypeCarrier) => Err((
-                    "integer literal exceeds the prototype representation range".to_owned(),
-                    "this default `Int` literal is too large for the compiler".to_owned(),
-                    None,
-                )),
+            assert!(
+                self.types.is_builtin(checked_type, BuiltinType::Int),
+                "contextual integer materialization receives authenticated integer meaning",
+            );
+            IntegerLiteralRangeContext::Int {
+                layout: self
+                    .target_description
+                    .lace_data_layout()
+                    .map(|layout| layout.int()),
             }
         };
+
+        // Phases 2 and 3: decode source, then admit it to the contextual range.
+        let decoded =
+            decode_signed_integer_literal_value(&magnitude_text, is_negative).map_err(|error| {
+                match error {
+                    IntegerLiteralMagnitudeError::InvalidSpelling => {
+                        IntegerLiteralFailure::invalid_spelling()
+                    }
+                    IntegerLiteralMagnitudeError::ExceedsPrototypeCarrier => {
+                        range_context.carrier_overflow_failure(self.target_description, is_negative)
+                    }
+                }
+            });
+        let value = decoded
+            .and_then(|value| range_context.admit(self.target_description, value, is_negative));
         let value = match value {
             Ok(value) => value,
-            Err((message, label, note)) => {
-                let diagnostic = Diagnostic::new(Severity::Error, message, Label::new(span, label));
-                let diagnostic = if let Some(note) = note {
-                    diagnostic.with_note(note)
-                } else {
-                    diagnostic
-                };
-                self.emit_inference_diagnostic(inference_root, diagnostic);
-
+            Err(failure) => {
+                self.emit_inference_diagnostic(inference_root, failure.into_diagnostic(span));
                 return HIRExpression::Error(HIRErrorExpression::new(span, checked_type));
             }
         };
 
+        // Phase 4: only a decoded and range-proven value enters checked HIR.
+        let text = if is_negative {
+            format!("-{magnitude_text}")
+        } else {
+            magnitude_text
+        };
         HIRExpression::IntegerLiteral(HIRIntegerLiteralExpression {
             span,
             text,
@@ -1906,7 +2037,8 @@ mod tests {
         let span = test_span("42");
         let expression = PrecheckedExpression::Deferred(DeferredExpression::Integer {
             span,
-            text: "42".to_owned(),
+            magnitude_text: "42".to_owned(),
+            is_negative: false,
         });
         let root = begin_test_root(&mut checker);
         let draft = checker.synthesize_expression(&root, expression);

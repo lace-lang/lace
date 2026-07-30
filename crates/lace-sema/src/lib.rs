@@ -286,7 +286,10 @@ use control_flow::HIRControlTransferTargetAllocator;
 use declarations::DeclarationSyntaxDomain;
 use elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression};
 use implicit_conversions::{ImplicitConversionGraph, ImplicitConversionSearchSession};
-use integer_literals::{decode_int32_literal_value, Int32LiteralDecodeError};
+use integer_literals::{
+    decode_int32_literal_value, decode_signed_integer_literal_value, Int32LiteralDecodeError,
+    IntegerLiteralMagnitudeError,
+};
 use local_scope::{
     ActiveLocalAssignmentResolution, ActiveLocalResolution, ActiveLocalTypeShadow,
     FutureLocalBinding, LocalBindingEnvironment, LocalBindingIdentityAllocator,
@@ -300,6 +303,7 @@ use overload::{
 use solver::{
     ActiveInferenceRoot, InferenceRootBoundary, InferenceRootClosureReason, SolvedInferenceRoot,
 };
+use specialization::SourceSpecializationArgument;
 use type_presentation::NominalTypePresentation;
 
 use std::collections::{HashMap, HashSet};
@@ -2625,12 +2629,12 @@ impl HIRErrorExpression {
 /// HIR for a checked integer literal.
 ///
 /// Semantic checking retains the source spelling for diagnostics and dumps,
-/// while `value` is the decoded positive magnitude consumed by lowering. An
-/// `Int32` value is proven against its language bound; an authenticated target
-/// integer is proven against the selected ABI layout; an unsealed Lace `Int`
-/// is proven only to fit the prototype's `i128` carrier. Keeping the canonical
-/// checked type beside the magnitude prevents later phases from reparsing text
-/// or rediscovering which boundary applied.
+/// while `value` is the decoded signed mathematical value consumed by lowering.
+/// An `Int32` value is proven against its language bound; ordinary Lace `Int`
+/// is proven against the independently audited language data layout; and an
+/// authenticated foreign target integer is proven against its ABI layout.
+/// Keeping the canonical checked type beside the value prevents later phases
+/// from reparsing text or rediscovering which boundary applied.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRIntegerLiteralExpression {
@@ -2839,9 +2843,8 @@ impl HIRIntegerLiteralExpression {
 
     /// Returns the decoded value accepted for this literal's checked type.
     ///
-    /// `Int32` and authenticated target integers have passed their respective
-    /// semantic range contracts. The representation of Lace `Int` is not yet
-    /// sealed, so its values have passed only the prototype `i128` HIR bound.
+    /// `Int32`, target-selected Lace `Int`, and authenticated foreign target
+    /// integers have passed their respective semantic range contracts.
     ///
     pub fn value(&self) -> i128 {
         self.value
@@ -9777,25 +9780,20 @@ impl<'syntax> SemanticChecker<'syntax> {
             return self.types.error();
         }
 
-        // Increment one admits type-valued nominal arguments. Resolving each
-        // through the recursive type grammar gives value arguments a precise
-        // category diagnostic rather than silently treating them as types.
-        let checked_arguments = application
-            .arguments()
-            .iter()
-            .map(|argument| self.resolve_type_expression(inference_root, argument, environment))
-            .collect::<Vec<_>>();
-        if checked_arguments
-            .iter()
-            .any(|argument| argument.contains_error())
-        {
-            return self.types.error();
+        // Source arguments remain candidate-independent until the nominal
+        // telescope provides each exact slot. This admits contextual signed
+        // integers and rigid value-parameter forwarding without weakening the
+        // recursive type-expression path used by type-valued arguments.
+        let mut arguments = Vec::with_capacity(application.arguments().len());
+        for argument in application.arguments() {
+            let Some(argument) =
+                self.pre_check_nominal_generic_argument(inference_root, argument, environment)
+            else {
+                return self.types.error();
+            };
+            arguments.push(argument);
         }
-        let arguments = checked_arguments
-            .iter()
-            .map(|argument| SpecializationArgument::CompileTime(argument.as_compile_time_term()))
-            .collect::<Vec<_>>();
-        let prepared = match specialization::prepare_generic_specialization_with_signature(
+        let prepared = match specialization::prepare_source_generic_specialization_with_signature(
             self.specialization_context(),
             generic,
             &signature,
@@ -9855,6 +9853,66 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .intern_enum_type(selection, canonical_name, &mut self.compile_time_terms)
             }
         }
+    }
+
+    /// Crosses one nominal generic argument into contextual source meaning.
+    ///
+    /// A rigid generic value is already a checked compile-time term even when
+    /// it does not denote a type. Other non-integer arguments continue through
+    /// recursive type resolution, preserving the type grammar's established
+    /// diagnostics and qualified-name behavior.
+    fn pre_check_nominal_generic_argument(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &ExpressionSyntax,
+        environment: TypeExpressionResolutionEnvironment<'_>,
+    ) -> Option<SourceSpecializationArgument> {
+        if matches!(
+            expression.unparenthesized(),
+            ExpressionSyntax::IntegerLiteral(_) | ExpressionSyntax::PrefixOperator(_)
+        ) {
+            let value = self.decode_source_signed_integer(inference_root, expression)?;
+            let int_layout = self
+                .target_description
+                .lace_data_layout()
+                .map(|layout| layout.int());
+            return Some(SourceSpecializationArgument::SignedInteger { value, int_layout });
+        }
+
+        if let ExpressionSyntax::Identifier(identifier) = expression.unparenthesized() {
+            if let NameLookup::Unique(candidate) = self
+                .declarations
+                .lookup(environment.starting_scope(), identifier.name().text())
+            {
+                if matches!(
+                    self.declarations
+                        .content(candidate.declaration().content())
+                        .map(DeclContent::kind),
+                    Some(DeclContentKind::GenericParameter(_))
+                ) {
+                    let parameter = environment
+                        .generic_parameters()
+                        .iter()
+                        .find(|parameter| {
+                            parameter.declaration().content()
+                                == candidate.declaration().content()
+                        })
+                        .expect(
+                            "a visible nominal type argument parameter belongs to its rigid environment",
+                        );
+                    return Some(SourceSpecializationArgument::Resolved(
+                        SpecializationArgument::CompileTime(parameter.term()),
+                    ));
+                }
+            }
+        }
+
+        let checked_type = self.resolve_type_expression(inference_root, expression, environment);
+        (!checked_type.contains_error()).then(|| {
+            SourceSpecializationArgument::Resolved(SpecializationArgument::CompileTime(
+                checked_type.as_compile_time_term(),
+            ))
+        })
     }
 
     /// Returns the source identity wrapped by one generic declaration, if any.
@@ -11063,7 +11121,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "empty array literals in type annotations are not implemented yet",
                 "the syntax is valid, but this collection literal does not denote a type here",
             ),
-            ExpressionSyntax::IntegerLiteral(_) => (
+            ExpressionSyntax::IntegerLiteral(_) | ExpressionSyntax::PrefixOperator(_) => (
                 "expected a type, found an integer literal",
                 "this concrete value does not denote a type",
             ),
@@ -13591,7 +13649,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 _ => None,
             });
             let Some(argument) =
-                self.pre_check_compile_time_argument(inference_root, argument, environment)
+                self.pre_check_source_generic_argument(inference_root, argument, environment)
             else {
                 return PrecheckedExpression::Checked(HIRExpression::Error(
                     HIRErrorExpression::new(call.span(), self.types.error()),
@@ -13639,6 +13697,89 @@ impl<'syntax> SemanticChecker<'syntax> {
         ))))
     }
 
+    /// Preserves a source generic argument until its candidate slot is known.
+    ///
+    /// Integer spellings cross syntax once but remain mathematical values.
+    /// Candidate preparation later materializes that value as exact `Int` or
+    /// `Int32` knowledge. Every other supported compile-time expression keeps
+    /// the existing checked-term path.
+    fn pre_check_source_generic_argument(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &ExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Option<SourceSpecializationArgument> {
+        if matches!(
+            expression.unparenthesized(),
+            ExpressionSyntax::IntegerLiteral(_) | ExpressionSyntax::PrefixOperator(_)
+        ) {
+            let value = self.decode_source_signed_integer(inference_root, expression)?;
+            let int_layout = self
+                .target_description
+                .lace_data_layout()
+                .map(|layout| layout.int());
+            return Some(SourceSpecializationArgument::SignedInteger { value, int_layout });
+        }
+
+        self.pre_check_compile_time_argument(inference_root, expression, environment)
+            .map(SourceSpecializationArgument::Resolved)
+    }
+
+    /// Decodes the exact integer and prefix-minus source forms.
+    ///
+    /// `None` means either that the expression is not an integer form or that a
+    /// malformed/out-of-carrier spelling already received its sole diagnostic.
+    /// Callers distinguish the former by inspecting the syntax before using
+    /// this operation as an exclusive category test.
+    fn decode_source_signed_integer(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &ExpressionSyntax,
+    ) -> Option<i128> {
+        let (literal, is_negative) = match expression.unparenthesized() {
+            ExpressionSyntax::IntegerLiteral(literal) => (literal, false),
+            ExpressionSyntax::PrefixOperator(prefix) => {
+                let ExpressionSyntax::IntegerLiteral(literal) = prefix.operand() else {
+                    unreachable!("the parser admits prefix minus only before an integer literal")
+                };
+                (literal, true)
+            }
+            _ => return None,
+        };
+
+        match decode_signed_integer_literal_value(literal.token().text(), is_negative) {
+            Ok(value) => Some(value),
+            Err(IntegerLiteralMagnitudeError::InvalidSpelling) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "invalid integer literal spelling",
+                        Label::new(
+                            literal.span(),
+                            "this literal does not follow Lace's radix and separator rules",
+                        ),
+                    ),
+                );
+                None
+            }
+            Err(IntegerLiteralMagnitudeError::ExceedsPrototypeCarrier) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "integer literal exceeds the compiler's current mathematical carrier",
+                        Label::new(
+                            expression.span(),
+                            "this integer cannot yet be represented for contextual checking",
+                        ),
+                    ),
+                );
+                None
+            }
+        }
+    }
+
     /// Crosses one ordinary source expression into the compile-time category.
     ///
     /// This operation recognizes syntax and declaration meaning, while the
@@ -13676,7 +13817,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             inference_root,
                             Diagnostic::new(
                                 Severity::Error,
-                                "integer generic argument is outside the prototype `Int32` range",
+                                "integer generic argument is outside the `Int32` range",
                                 Label::new(
                                     literal.span(),
                                     "this integer cannot be represented as `Int32`",
@@ -13686,6 +13827,27 @@ impl<'syntax> SemanticChecker<'syntax> {
 
                         return None;
                     }
+                };
+
+                Some(SpecializationArgument::CompileTime(
+                    CompileTimeTerm::Concrete(self.types.int32_value(value)),
+                ))
+            }
+            ExpressionSyntax::PrefixOperator(_) => {
+                let value = self.decode_source_signed_integer(inference_root, expression)?;
+                let Ok(value) = i32::try_from(value) else {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            "integer generic argument is outside the `Int32` range",
+                            Label::new(
+                                expression.span(),
+                                "this integer cannot be represented as `Int32`",
+                            ),
+                        ),
+                    );
+                    return None;
                 };
 
                 Some(SpecializationArgument::CompileTime(
@@ -14092,6 +14254,14 @@ impl<'syntax> SemanticChecker<'syntax> {
     ) {
         let argument_index = match &error {
             GenericSpecializationError::RuntimeOnlyArgument { argument_index, .. }
+            | GenericSpecializationError::ContextualIntegerTypeMismatch {
+                argument_index, ..
+            }
+            | GenericSpecializationError::ContextualIntegerOutOfRange { argument_index, .. }
+            | GenericSpecializationError::ContextualIntegerLayoutUnavailable {
+                argument_index,
+                ..
+            }
             | GenericSpecializationError::ParameterTypeNormalization { argument_index, .. }
             | GenericSpecializationError::PoisonedParameterType { argument_index, .. }
             | GenericSpecializationError::ArgumentNormalization { argument_index, .. }
@@ -14155,6 +14325,80 @@ impl<'syntax> SemanticChecker<'syntax> {
                         .expect("overflow errors identify an argument")
                         .span(),
                     "this addition is outside the range of `Int32`",
+                ),
+            ),
+            GenericSpecializationError::ContextualIntegerTypeMismatch {
+                argument_index,
+                ..
+            } => {
+                let parameter = signature.parameters()[*argument_index];
+                let expected =
+                    format_diagnostic_display(&self.types.display(parameter.declared_type()));
+                if parameter.declared_type() == self.types.type_classifier() {
+                    Diagnostic::new(
+                        Severity::Error,
+                        "expected a type, found an integer literal",
+                        Label::new(
+                            argument
+                                .expect("contextual integer mismatches identify an argument")
+                                .span(),
+                            "this concrete value does not denote a type",
+                        ),
+                    )
+                } else {
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "integer generic argument {} to `{generic_name}` cannot satisfy `{expected}`",
+                            argument_index + 1,
+                        ),
+                        Label::new(
+                            argument
+                                .expect("contextual integer mismatches identify an argument")
+                                .span(),
+                            "integer arguments require an `Int` or `Int32` parameter",
+                        ),
+                    )
+                }
+            }
+            GenericSpecializationError::ContextualIntegerOutOfRange {
+                argument_index,
+                expected_type,
+                ..
+            } => {
+                let expected = if *expected_type == self.types.int().type_id() {
+                    "Int"
+                } else {
+                    debug_assert_eq!(*expected_type, self.types.int32().type_id());
+                    "Int32"
+                };
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "integer generic argument {} to `{generic_name}` is outside the `{expected}` range",
+                        argument_index + 1,
+                    ),
+                    Label::new(
+                        argument
+                            .expect("out-of-range integers identify an argument")
+                            .span(),
+                        format!("this integer cannot be represented as `{expected}`"),
+                    ),
+                )
+            }
+            GenericSpecializationError::ContextualIntegerLayoutUnavailable {
+                argument_index, ..
+            } => Diagnostic::new(
+                Severity::Error,
+                "the selected target has no audited Lace `Int` layout",
+                Label::new(
+                    argument
+                        .expect("unavailable integer layouts identify an argument")
+                        .span(),
+                    format!(
+                        "integer generic argument {} to `{generic_name}` requires target language-layout evidence",
+                        argument_index + 1,
+                    ),
                 ),
             ),
             GenericSpecializationError::ArgumentTypeMismatch {

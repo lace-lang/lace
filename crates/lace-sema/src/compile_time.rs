@@ -59,19 +59,25 @@ impl ConcreteValue {
         }
     }
 
-    /// Creates a concrete value of the built-in signed `Int32` type.
+    /// Creates one concrete signed integer with authenticated semantic type.
     ///
-    /// The type store owns the fact that `type_id` denotes `Int32`; keeping the
-    /// constructor crate-visible prevents external clients from forging that
-    /// relationship while giving normalization an explicit width to enforce.
-    pub(crate) fn signed_integer_32(type_id: TypeID, value: i32) -> Self {
+    /// The type store owns the relationship among `type_id`, `bit_width`, and
+    /// the represented source type. Keeping this constructor crate-visible
+    /// prevents external clients from combining unrelated identities and
+    /// layouts while still giving normalization an explicit width.
+    pub(crate) fn signed_integer(type_id: TypeID, bit_width: u16, value: i128) -> Self {
         Self {
             kind: ConcreteValueKind::SignedInteger(SignedIntegerValue {
                 type_id,
-                bit_width: 32,
-                value: i128::from(value),
+                bit_width,
+                value,
             }),
         }
+    }
+
+    /// Creates a concrete value of the built-in signed `Int32` type.
+    pub(crate) fn signed_integer_32(type_id: TypeID, value: i32) -> Self {
+        Self::signed_integer(type_id, 32, i128::from(value))
     }
 
     pub(crate) fn protocol_constructor(constructor: ProtocolConstructorID) -> Self {

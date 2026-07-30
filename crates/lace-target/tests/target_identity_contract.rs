@@ -1,9 +1,11 @@
 //! Public contracts for target identity and description resolution.
 //!
 //! A request identity remains stable independently of resolution. The resolved
-//! description then either supplies one audited, self-consistent foreign ABI
-//! inventory or explicitly supplies none; no test derives those facts from
-//! Rust type layouts.
+//! description independently publishes ordinary Lace data-layout evidence and
+//! foreign ABI inventories. The audited host makes both available without
+//! conflating their authority; an unaudited host explicitly supplies neither.
+//! No test derives either inventory from Rust type layouts, pointer width, or
+//! equality between Lace and foreign scalar facts.
 
 use lace_target::{
     resolve_target, ForeignCallingConvention, IntegerSignedness, Target, TargetConfiguration,
@@ -15,10 +17,27 @@ fn host_identity_has_a_stable_compiler_neutral_name() {
 }
 
 #[test]
-fn resolved_host_publishes_one_self_consistent_capability_inventory() {
+fn resolved_host_publishes_independent_language_and_foreign_inventories() {
     let description = resolve_target(Target::Host);
 
     assert_eq!(description.target(), Target::Host);
+    match description.configuration() {
+        TargetConfiguration::X86_64LinuxGNU => {
+            let lace = description
+                .lace_data_layout()
+                .expect("the audited host should publish ordinary Lace layout facts");
+            assert_eq!(lace.int().bit_width(), 64);
+            assert_eq!(lace.int().alignment_in_bytes(), 8);
+            assert!(lace.int().contains_i128(i128::from(i64::MIN)));
+            assert!(lace.int().contains_i128(i128::from(i64::MAX)));
+            assert!(!lace.int().contains_i128(i128::from(i64::MIN) - 1));
+            assert!(!lace.int().contains_i128(i128::from(i64::MAX) + 1));
+        }
+        TargetConfiguration::OtherHost { .. } => {
+            assert_eq!(description.lace_data_layout(), None);
+        }
+    }
+
     let Some(c) = description.c_abi() else {
         assert!(matches!(
             description.configuration(),

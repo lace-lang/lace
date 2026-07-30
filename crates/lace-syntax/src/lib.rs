@@ -3515,6 +3515,12 @@ pub enum ExpressionSyntax {
     BooleanLiteral(BooleanLiteralExpressionSyntax),
     /// A string literal expression.
     StringLiteral(LiteralExpressionSyntax),
+    /// The source primitive `-` applied directly to an integer literal.
+    ///
+    /// The sign remains a distinct token in the CST.  Semantic checking, not
+    /// lexing, combines it with the magnitude under the type expected at the
+    /// use site.
+    PrefixOperator(Box<PrefixOperatorExpressionSyntax>),
     /// An identifier expression.
     Identifier(IdentifierExpressionSyntax),
     /// A function-call expression.
@@ -3550,6 +3556,7 @@ impl ExpressionSyntax {
             ExpressionSyntax::IntegerLiteral(expression)
             | ExpressionSyntax::StringLiteral(expression) => expression.span(),
             ExpressionSyntax::BooleanLiteral(expression) => expression.span(),
+            ExpressionSyntax::PrefixOperator(expression) => expression.span(),
             ExpressionSyntax::Identifier(expression) => expression.span(),
             ExpressionSyntax::Call(expression) => expression.span(),
             ExpressionSyntax::UnsafeCall(expression) => expression.span(),
@@ -4032,6 +4039,38 @@ impl EmptyArrayLiteralExpressionSyntax {
     /// Returns the closing `]` token.
     pub fn right_bracket(&self) -> &SyntaxToken {
         &self.right_bracket
+    }
+}
+
+/// Concrete syntax for the narrow source-level prefix primitive.
+///
+/// General prefix-operator lookup remains outside the current executable
+/// subset. This node represents only the standard `-` token immediately
+/// followed by an integer literal.  Keeping the operator and magnitude
+/// separate is essential for asymmetric signed ranges: the magnitude in the
+/// spelling of the minimum signed value is one greater than the largest
+/// positive value of the same type.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrefixOperatorExpressionSyntax {
+    span: Span,
+    operator: SyntaxToken,
+    operand: ExpressionSyntax,
+}
+
+impl PrefixOperatorExpressionSyntax {
+    /// Returns the source span from the operator through its operand.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the exact source operator token.
+    pub fn operator(&self) -> &SyntaxToken {
+        &self.operator
+    }
+
+    /// Returns the unsigned integer-literal operand.
+    pub fn operand(&self) -> &ExpressionSyntax {
+        &self.operand
     }
 }
 
@@ -8162,6 +8201,26 @@ impl<'code> Parser<'code> {
                 }
             }
             Some(TokenKind::Operator) => match self.current_operator_fixity() {
+                Some(OperatorFixity::Prefix) if self.current_token_text() == Some("-") => {
+                    let operator = self.consume_current_token()?;
+                    if self.current_token_kind() != Some(&TokenKind::IntegerLiteral) {
+                        return Err(self.error_at_span(
+                            operator.span(),
+                            "prefix operator expressions are not implemented yet",
+                            "this operator has prefix fixity",
+                        ));
+                    }
+                    let token = self.consume_current_token()?;
+                    let operand =
+                        ExpressionSyntax::IntegerLiteral(LiteralExpressionSyntax { token });
+                    Ok(ExpressionSyntax::PrefixOperator(Box::new(
+                        PrefixOperatorExpressionSyntax {
+                            span: span_between(operator.span(), operand.span()),
+                            operator,
+                            operand,
+                        },
+                    )))
+                }
                 Some(OperatorFixity::Prefix)
                     if self.expression_parse_purpose
                         == ExpressionParsePurpose::GenericApplicationProbe =>

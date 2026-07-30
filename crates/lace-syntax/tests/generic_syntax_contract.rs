@@ -174,6 +174,28 @@ fn generic_application_preserves_type_value_and_empty_argument_lists() {
 }
 
 #[test]
+fn generic_application_preserves_a_contextual_signed_integer_argument() {
+    let module = parse_module("alias Previous = Offset<-1>\n");
+    let [DeclarationSyntax::Alias(alias)] = module.declarations() else {
+        panic!("the module should contain one alias");
+    };
+    let ExpressionSyntax::GenericApplication(application) = alias.value() else {
+        panic!("the alias should preserve a generic application");
+    };
+    let [ExpressionSyntax::PrefixOperator(argument)] = application.arguments() else {
+        panic!("the generic argument should preserve standard prefix-minus syntax");
+    };
+    let ExpressionSyntax::IntegerLiteral(magnitude) = argument.operand() else {
+        panic!("the signed argument should retain its unsigned magnitude token");
+    };
+
+    assert_eq!(application.left_angle().text(), "<");
+    assert_eq!(argument.operator().text(), "-");
+    assert_eq!(magnitude.token().text(), "1");
+    assert_eq!(application.right_angle().text(), ">");
+}
+
+#[test]
 fn contextual_closer_leaves_adjacent_punctuation_for_the_enclosing_construct() {
     let module = parse_module("alias Element: Factory<Type>=Int32\n");
     let [DeclarationSyntax::Alias(alias)] = module.declarations() else {

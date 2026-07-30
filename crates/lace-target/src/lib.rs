@@ -9,12 +9,13 @@
 //! before environment or semantic resolution begins.
 //!
 //! A **target description** is compiler-neutral evidence about that selected
-//! target. It records the concrete target configuration and only the ABI facts
-//! early compiler stages have a present need to inspect. The initial
-//! description covers C and POSIX scalar carriers, opaque pointers, and the C
-//! calling convention on the audited x86-64 GNU/Linux LP64 host configuration.
-//! Absence of one of those descriptions is an explicit capability result, not
-//! permission for a client to substitute Rust layouts or LLVM types.
+//! target. It records the concrete target configuration, Lace's target-selected
+//! data layout, and only the foreign-ABI facts early compiler stages have a
+//! present need to inspect. The initial description covers Lace `Int`, C and
+//! POSIX scalar carriers, opaque pointers, and the C calling convention on the
+//! audited x86-64 GNU/Linux LP64 host configuration. Absence of one of those
+//! descriptions is an explicit capability result, not permission for a client
+//! to substitute Rust layouts or LLVM types.
 //!
 //! # Backend boundary
 //!
@@ -248,6 +249,72 @@ pub enum IntegerSignedness {
     Unsigned,
 }
 
+/// Physical facts for Lace's target-selected signed integer type.
+///
+/// Width is measured in bits and alignment in bytes. This language layout is
+/// intentionally a different type from [`ABIIntegerLayout`]: equal numeric
+/// facts do not grant Lace `Int` a C or POSIX ABI identity. Construction
+/// remains private so clients cannot manufacture target authority.
+///
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LaceIntegerLayout {
+    bit_width: u16,
+    alignment_in_bytes: u16,
+}
+
+impl LaceIntegerLayout {
+    const fn new(bit_width: u16, alignment_in_bytes: u16) -> Self {
+        Self {
+            bit_width,
+            alignment_in_bytes,
+        }
+    }
+
+    /// Returns the storage width in bits.
+    ///
+    pub const fn bit_width(self) -> u16 {
+        self.bit_width
+    }
+
+    /// Returns the required target alignment in bytes.
+    ///
+    pub const fn alignment_in_bytes(self) -> u16 {
+        self.alignment_in_bytes
+    }
+
+    /// Returns whether one mathematical compiler integer fits this layout.
+    ///
+    pub const fn contains_i128(self, value: i128) -> bool {
+        if self.bit_width == 0 {
+            return false;
+        }
+        if self.bit_width >= 128 {
+            return true;
+        }
+        let limit = 1_i128 << (self.bit_width - 1);
+        value >= -limit && value < limit
+    }
+}
+
+/// Target-selected physical facts for ordinary Lace data.
+///
+/// This first inventory contains only `Int`. The enclosing type keeps language
+/// data layout separate from foreign ABIs as more ordinary Lace carriers
+/// become target-resolved.
+///
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LaceDataLayout {
+    int: LaceIntegerLayout,
+}
+
+impl LaceDataLayout {
+    /// Returns the target layout of Lace's platform-default signed `Int`.
+    ///
+    pub const fn int(self) -> LaceIntegerLayout {
+        self.int
+    }
+}
+
 /// Physical facts for one target-owned ABI integer carrier.
 ///
 /// Width is measured in bits and alignment in bytes. Construction remains
@@ -406,6 +473,7 @@ impl POSIXABI {
 pub struct TargetDescription {
     target: Target,
     configuration: TargetConfiguration,
+    lace_data_layout: Option<LaceDataLayout>,
     supported_foreign_calling_conventions: &'static [ForeignCallingConvention],
     c_abi: Option<CABI>,
     posix_abi: Option<POSIXABI>,
@@ -422,6 +490,12 @@ impl TargetDescription {
     ///
     pub const fn configuration(self) -> TargetConfiguration {
         self.configuration
+    }
+
+    /// Returns ordinary Lace data-layout evidence when this target provides it.
+    ///
+    pub const fn lace_data_layout(self) -> Option<LaceDataLayout> {
+        self.lace_data_layout
     }
 
     /// Returns every foreign calling convention with audited target facts.
@@ -461,6 +535,10 @@ pub fn resolve_target(target: Target) -> TargetDescription {
 
 const C_CALLING_CONVENTIONS: &[ForeignCallingConvention] = &[ForeignCallingConvention::C];
 const NO_FOREIGN_CALLING_CONVENTIONS: &[ForeignCallingConvention] = &[];
+
+const X86_64_LINUX_GNU_LACE_DATA_LAYOUT: LaceDataLayout = LaceDataLayout {
+    int: LaceIntegerLayout::new(64, 8),
+};
 
 const X86_64_LINUX_GNU_C_ABI: CABI = CABI {
     calling_convention: ForeignCallingConvention::C,
@@ -513,6 +591,7 @@ fn resolve_target_description_for_host_configuration(
         TargetDescription {
             target: Target::Host,
             configuration: TargetConfiguration::X86_64LinuxGNU,
+            lace_data_layout: Some(X86_64_LINUX_GNU_LACE_DATA_LAYOUT),
             supported_foreign_calling_conventions: C_CALLING_CONVENTIONS,
             c_abi: Some(X86_64_LINUX_GNU_C_ABI),
             posix_abi: Some(X86_64_LINUX_GNU_POSIX_ABI),
@@ -527,6 +606,7 @@ fn resolve_target_description_for_host_configuration(
                 abi_class: configuration.abi_class,
                 pointer_bit_width: configuration.pointer_bit_width,
             },
+            lace_data_layout: None,
             supported_foreign_calling_conventions: NO_FOREIGN_CALLING_CONVENTIONS,
             c_abi: None,
             posix_abi: None,
@@ -592,6 +672,13 @@ mod tests {
             description.configuration(),
             TargetConfiguration::X86_64LinuxGNU
         );
+        assert_eq!(
+            description
+                .lace_data_layout()
+                .expect("the audited target publishes Lace layout")
+                .int(),
+            X86_64_LINUX_GNU_LACE_DATA_LAYOUT.int(),
+        );
         assert!(description.c_abi().is_some());
         assert!(description.posix_abi().is_some());
     }
@@ -622,6 +709,7 @@ mod tests {
         assert!(description
             .supported_foreign_calling_conventions()
             .is_empty());
+        assert_eq!(description.lace_data_layout(), None);
         assert_eq!(description.c_abi(), None);
         assert_eq!(description.posix_abi(), None);
     }

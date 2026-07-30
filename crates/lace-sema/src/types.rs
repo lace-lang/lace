@@ -22,6 +22,7 @@ use std::error::Error;
 use std::fmt;
 
 use lace_diagnostics::{DiagnosticDisplay, DiagnosticFormatter};
+use lace_target::LaceIntegerLayout;
 
 use crate::compile_time::{
     CheckedTypeTerm, CompileTimeNormalForm, CompileTimeTerm, CompileTimeTermStore, ConcreteValue,
@@ -710,6 +711,22 @@ impl TypeStore {
     /// can distinguish future integer widths without consulting source syntax.
     pub fn int32_value(&self, value: i32) -> ConcreteValue {
         ConcreteValue::signed_integer_32(self.int32().type_id(), value)
+    }
+
+    /// Returns one concrete target-selected Lace `Int`, when representable.
+    ///
+    /// The caller must supply the language layout retained by the checked
+    /// target description. The type store contributes only semantic identity;
+    /// it must never infer `Int` width from Rust, a foreign ABI, pointers, or a
+    /// backend representation.
+    pub(crate) fn int_value(
+        &self,
+        value: i128,
+        layout: LaceIntegerLayout,
+    ) -> Option<ConcreteValue> {
+        layout
+            .contains_i128(value)
+            .then(|| ConcreteValue::signed_integer(self.int().type_id(), layout.bit_width(), value))
     }
 
     /// Returns one finitely represented universe as a checked type term.

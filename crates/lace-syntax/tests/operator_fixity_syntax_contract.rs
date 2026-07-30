@@ -5,8 +5,11 @@
 //! token-like lexemes on either side, including comments, line breaks, source
 //! boundaries, and directional delimiter rules. The expression parser admits
 //! both spaced and unspaced infix occurrences into its flat unresolved CST,
-//! while the currently deferred prefix and postfix forms receive focused
-//! diagnostics instead of masquerading as infix syntax.
+//! while the currently deferred declaration-backed prefix and postfix forms
+//! receive focused diagnostics instead of masquerading as infix syntax. The
+//! one source primitive admitted here is the standard `-` immediately before
+//! an integer literal: its CST preserves both the operator and unsigned
+//! literal so semantic checking can apply a contextual signed range.
 
 use lace_literate::TokenRange;
 use lace_source::{BytePosition, SourceManager, Span};
@@ -81,6 +84,27 @@ fn source_boundaries_classify_leading_and_trailing_operators() {
 }
 
 #[test]
+fn minus_before_an_integer_literal_forms_a_source_faithful_prefix_expression() {
+    let text = "-0x8000_0000_0000_0000";
+    let sequence = parse_statement_sequence(text);
+    let [StatementSyntax::Expression(statement)] = sequence.statements() else {
+        panic!("the source should contain one expression statement");
+    };
+    let ExpressionSyntax::PrefixOperator(expression) = statement.expression() else {
+        panic!("standard minus before an integer literal should form prefix syntax");
+    };
+    let ExpressionSyntax::IntegerLiteral(literal) = expression.operand() else {
+        panic!("the prefix operand should preserve the unsigned literal token");
+    };
+
+    assert_eq!(expression.operator().text(), "-");
+    assert_eq!(literal.token().text(), "0x8000_0000_0000_0000");
+    assert_span(expression.span(), 0, text.len());
+    assert_span(expression.operator().span(), 0, 1);
+    assert_span(literal.span(), 1, text.len());
+}
+
+#[test]
 fn directional_parenthesis_rules_classify_operators_facing_delimiters() {
     assert_unsupported_expression_fixity("(+value)", "+", "prefix");
     assert_unsupported_expression_fixity("(value!)", "!", "postfix");
@@ -92,6 +116,7 @@ fn malformed_prefix_or_postfix_occurrence_never_enters_a_flat_infix_sequence() {
         ("left **right", "**", "prefix"),
         ("left** right", "**", "postfix"),
         ("~value + right", "~", "prefix"),
+        ("-(1)", "-", "prefix"),
         ("left + value?", "?", "postfix"),
     ] {
         let error = parse_statement_sequence_result(text)

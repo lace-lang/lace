@@ -172,16 +172,22 @@ In addition, two pairs of platform-dependent integer types are provided:
 
 | Signed | Unsigned | Semantics |
 |--------|----------|-----------|
-| `Int` | `UInt` | The platform's default integer type (typically determined by its C ABI) |
+| `Int` | `UInt` | The platform's default Lace integer type |
 | `Size` | `USize` | A pointer-sized integer type |
 
 `Int`, `UInt`, `Size`, and `USize` are distinct types, not platform-dependent aliases for a fixed-width type.
-Their platform dependence does not give them a C ABI. Ordinary Lace integer
+Their platform dependence is determined by the selected target's ordinary
+Lace data layout and does not give them a C ABI. Ordinary Lace integer
 and Boolean types have no implied foreign layout, even when a particular
 target happens to represent one with the same number of bits as a C type. Use
 the target-owned types specified under [Foreign
 Interoperation](./foreign-interoperation.md#target-owned-c-and-posix-types) in
 a foreign signature.
+
+The initial audited `x86_64-unknown-linux-gnu` target gives `Int` a signed
+64-bit representation with eight-byte alignment. The target description owns
+that fact independently of its foreign-ABI descriptions. A compiler must not
+derive it from a Rust host type, the C ABI, pointer layout, or a backend type.
 
 The following containment relationships are guaranteed:
 

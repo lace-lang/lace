@@ -68,7 +68,7 @@ fn unannotated_wildcard_synthesizes_an_int_literal_without_expected_type() {
 }
 
 #[test]
-fn an_unrepresentable_default_int_literal_is_diagnosed_before_lowering() {
+fn a_default_int_literal_outside_the_selected_target_range_is_diagnosed_before_lowering() {
     let literal = "999999999999999999999999999999999999999999";
     let text = format!(
         "func main() -> Int32 {{\n\
@@ -78,7 +78,7 @@ fn an_unrepresentable_default_int_literal_is_diagnosed_before_lowering() {
     );
     let module = parse_module(&text);
     let error = check_module(module.kernel_input(), module.module())
-        .expect_err("the compiler must reject a literal larger than its HIR value representation");
+        .expect_err("the compiler must reject a literal outside target-selected Int");
     let [diagnostic] = error.diagnostics() else {
         panic!("one oversized default literal should produce one diagnostic");
     };
@@ -88,11 +88,11 @@ fn an_unrepresentable_default_int_literal_is_diagnosed_before_lowering() {
 
     assert_eq!(
         diagnostic.message(),
-        "integer literal exceeds the prototype representation range"
+        "integer literal is outside the `Int` range"
     );
     assert_eq!(
         diagnostic.primary().message(),
-        "this default `Int` literal is too large for the compiler"
+        "this literal cannot be represented as `Int`"
     );
     assert_eq!(diagnostic.primary().span().start().offset(), literal_start);
     assert_eq!(diagnostic.primary().span().len(), literal.len());

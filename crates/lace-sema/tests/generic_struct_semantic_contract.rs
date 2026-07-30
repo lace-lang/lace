@@ -6,14 +6,15 @@
 //! applied type and exact inner-Struct declaration environment. Source
 //! annotations are checked once under rigid parameters; construction,
 //! projection, and update derive specialized views without rechecking syntax or
-//! manufacturing member identities per application. Value arguments and
-//! concrete evidence for constrained applications remain later prototype
-//! boundaries rather than surface claimed by this increment.
+//! manufacturing member identities per application. Integer value arguments
+//! and rigid forwarding inhabit that same nominal specialization path, while
+//! concrete evidence for constrained applications remains a later prototype
+//! boundary rather than surface claimed by this increment.
 //!
-//! These tests intentionally stop before runtime layout. A healthy generic
-//! struct is checked semantic meaning even though Generic LIR cannot preserve
-//! applied nominal arguments yet; that later boundary has its own contract in
-//! `lace-ir`.
+//! These tests intentionally stop after checked semantic meaning. Independent
+//! `lace-ir` contracts prove that Generic LIR and specialization preserve the
+//! resulting nominal applications through runtime layout; this suite owns only
+//! the source-facing template and application boundary.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;

@@ -28,8 +28,11 @@
 //! structured data used by one call-site diagnostic; they are never emitted as
 //! speculative standalone errors.
 //!
-//! An explicit generic clause follows the same ownership rule. Its source terms
-//! cross into the compile-time category once, but each generic candidate only
+//! An explicit generic clause follows the same ownership rule. Most source
+//! terms cross into candidate-independent compile-time meaning once. A source
+//! integer deliberately remains a signed mathematical value until each
+//! candidate's normalized telescope slot selects `Int` or `Int32`; candidate
+//! order therefore cannot preselect its identity or range. Each candidate only
 //! prepares a sealed specialization plan in its child world. The selected plan
 //! is consumed to intern one environment and demand one specialized callable
 //! fact; every other plan disappears without rollback.
@@ -68,7 +71,8 @@ use super::{
         InferenceOrigin, SolutionPreference,
     },
     specialization::{
-        GenericSpecializationError, PreparedGenericArgumentPrefix, SpecializationArgument,
+        GenericSpecializationError, PreparedGenericArgumentPrefix, SourceSpecializationArgument,
+        SpecializationArgument,
     },
     CallableEffects, CallableParameterSignature, CallableSignature, CheckedTypeTerm,
     ConformanceEvidence, ConformanceResolutionError, DeclContent, DeclContentKind, DeclOrigin,
@@ -374,14 +378,16 @@ impl DeferredCall {
 /// Candidate-independent meaning of one explicit `<...>` clause.
 ///
 /// Source expressions cross the compile-time boundary once, before candidate
-/// checking. Their semantic arguments can then be tested against every generic
-/// telescope without re-emitting syntax diagnostics. Spans remain attached so
-/// an aggregate no-match diagnostic can point back to the exact argument that
-/// rejected a particular candidate.
+/// checking. Arguments with candidate-independent meaning retain their
+/// semantic terms, while an integer literal retains its signed mathematical
+/// value until a candidate's normalized telescope slot supplies `Int` or
+/// `Int32`. Spans remain attached so an aggregate no-match diagnostic can point
+/// back to the exact argument that rejected a particular candidate without
+/// re-emitting syntax diagnostics.
 pub(super) struct DeferredExplicitGenericArguments {
     application_span: Span,
     argument_clause_span: Span,
-    arguments: Box<[SpecializationArgument]>,
+    arguments: Box<[SourceSpecializationArgument]>,
     argument_spans: Box<[Span]>,
     identifier_names: Box<[Option<String>]>,
 }
@@ -390,7 +396,7 @@ impl DeferredExplicitGenericArguments {
     pub(super) fn new(
         application_span: Span,
         argument_clause_span: Span,
-        arguments: impl Into<Box<[SpecializationArgument]>>,
+        arguments: impl Into<Box<[SourceSpecializationArgument]>>,
         argument_spans: impl Into<Box<[Span]>>,
         identifier_names: impl Into<Box<[Option<String>]>>,
     ) -> Self {
@@ -417,7 +423,7 @@ impl DeferredExplicitGenericArguments {
         }
     }
 
-    fn arguments(&self) -> &[SpecializationArgument] {
+    fn arguments(&self) -> &[SourceSpecializationArgument] {
         &self.arguments
     }
 
@@ -787,7 +793,7 @@ struct InferredGenericCandidateContext<'call> {
     argument_match: &'call ArgumentMatch,
     expected_result: Option<CheckedTypeTerm>,
     prepared_written_prefix: Option<&'call PreparedGenericArgumentPrefix>,
-    written_arguments: &'call [SpecializationArgument],
+    written_arguments: &'call [SourceSpecializationArgument],
 }
 
 /// One generic callable imported into its candidate-local inference world.
@@ -1608,7 +1614,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     (explicit_generic_arguments, has_hidden_parameter_suffix)
                 {
                     let prepared_generic =
-                        match super::specialization::prepare_generic_specialization_with_signature(
+                        match super::specialization::prepare_source_generic_specialization_with_signature(
                             self.specialization_context(),
                             declaration,
                             &generic_signature,
@@ -1692,7 +1698,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     let prepared_written_prefix = if let Some(explicit_generic_arguments) =
                         explicit_generic_arguments
                     {
-                        match super::specialization::prepare_generic_argument_prefix_with_signature(
+                        match super::specialization::prepare_source_generic_argument_prefix_with_signature(
                             self.specialization_context(),
                             declaration,
                             &generic_signature,
@@ -2446,7 +2452,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         // candidate even when one is a rigid parameter from an enclosing
         // generic declaration.
         let generic_specialization =
-            match super::specialization::prepare_generic_specialization_with_signature(
+            match super::specialization::prepare_source_generic_specialization_with_signature(
                 self.specialization_context(),
                 declaration,
                 generic_signature,
@@ -2454,7 +2460,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                     inferred_arguments
                         .iter()
                         .copied()
-                        .map(SpecializationArgument::CompileTime),
+                        .map(SpecializationArgument::CompileTime)
+                        .map(SourceSpecializationArgument::Resolved),
                 ),
             ) {
                 Ok(specialization) => specialization,
@@ -3059,6 +3066,64 @@ impl<'syntax> SemanticChecker<'syntax> {
                     "this addition is outside the range of `Int32`",
                 ),
             ),
+            GenericSpecializationError::ContextualIntegerTypeMismatch {
+                argument_index, ..
+            } => Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "integer generic argument {} to `{}` requires an `Int` or `Int32` parameter",
+                    argument_index + 1,
+                    callee.name(),
+                ),
+                Label::new(
+                    explicit
+                        .argument_span(*argument_index)
+                        .expect("contextual integer mismatches identify an argument"),
+                    "this integer cannot satisfy the candidate's parameter type",
+                ),
+            ),
+            GenericSpecializationError::ContextualIntegerOutOfRange {
+                argument_index,
+                expected_type,
+                ..
+            } => {
+                let expected = if *expected_type == self.types.int().type_id() {
+                    "Int"
+                } else {
+                    debug_assert_eq!(*expected_type, self.types.int32().type_id());
+                    "Int32"
+                };
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "integer generic argument {} to `{}` is outside the `{expected}` range",
+                        argument_index + 1,
+                        callee.name(),
+                    ),
+                    Label::new(
+                        explicit
+                            .argument_span(*argument_index)
+                            .expect("out-of-range integers identify an argument"),
+                        format!("this integer cannot be represented as `{expected}`"),
+                    ),
+                )
+            }
+            GenericSpecializationError::ContextualIntegerLayoutUnavailable {
+                argument_index, ..
+            } => Diagnostic::new(
+                Severity::Error,
+                "the selected target has no audited Lace `Int` layout",
+                Label::new(
+                    explicit
+                        .argument_span(*argument_index)
+                        .expect("unavailable integer layouts identify an argument"),
+                    format!(
+                        "integer generic argument {} to `{}` requires target language-layout evidence",
+                        argument_index + 1,
+                        callee.name(),
+                    ),
+                ),
+            ),
             GenericSpecializationError::ArgumentTypeMismatch {
                 parameter,
                 argument_index,
@@ -3481,7 +3546,19 @@ impl<'syntax> SemanticChecker<'syntax> {
             CandidateRejectionReason::GenericSpecialization {
                 error,
                 argument_span: Some(argument_span),
-            } => Some((*argument_span, error.to_string())),
+            } => {
+                let message = match error.as_ref() {
+                    GenericSpecializationError::ContextualIntegerTypeMismatch {
+                        argument_index,
+                        ..
+                    }
+                    | GenericSpecializationError::ArgumentTypeMismatch { argument_index, .. } => {
+                        format!("generic argument {} has the wrong type", argument_index + 1)
+                    }
+                    _ => error.to_string(),
+                };
+                Some((*argument_span, message))
+            }
             CandidateRejectionReason::Argument { .. }
             | CandidateRejectionReason::Result { .. }
             | CandidateRejectionReason::AmbiguousUserConversion(_)

@@ -16,6 +16,8 @@
 use std::error::Error;
 use std::fmt;
 
+use lace_target::LaceIntegerLayout;
+
 use crate::callable_instantiation::{
     CallableSpecializationInstantiationError, PreparedCallableSpecialization,
 };
@@ -99,6 +101,25 @@ pub enum SpecializationArgument {
     /// diagnostic without pretending that matching a parameter type makes a
     /// runtime term suitable for specialization.
     RuntimeOnly { checked_type: CheckedTypeTerm },
+}
+
+/// Candidate-independent source meaning for one explicit generic argument.
+///
+/// Most arguments already have a checked compile-time term before a candidate
+/// telescope is known. An integer spelling is intentionally different: the
+/// same source value may denote target-selected `Int` for one candidate and
+/// fixed `Int32` for another. Retaining its mathematical value and any selected
+/// language-layout evidence lets telescope preparation materialize the exact
+/// concrete value only after the corresponding parameter type has normalized.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SourceSpecializationArgument {
+    /// Candidate-independent checked semantic meaning.
+    Resolved(SpecializationArgument),
+    /// A source integer value awaiting an `Int` or `Int32` telescope slot.
+    SignedInteger {
+        value: i128,
+        int_layout: Option<LaceIntegerLayout>,
+    },
 }
 
 /// A fully checked generic application that has not acquired durable identity.
@@ -437,6 +458,27 @@ pub enum GenericSpecializationError {
         argument_index: usize,
         checked_type: CheckedTypeTerm,
     },
+    /// A source integer argument was supplied to a non-integer telescope slot.
+    ContextualIntegerTypeMismatch {
+        generic: DeclRef,
+        parameter: DeclRef,
+        argument_index: usize,
+        expected: CompileTimeNormalForm,
+    },
+    /// A source integer argument does not fit its contextual signed type.
+    ContextualIntegerOutOfRange {
+        generic: DeclRef,
+        parameter: DeclRef,
+        argument_index: usize,
+        expected_type: TypeID,
+        value: i128,
+    },
+    /// An `Int` slot was selected for a target without audited language layout.
+    ContextualIntegerLayoutUnavailable {
+        generic: DeclRef,
+        parameter: DeclRef,
+        argument_index: usize,
+    },
     /// The active parent environment could not be used for normalization.
     EnvironmentNormalization {
         generic: DeclRef,
@@ -547,6 +589,9 @@ impl GenericSpecializationError {
     pub(crate) fn argument_index(&self) -> Option<usize> {
         match self {
             Self::RuntimeOnlyArgument { argument_index, .. }
+            | Self::ContextualIntegerTypeMismatch { argument_index, .. }
+            | Self::ContextualIntegerOutOfRange { argument_index, .. }
+            | Self::ContextualIntegerLayoutUnavailable { argument_index, .. }
             | Self::ParameterTypeNormalization { argument_index, .. }
             | Self::PoisonedParameterType { argument_index, .. }
             | Self::ArgumentNormalization { argument_index, .. }
@@ -623,6 +668,21 @@ impl fmt::Display for GenericSpecializationError {
                 "generic argument {} requires runtime evaluation",
                 argument_index + 1
             ),
+            Self::ContextualIntegerTypeMismatch { argument_index, .. } => write!(
+                formatter,
+                "integer generic argument {} requires an `Int` or `Int32` parameter",
+                argument_index + 1
+            ),
+            Self::ContextualIntegerOutOfRange { argument_index, .. } => write!(
+                formatter,
+                "integer generic argument {} is outside its contextual type's range",
+                argument_index + 1
+            ),
+            Self::ContextualIntegerLayoutUnavailable { argument_index, .. } => write!(
+                formatter,
+                "integer generic argument {} requires an audited Lace `Int` layout",
+                argument_index + 1
+            ),
             Self::EnvironmentNormalization { .. } => {
                 formatter.write_str("generic declaration has an invalid normalization environment")
             }
@@ -696,6 +756,9 @@ impl Error for GenericSpecializationError {
             | Self::InvalidConformanceEvidence { .. }
             | Self::MismatchedConformanceEvidence { .. }
             | Self::RuntimeOnlyArgument { .. }
+            | Self::ContextualIntegerTypeMismatch { .. }
+            | Self::ContextualIntegerOutOfRange { .. }
+            | Self::ContextualIntegerLayoutUnavailable { .. }
             | Self::PoisonedParameterType { .. }
             | Self::PoisonedArgument { .. }
             | Self::PoisonedArgumentType { .. }
@@ -807,6 +870,45 @@ pub(crate) fn prepare_generic_specialization_with_signature(
     )
 }
 
+/// Prepares one complete telescope from candidate-independent source meaning.
+///
+/// Unlike the public semantic specialization operation, this source-facing
+/// seam can retain an integer's mathematical value until the telescope fixes
+/// its exact type. All other arguments enter through the ordinary checked-term
+/// path, so contextual integer handling does not weaken normalization or
+/// substitution invariants.
+#[allow(
+    clippy::result_large_err,
+    reason = "the structured error deliberately retains normalized dependent types for diagnostics"
+)]
+pub(crate) fn prepare_source_generic_specialization_with_signature(
+    context: SpecializationContext<'_>,
+    generic: DeclRef,
+    template_signature: &GenericSignature,
+    arguments: impl IntoIterator<Item = SourceSpecializationArgument>,
+) -> Result<PreparedGenericSpecialization, GenericSpecializationError> {
+    let expected_count = template_signature.parameters().len();
+    let prepared = prepare_generic_argument_sequence(
+        context,
+        generic,
+        template_signature,
+        expected_count,
+        arguments.into_iter().map(|argument| (argument, None)),
+    )?;
+
+    Ok(PreparedGenericSpecialization {
+        generic,
+        inner_content: prepared.inner_content,
+        canonical_arguments: prepared.canonical_arguments,
+        telescope_environment: prepared.telescope_environment,
+        requirements: template_signature
+            .requirements()
+            .to_vec()
+            .into_boxed_slice(),
+        evidence: Box::new([]),
+    })
+}
+
 /// Validates the source-visible prefix of a generic telescope.
 ///
 /// A successful prefix is deliberately weaker than a specialization: it has
@@ -817,11 +919,48 @@ pub(crate) fn prepare_generic_specialization_with_signature(
     clippy::result_large_err,
     reason = "the structured error deliberately retains both normalized dependent types for diagnostics"
 )]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "semantic API tests retain the already-checked prefix seam while source calls use its contextual extension"
+    )
+)]
 pub(crate) fn prepare_generic_argument_prefix_with_signature(
     context: SpecializationContext<'_>,
     generic: DeclRef,
     template_signature: &GenericSignature,
     arguments: impl IntoIterator<Item = SpecializationArgument>,
+) -> Result<PreparedGenericArgumentPrefix, GenericSpecializationError> {
+    let written_parameter_count = template_signature.written_parameter_count();
+    let prepared = prepare_generic_argument_sequence(
+        context,
+        generic,
+        template_signature,
+        written_parameter_count,
+        arguments
+            .into_iter()
+            .map(SourceSpecializationArgument::Resolved)
+            .map(|argument| (argument, None)),
+    )?;
+
+    Ok(PreparedGenericArgumentPrefix {
+        generic,
+        canonical_arguments: prepared.canonical_arguments,
+        telescope_environment: prepared.telescope_environment,
+    })
+}
+
+/// Validates a source-visible telescope prefix with contextual integers.
+#[allow(
+    clippy::result_large_err,
+    reason = "the structured error deliberately retains normalized dependent types for diagnostics"
+)]
+pub(crate) fn prepare_source_generic_argument_prefix_with_signature(
+    context: SpecializationContext<'_>,
+    generic: DeclRef,
+    template_signature: &GenericSignature,
+    arguments: impl IntoIterator<Item = SourceSpecializationArgument>,
 ) -> Result<PreparedGenericArgumentPrefix, GenericSpecializationError> {
     let written_parameter_count = template_signature.written_parameter_count();
     let prepared = prepare_generic_argument_sequence(
@@ -863,7 +1002,9 @@ pub(crate) fn prepare_generic_specialization_with_known_argument_types(
         generic,
         template_signature,
         expected_count,
-        arguments,
+        arguments.into_iter().map(|(argument, known_type)| {
+            (SourceSpecializationArgument::Resolved(argument), known_type)
+        }),
     )?;
 
     Ok(PreparedGenericSpecialization {
@@ -901,7 +1042,7 @@ fn prepare_generic_argument_sequence(
     generic: DeclRef,
     template_signature: &GenericSignature,
     expected_argument_count: usize,
-    arguments: impl IntoIterator<Item = (SpecializationArgument, Option<CheckedTypeTerm>)>,
+    arguments: impl IntoIterator<Item = (SourceSpecializationArgument, Option<CheckedTypeTerm>)>,
 ) -> Result<PreparedGenericArgumentSequence, GenericSpecializationError> {
     let types = context.types;
     let declarations = context.declarations;
@@ -974,23 +1115,10 @@ fn prepare_generic_argument_sequence(
         .zip(arguments.into_iter().zip(known_argument_types))
         .enumerate()
     {
-        let (argument, known_argument_type) = argument;
+        let (source_argument, known_argument_type) = argument;
         let template_parameter = parameter.declaration();
         let contextual_parameter =
             DeclRef::new(template_parameter.content(), generic.substitutions());
-
-        let SpecializationArgument::CompileTime(argument) = argument else {
-            let SpecializationArgument::RuntimeOnly { checked_type } = argument else {
-                unreachable!("specialization arguments have two exhaustive categories")
-            };
-
-            return Err(GenericSpecializationError::RuntimeOnlyArgument {
-                generic,
-                parameter: contextual_parameter,
-                argument_index,
-                checked_type,
-            });
-        };
 
         // A later parameter may mention an earlier binder.  The expected type
         // therefore uses the evolving telescope overlay, while the argument
@@ -1017,6 +1145,33 @@ fn prepare_generic_argument_sequence(
                 type_id,
             });
         }
+
+        let argument = match source_argument {
+            SourceSpecializationArgument::Resolved(argument) => argument,
+            SourceSpecializationArgument::SignedInteger { value, int_layout } => {
+                materialize_contextual_integer_argument(
+                    context,
+                    generic,
+                    contextual_parameter,
+                    argument_index,
+                    &expected_type,
+                    value,
+                    int_layout,
+                )?
+            }
+        };
+        let SpecializationArgument::CompileTime(argument) = argument else {
+            let SpecializationArgument::RuntimeOnly { checked_type } = argument else {
+                unreachable!("specialization arguments have two exhaustive categories")
+            };
+
+            return Err(GenericSpecializationError::RuntimeOnlyArgument {
+                generic,
+                parameter: contextual_parameter,
+                argument_index,
+                checked_type,
+            });
+        };
 
         let canonical_argument =
             normalizer
@@ -1115,6 +1270,80 @@ fn prepare_generic_argument_sequence(
         canonical_arguments: canonical_arguments.into_boxed_slice(),
         telescope_environment,
     })
+}
+
+/// Materializes a source integer after its telescope slot has fixed the type.
+///
+/// This helper recognizes semantic identities rather than source spellings.
+/// The `Int` width comes only from selected-target language evidence carried by
+/// the source argument; the independent `Int32` path remains fixed by that
+/// built-in type's contract.
+#[allow(
+    clippy::result_large_err,
+    reason = "the shared specialization error preserves normalized telescope evidence for source diagnostics"
+)]
+fn materialize_contextual_integer_argument(
+    context: SpecializationContext<'_>,
+    generic: DeclRef,
+    parameter: DeclRef,
+    argument_index: usize,
+    expected: &CompileTimeNormalForm,
+    value: i128,
+    int_layout: Option<LaceIntegerLayout>,
+) -> Result<SpecializationArgument, GenericSpecializationError> {
+    let CompileTimeNormalForm::Concrete(expected_value) = expected else {
+        return Err(GenericSpecializationError::ContextualIntegerTypeMismatch {
+            generic,
+            parameter,
+            argument_index,
+            expected: expected.clone(),
+        });
+    };
+    let Some(expected_type) = expected_value.as_type_value() else {
+        return Err(GenericSpecializationError::ContextualIntegerTypeMismatch {
+            generic,
+            parameter,
+            argument_index,
+            expected: expected.clone(),
+        });
+    };
+
+    let concrete = if expected_type == context.types.int().type_id() {
+        let Some(int_layout) = int_layout else {
+            return Err(
+                GenericSpecializationError::ContextualIntegerLayoutUnavailable {
+                    generic,
+                    parameter,
+                    argument_index,
+                },
+            );
+        };
+        context.types.int_value(value, int_layout)
+    } else if expected_type == context.types.int32().type_id() {
+        i32::try_from(value)
+            .ok()
+            .map(|value| context.types.int32_value(value))
+    } else {
+        return Err(GenericSpecializationError::ContextualIntegerTypeMismatch {
+            generic,
+            parameter,
+            argument_index,
+            expected: expected.clone(),
+        });
+    };
+    let Some(concrete) = concrete else {
+        return Err(GenericSpecializationError::ContextualIntegerOutOfRange {
+            generic,
+            parameter,
+            argument_index,
+            expected_type,
+            value,
+        });
+    };
+
+    Ok(SpecializationArgument::CompileTime(
+        CompileTimeTerm::Concrete(concrete),
+    ))
 }
 
 fn poison_type(normal: &CompileTimeNormalForm) -> Option<TypeID> {
@@ -1270,6 +1499,52 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn contextual_int32_does_not_depend_on_target_int_layout_evidence() {
+        let (checked, _) = check_test_source(
+            "func target_value<N: Int>() -> Int { return N }\n\
+             func fixed_value<N: Int32>() -> Int32 { return N }\n",
+        );
+        let terms = CompileTimeTermStore::new();
+        let source = SourceSpecializationArgument::SignedInteger {
+            value: 4,
+            int_layout: None,
+        };
+
+        let fixed = unique_declaration_named(&checked, "fixed_value");
+        let fixed_specialization = prepare_source_generic_specialization_with_signature(
+            test_context(&checked, &terms),
+            fixed,
+            generic_signature(&checked, fixed),
+            [source],
+        )
+        .expect("a fixed-width slot needs no target-selected Int layout");
+        assert_eq!(
+            fixed_specialization.canonical_arguments(),
+            &[CompileTimeNormalForm::Concrete(
+                checked.types().int32_value(4)
+            )],
+        );
+
+        let target = unique_declaration_named(&checked, "target_value");
+        let target_signature = generic_signature(&checked, target);
+        let error = prepare_source_generic_specialization_with_signature(
+            test_context(&checked, &terms),
+            target,
+            target_signature,
+            [source],
+        )
+        .expect_err("an Int slot must require its target-selected language layout");
+        assert_eq!(
+            error,
+            GenericSpecializationError::ContextualIntegerLayoutUnavailable {
+                generic: target,
+                parameter: target_signature.parameters()[0].declaration(),
+                argument_index: 0,
+            },
+        );
     }
 
     #[test]

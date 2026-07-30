@@ -72,6 +72,10 @@ sources provide insufficient information is an error.
 
 Integer literals produce values of an integer type.
 The default type for an integer literal is `Int`.
+The selected compilation target determines the signed range of `Int`; the
+initial audited `x86_64-unknown-linux-gnu` contract gives it a 64-bit signed
+range. This is an ordinary Lace language-layout fact, not a consequence of
+Rust's host types, pointer width, LLVM, or any C/POSIX ABI carrier.
 
 ```
 42
@@ -269,6 +273,14 @@ as the parameter's declared type after substituting all earlier arguments in
 the same application. These rules apply uniformly to type-valued and
 ordinary-value arguments.
 
+An integer argument is contextual. Semantic checking first identifies the
+corresponding telescope slot and then materializes the mathematical source
+value at that slot's integer type. Thus the same spelling may supply `N: Int`
+or `N: Int32`, with the selected type's exact range and concrete identity; it
+does not first default to `Int32` or another provisional type. A rigid value
+parameter may likewise be forwarded through a nominal application when its
+checked type satisfies the destination slot.
+
 Requirements declared by the generic are not additional source arguments.
 After checking the written arguments, semantic checking instantiates every
 required proposition and supplies its conformance witness implicitly. A call
@@ -345,10 +357,19 @@ A prefix operator token precedes its operand:
 !condition
 ```
 
-The declaration-backed prefix-operator feature is reserved but not yet
-specified for execution. A symbolic token classified as prefix, including `-`
-or `!`, therefore receives a targeted unsupported-fixity diagnostic rather
-than acquiring meaning from a familiar spelling.
+The standard `-` immediately followed by an integer literal is a
+language-defined signed-integer source form. Its concrete syntax preserves the
+operator and unsigned magnitude as separate tokens, while semantic checking
+combines them under the contextual integer type. This admits the asymmetric
+minimum of a signed type, and `-0` denotes the same mathematical value as `0`.
+Parenthesized or computed operands such as `-(1)` are not part of this narrow
+form.
+
+The general declaration-backed prefix-operator feature is reserved but not yet
+specified for execution. Every other symbolic token classified as prefix,
+including `-` before a non-literal operand and `!`, therefore receives a
+targeted unsupported-fixity diagnostic rather than acquiring meaning from a
+familiar spelling.
 
 The keyword form `not condition` is separate, dedicated syntax for logical
 negation. It is not an operator token and does not resolve a `prefix operator`
