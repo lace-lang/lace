@@ -16,6 +16,7 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::compile_time::CheckedTypeNormalizationError;
 use crate::{
     CallableParameterSignature, CallableSignature, CheckedProgram, CheckedTypeTerm,
     CompileTimeNormalForm, CompileTimeNormalizationError, CompileTimeNormalizer, CompileTimeTerm,
@@ -312,38 +313,57 @@ impl PreparedGenericSpecialization {
     /// of the eventual commit. Candidate ranking can inspect the instantiated
     /// signature while the declaration inventory remains unchanged. External
     /// labels copy exactly because only checked types depend on the telescope.
-    ///
+    /// A nominal application that has no existing canonical identity is
+    /// reported as a capability boundary: materializing it here would leak
+    /// declaration state from a candidate that may later be rejected.
     pub(crate) fn instantiate_callable(
         self,
         context: SpecializationContext<'_>,
         template: &CallableSignature,
-    ) -> PreparedCallableSpecialization {
+    ) -> Result<PreparedCallableSpecialization, CallableSpecializationInstantiationError> {
         let normalizer = context.normalizer();
         let instantiate = |checked_type| {
             normalizer
                 .normalize_checked_type(checked_type, &self.telescope_environment)
-                .expect("a validated specialization must instantiate its inner callable types")
+                .map_err(|source| match source {
+                    CheckedTypeNormalizationError::UnsupportedNormalForm { normal } => {
+                        CallableSpecializationInstantiationError::Capability(Box::new(
+                            GenericSpecializationError::CallableTypeInstantiation {
+                                generic: self.generic,
+                                normal,
+                            },
+                        ))
+                    }
+                    source @ (CheckedTypeNormalizationError::Normalization(_)
+                    | CheckedTypeNormalizationError::TypeProjection { .. }
+                    | CheckedTypeNormalizationError::TypeConstruction { .. }) => {
+                        CallableSpecializationInstantiationError::Invariant {
+                            generic: self.generic,
+                            source: Box::new(source),
+                        }
+                    }
+                })
         };
         let callable_signature = CallableSignature {
             parameters: template
                 .parameters()
                 .iter()
                 .map(|parameter| {
-                    CallableParameterSignature::new(
+                    Ok(CallableParameterSignature::new(
                         parameter.external_label().map(str::to_owned),
-                        instantiate(parameter.checked_type()),
-                    )
+                        instantiate(parameter.checked_type())?,
+                    ))
                 })
-                .collect(),
+                .collect::<Result<Vec<_>, CallableSpecializationInstantiationError>>()?,
             effects: template.effects(),
-            return_type: instantiate(template.return_type()),
+            return_type: instantiate(template.return_type())?,
             poisoned: template.contains_error(),
         };
 
-        PreparedCallableSpecialization {
+        Ok(PreparedCallableSpecialization {
             specialization: self,
             callable_signature,
-        }
+        })
     }
 
     /// Consumes this proof and interns its one canonical substitution frame.
@@ -377,6 +397,35 @@ impl PreparedGenericSpecialization {
             )?;
 
         Ok(DeclRef::new(self.inner_content, substitutions))
+    }
+}
+
+/// Failure to instantiate a callable fact under a validated generic telescope.
+///
+/// A missing canonical applied nominal type is a deliberate speculative
+/// capability boundary and may refute an overload candidate. Every other
+/// normalization failure violates checked structural knowledge and must not be
+/// hidden by selecting another candidate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CallableSpecializationInstantiationError {
+    /// Healthy normalized structure cannot be published during speculation.
+    Capability(Box<GenericSpecializationError>),
+    /// Canonical normalization or projection violated checked-program facts.
+    Invariant {
+        generic: DeclRef,
+        source: Box<CheckedTypeNormalizationError>,
+    },
+}
+
+impl fmt::Display for CallableSpecializationInstantiationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Capability(error) => error.fmt(formatter),
+            Self::Invariant { generic, source } => write!(
+                formatter,
+                "callable specialization for {generic:?} violated checked-type normalization invariants: {source}"
+            ),
+        }
     }
 }
 
@@ -567,6 +616,13 @@ pub enum GenericSpecializationError {
         argument_index: usize,
         source: TypeStoreError,
     },
+    /// A callable type normalized to semantic structure that cannot yet be
+    /// projected without publishing a new nominal application during
+    /// speculative candidate checking.
+    CallableTypeInstantiation {
+        generic: DeclRef,
+        normal: CompileTimeNormalForm,
+    },
     /// The declaration arena rejected the fully prepared substitution frame.
     ///
     /// The declaration layer rechecks ownership and structural frame
@@ -622,6 +678,7 @@ impl GenericSpecializationError {
             | Self::InvalidConformanceEvidence { .. }
             | Self::MismatchedConformanceEvidence { .. }
             | Self::EnvironmentNormalization { .. }
+            | Self::CallableTypeInstantiation { .. }
             | Self::InvalidSpecializationEnvironment { .. } => None,
         }
     }
@@ -722,6 +779,9 @@ impl fmt::Display for GenericSpecializationError {
                 "could not compare the type of generic argument {} with its parameter type",
                 argument_index + 1
             ),
+            Self::CallableTypeInstantiation { .. } => formatter.write_str(
+                "specializing this callable would require a new applied nominal type before candidate selection",
+            ),
             Self::InvalidSpecializationEnvironment { .. } => formatter.write_str(
                 "checked generic arguments do not form a valid substitution environment",
             ),
@@ -743,6 +803,7 @@ impl Error for GenericSpecializationError {
             | Self::NotGeneric { .. }
             | Self::MissingGenericSignature { .. }
             | Self::WrongArgumentCount { .. }
+            | Self::CallableTypeInstantiation { .. }
             | Self::WrongEvidenceCount { .. }
             | Self::InvalidRequirementProposition { .. }
             | Self::InvalidConformanceEvidence { .. }
@@ -1209,8 +1270,9 @@ mod tests {
     use lace_source::SourceManager;
 
     use crate::{
-        ConformanceResolution, GenericConformanceRequirement, GenericConformanceRequirementRef,
-        ImplementationSignature, NameLookup, NeutralCompileTimeTerm, SemanticProgramID,
+        CallableEffects, ConformanceResolution, GenericConformanceRequirement,
+        GenericConformanceRequirementRef, ImplementationSignature, NameLookup,
+        NeutralCompileTimeTerm, SemanticProgramID,
     };
 
     #[test]
@@ -1320,6 +1382,41 @@ mod tests {
                 argument_index: 0,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn structural_callable_instantiation_failures_are_not_refutable_capabilities() {
+        let (checked, _) =
+            check_test_source("func identity<Value>(value: Value) -> Value { return value }\n");
+        let (foreign, _) = check_test_source("func unrelated() -> Unit { return () }\n");
+        let generic = unique_declaration_named(&checked, "identity");
+        let signature = generic_signature(&checked, generic);
+        let terms = CompileTimeTermStore::new();
+        let prepared = prepare(
+            &checked,
+            &terms,
+            generic,
+            signature,
+            SpecializationArgument::CompileTime(checked.types().int32().as_compile_time_term()),
+        );
+        let structurally_invalid_template = CallableSignature {
+            parameters: Vec::new(),
+            effects: CallableEffects::SAFE,
+            return_type: foreign.types().int32(),
+            poisoned: false,
+        };
+
+        let error = match prepared.instantiate_callable(
+            test_context(&checked, &terms),
+            &structurally_invalid_template,
+        ) {
+            Ok(_) => panic!("a foreign checked type must violate specialization invariants"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error,
+            CallableSpecializationInstantiationError::Invariant { .. }
         ));
     }
 

@@ -228,6 +228,7 @@ pub use semantic_database::{
 };
 pub use specialization::{GenericSpecializationError, SpecializationArgument};
 pub use stored_field_projection::HIRStoredFieldProjectionExpression;
+use struct_construction::StructConstructionCallee;
 pub use struct_construction::{HIRStructConstructionExpression, HIRStructFieldInitializer};
 pub use structs::{
     DeclarationVisibility, MemberwiseConstructorParameterSignature, MemberwiseConstructorSignature,
@@ -247,8 +248,8 @@ pub use tuples::{HIRTupleElementProjectionExpression, HIRTupleExpression};
 pub use types::{
     BuiltinType, CallableEffects, CallableParameterSignature, ForeignObjectRepresentation,
     ForeignObjectTypeClassification, ForeignObjectTypeWitness, ForeignTypeID, FunctionTypeData,
-    TargetPointerTypeData, TrueSubtypeRelation, TrueSubtypeWitness, TupleTypeData, TypeData,
-    TypeIdentityWitness, TypeProjectionError, TypeStore, TypeStoreError, UniverseLevel,
+    StructTypeData, TargetPointerTypeData, TrueSubtypeRelation, TrueSubtypeWitness, TupleTypeData,
+    TypeData, TypeIdentityWitness, TypeProjectionError, TypeStore, TypeStoreError, UniverseLevel,
     UniverseLevelOverflow,
 };
 
@@ -692,8 +693,10 @@ impl CheckedProgram {
     ///
     /// Valid Lace data outside the prototype's executable closure is retained
     /// as [`StructRuntimeReadiness::Unsupported`], not reclassified as invalid
-    /// source. `None` means no complete closure fact or matching local identity
-    /// exists.
+    /// source. Generic source templates are
+    /// [`StructRuntimeReadiness::DeferredGeneric`] until a later planner
+    /// selects reachable closed applications. `None` means no complete closure
+    /// fact or matching local identity exists.
     ///
     pub fn struct_runtime_readiness(&self, structure: StructID) -> Option<&StructRuntimeReadiness> {
         let record = self
@@ -710,6 +713,7 @@ impl CheckedProgram {
     ///
     /// Being outside this closure does not assert that a type can never become
     /// copyable; it leaves ownership behavior to later language facilities.
+    /// Generic templates similarly defer application-specific membership.
     /// `None` means no complete closure fact or matching local identity exists.
     ///
     pub fn struct_copyable_closure_membership(
@@ -2361,6 +2365,8 @@ struct IndexedStruct<'syntax> {
     structure: StructID,
     binding: DeclBindingID,
     content: DeclContentID,
+    generic_content: Option<DeclContentID>,
+    signature_scope: ScopeID,
     fields: Vec<IndexedStoredField>,
     has_structural_error: bool,
     placement: IndexedStructPlacement,
@@ -4773,7 +4779,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     "struct declarations inside implementations are not checked yet",
                     Label::new(
                         indexed.syntax.struct_token().span(),
-                        "move this non-generic struct to module scope for the current prototype",
+                        "move this struct to module scope for the current prototype",
                     ),
                 ));
                 continue;
@@ -5934,17 +5940,28 @@ impl<'syntax> SemanticChecker<'syntax> {
         // identity even when field annotations refer to later structs.
         //
         let structure = self.structs.reserve_structure();
-        let checked_type = self
-            .types
-            .intern_struct_type(structure, syntax.name().text());
         let indexed_declaration = self.declarations.index_struct_in_domain(
             context.domain,
             context.code_block_index,
             context.declaration_scope,
             structure,
-            checked_type,
             syntax,
         );
+        if indexed_declaration.generic_content().is_none() {
+            let declaration = self
+                .declarations
+                .reference_to_content(indexed_declaration.content());
+            let selection = self
+                .declarations
+                .select_struct_type(structure, declaration)
+                .expect("a direct indexed struct has one empty-environment selection");
+            self.types.intern_struct_type(
+                selection,
+                syntax.name().text(),
+                syntax.name().text(),
+                &mut self.compile_time_terms,
+            );
+        }
         self.record_direct_implementation_member(
             context.implementation_content,
             indexed_declaration.binding(),
@@ -5990,6 +6007,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             structure,
             binding: indexed_declaration.binding(),
             content: indexed_declaration.content(),
+            generic_content: indexed_declaration.generic_content(),
+            signature_scope: indexed_declaration.signature_scope(),
             fields: indexed_fields,
             has_structural_error: !fields_are_structurally_valid,
             placement: match context.implementation_content {
@@ -6631,7 +6650,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::BuiltinType(builtin_type) => {
                 builtin_type.checked_type().as_compile_time_term()
             }
-            DeclContentKind::Struct(structure) => structure.checked_type().as_compile_time_term(),
+            DeclContentKind::Struct(structure) => self
+                .types
+                .struct_type_for_declaration(structure.struct_id(), declaration)
+                .expect("a selected struct declaration retains its canonical type")
+                .as_compile_time_term(),
             DeclContentKind::TargetCarrier(carrier) => {
                 carrier.checked_type().as_compile_time_term()
             }
@@ -7052,6 +7075,25 @@ impl<'syntax> SemanticChecker<'syntax> {
         generic_content: DeclContentID,
     ) -> IndexedGenericSignatureSource<'syntax> {
         if let Some(indexed) = self
+            .indexed_structs
+            .iter()
+            .find(|structure| structure.generic_content == Some(generic_content))
+        {
+            return IndexedGenericSignatureSource {
+                written_parameters: indexed
+                    .syntax
+                    .generic_parameters()
+                    .expect("indexed generic struct content retains written parameters")
+                    .parameters(),
+                opaque_parameters: Vec::new(),
+                where_clause: None,
+                parameter_scope: indexed.signature_scope,
+                owning_implementation: None,
+                supports_requirements: true,
+            };
+        }
+
+        if let Some(indexed) = self
             .indexed_functions
             .iter()
             .copied()
@@ -7083,7 +7125,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .copied()
             .find(|implementation| implementation.generic_content == Some(generic_content))
-            .expect("generic-signature queries target indexed functions or implementations");
+            .expect(
+                "generic-signature queries target indexed structs, functions, or implementations",
+            );
         IndexedGenericSignatureSource {
             written_parameters: indexed
                 .syntax
@@ -8094,17 +8138,17 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Resolves the recursively closed type-expression subset.
     ///
     /// Parentheses, `()`, and nonempty tuple types have their ordinary structural
-    /// meanings. Identifiers use the selected lexical environment. A single member access
-    /// whose unshadowed head resolves to a module uses exact direct-member type
-    /// lookup; other member bases retain their ordinary value or unsupported
-    /// type-member meaning. The one admitted generic application selects the
-    /// exact authenticated `C.Ptr` member and recursively proves its pointee has
-    /// foreign object representation; it does not enable general generic type
-    /// application. Function types recursively preserve the same environment
-    /// for every parameter and result, including body-local and telescope
-    /// shadowing. Generic application admits the exact authenticated `Tuple`
-    /// family and target-owned `C.Ptr` constructor; same-spelled declarations
-    /// receive no compiler privilege. Other expression categories remain explicit capability
+    /// meanings. Identifiers use the selected lexical environment. A single
+    /// member access whose unshadowed head resolves to a module uses exact
+    /// direct-member type lookup; other member bases retain their ordinary
+    /// value or unsupported type-member meaning. Generic application admits
+    /// source nominal struct declarations, the exact authenticated `Tuple`
+    /// family, and the target-owned `C.Ptr` constructor. Qualified source
+    /// nominal applications follow the same direct-module selection as their
+    /// non-generic counterparts; same-spelled declarations receive no compiler
+    /// privilege. Function types recursively preserve the same environment for
+    /// every parameter and result, including body-local and telescope
+    /// shadowing. Other expression categories remain explicit capability
     /// diagnostics rather than being reinterpreted as types.
     ///
     fn resolve_type_expression(
@@ -8144,7 +8188,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.project_qualified_module_type_member(inference_root, selection, member)
             }
             ExpressionSyntax::GenericApplication(application) => self
-                .resolve_target_pointer_type_application(
+                .resolve_generic_type_application(
                     inference_root,
                     application,
                     expression,
@@ -8414,6 +8458,23 @@ impl<'syntax> SemanticChecker<'syntax> {
             return self.types.error();
         }
 
+        if self.generic_struct_source(selection.declaration).is_some() {
+            let qualified_name =
+                format!("{}.{}", selection.module_spelling, member.member().text());
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!("generic struct `{qualified_name}` requires type arguments"),
+                    Label::new(
+                        member.span(),
+                        format!("write `{qualified_name}<...>` to select an applied type"),
+                    ),
+                ),
+            );
+            return self.types.error();
+        }
+
         if let Some(checked_type) =
             self.type_term_from_declaration(inference_root, selection.declaration)
         {
@@ -8442,8 +8503,15 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.types.error()
     }
 
-    /// Resolves the authenticated structural and target-owned type families.
-    fn resolve_target_pointer_type_application(
+    /// Resolves one generic type application without granting call semantics.
+    ///
+    /// Ordinary lookup first identifies the exact outer generic declaration.
+    /// A nominal application reuses the shared generic-specialization checker,
+    /// commits its canonical environment, and only then interns the applied
+    /// type. Invalid arity or argument categories therefore cannot publish a
+    /// partial nominal identity. Target-owned type constructors retain their
+    /// separately authenticated member path below.
+    fn resolve_generic_type_application(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         application: &GenericApplicationExpressionSyntax,
@@ -8465,6 +8533,29 @@ impl<'syntax> SemanticChecker<'syntax> {
                         environment,
                     );
                 }
+                if let Some(structure) = self.generic_struct_source(candidate.declaration()) {
+                    return self.resolve_nominal_struct_type_application(
+                        inference_root,
+                        application,
+                        base.name().text(),
+                        candidate.declaration(),
+                        structure,
+                        environment,
+                    );
+                }
+
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("`{}` is not a generic type", base.name().text()),
+                        Label::new(
+                            application.base().span(),
+                            "this declaration cannot accept type arguments here",
+                        ),
+                    ),
+                );
+                return self.types.error();
             }
             return self.diagnose_unsupported_type_expression(inference_root, enclosing_expression);
         }
@@ -8480,6 +8571,17 @@ impl<'syntax> SemanticChecker<'syntax> {
         ) else {
             return self.types.error();
         };
+        if let Some(structure) = self.generic_struct_source(selection.declaration) {
+            let spelling = format!("{}.{}", selection.module_spelling, member.member().text());
+            return self.resolve_nominal_struct_type_application(
+                inference_root,
+                application,
+                &spelling,
+                selection.declaration,
+                structure,
+                environment,
+            );
+        }
         let Some(constructor) = self.target_facilities.pointer_constructor() else {
             return self.diagnose_unsupported_type_expression(inference_root, enclosing_expression);
         };
@@ -8575,6 +8677,133 @@ impl<'syntax> SemanticChecker<'syntax> {
             .expect("authenticated constructor and pointee evidence share one semantic owner")
     }
 
+    /// Applies one source generic whose wrapped content is a nominal struct.
+    fn resolve_nominal_struct_type_application(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        application: &GenericApplicationExpressionSyntax,
+        generic_name: &str,
+        generic: DeclRef,
+        structure: StructID,
+        environment: TypeExpressionResolutionEnvironment<'_>,
+    ) -> CheckedTypeTerm {
+        let signature = self.query_generic_signature(Some(inference_root), generic);
+        if signature.contains_error() {
+            return self.types.error();
+        }
+        if application.arguments().len() != signature.parameters().len() {
+            self.diagnose_wrong_generic_argument_count(
+                inference_root,
+                application,
+                generic_name,
+                signature.parameters().len(),
+            );
+            return self.types.error();
+        }
+        if !signature.requirements().is_empty() {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "constrained generic struct `{generic_name}` cannot be applied in this prototype yet"
+                    ),
+                    Label::new(
+                        application.span(),
+                        "generic struct conformance evidence is not resolved here yet",
+                    ),
+                ),
+            );
+            return self.types.error();
+        }
+
+        // Increment one admits type-valued nominal arguments. Resolving each
+        // through the recursive type grammar gives value arguments a precise
+        // category diagnostic rather than silently treating them as types.
+        let checked_arguments = application
+            .arguments()
+            .iter()
+            .map(|argument| self.resolve_type_expression(inference_root, argument, environment))
+            .collect::<Vec<_>>();
+        if checked_arguments
+            .iter()
+            .any(|argument| argument.contains_error())
+        {
+            return self.types.error();
+        }
+        let arguments = checked_arguments
+            .iter()
+            .map(|argument| SpecializationArgument::CompileTime(argument.as_compile_time_term()))
+            .collect::<Vec<_>>();
+        let prepared = match specialization::prepare_generic_specialization_with_signature(
+            self.specialization_context(),
+            generic,
+            &signature,
+            arguments,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.diagnose_generic_specialization_error(
+                    inference_root,
+                    application,
+                    generic_name,
+                    &signature,
+                    error,
+                );
+                return self.types.error();
+            }
+        };
+        let declaration = prepared
+            .commit(&mut self.declarations)
+            .expect("a checked unconstrained struct specialization remains committable");
+        let selection = self
+            .declarations
+            .select_struct_type(structure, declaration)
+            .expect("specialization selected the generic's exact inner struct");
+        if let Some(existing) = self
+            .types
+            .struct_type_for_declaration(structure, declaration)
+        {
+            return existing;
+        }
+
+        let display_name = format!(
+            "{generic_name}<{}>",
+            checked_arguments
+                .iter()
+                .map(|argument| format_diagnostic_display(&self.types.display(*argument)))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        let source_name = self
+            .declarations
+            .binding_for_reference(generic)
+            .and_then(|binding| binding.name().text())
+            .expect("a source generic struct retains its declaration name")
+            .to_owned();
+        self.types.intern_struct_type(
+            selection,
+            &source_name,
+            display_name,
+            &mut self.compile_time_terms,
+        )
+    }
+
+    /// Returns the source identity wrapped by one generic declaration, if any.
+    fn generic_struct_source(&self, declaration: DeclRef) -> Option<StructID> {
+        let DeclContentKind::Generic(generic) =
+            self.declarations.content(declaration.content())?.kind()
+        else {
+            return None;
+        };
+        let DeclContentKind::Struct(structure) =
+            self.declarations.content(generic.inner_content())?.kind()
+        else {
+            return None;
+        };
+        Some(structure.struct_id())
+    }
+
     /// Projects type meaning from one already-selected declaration.
     ///
     /// `Some(error)` means the declaration has type intent but its defining
@@ -8594,7 +8823,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             .clone();
         match content_kind {
             DeclContentKind::BuiltinType(builtin_type) => Some(builtin_type.checked_type()),
-            DeclContentKind::Struct(structure) => Some(structure.checked_type()),
+            DeclContentKind::Struct(structure) => self
+                .types
+                .struct_type_for_declaration(structure.struct_id(), declaration),
             DeclContentKind::TargetCarrier(carrier) => Some(carrier.checked_type()),
             DeclContentKind::Alias(_) => {
                 let value = self.query_alias_value(Some(inference_root), declaration);
@@ -9615,6 +9846,28 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ),
             );
             return self.types.error();
+        }
+
+        if let DeclContentKind::Generic(generic) = &content_kind {
+            if matches!(
+                self.declarations
+                    .content(generic.inner_content())
+                    .map(DeclContent::kind),
+                Some(DeclContentKind::Struct(_))
+            ) {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("generic struct `{type_name}` requires type arguments"),
+                        Label::new(
+                            identifier.span(),
+                            format!("write `{type_name}<...>` to select an applied type"),
+                        ),
+                    ),
+                );
+                return self.types.error();
+            }
         }
 
         if matches!(content_kind, DeclContentKind::GenericParameter(_)) {
@@ -11248,8 +11501,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                         .expect("a unique lookup candidate has indexed declaration content")
                         .kind()
                         .clone();
-                    let constructed_structure = match content_kind {
-                        DeclContentKind::Struct(structure) => Some(structure.struct_id()),
+                    let constructed_type = match content_kind {
+                        DeclContentKind::Struct(structure) => self
+                            .types
+                            .struct_type_for_declaration(structure.struct_id(), declaration),
                         DeclContentKind::Alias(_) => {
                             let alias_value =
                                 self.query_alias_value(Some(inference_root), declaration);
@@ -11262,13 +11517,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                                 .project_type_term(alias_value)
                                 .ok()
                                 .and_then(|type_| match self.types.data(type_.type_id()) {
-                                    Some(TypeData::Struct(structure)) => Some(structure),
+                                    Some(TypeData::Struct(_)) => Some(type_),
                                     _ => None,
                                 })
                         }
                         _ => None,
                     };
-                    if let Some(structure) = constructed_structure {
+                    if let Some(structure_type) = constructed_type {
                         if let HIRCallAuthorization::ExplicitUnsafe { marker_span } = authorization
                         {
                             self.emit_inference_diagnostic(
@@ -11296,8 +11551,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                         return self.precheck_memberwise_struct_construction(
                             inference_root,
                             expression,
-                            callee_syntax,
-                            structure,
+                            StructConstructionCallee::new(
+                                callee_syntax.name().text(),
+                                callee_syntax.span(),
+                            ),
+                            structure_type,
                             &written_arguments,
                             environment,
                         );
@@ -11397,6 +11655,63 @@ impl<'syntax> SemanticChecker<'syntax> {
                             );
                         }
                         NameLookup::Unique(candidate) => {
+                            if self
+                                .generic_struct_source(candidate.declaration())
+                                .is_some()
+                            {
+                                let structure_type = self.resolve_body_type_expression(
+                                    inference_root,
+                                    expression.callee(),
+                                    environment,
+                                );
+                                if structure_type.contains_error() {
+                                    return PrecheckedExpression::Checked(HIRExpression::Error(
+                                        HIRErrorExpression::new(
+                                            expression.span(),
+                                            self.types.error(),
+                                        ),
+                                    ));
+                                }
+                                if let HIRCallAuthorization::ExplicitUnsafe { marker_span } =
+                                    authorization
+                                {
+                                    self.emit_inference_diagnostic(
+                                        inference_root,
+                                        Diagnostic::new(
+                                            Severity::Error,
+                                            format!(
+                                                "redundant `unsafe` marker on construction of `{}`",
+                                                base.name().text()
+                                            ),
+                                            Label::new(
+                                                marker_span,
+                                                "this marker does not authorize an unsafe operation",
+                                            ),
+                                        )
+                                        .with_secondary_label(Label::new(
+                                            application.span(),
+                                            "memberwise struct construction is safe",
+                                        )),
+                                    );
+                                    return PrecheckedExpression::Checked(HIRExpression::Error(
+                                        HIRErrorExpression::new(
+                                            expression.span(),
+                                            self.types.error(),
+                                        ),
+                                    ));
+                                }
+                                let spelling =
+                                    format_diagnostic_display(&self.types.display(structure_type));
+                                return self.precheck_memberwise_struct_construction(
+                                    inference_root,
+                                    expression,
+                                    StructConstructionCallee::new(&spelling, application.span()),
+                                    structure_type,
+                                    &written_arguments,
+                                    environment,
+                                );
+                            }
+
                             let is_generic_function = self
                                 .declarations
                                 .content(candidate.declaration().content())
@@ -11423,6 +11738,74 @@ impl<'syntax> SemanticChecker<'syntax> {
                             }
                         }
                         NameLookup::NotFound => {}
+                    }
+                }
+                if let ExpressionSyntax::MemberAccess(member) = application.base().unparenthesized()
+                {
+                    let type_environment = TypeExpressionResolutionEnvironment::Body {
+                        starting_scope: environment.body_scope,
+                        generic_parameters: environment.generic_parameters,
+                        local_bindings: environment.local_bindings,
+                    };
+                    let Some(selection) = self.select_qualified_type_member(
+                        inference_root,
+                        member,
+                        application.base(),
+                        type_environment,
+                    ) else {
+                        return PrecheckedExpression::Checked(HIRExpression::Error(
+                            HIRErrorExpression::new(expression.span(), self.types.error()),
+                        ));
+                    };
+                    if let Some(structure) = self.generic_struct_source(selection.declaration) {
+                        let generic_name =
+                            format!("{}.{}", selection.module_spelling, member.member().text());
+                        let structure_type = self.resolve_nominal_struct_type_application(
+                            inference_root,
+                            application,
+                            &generic_name,
+                            selection.declaration,
+                            structure,
+                            type_environment,
+                        );
+                        if structure_type.contains_error() {
+                            return PrecheckedExpression::Checked(HIRExpression::Error(
+                                HIRErrorExpression::new(expression.span(), self.types.error()),
+                            ));
+                        }
+                        if let HIRCallAuthorization::ExplicitUnsafe { marker_span } = authorization
+                        {
+                            self.emit_inference_diagnostic(
+                                inference_root,
+                                Diagnostic::new(
+                                    Severity::Error,
+                                    format!(
+                                        "redundant `unsafe` marker on construction of `{generic_name}`"
+                                    ),
+                                    Label::new(
+                                        marker_span,
+                                        "this marker does not authorize an unsafe operation",
+                                    ),
+                                )
+                                .with_secondary_label(Label::new(
+                                    application.span(),
+                                    "memberwise struct construction is safe",
+                                )),
+                            );
+                            return PrecheckedExpression::Checked(HIRExpression::Error(
+                                HIRErrorExpression::new(expression.span(), self.types.error()),
+                            ));
+                        }
+                        let spelling =
+                            format_diagnostic_display(&self.types.display(structure_type));
+                        return self.precheck_memberwise_struct_construction(
+                            inference_root,
+                            expression,
+                            StructConstructionCallee::new(&spelling, application.span()),
+                            structure_type,
+                            &written_arguments,
+                            environment,
+                        );
                     }
                 }
                 let Some(resolved) = self.resolve_unique_explicit_generic_callee(
@@ -12149,8 +12532,30 @@ impl<'syntax> SemanticChecker<'syntax> {
                 return None;
             }
         };
-        let prepared = prepared_generic
-            .instantiate_callable(self.specialization_context(), &template_callable);
+        let prepared = match prepared_generic
+            .instantiate_callable(self.specialization_context(), &template_callable)
+        {
+            Ok(prepared) => prepared,
+            Err(specialization::CallableSpecializationInstantiationError::Capability(error)) => {
+                self.diagnose_generic_specialization_error(
+                    inference_root,
+                    application,
+                    generic_name,
+                    &template_signature,
+                    *error,
+                );
+                return None;
+            }
+            Err(
+                error @ specialization::CallableSpecializationInstantiationError::Invariant {
+                    ..
+                },
+            ) => {
+                panic!(
+                    "explicit generic call instantiation violated checked structural knowledge: {error}"
+                )
+            }
+        };
         let prepared_inner = prepared.inner_content();
         let prepared_signature = prepared.callable_signature().clone();
         let specialized = prepared
@@ -12378,9 +12783,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::BuiltinType(builtin) => Some(SpecializationArgument::CompileTime(
                 builtin.checked_type().as_compile_time_term(),
             )),
-            DeclContentKind::Struct(structure) => Some(SpecializationArgument::CompileTime(
-                structure.checked_type().as_compile_time_term(),
-            )),
+            DeclContentKind::Struct(structure) => self
+                .types
+                .struct_type_for_declaration(structure.struct_id(), declaration)
+                .map(|type_| SpecializationArgument::CompileTime(type_.as_compile_time_term())),
             DeclContentKind::TargetCarrier(carrier) => Some(SpecializationArgument::CompileTime(
                 carrier.checked_type().as_compile_time_term(),
             )),
@@ -12636,6 +13042,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | GenericSpecializationError::InvalidConformanceEvidence { .. }
             | GenericSpecializationError::MismatchedConformanceEvidence { .. }
             | GenericSpecializationError::EnvironmentNormalization { .. }
+            | GenericSpecializationError::CallableTypeInstantiation { .. }
             | GenericSpecializationError::InvalidSpecializationEnvironment { .. } => None,
         };
         let argument = argument_index.and_then(|index| application.arguments().get(index));

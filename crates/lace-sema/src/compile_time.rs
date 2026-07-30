@@ -264,6 +264,7 @@ impl Error for CompileTimeTermStoreError {}
 pub struct CompileTimeTermStore {
     id: CompileTimeTermStoreID,
     compounds: Vec<CompoundCompileTimeTerm>,
+    compound_ids: HashMap<CompoundCompileTimeTerm, CompoundCompileTimeTermID>,
 }
 
 impl CompileTimeTermStore {
@@ -280,6 +281,7 @@ impl CompileTimeTermStore {
         Self {
             id: CompileTimeTermStoreID(id),
             compounds: Vec::new(),
+            compound_ids: HashMap::new(),
         }
     }
 
@@ -322,6 +324,47 @@ impl CompileTimeTermStore {
         })
     }
 
+    /// Reifies canonical normal-form structure into this store's term DAG.
+    ///
+    /// The operation is structural and idempotent: equal normal forms select
+    /// the same interned compound nodes. Type interning uses it after the
+    /// declaration layer has sealed an applied nominal selection, so the term
+    /// cannot drift from the specialization frame that owns the type identity.
+    pub(crate) fn intern_normal_form(
+        &mut self,
+        normal: &CompileTimeNormalForm,
+    ) -> Result<CompileTimeTerm, CompileTimeTermStoreError> {
+        match normal {
+            CompileTimeNormalForm::Concrete(value) => Ok(CompileTimeTerm::Concrete(*value)),
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(parameter)) => {
+                Ok(CompileTimeTerm::RigidParameter(*parameter))
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
+                intrinsic,
+                arguments,
+            }) => {
+                let arguments = arguments
+                    .iter()
+                    .map(|argument| self.intern_normal_form(argument))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.intrinsic_application(*intrinsic, arguments)
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+                declaration,
+                arguments,
+            }) => {
+                let arguments = arguments
+                    .iter()
+                    .map(|argument| self.intern_normal_form(argument))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.specialization(*declaration, arguments)
+            }
+            CompileTimeNormalForm::Poisoned { type_id } => {
+                Ok(CompileTimeTerm::Error { type_id: *type_id })
+            }
+        }
+    }
+
     fn allocate(
         &mut self,
         compound: CompoundCompileTimeTerm,
@@ -339,12 +382,17 @@ impl CompileTimeTermStore {
                 return Err(CompileTimeTermStoreError::UnknownCompoundChild { child: *child });
             }
         }
+        if let Some(existing) = self.compound_ids.get(&compound) {
+            return Ok(CompileTimeTerm::Compound(*existing));
+        }
 
         let id = CompoundCompileTimeTermID {
             store: self.id,
             index: self.compounds.len(),
         };
-        self.compounds.push(compound);
+        self.compounds.push(compound.clone());
+        let previous = self.compound_ids.insert(compound, id);
+        debug_assert!(previous.is_none());
         Ok(CompileTimeTerm::Compound(id))
     }
 
@@ -774,9 +822,11 @@ impl<'a> CompileTimeNormalizer<'a> {
     /// recursively instantiated and re-interned before the atomic normalization
     /// path so a substitution cannot leave stale binders hidden behind a
     /// concrete `TypeID`. Poison preserves the program's ordinary error type.
-    /// Other compound neutral structure remains a deliberate capability
-    /// boundary until type identity can represent it without discarding
-    /// arguments.
+    /// A normalized nominal application projects through the type store when
+    /// that exact application already has canonical identity. Other compound
+    /// neutral structure remains a deliberate capability boundary until
+    /// candidate selection can materialize it without publishing state for
+    /// rejected overloads.
     ///
     pub(crate) fn normalize_checked_type(
         &self,
@@ -833,6 +883,9 @@ impl<'a> CompileTimeNormalizer<'a> {
                 NeutralCompileTimeTerm::IntrinsicApplication { .. }
                 | NeutralCompileTimeTerm::Specialization { .. },
             ) => {
+                if let Some(projected) = self.types.project_type_normal_form(&normal) {
+                    return Ok(projected);
+                }
                 return Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal });
             }
         };
@@ -1046,15 +1099,11 @@ impl<'a> CompileTimeNormalizer<'a> {
         declaration: DeclRef,
         arguments: Box<[CompileTimeNormalForm]>,
     ) -> Result<EvaluationValue, CompileTimeNormalizationError> {
-        if arguments
-            .iter()
-            .all(|argument| matches!(argument, CompileTimeNormalForm::Concrete(_)))
-        {
-            return Err(
-                CompileTimeNormalizationError::ConcreteSpecializationUnsupported { declaration },
-            );
-        }
-
+        // A declaration specialization is canonical compile-time structure
+        // even when all of its arguments are concrete. Whether that structure
+        // denotes an applied nominal type is decided by the semantic layer
+        // that owns declaration environments and type interning; normalization
+        // must not erase it or reject the closed case before that layer can act.
         Ok(EvaluationValue::Neutral(
             NeutralCompileTimeTerm::Specialization {
                 declaration,
@@ -1420,12 +1469,16 @@ impl<'a> CompileTimeNormalizer<'a> {
                     intrinsic: CompileTimeIntrinsic::IntegerAdd,
                     ..
                 } => self.types.int32(),
-                CompoundCompileTimeTerm::Specialization { declaration, .. } => {
-                    return Err(
-                        CompileTimeNormalizationError::ConcreteSpecializationUnsupported {
-                            declaration: *declaration,
-                        },
-                    );
+                CompoundCompileTimeTerm::Specialization { .. } => {
+                    let denoted_type = self.types.project_type_term(term).map_err(|source| {
+                        CompileTimeNormalizationError::TypeProjection { term, source }
+                    })?;
+                    self.types
+                        .most_specific_type_of(denoted_type)
+                        .map_err(|source| CompileTimeNormalizationError::TypeClassification {
+                            term,
+                            source,
+                        })?
                 }
             },
             CompileTimeTerm::Error { type_id } => {

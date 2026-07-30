@@ -47,10 +47,10 @@ fn checked_fields_and_the_memberwise_constructor_preserve_one_ordered_contract()
 
     assert_eq!(signature.structure(), structure);
     assert_eq!(signature.declaration(), declaration);
-    assert_eq!(
+    assert!(matches!(
         checked.types().data(signature.checked_type().type_id()),
-        Some(TypeData::Struct(structure))
-    );
+        Some(TypeData::Struct(application)) if application.structure() == structure
+    ));
 
     let expected_types = [
         checked.types().int32(),
@@ -417,7 +417,7 @@ fn implementation_local_structs_stop_at_their_rigid_environment_boundary() {
     );
     assert_eq!(
         diagnostic.primary().message(),
-        "move this non-generic struct to module scope for the current prototype"
+        "move this struct to module scope for the current prototype"
     );
     assert_source_extent(
         diagnostic.primary().span(),

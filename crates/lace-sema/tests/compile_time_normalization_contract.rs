@@ -292,7 +292,7 @@ fn substitution_reaches_intrinsic_children_of_a_symbolic_specialization() {
 }
 
 #[test]
-fn fully_concrete_specialization_reports_the_unimplemented_capability_boundary() {
+fn fully_concrete_specialization_preserves_canonical_declaration_structure() {
     let checked = check("func target<N: Int32>() -> Int32 { return N }\n");
     let target = generic_named(&checked, "target");
     let mut terms = CompileTimeTermStore::new();
@@ -302,14 +302,22 @@ fn fully_concrete_specialization_reports_the_unimplemented_capability_boundary()
     let normalizer = checked.compile_time_normalizer_with_terms(&terms);
     let empty = normalizer.empty_environment();
 
+    let normal = normalizer
+        .normalize(concrete_specialization, &empty)
+        .expect("closed specialization structure is valid normalized knowledge");
+    let CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+        declaration,
+        arguments,
+    }) = normal
+    else {
+        panic!("normalization should preserve the selected declaration application");
+    };
+    assert_eq!(declaration, target.declaration());
     assert_eq!(
-        normalizer
-            .normalize(concrete_specialization, &empty)
-            .expect_err("the kernel cannot yet construct concrete specialized values"),
-        CompileTimeNormalizationError::ConcreteSpecializationUnsupported {
-            declaration: target.declaration(),
-        },
-        "an all-concrete specialization must not masquerade as a neutral term"
+        arguments.as_ref(),
+        &[CompileTimeNormalForm::Concrete(
+            checked.types().int32_value(3)
+        )],
     );
 }
 

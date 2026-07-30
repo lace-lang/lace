@@ -475,7 +475,10 @@ struct Point<Coordinate>
 Each specialization retains the struct declaration's nominal identity together
 with its compile-time arguments. Generic fields are checked using the rigid
 parameters declared by the struct; representation is selected only after those
-parameters are specialized.
+parameters are specialized. The selected arguments substitute through stored
+field types, the synthesized memberwise constructor's parameter and result
+types, and stored-field projections; they do not create new field or
+constructor declarations for each application.
 
 A struct body contains only field declarations. Functions and other
 declarations associated with a struct type belong in `implement` blocks; a

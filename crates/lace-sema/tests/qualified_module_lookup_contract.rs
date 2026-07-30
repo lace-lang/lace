@@ -473,6 +473,65 @@ fn explicit_generic_application_to_a_qualified_function_is_an_explicit_capabilit
 }
 
 #[test]
+fn qualified_generic_struct_application_and_construction_preserve_target_carrier_type() {
+    let checked = check_fixture(
+        "struct Box<Value> { let value: Value }\n",
+        "",
+        "import C\n\
+         func box(value: C.Int) -> C.Box<C.Int> {\n\
+             return C.Box<C.Int>(value: value)\n\
+         }\n",
+        "",
+    )
+    .expect("qualified generic nominal construction should check");
+    let function = function_named(
+        checked
+            .primary_module()
+            .hir()
+            .expect("primary HIR should exist"),
+        "box",
+    );
+    let expression = strip_identity_coercions(returned_expression(function));
+    let HIRExpression::StructConstruction(construction) = expression else {
+        panic!("the qualified generic nominal call should be memberwise construction");
+    };
+    let [parameter] = function.parameters() else {
+        panic!("the fixture function should retain its target-carrier parameter");
+    };
+    let [initializer] = construction.initializers() else {
+        panic!("Box should retain one source-owned field initializer");
+    };
+
+    assert_eq!(construction.checked_type(), function.return_type());
+    assert_eq!(initializer.value().checked_type(), parameter.checked_type());
+}
+
+#[test]
+fn a_qualified_bare_generic_struct_requires_arguments_like_an_unqualified_one() {
+    let primary_source = "import C\nfunc bad(value: C.Box) -> Unit { return () }\n";
+    let error = semantic_error(
+        check_fixture(
+            "struct Box<Value> { let value: Value }\n",
+            "",
+            primary_source,
+            "",
+        )
+        .expect_err("a qualified generic struct name requires an applied type"),
+    );
+    let diagnostic = only_diagnostic(&error);
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic struct `C.Box` requires type arguments"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "write `C.Box<...>` to select an applied type"
+    );
+    assert_span_text(diagnostic.primary().span(), primary_source, "C.Box");
+}
+
+#[test]
 fn a_module_scope_literate_import_enables_exact_qualified_lookup() {
     let texts = [
         "<<module declarations>>\n",

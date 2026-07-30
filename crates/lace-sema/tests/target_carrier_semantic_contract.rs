@@ -292,7 +292,10 @@ fn struct_type_named(program: &CheckedProgram, name: &str) -> lace_sema::Checked
     else {
         panic!("`{name}` should denote a struct");
     };
-    structure.checked_type()
+    program
+        .types()
+        .struct_type_for_declaration(structure.struct_id(), declaration)
+        .expect("the direct struct should retain its canonical empty-environment type")
 }
 
 fn check_target_program(primary_source: &str) -> CheckedProgram {

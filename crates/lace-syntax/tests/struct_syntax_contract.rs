@@ -1,8 +1,9 @@
-//! Public syntax contracts for the first non-generic struct declaration subset.
+//! Public syntax contracts for nominal struct declarations.
 //!
-//! Struct bodies have their own grammar: stored fields are neither local
-//! bindings nor nested declarations, and a literate scrap referenced there
-//! must parse every matching definition under that same field-sequence grammar.
+//! A struct telescope uses the shared generic-parameter grammar, while the body
+//! retains its own field-only grammar. Stored fields are neither local bindings
+//! nor nested declarations, and a literate scrap referenced there must parse
+//! every matching definition under that same field-sequence grammar.
 //!
 
 use lace_literate::{DocumentCodeBlock, TokenRange};
@@ -31,6 +32,7 @@ fn struct_declarations_preserve_nominal_heads_and_ordered_stored_fields() {
 
     assert_eq!(point.struct_token().text(), "struct");
     assert_eq!(point.name().text(), "Point");
+    assert!(point.generic_parameters().is_none());
     assert_eq!(point.body().left_brace().text(), "{");
     assert_eq!(point.body().right_brace().text(), "}");
     assert_eq!(point.span().start(), point.struct_token().span().start());
@@ -94,6 +96,41 @@ fn struct_declarations_preserve_nominal_heads_and_ordered_stored_fields() {
 }
 
 #[test]
+fn generic_structs_preserve_the_shared_telescope_before_the_field_body() {
+    let module = parse_module(
+        "struct Pair<First, Second: Type,> {\n\
+             let first: First\n\
+             let second: Second\n\
+         }\n",
+    );
+    let [DeclarationSyntax::Struct(pair)] = module.declarations() else {
+        panic!("the module should contain one generic struct declaration");
+    };
+    let parameters = pair
+        .generic_parameters()
+        .expect("Pair should retain its written telescope");
+
+    assert_eq!(parameters.left_angle().text(), "<");
+    assert_eq!(parameters.right_angle().text(), ">");
+    assert_eq!(parameters.comma_tokens().len(), 2);
+    let [first, second] = parameters.parameters() else {
+        panic!("Pair should retain both generic parameters");
+    };
+    assert_eq!(first.name().text(), "First");
+    assert!(first.annotation().is_none());
+    assert_eq!(second.name().text(), "Second");
+    assert!(matches!(
+        second
+            .annotation()
+            .expect("Second should preserve its explicit annotation")
+            .expression(),
+        ExpressionSyntax::Identifier(identifier) if identifier.name().text() == "Type"
+    ));
+    assert_eq!(pair.span().start(), pair.struct_token().span().start());
+    assert_eq!(pair.span().end(), pair.body().span().end());
+}
+
+#[test]
 fn struct_body_scraps_parse_appending_and_nested_definitions_as_field_sequences() {
     let texts = [
         "struct Point {\n    <<coordinates>>\n}\n",
@@ -145,9 +182,9 @@ fn struct_body_scraps_parse_appending_and_nested_definitions_as_field_sequences(
 #[test]
 fn struct_parser_diagnoses_deferred_headers_fields_and_body_members_at_their_boundary() {
     assert_parse_error(
-        "struct Box<T> {}\n",
-        "generic struct declarations are not implemented yet",
-        "this generic parameter clause is outside the initial struct subset",
+        "struct Box<> {}\n",
+        "expected a generic parameter",
+        "a generic parameter clause cannot be empty",
     );
     assert_parse_error(
         "struct Value: Display {}\n",

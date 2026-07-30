@@ -64,8 +64,8 @@ use super::{
         InferenceOrigin, SolutionPreference,
     },
     specialization::{
-        GenericSpecializationError, PreparedCallableSpecialization, PreparedGenericArgumentPrefix,
-        SpecializationArgument,
+        CallableSpecializationInstantiationError, GenericSpecializationError,
+        PreparedCallableSpecialization, PreparedGenericArgumentPrefix, SpecializationArgument,
     },
     CallableEffects, CallableParameterSignature, CallableSignature, CheckedTypeTerm,
     ConformanceEvidence, ConformanceResolutionError, DeclContent, DeclContentKind, DeclOrigin,
@@ -1631,8 +1631,26 @@ impl<'syntax> SemanticChecker<'syntax> {
                                 ));
                             }
                         };
-                    let prepared = prepared_generic
-                        .instantiate_callable(self.specialization_context(), &callable_signature);
+                    let prepared = match prepared_generic
+                        .instantiate_callable(self.specialization_context(), &callable_signature)
+                    {
+                        Ok(prepared) => prepared,
+                        Err(CallableSpecializationInstantiationError::Capability(error)) => {
+                            self.close_unselected_candidate(candidate);
+                            return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                                declaration,
+                                reason: CandidateRejectionReason::GenericSpecialization {
+                                    error,
+                                    argument_span: None,
+                                },
+                            }));
+                        }
+                        Err(error @ CallableSpecializationInstantiationError::Invariant { .. }) => {
+                            panic!(
+                                "overload candidate instantiation violated checked structural knowledge: {error}"
+                            )
+                        }
+                    };
                     let signature = prepared.callable_signature().clone();
                     let evidence = match self.prepare_generic_conformance_arguments(
                         inference_root,
@@ -2448,8 +2466,24 @@ impl<'syntax> SemanticChecker<'syntax> {
                     );
                 }
             };
-        let specialization = generic_specialization
-            .instantiate_callable(self.specialization_context(), callable_signature);
+        let specialization = match generic_specialization
+            .instantiate_callable(self.specialization_context(), callable_signature)
+        {
+            Ok(specialization) => specialization,
+            Err(CallableSpecializationInstantiationError::Capability(error)) => {
+                return InferredGenericPreparation::Refuted(
+                    CandidateRejectionReason::GenericSpecialization {
+                        error,
+                        argument_span: None,
+                    },
+                );
+            }
+            Err(error @ CallableSpecializationInstantiationError::Invariant { .. }) => {
+                panic!(
+                    "inferred overload candidate instantiation violated checked structural knowledge: {error}"
+                )
+            }
+        };
 
         InferredGenericPreparation::Ready {
             world: Box::new(GroundCandidateInferenceWorld::solved(world)),

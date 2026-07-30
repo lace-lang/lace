@@ -4,7 +4,7 @@
 //! created it. [`TypeStore`] supplies that owner boundary and gives canonical
 //! meaning to each [`TypeID`]. Builtin types and universes use
 //! structural addresses because their identity is already determined by a
-//! small value. Interned indexes give nominal structs, symbolic
+//! small value. Interned indexes give nominal struct applications, symbolic
 //! generic-parameter types, and recursively structural function and tuple
 //! types canonical identities.
 //!
@@ -23,8 +23,11 @@ use std::fmt;
 
 use lace_diagnostics::{DiagnosticDisplay, DiagnosticFormatter};
 
-use crate::compile_time::{CheckedTypeTerm, CompileTimeTerm, ConcreteValue};
-use crate::declarations::DeclRef;
+use crate::compile_time::{
+    CheckedTypeTerm, CompileTimeNormalForm, CompileTimeTerm, CompileTimeTermStore, ConcreteValue,
+    NeutralCompileTimeTerm,
+};
+use crate::declarations::{DeclRef, StructTypeSelection};
 use crate::identity::{
     FunctionTypeID, ProtocolPropositionID, SemanticProgramID, StructID, TupleTypeID, TypeAddress,
     TypeID,
@@ -112,13 +115,14 @@ pub enum TypeData {
     /// structural identity. The empty sequence is represented only by the
     /// canonical built-in Unit type.
     Tuple(TupleTypeID),
-    /// One nominal struct type declared in this semantic program.
+    /// One nominal struct application in this semantic program.
     ///
-    /// Only nominal identity participates in canonical type identity. Stored
-    /// fields, source order, and eventual runtime layout belong to the struct
-    /// store and later lowering stages rather than this type descriptor.
+    /// The compact descriptor retains both the source definition and the exact
+    /// selected declaration environment. Stored fields, source order, and
+    /// eventual runtime layout remain in the struct store and later lowering
+    /// stages rather than this type identity.
     ///
-    Struct(StructID),
+    Struct(StructTypeData),
     /// One target-owned carrier authenticated from a compiler environment module.
     ///
     /// This variant preserves semantic identity only. Its ABI layout remains a
@@ -143,6 +147,38 @@ pub enum TypeData {
 pub struct TargetPointerTypeData {
     constructor: TargetPointerConstructorID,
     pointee: TypeID,
+}
+
+/// Canonical semantic identity of one nominal struct application.
+///
+/// `structure` identifies the source template and therefore owns field and
+/// synthesized-constructor identities. `declaration` selects the inner struct
+/// content under one canonical substitution environment. Two applications of
+/// the same template are distinct types when those declaration references are
+/// distinct, while repeated equivalent applications share one descriptor.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct StructTypeData {
+    structure: StructID,
+    declaration: DeclRef,
+}
+
+impl StructTypeData {
+    fn new(structure: StructID, declaration: DeclRef) -> Self {
+        Self {
+            structure,
+            declaration,
+        }
+    }
+
+    /// Returns the source nominal template that owns fields and construction.
+    pub fn structure(self) -> StructID {
+        self.structure
+    }
+
+    /// Returns the selected inner struct content and specialization environment.
+    pub fn declaration(self) -> DeclRef {
+        self.declaration
+    }
 }
 
 impl TargetPointerTypeData {
@@ -534,6 +570,10 @@ pub struct TypeStore {
     interner: RefCell<TypeInterner>,
     rigid_parameter_names: HashMap<DeclRef, String>,
     struct_names: HashMap<StructID, String>,
+    struct_type_terms: HashMap<StructTypeData, CompileTimeTerm>,
+    struct_types_by_term: HashMap<CompileTimeTerm, StructTypeData>,
+    struct_types_by_normal_form: HashMap<CompileTimeNormalForm, StructTypeData>,
+    struct_type_names: HashMap<StructTypeData, String>,
 }
 
 /// Mutually indexed storage for canonical type identities and descriptors.
@@ -560,6 +600,10 @@ impl TypeStore {
             interner: RefCell::new(TypeInterner::default()),
             rigid_parameter_names: HashMap::new(),
             struct_names: HashMap::new(),
+            struct_type_terms: HashMap::new(),
+            struct_types_by_term: HashMap::new(),
+            struct_types_by_normal_form: HashMap::new(),
+            struct_type_names: HashMap::new(),
         }
     }
 
@@ -779,22 +823,31 @@ impl TypeStore {
         Ok(self.checked_type(type_id))
     }
 
-    /// Canonicalizes the type value introduced by one nominal struct.
+    /// Canonicalizes one selected type of a nominal struct declaration.
     ///
-    /// The spelling is diagnostic presentation only: the owner-qualified
-    /// [`StructID`] determines identity. Repeating registration for the same
-    /// identity must preserve the original spelling, while two same-named
-    /// structs remain distinct type values.
+    /// The source identity owns the field vocabulary, while the selected inner
+    /// declaration reference carries generic substitutions. The sealed
+    /// selection also carries the exact canonical generic application, from
+    /// which this operation constructs the symbolic compile-time term. A
+    /// non-generic struct instead receives the ordinary concrete type-value
+    /// term. Repeating one semantic application returns the first canonical
+    /// term and diagnostic spelling registered for it.
     ///
     pub(crate) fn intern_struct_type(
         &mut self,
-        structure: StructID,
+        selection: StructTypeSelection,
         source_name: &str,
+        display_name: impl Into<String>,
+        terms: &mut CompileTimeTermStore,
     ) -> CheckedTypeTerm {
+        let structure = selection.structure();
+        let declaration = selection.declaration();
         assert!(
             structure.belongs_to(self.program),
             "a nominal struct type must share its type store's semantic owner"
         );
+        self.validate_declaration(declaration)
+            .expect("a nominal struct application requires a same-program declaration reference");
         match self.struct_names.entry(structure) {
             Entry::Occupied(previous) => assert_eq!(
                 previous.get(),
@@ -806,8 +859,111 @@ impl TypeStore {
             }
         }
 
-        let type_id = self.intern(TypeData::Struct(structure));
-        self.checked_type(type_id)
+        let data = StructTypeData::new(structure, declaration);
+        let type_id = self.intern(TypeData::Struct(data));
+        let application_normal_form = selection.application().map(|application| {
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+                declaration: application.generic(),
+                arguments: application.arguments().into(),
+            })
+        });
+        let term = application_normal_form
+            .as_ref()
+            .map(|normal| {
+                terms
+                    .intern_normal_form(normal)
+                    .expect("a declaration-sealed struct application forms a valid term DAG")
+            })
+            .unwrap_or_else(|| CompileTimeTerm::Concrete(ConcreteValue::type_value(type_id)));
+        let canonical_term = *self.struct_type_terms.entry(data).or_insert(term);
+        match self.struct_types_by_term.entry(canonical_term) {
+            Entry::Occupied(existing) => assert_eq!(
+                *existing.get(),
+                data,
+                "one canonical applied-type term cannot denote two nominal applications"
+            ),
+            Entry::Vacant(entry) => {
+                entry.insert(data);
+            }
+        }
+        if let Some(normal) = application_normal_form {
+            match self.struct_types_by_normal_form.entry(normal) {
+                Entry::Occupied(existing) => assert_eq!(
+                    *existing.get(),
+                    data,
+                    "one canonical normal form cannot denote two nominal applications"
+                ),
+                Entry::Vacant(entry) => {
+                    entry.insert(data);
+                }
+            }
+        }
+        self.struct_type_names
+            .entry(data)
+            .or_insert_with(|| display_name.into());
+        CheckedTypeTerm::new(canonical_term, type_id)
+    }
+
+    /// Resolves a previously registered nominal application by exact selection.
+    ///
+    /// Declaration lookup and generic specialization establish the selected
+    /// inner `DeclRef`; this operation recovers the canonical checked term
+    /// without searching by source spelling or reconstructing arguments.
+    pub fn struct_type_for_declaration(
+        &self,
+        structure: StructID,
+        declaration: DeclRef,
+    ) -> Option<CheckedTypeTerm> {
+        let data = StructTypeData::new(structure, declaration);
+        let type_id = self
+            .interner
+            .borrow()
+            .addresses
+            .get(&TypeData::Struct(data))
+            .copied()
+            .map(|index| self.type_id(TypeAddress::Interned(index)))?;
+        let term = *self.struct_type_terms.get(&data)?;
+        Some(CheckedTypeTerm::new(term, type_id))
+    }
+
+    /// Projects an already-normalized generic application to a known type.
+    ///
+    /// Speculative generic-call matching may instantiate a callable signature
+    /// without mutating declaration or type stores. This reverse map lets such
+    /// matching recover an applied nominal type that was canonically interned
+    /// earlier by an annotation or construction.
+    pub(crate) fn project_type_normal_form(
+        &self,
+        normal: &CompileTimeNormalForm,
+    ) -> Option<CheckedTypeTerm> {
+        let data = *self.struct_types_by_normal_form.get(normal)?;
+        let index = *self
+            .interner
+            .borrow()
+            .addresses
+            .get(&TypeData::Struct(data))?;
+        let term = *self.struct_type_terms.get(&data)?;
+        Some(CheckedTypeTerm::new(
+            term,
+            self.type_id(TypeAddress::Interned(index)),
+        ))
+    }
+
+    /// Creates a direct nominal type for store/struct representation tests.
+    #[cfg(test)]
+    pub(crate) fn intern_test_struct_type(
+        &mut self,
+        structure: StructID,
+        declaration: DeclRef,
+        source_name: &str,
+    ) -> CheckedTypeTerm {
+        let mut terms = CompileTimeTermStore::new();
+        self.intern_struct_type(
+            StructTypeSelection::for_test(structure, declaration),
+            source_name,
+            source_name,
+            &mut terms,
+        )
     }
 
     /// Returns an owned snapshot of one canonical function-type descriptor.
@@ -1013,7 +1169,24 @@ impl TypeStore {
                     self.type_id(TypeAddress::Interned(index)),
                 ))
             }
-            CompileTimeTerm::Compound(_) => Err(TypeProjectionError::NotAType),
+            CompileTimeTerm::Compound(_) => {
+                let Some(application) = self.struct_types_by_term.get(&term).copied() else {
+                    return Err(TypeProjectionError::NotAType);
+                };
+                let Some(index) = self
+                    .interner
+                    .borrow()
+                    .addresses
+                    .get(&TypeData::Struct(application))
+                    .copied()
+                else {
+                    return Err(TypeProjectionError::NotAType);
+                };
+                Ok(CheckedTypeTerm::new(
+                    term,
+                    self.type_id(TypeAddress::Interned(index)),
+                ))
+            }
             CompileTimeTerm::Error { type_id } => {
                 self.validate_type_id(type_id)
                     .map_err(TypeProjectionError::ForeignTypeID)?;
@@ -1231,10 +1404,16 @@ impl TypeStore {
                 );
             }
             CompileTimeTerm::Compound(_) => {
-                unreachable!(
-                    "compound compile-time terms cannot construct checked type terms before \
-                     compound type projection is implemented"
-                )
+                let Some(TypeData::Struct(application)) = self.data(type_term.type_id()) else {
+                    unreachable!(
+                        "only canonical applied nominal types may currently retain compound type terms"
+                    )
+                };
+                assert_eq!(
+                    self.struct_type_terms.get(&application),
+                    Some(&type_term.as_compile_time_term()),
+                    "an applied nominal checked type carries its canonical specialization term",
+                );
             }
             CompileTimeTerm::Error { type_id } => self.validate_type_id(type_id)?,
         }
@@ -1366,7 +1545,7 @@ impl DiagnosticDisplay for TypeDisplay<'_> {
             Some(TypeData::Tuple(_)) => self.fmt_tuple_type_diagnostic(formatter),
             Some(TypeData::Struct(structure)) => formatter.write_str(
                 self.store
-                    .struct_names
+                    .struct_type_names
                     .get(&structure)
                     .map(String::as_str)
                     .unwrap_or("<struct>"),
@@ -1404,7 +1583,7 @@ impl fmt::Display for TypeDisplay<'_> {
             Some(TypeData::Tuple(_)) => self.fmt_tuple_type(formatter),
             Some(TypeData::Struct(structure)) => formatter.write_str(
                 self.store
-                    .struct_names
+                    .struct_type_names
                     .get(&structure)
                     .map(String::as_str)
                     .unwrap_or("<struct>"),
@@ -1435,8 +1614,8 @@ mod tests {
     use crate::identity::{DeclContentID, SemanticProgramID, StructID, SubstitutionEnvironmentID};
 
     use super::{
-        BuiltinType, CallableEffects, CallableParameterSignature, CompileTimeTerm, TypeData,
-        TypeProjectionError, TypeStore, TypeStoreError,
+        BuiltinType, CallableEffects, CallableParameterSignature, CompileTimeTerm, StructTypeData,
+        TypeData, TypeProjectionError, TypeStore, TypeStoreError,
     };
 
     #[test]
@@ -1464,15 +1643,20 @@ mod tests {
         let mut store = TypeStore::new(program);
         let first_identity = StructID::new(program, 0);
         let second_identity = StructID::new(program, 1);
-        let first = store.intern_struct_type(first_identity, "Point");
-        let repeated = store.intern_struct_type(first_identity, "Point");
-        let second = store.intern_struct_type(second_identity, "Point");
+        let first_declaration = declaration_reference(program, 0);
+        let second_declaration = declaration_reference(program, 1);
+        let first = store.intern_test_struct_type(first_identity, first_declaration, "Point");
+        let repeated = store.intern_test_struct_type(first_identity, first_declaration, "Point");
+        let second = store.intern_test_struct_type(second_identity, second_declaration, "Point");
 
         assert_eq!(first, repeated);
         assert_ne!(first, second);
         assert_eq!(
             store.data(first.type_id()),
-            Some(TypeData::Struct(first_identity))
+            Some(TypeData::Struct(StructTypeData::new(
+                first_identity,
+                first_declaration,
+            )))
         );
         assert!(store.is_data_type(first));
         assert_eq!(

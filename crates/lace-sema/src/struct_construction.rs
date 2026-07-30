@@ -16,8 +16,9 @@
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
-use lace_syntax::{CallExpressionSyntax, IdentifierExpressionSyntax};
+use lace_syntax::CallExpressionSyntax;
 
+use super::struct_checking::StructSignatureInstantiationError;
 use super::{
     argument_matching::{
         match_arguments, ArgumentMatchFailure, ArgumentNotation, MatchableParameter,
@@ -31,6 +32,24 @@ use super::{
     MemberwiseConstructorVisibilityBlocker, PrecheckedExpression, SemanticChecker,
     StructConstructorID, StructID, StructStore, TypeData, TypeStore,
 };
+
+/// Source-facing identity of one written nominal constructor reference.
+///
+/// Grouping spelling and span keeps the constructor handoff explicit without
+/// growing a long positional parameter list as generic and qualified type
+/// applications acquire richer source forms.
+#[derive(Clone, Copy)]
+pub(super) struct StructConstructionCallee<'source> {
+    spelling: &'source str,
+    span: Span,
+}
+
+impl<'source> StructConstructionCallee<'source> {
+    /// Joins the diagnostic spelling and complete written type-name extent.
+    pub(super) fn new(spelling: &'source str, span: Span) -> Self {
+        Self { spelling, span }
+    }
+}
 
 /// One checked value assigned to an exact stored field during construction.
 ///
@@ -97,10 +116,12 @@ impl HIRStructConstructionExpression {
         let definition = structs
             .definition_for_constructor(constructor)
             .expect("checked construction selects a local nominal constructor");
-        assert_eq!(
-            types.data(signature.result_type().type_id()),
-            Some(TypeData::Struct(constructor.owner())),
-            "memberwise construction has its constructor owner's nominal result type",
+        assert!(
+            matches!(
+                types.data(signature.result_type().type_id()),
+                Some(TypeData::Struct(data)) if data.structure() == constructor.owner()
+            ),
+            "memberwise construction has an application of its constructor owner's nominal result type",
         );
         assert_eq!(
             initializers.len(),
@@ -204,12 +225,39 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         inference_root: &ActiveInferenceRoot,
         expression: &CallExpressionSyntax,
-        callee_syntax: &IdentifierExpressionSyntax,
-        structure: StructID,
+        callee: StructConstructionCallee<'_>,
+        structure_type: CheckedTypeTerm,
         written_arguments: &ValidatedWrittenArguments,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> PrecheckedExpression {
-        let signature = self.query_struct_signature(Some(inference_root), structure);
+        let Some(TypeData::Struct(structure_data)) = self.types.data(structure_type.type_id())
+        else {
+            panic!("memberwise construction requires a selected nominal struct type")
+        };
+        let structure = structure_data.structure();
+        let signature = match self
+            .instantiate_struct_signature(Some(inference_root), structure_type)
+        {
+            Ok(signature) => signature,
+            Err(StructSignatureInstantiationError::Capability(reason)) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "generic struct application cannot be instantiated here yet",
+                        Label::new(callee.span, reason.to_string()),
+                    ),
+                );
+                return PrecheckedExpression::Checked(HIRExpression::Error(
+                    HIRErrorExpression::new(expression.span(), self.types.error()),
+                ));
+            }
+            Err(StructSignatureInstantiationError::Invariant(reason)) => {
+                panic!(
+                        "memberwise construction violated checked struct instantiation invariants: {reason}"
+                    )
+            }
+        };
         let constructor = signature.constructor().clone();
         let visibility = self
             .structs
@@ -229,7 +277,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             MemberwiseConstructorVisibility::Blocked(blocker) => {
                 self.diagnose_hidden_memberwise_constructor(
                     inference_root,
-                    callee_syntax,
+                    callee.span,
                     structure,
                     blocker,
                 );
@@ -261,7 +309,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.diagnose_memberwise_constructor_argument_mismatch(
                     inference_root,
                     expression,
-                    callee_syntax,
+                    callee.spelling,
                     structure,
                     &constructor,
                     failure,
@@ -333,8 +381,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 &self.structs,
                 &self.types,
                 expression.span(),
-                callee_syntax.name().text().to_owned(),
-                callee_syntax.span(),
+                callee.spelling.to_owned(),
+                callee.span,
                 &constructor,
                 initializers,
             ),
@@ -349,7 +397,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn diagnose_hidden_memberwise_constructor(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        callee_syntax: &IdentifierExpressionSyntax,
+        callee_span: Span,
         structure: StructID,
         blocker: MemberwiseConstructorVisibilityBlocker,
     ) {
@@ -364,7 +412,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 definition.name()
             ),
             Label::new(
-                callee_syntax.span(),
+                callee_span,
                 "this type cannot be constructed from the current use site",
             ),
         );
@@ -398,7 +446,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         inference_root: &ActiveInferenceRoot,
         expression: &CallExpressionSyntax,
-        callee_syntax: &IdentifierExpressionSyntax,
+        callee_spelling: &str,
         structure: StructID,
         signature: &MemberwiseConstructorSignature,
         failure: ArgumentMatchFailure,
@@ -407,7 +455,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .structs
             .definition(structure)
             .expect("a checked constructor has a local indexed definition");
-        let constructor_spelling = callee_syntax.name().text();
+        let constructor_spelling = callee_spelling;
         let expected = signature.parameters().len();
         let provided = expression.arguments().len();
         let expected_noun = if expected == 1 {
@@ -482,10 +530,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             diagnostic = diagnostic
                 .with_secondary_label(Label::new(definition.name_span(), "struct declared here"));
         }
-        debug_assert_eq!(
-            callee_syntax.span().source_id(),
-            expression.span().source_id()
-        );
         self.emit_inference_diagnostic(inference_root, diagnostic);
     }
 }

@@ -16,6 +16,7 @@ use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{ExpressionSyntax, MemberAccessExpressionSyntax};
 
+use super::struct_checking::StructSignatureInstantiationError;
 use super::{
     elaboration::PrecheckedExpression, solver::ActiveInferenceRoot,
     struct_visibility::IndexedDeclarationAvailability, CheckedTypeTerm, FieldID,
@@ -88,10 +89,12 @@ impl HIRStoredFieldProjectionExpression {
             selection.base_type,
             "a value projection consumes the selected field owner's exact base type",
         );
-        assert_eq!(
-            types.data(selection.base_type.type_id()),
-            Some(TypeData::Struct(selection.field.owner())),
-            "a value projection base has its field owner's nominal type",
+        assert!(
+            matches!(
+                types.data(selection.base_type.type_id()),
+                Some(TypeData::Struct(data)) if data.structure() == selection.field.owner()
+            ),
+            "a value projection base has an application of its field owner's nominal type",
         );
         assert_eq!(
             structs
@@ -235,7 +238,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: &MemberAccessExpressionSyntax,
         base_type: CheckedTypeTerm,
     ) -> Option<CheckedStoredFieldSelection> {
-        let Some(TypeData::Struct(structure)) = self.types.data(base_type.type_id()) else {
+        let Some(TypeData::Struct(structure_type)) = self.types.data(base_type.type_id()) else {
             let type_name = format_diagnostic_display(&self.types.display(base_type));
             self.emit_inference_diagnostic(
                 inference_root,
@@ -252,6 +255,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             );
             return None;
         };
+        let structure = structure_type.structure();
 
         let definition = self
             .structs
@@ -289,7 +293,25 @@ impl<'syntax> SemanticChecker<'syntax> {
             return None;
         };
 
-        let signature = self.query_struct_signature(Some(inference_root), structure);
+        let signature = match self.instantiate_struct_signature(Some(inference_root), base_type) {
+            Ok(signature) => signature,
+            Err(StructSignatureInstantiationError::Capability(reason)) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "generic struct field types cannot be instantiated here yet",
+                        Label::new(expression.member().span(), reason.to_string()),
+                    ),
+                );
+                return None;
+            }
+            Err(StructSignatureInstantiationError::Invariant(reason)) => {
+                panic!(
+                    "stored-field projection violated checked struct instantiation invariants: {reason}"
+                )
+            }
+        };
         let field_signature = signature
             .field(field)
             .expect("visible field identity resolves in its owner's checked signature");

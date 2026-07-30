@@ -849,16 +849,19 @@ impl TargetFacilityFunctionSignatureSyntax {
 
 /// Concrete syntax for one nominal struct declaration.
 ///
-/// The initial selected subset has no generic header, conformance list, or
-/// other clauses between the nominal name and its dedicated stored-field body.
-/// Keeping that body distinct from a declaration block prevents fields from
-/// accidentally acquiring module or implementation-member semantics.
+/// A written generic parameter clause belongs to the nominal declaration
+/// rather than its field body. Keeping that telescope explicit here lets
+/// semantic indexing give the source struct one generic wrapper and one inner
+/// type-denoting layer without re-parsing header expressions. The dedicated
+/// body remains distinct from a declaration block so fields cannot
+/// accidentally acquire module or implementation-member semantics.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StructDeclarationSyntax {
     span: Span,
     struct_token: SyntaxToken,
     name: SyntaxToken,
+    generic_parameters: Option<GenericParameterClauseSyntax>,
     body: StructBodySyntax,
 }
 
@@ -879,6 +882,12 @@ impl StructDeclarationSyntax {
     ///
     pub fn name(&self) -> &SyntaxToken {
         &self.name
+    }
+
+    /// Returns the written generic telescope, when this struct is generic.
+    ///
+    pub fn generic_parameters(&self) -> Option<&GenericParameterClauseSyntax> {
+        self.generic_parameters.as_ref()
     }
 
     /// Returns the brace-delimited stored-field body.
@@ -4991,7 +5000,7 @@ impl<'code> Parser<'code> {
         result
     }
 
-    /// Parses the selected non-generic nominal struct declaration subset.
+    /// Parses one nominal struct declaration and its optional telescope.
     ///
     /// Header diagnostics are issued before body parsing so reserved future
     /// clauses cannot be mistaken for a missing brace. The dedicated body
@@ -5005,13 +5014,11 @@ impl<'code> Parser<'code> {
         let result = (|| {
             let struct_token = self.expect_contextual_identifier("struct", "`struct`")?;
             let name = self.expect_user_defined_name("struct name")?;
-
-            if self.current_token_starts_with_opening_angle() {
-                return Err(self.error_at_current(
-                    "generic struct declarations are not implemented yet",
-                    "this generic parameter clause is outside the initial struct subset",
-                ));
-            }
+            let generic_parameters = if self.current_token_starts_with_opening_angle() {
+                Some(self.parse_generic_parameter_clause()?)
+            } else {
+                None
+            };
             if self.current_token_kind() == Some(&TokenKind::Colon) {
                 return Err(self.error_at_current(
                     "struct conformance lists are not implemented yet",
@@ -5026,6 +5033,7 @@ impl<'code> Parser<'code> {
                 span,
                 struct_token,
                 name,
+                generic_parameters,
                 body,
             })
         })();

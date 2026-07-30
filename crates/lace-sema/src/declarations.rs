@@ -13,10 +13,12 @@
 //! share one body scope because they become visible together when checking the
 //! function body.
 //!
-//! A nominal struct contributes one ordinary type name and type-denoting
-//! content layer. Its stored fields retain indexed syntax provenance, but they
-//! stay out of lexical declaration scopes because the struct store gives each
-//! field an owner-qualified identity and preserves field order.
+//! A nominal struct contributes one ordinary type name and an inner
+//! type-denoting content layer, with the same generic wrapper used by other
+//! parameterized declarations when a telescope is present. Its stored fields
+//! retain indexed syntax provenance, but they stay out of lexical declaration
+//! scopes because the struct store gives each field an owner-qualified
+//! identity and preserves field order.
 //!
 //! The inventory is intentionally not a semantic query engine.  It is frozen
 //! before checking and supplies stable keys to the demand-driven facts retained
@@ -30,8 +32,8 @@ use std::fmt;
 use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, ExpressionSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
-    ImplementationDeclarationSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
-    StoredFieldDeclarationSyntax, StructDeclarationSyntax,
+    GenericParameterClauseSyntax, ImplementationDeclarationSyntax, InterfaceDeclarationSyntax,
+    InterfaceRequirementSyntax, StoredFieldDeclarationSyntax, StructDeclarationSyntax,
 };
 
 use crate::foreign_functions::{ForeignFunctionID, ValidatedForeignFunctionDraft};
@@ -456,28 +458,20 @@ pub struct AliasDeclContent;
 /// Type-denoting content for one nominal struct declaration.
 ///
 /// `structure` selects the owner-qualified definition in the struct store.
-/// `checked_type` is the canonical type term published through ordinary name
-/// lookup. Retaining both identities lets type resolution remain a declaration
-/// query while later struct-specific work recovers the definition without
-/// searching by syntax or spelling.
+/// The selected [`DeclRef`] supplies the application environment, so the
+/// declaration layer must not cache one checked type that would collapse every
+/// generic application to the same value. Type resolution joins this source
+/// identity with the selected reference in the canonical type store.
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StructDeclContent {
     structure: StructID,
-    checked_type: CheckedTypeTerm,
 }
 
 impl StructDeclContent {
     /// Returns the nominal struct identity denoted by this declaration.
-    ///
     pub fn struct_id(self) -> StructID {
         self.structure
-    }
-
-    /// Returns the canonical checked type introduced by this declaration.
-    ///
-    pub fn checked_type(self) -> CheckedTypeTerm {
-        self.checked_type
     }
 }
 
@@ -898,16 +892,21 @@ impl IndexedFunctionDeclaration {
 
 /// Stable declaration-graph identities allocated for one nominal struct.
 ///
-/// A struct contributes one named lexical binding and one type-denoting
-/// content layer. Its fields deliberately do not appear here: the struct store
-/// owns their ordered, owner-qualified identities, while the declaration index
-/// records each field only as a source syntax occurrence.
+/// A struct contributes one named lexical binding and one inner type-denoting
+/// content layer. A generic struct interposes the ordinary `Generic` content
+/// wrapper between that binding and its inner `Struct` content; a non-generic
+/// binding selects the `Struct` layer directly. Fields deliberately do not
+/// appear here: the struct store owns their ordered, owner-qualified
+/// identities, while the declaration index records each field only as a
+/// source syntax occurrence.
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct IndexedStructDeclaration {
     syntax: SyntaxID,
     binding: DeclBindingID,
     content: DeclContentID,
+    generic_content: Option<DeclContentID>,
+    signature_scope: ScopeID,
 }
 
 impl IndexedStructDeclaration {
@@ -927,6 +926,16 @@ impl IndexedStructDeclaration {
     ///
     pub(crate) fn content(self) -> DeclContentID {
         self.content
+    }
+
+    /// Returns the generic wrapper around the struct content, when present.
+    pub(crate) fn generic_content(self) -> Option<DeclContentID> {
+        self.generic_content
+    }
+
+    /// Returns the scope containing the complete written telescope.
+    pub(crate) fn signature_scope(self) -> ScopeID {
+        self.signature_scope
     }
 }
 
@@ -1150,6 +1159,72 @@ impl KernelIntrinsicDeclContent {
 pub struct DeclRef {
     content: DeclContentID,
     substitutions: SubstitutionEnvironmentID,
+}
+
+/// Declaration-graph proof for one nominal struct application.
+///
+/// A struct type is not identified by an arbitrary pair of same-program IDs.
+/// The selected content must be the exact inner `Struct` layer for `structure`,
+/// and its environment must either be the unique empty environment for a
+/// non-generic declaration or the frame that applies its enclosing generic
+/// layer. Only [`DeclarationIndex::select_struct_type`] can construct this
+/// proof, so type interning cannot accidentally pair a source identity with a
+/// function, another struct, or an unrelated specialization frame.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct StructTypeSelection {
+    structure: StructID,
+    declaration: DeclRef,
+    application: Option<StructTypeApplicationSelection>,
+}
+
+/// Canonical application data proven by the declaration environment.
+///
+/// Keeping the generic reference and arguments inside the sealed struct
+/// selection prevents type interning from accepting a separately manufactured
+/// specialization term that disagrees with the selected declaration frame.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct StructTypeApplicationSelection {
+    generic: DeclRef,
+    arguments: Box<[CompileTimeNormalForm]>,
+}
+
+impl StructTypeSelection {
+    /// Returns the source definition shared by every application.
+    pub(crate) fn structure(&self) -> StructID {
+        self.structure
+    }
+
+    /// Returns the exact selected inner content and application environment.
+    pub(crate) fn declaration(&self) -> DeclRef {
+        self.declaration
+    }
+
+    /// Returns the exact generic frame for an applied source declaration.
+    pub(crate) fn application(&self) -> Option<&StructTypeApplicationSelection> {
+        self.application.as_ref()
+    }
+
+    /// Creates isolated representation evidence for type-store white-box tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(structure: StructID, declaration: DeclRef) -> Self {
+        Self {
+            structure,
+            declaration,
+            application: None,
+        }
+    }
+}
+
+impl StructTypeApplicationSelection {
+    /// Returns the exact generic declaration selected above the struct layer.
+    pub(crate) fn generic(&self) -> DeclRef {
+        self.generic
+    }
+
+    /// Returns canonical arguments in the declaration telescope's order.
+    pub(crate) fn arguments(&self) -> &[CompileTimeNormalForm] {
+        &self.arguments
+    }
 }
 
 impl DeclRef {
@@ -1396,6 +1471,15 @@ pub enum DeclarationSelectionError {
     UnknownSubstitutionEnvironment {
         environment: SubstitutionEnvironmentID,
     },
+    /// The selected content does not denote the requested source struct.
+    ExpectedStructContent {
+        structure: StructID,
+        declaration: DeclRef,
+    },
+    /// A non-generic struct was selected under a nonempty environment.
+    UnexpectedStructSpecialization { declaration: DeclRef },
+    /// A generic struct was not selected under its exact application frame.
+    MissingStructSpecialization { declaration: DeclRef },
 }
 
 impl fmt::Display for DeclarationSelectionError {
@@ -1408,6 +1492,21 @@ impl fmt::Display for DeclarationSelectionError {
             Self::UnknownSubstitutionEnvironment { environment } => write!(
                 formatter,
                 "substitution environment {environment:?} does not belong to this program"
+            ),
+            Self::ExpectedStructContent {
+                structure,
+                declaration,
+            } => write!(
+                formatter,
+                "declaration reference {declaration:?} does not select source struct {structure:?}"
+            ),
+            Self::UnexpectedStructSpecialization { declaration } => write!(
+                formatter,
+                "non-generic struct declaration {declaration:?} must use the empty environment"
+            ),
+            Self::MissingStructSpecialization { declaration } => write!(
+                formatter,
+                "generic struct declaration {declaration:?} must use its enclosing generic application frame"
             ),
         }
     }
@@ -1863,6 +1962,83 @@ impl DeclarationIndex {
         Ok(DeclRef::new(content, substitutions))
     }
 
+    /// Validates one exact inner-struct selection for canonical type interning.
+    ///
+    /// This is the sole bridge from the declaration graph to nominal applied
+    /// type identity. A generic inner layer is valid only beneath the frame for
+    /// its own wrapper; a direct inner layer is valid only in the empty
+    /// environment. The check deliberately does not infer or search for either
+    /// identity, because specialization must have selected both before any type
+    /// interner mutation occurs.
+    pub(crate) fn select_struct_type(
+        &self,
+        structure: StructID,
+        declaration: DeclRef,
+    ) -> Result<StructTypeSelection, DeclarationSelectionError> {
+        let content = self.content(declaration.content()).ok_or(
+            DeclarationSelectionError::UnknownContent {
+                content: declaration.content(),
+            },
+        )?;
+        let environment = self
+            .substitution_environment(declaration.substitutions())
+            .ok_or(DeclarationSelectionError::UnknownSubstitutionEnvironment {
+                environment: declaration.substitutions(),
+            })?;
+        let DeclContentKind::Struct(data) = content.kind() else {
+            return Err(DeclarationSelectionError::ExpectedStructContent {
+                structure,
+                declaration,
+            });
+        };
+        if data.struct_id() != structure {
+            return Err(DeclarationSelectionError::ExpectedStructContent {
+                structure,
+                declaration,
+            });
+        }
+
+        let application = match content.outer_content() {
+            None if environment.is_empty() => None,
+            None => {
+                return Err(DeclarationSelectionError::UnexpectedStructSpecialization {
+                    declaration,
+                });
+            }
+            Some(generic_content) => {
+                let Some(DeclContentKind::Generic(generic)) =
+                    self.content(generic_content).map(DeclContent::kind)
+                else {
+                    return Err(DeclarationSelectionError::MissingStructSpecialization {
+                        declaration,
+                    });
+                };
+                let expected_generic = environment.parent().map(|parent| {
+                    debug_assert_eq!(generic.inner_content(), declaration.content());
+                    DeclRef::new(generic_content, parent)
+                });
+                if generic.inner_content() != declaration.content()
+                    || environment.generic() != expected_generic
+                {
+                    return Err(DeclarationSelectionError::MissingStructSpecialization {
+                        declaration,
+                    });
+                }
+                Some(StructTypeApplicationSelection {
+                    generic: expected_generic
+                        .expect("a generic struct environment always retains its parent"),
+                    arguments: environment.arguments().into(),
+                })
+            }
+        };
+
+        Ok(StructTypeSelection {
+            structure,
+            declaration,
+            application,
+        })
+    }
+
     /// Returns the canonical environment containing no generic substitutions.
     ///
     /// Compile-time normalization starts from this environment before later
@@ -2178,16 +2354,9 @@ impl DeclarationIndex {
         &mut self,
         code_block_index: usize,
         structure: StructID,
-        checked_type: CheckedTypeTerm,
         syntax: &StructDeclarationSyntax,
     ) -> IndexedStructDeclaration {
-        self.index_struct_in_scope(
-            code_block_index,
-            self.module_scope,
-            structure,
-            checked_type,
-            syntax,
-        )
+        self.index_struct_in_scope(code_block_index, self.module_scope, structure, syntax)
     }
 
     /// Indexes a source struct directly into an explicit containing scope.
@@ -2200,7 +2369,6 @@ impl DeclarationIndex {
         code_block_index: usize,
         declaration_scope: ScopeID,
         structure: StructID,
-        checked_type: CheckedTypeTerm,
         syntax: &StructDeclarationSyntax,
     ) -> IndexedStructDeclaration {
         self.index_struct_in_domain(
@@ -2208,16 +2376,17 @@ impl DeclarationIndex {
             code_block_index,
             declaration_scope,
             structure,
-            checked_type,
             syntax,
         )
     }
 
     /// Indexes a struct from an explicit syntax domain and containing scope.
     ///
-    /// The caller allocates the nominal struct identity and canonical checked
-    /// type before declaration indexing. This operation publishes that pair
-    /// through an ordinary named declaration without creating field bindings.
+    /// The caller allocates the nominal struct identity before declaration
+    /// indexing. This operation publishes the source identity through an
+    /// ordinary named declaration and, when needed, one generic wrapper.
+    /// Canonical checked types are formed later from exact declaration
+    /// selections; stored fields never become lexical bindings.
     ///
     pub(crate) fn index_struct_in_domain(
         &mut self,
@@ -2225,7 +2394,6 @@ impl DeclarationIndex {
         code_block_index: usize,
         declaration_scope: ScopeID,
         structure: StructID,
-        checked_type: CheckedTypeTerm,
         syntax: &StructDeclarationSyntax,
     ) -> IndexedStructDeclaration {
         assert!(
@@ -2236,14 +2404,9 @@ impl DeclarationIndex {
             structure.belongs_to(self.program),
             "a struct declaration requires a same-program nominal identity"
         );
-        assert!(
-            checked_type.type_id().belongs_to(self.program),
-            "a struct declaration requires a same-program checked type"
-        );
         self.index_struct_at_site(
             SyntaxDeclarationSite::new(domain, code_block_index, declaration_scope),
             structure,
-            checked_type,
             syntax,
         )
     }
@@ -2254,7 +2417,6 @@ impl DeclarationIndex {
         &mut self,
         site: SyntaxDeclarationSite,
         structure: StructID,
-        checked_type: CheckedTypeTerm,
         syntax: &StructDeclarationSyntax,
     ) -> IndexedStructDeclaration {
         let module = self
@@ -2271,28 +2433,102 @@ impl DeclarationIndex {
         });
 
         let binding_id = DeclBindingID::new(self.program, self.bindings.len());
-        let content_id = DeclContentID::new(self.program, self.contents.len());
+        let parameter_syntax = syntax
+            .generic_parameters()
+            .map(GenericParameterClauseSyntax::parameters)
+            .unwrap_or_default();
+        let parameter_binding_start = self.bindings.len() + 1;
+        let parameter_bindings = (0..parameter_syntax.len())
+            .map(|ordinal| DeclBindingID::new(self.program, parameter_binding_start + ordinal))
+            .collect::<Vec<_>>();
+        let generic_content_id = syntax
+            .generic_parameters()
+            .map(|_| DeclContentID::new(self.program, self.contents.len()));
+        let parameter_content_start =
+            self.contents.len() + usize::from(generic_content_id.is_some());
+        let parameter_contents = (0..parameter_syntax.len())
+            .map(|ordinal| DeclContentID::new(self.program, parameter_content_start + ordinal))
+            .collect::<Vec<_>>();
+        let content_id = DeclContentID::new(
+            self.program,
+            parameter_content_start + parameter_syntax.len(),
+        );
+
+        // Struct telescopes obey the same ordered-prefix visibility rule as
+        // function telescopes. Every parameter annotation retains the scope
+        // before its own binding, and the completed scope checks every field.
+        let mut annotation_scope = site.declaration_scope();
+        let mut indexed_parameter_bindings = Vec::with_capacity(parameter_syntax.len());
+        let mut indexed_parameter_contents = Vec::with_capacity(parameter_syntax.len());
+        for (ordinal, parameter) in parameter_syntax.iter().enumerate() {
+            let parameter_syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+            let visible_scope = self.allocate_scope(Some(annotation_scope));
+            self.syntaxes.push(IndexedSyntax {
+                origin: SourceSyntaxOrigin {
+                    code_block_index: site.code_block_index(),
+                    span: parameter.span(),
+                },
+                kind: IndexedSyntaxKind::GenericParameter,
+            });
+            indexed_parameter_bindings.push(DeclBinding {
+                origin: site.origin(parameter_syntax_id),
+                module,
+                name: DeclName::named(parameter.name().text(), Some(parameter.name().span())),
+                containing_scope: visible_scope,
+                outermost_content: parameter_contents[ordinal],
+            });
+            indexed_parameter_contents.push(DeclContent {
+                binding: parameter_bindings[ordinal],
+                outer_content: None,
+                kind: DeclContentKind::GenericParameter(GenericParameterDeclContent {
+                    generic_content: generic_content_id
+                        .expect("a struct parameter requires generic wrapper content"),
+                    ordinal,
+                    annotation_scope,
+                }),
+            });
+            annotation_scope = visible_scope;
+        }
+        let signature_scope = annotation_scope;
+        let exposed_content = generic_content_id.unwrap_or(content_id);
+
         self.bindings.push(DeclBinding {
             origin: site.origin(syntax_id),
             module,
             name: DeclName::named(syntax.name().text(), Some(syntax.name().span())),
             containing_scope: site.declaration_scope(),
-            outermost_content: content_id,
+            outermost_content: exposed_content,
         });
+        self.bindings.extend(indexed_parameter_bindings);
+        if let Some(generic_content_id) = generic_content_id {
+            self.contents.push(DeclContent {
+                binding: binding_id,
+                outer_content: None,
+                kind: DeclContentKind::Generic(GenericDeclContent {
+                    parameters: parameter_bindings.clone(),
+                    parameter_scope: signature_scope,
+                    inner_content: content_id,
+                }),
+            });
+            debug_assert_eq!(self.contents.len() - 1, generic_content_id.index());
+        }
+        self.contents.extend(indexed_parameter_contents);
         self.contents.push(DeclContent {
             binding: binding_id,
-            outer_content: None,
-            kind: DeclContentKind::Struct(StructDeclContent {
-                structure,
-                checked_type,
-            }),
+            outer_content: generic_content_id,
+            kind: DeclContentKind::Struct(StructDeclContent { structure }),
         });
         self.insert_binding_into_scope(binding_id);
+        for parameter in &parameter_bindings {
+            self.insert_binding_into_scope(*parameter);
+        }
 
         IndexedStructDeclaration {
             syntax: syntax_id,
             binding: binding_id,
             content: content_id,
+            generic_content: generic_content_id,
+            signature_scope,
         }
     }
 
@@ -4025,7 +4261,7 @@ impl DeclarationIndex {
 mod tests {
     use super::*;
     use crate::{
-        CheckedKernelIntrinsicParameter, ConcreteValue, ConformanceWitnessID,
+        CheckedKernelIntrinsicParameter, CompileTimeTermStore, ConcreteValue, ConformanceWitnessID,
         GenericConformanceRequirementRef, TypeStore,
     };
     use lace_literate::TokenRange;
@@ -4650,10 +4886,15 @@ mod tests {
         let program = SemanticProgramID::fresh();
         let structure = StructID::new(program, 0);
         let mut types = TypeStore::new(program);
-        let checked_type = types.intern_struct_type(structure, "Point");
         let mut declarations = DeclarationIndex::new(program);
         let syntax = parse_struct("struct Point { let x: Int32\n var y: Int32\n }\n");
-        let indexed = declarations.index_struct(5, structure, checked_type, &syntax);
+        let indexed = declarations.index_struct(5, structure, &syntax);
+        let declaration = declarations.reference_to_content(indexed.content());
+        let selection = declarations
+            .select_struct_type(structure, declaration)
+            .expect("the direct test struct should select its exact inner content");
+        let mut terms = CompileTimeTermStore::new();
+        let checked_type = types.intern_struct_type(selection, "Point", "Point", &mut terms);
         let binding_count_before_fields = declarations.bindings.len();
         let content_count_before_fields = declarations.contents.len();
         let fields = syntax
@@ -4696,7 +4937,10 @@ mod tests {
         assert_eq!(content.binding(), indexed.binding());
         assert_eq!(content.outer_content(), None);
         assert_eq!(struct_content.struct_id(), structure);
-        assert_eq!(struct_content.checked_type(), checked_type);
+        assert_eq!(
+            types.struct_type_for_declaration(structure, declaration),
+            Some(checked_type),
+        );
 
         let NameLookup::Unique(candidate) =
             declarations.lookup(declarations.module_scope(), "Point")

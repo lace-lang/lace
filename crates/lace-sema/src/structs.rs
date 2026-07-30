@@ -581,14 +581,20 @@ impl MemberwiseConstructorSignature {
     }
 }
 
-/// Checked source signature for one nominal struct declaration.
+/// Checked template or applied view for one nominal struct declaration.
 ///
-/// The signature joins the declaration reference used by semantic queries,
-/// the nominal type term used by type checking, the ordered field-type facts,
-/// and the callable contract of the synthesized memberwise constructor. Its
-/// crate-private constructor accepts the indexed definition and only field
-/// types, deriving every redundant identity, order, label, and result-type fact
-/// in one place so clients cannot assemble an inconsistent signature.
+/// A source query publishes exactly one signature checked under rigid generic
+/// parameters. Construction and projection may derive additional values of
+/// this same representation by substituting a selected application through
+/// that template. A healthy signature joins the exact declaration reference
+/// used by semantic queries, the matching nominal type term, the ordered
+/// field-type facts, and the callable contract of the synthesized memberwise
+/// constructor. A source error in the generic telescope instead retains the
+/// ordinary poisoned type, because no valid application environment exists to
+/// select. The crate-private constructor accepts the indexed definition and
+/// only field types, deriving every redundant identity, order, label, and
+/// result-type fact in one place so clients cannot assemble an inconsistent
+/// healthy signature.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StructSignature {
@@ -637,10 +643,14 @@ impl StructSignature {
                 && declaration.substitutions().belongs_to(program),
             "a checked struct declaration reference belongs to its nominal owner"
         );
-        assert_eq!(
-            types.data(checked_type.type_id()),
-            Some(TypeData::Struct(structure)),
-            "a checked struct signature denotes its exact nominal identity"
+        assert!(
+            checked_type.contains_error()
+                || matches!(
+                    types.data(checked_type.type_id()),
+                    Some(TypeData::Struct(data))
+                        if data.structure() == structure && data.declaration() == declaration
+                ),
+            "a healthy checked struct signature denotes its exact selected nominal application"
         );
 
         // Derive the field contract and constructor parameters in one traversal
@@ -954,6 +964,12 @@ pub enum StructRuntimeReadiness {
     /// Every by-value field transitively belongs to the runtime-ready closure.
     ///
     Ready,
+    /// A source generic template has no single runtime representation.
+    ///
+    /// Runtime planning must classify each reachable closed application
+    /// independently; this source-level status makes no validity claim about
+    /// any particular application.
+    DeferredGeneric,
     /// The retained path reaches the first valid type outside the runtime carrier set.
     ///
     Unsupported(StructRuntimeGap),
@@ -1190,6 +1206,11 @@ pub enum StructCopyableClosureMembership {
     /// The struct and all by-value fields belong to the initial copyable closure.
     ///
     Member,
+    /// Copyability depends on a reachable closed application of this template.
+    ///
+    /// Source-level containment deliberately does not infer one answer for all
+    /// applications of a generic struct.
+    DeferredGeneric,
     /// The retained path reaches the first type outside the initial copyable closure.
     ///
     Outside(StructCopyableClosureGap),
@@ -1915,8 +1936,8 @@ mod tests {
             ))
             .unwrap();
 
-        let checked_type = types.intern_struct_type(structure, "Packet");
         let declaration = test_declaration_reference(program, 0);
+        let checked_type = types.intern_test_struct_type(structure, declaration, "Packet");
         let signature = StructSignature::new(
             &structures,
             &types,
@@ -1979,12 +2000,13 @@ mod tests {
             ))
             .unwrap();
 
-        let checked_type = types.intern_struct_type(structure, "Empty");
+        let declaration = test_declaration_reference(program, 0);
+        let checked_type = types.intern_test_struct_type(structure, declaration, "Empty");
         let signature = StructSignature::new(
             &structures,
             &types,
             structures.definition(structure).unwrap(),
-            test_declaration_reference(program, 0),
+            declaration,
             checked_type,
             [],
         );
@@ -2037,14 +2059,16 @@ mod tests {
             "payload",
             spans[1],
         );
-        let root_type = types.intern_struct_type(root, "Root");
-        let leaf_type = types.intern_struct_type(leaf, "Leaf");
+        let root_declaration = test_declaration_reference(program, 0);
+        let leaf_declaration = test_declaration_reference(program, 1);
+        let root_type = types.intern_test_struct_type(root, root_declaration, "Root");
+        let leaf_type = types.intern_test_struct_type(leaf, leaf_declaration, "Leaf");
         let signatures = [
             StructSignature::new(
                 &structures,
                 &types,
                 structures.definition(root).unwrap(),
-                test_declaration_reference(program, 0),
+                root_declaration,
                 root_type,
                 [leaf_type],
             ),
@@ -2052,7 +2076,7 @@ mod tests {
                 &structures,
                 &types,
                 structures.definition(leaf).unwrap(),
-                test_declaration_reference(program, 1),
+                leaf_declaration,
                 leaf_type,
                 [types.int()],
             ),
@@ -2295,13 +2319,14 @@ mod tests {
             "field",
             spans[0],
         );
-        let checked_type = types.intern_struct_type(structure, "One");
+        let declaration = test_declaration_reference(program, 0);
+        let checked_type = types.intern_test_struct_type(structure, declaration, "One");
 
         let _ = StructSignature::new(
             &structures,
             &types,
             structures.definition(structure).unwrap(),
-            test_declaration_reference(program, 0),
+            declaration,
             checked_type,
             [],
         );

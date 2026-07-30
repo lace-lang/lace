@@ -20,12 +20,14 @@
 //!
 //! # Approach
 //!
-//! [`lower_checked_program`] first consults semantic struct readiness for
-//! logical leaves still outside this representation. Target carriers and
-//! pointers instead enter generic LIR losslessly so monomorphic publication can
-//! close them without consulting semantic arenas. Admitted structs then enter a
-//! two-phase translation: every nominal identity is reserved before any checked
-//! field type is lowered, and complete definitions are populated afterward.
+//! [`lower_checked_program`] first rejects generic struct templates because
+//! this representation cannot retain their applied declaration environments,
+//! then consults semantic struct readiness for other logical leaves still
+//! outside the representation. Target carriers and pointers instead enter
+//! generic LIR losslessly so monomorphic publication can close them without
+//! consulting semantic arenas. Admitted structs then enter a two-phase
+//! translation: every nominal identity is reserved before any checked field
+//! type is lowered, and complete definitions are populated afterward.
 //!
 //! Once preflight succeeds, [`Lowerer::lower`] makes inventory and graph
 //! dependencies explicit as an atomic sequence:
@@ -122,12 +124,45 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
     let mut diagnostics = Vec::new();
 
     for definition in program.structs().definitions() {
+        let signature = program
+            .struct_signature(definition.id())
+            .expect("every checked struct must retain one rigid source signature");
+        let content = program
+            .declarations()
+            .content(signature.declaration().content())
+            .expect("a checked struct signature selects indexed inner content");
+        if content
+            .outer_content()
+            .and_then(|outer| program.declarations().content(outer))
+            .is_some_and(|outer| matches!(outer.kind(), DeclContentKind::Generic(_)))
+        {
+            diagnostics.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    "generic LIR cannot represent generic struct templates yet",
+                    Label::new(
+                        definition.name_span(),
+                        "this struct's applied type arguments would be erased during lowering",
+                    ),
+                )
+                .with_note(
+                    "semantic checking accepted this template; this is a compiler capability limitation",
+                ),
+            );
+            continue;
+        }
+
         let readiness = program
             .struct_runtime_readiness(definition.id())
             .expect("every checked struct must retain runtime-readiness evidence");
 
         match readiness {
             StructRuntimeReadiness::Ready => {}
+            StructRuntimeReadiness::DeferredGeneric => {
+                unreachable!(
+                    "generic struct templates stop at the explicit preflight diagnostic above"
+                )
+            }
             StructRuntimeReadiness::Unsupported(gap) => {
                 assert_eq!(
                     gap.root(),
@@ -1974,8 +2009,15 @@ impl<'program> Lowerer<'program> {
                 ));
                 self.intern_term(descriptor, GenericLIRCompileTimeTermKind::Binder(reference))
             }
-            TypeData::Struct(structure) => {
-                let structure = self.ensure_struct(structure);
+            TypeData::Struct(application) => {
+                debug_assert!(
+                    self.program
+                        .declarations()
+                        .substitution_environment(application.declaration().substitutions())
+                        .is_some_and(lace_sema::SubstitutionEnvironment::is_empty),
+                    "generic struct applications stop at the preflight boundary",
+                );
+                let structure = self.ensure_struct(application.structure());
                 let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
                     self.builtin_term(GenericLIRBuiltinType::Type),
                 ));

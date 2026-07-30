@@ -2,21 +2,171 @@
 //!
 //! Struct indexing establishes nominal identity, flattened field order, and
 //! literate provenance without interpreting annotations. This module owns the
-//! semantic meaning layered on that representation. A per-struct signature
-//! query resolves every field annotation and derives the dedicated
-//! memberwise-constructor contract. Two whole-program queries then analyze the
-//! alias-normalized containment graph for runtime-materialization prerequisites
-//! and initial copyability.
+//! semantic meaning layered on that representation. A generic declaration is
+//! checked once as a rigid template: its field annotations retain the declared
+//! telescope, and its source-owned fields and memberwise constructor acquire
+//! no per-application identities. Construction and projection derive applied
+//! [`StructSignature`] views by substituting one selected canonical
+//! environment through that template. Two whole-program queries then analyze
+//! the alias-normalized containment graph for runtime-materialization
+//! prerequisites and initial copyability of non-generic source structs.
 //!
 //! Signature checking deliberately does not recurse through nominal fields.
 //! That separation permits forward references and retains recursive source as
 //! a complete graph for one deterministic strongly-connected-component pass.
 //! Runtime readiness diagnoses graph cycles because infinitely nested by-value
-//! storage is invalid source. Valid types outside the current backend closure
-//! remain checked knowledge and are diagnosed only if Generic LIR is requested.
+//! storage is invalid source. Generic template nodes and edges stop before that
+//! source-keyed pass: only a later reachable-instance planner can decide their
+//! closed containment, layout, and copyability without erasing substitutions.
+//! Valid types outside the current backend closure remain checked knowledge and
+//! are diagnosed only if Generic LIR is requested.
 //!
 
 use super::*;
+use crate::compile_time::CheckedTypeNormalizationError;
+
+/// A deliberate prototype boundary reached while instantiating a struct view.
+///
+/// These cases describe healthy checked type structure that this increment
+/// cannot yet materialize. Construction and projection may translate them into
+/// source-facing capability diagnostics.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum StructSignatureInstantiationCapability {
+    /// A normalized type form is valid but is not a nominal struct application.
+    UnsupportedNormalForm { normal: CompileTimeNormalForm },
+    /// Materializing this application requires conformance evidence.
+    ConstrainedNominalApplication { generic: DeclRef },
+}
+
+impl std::fmt::Display for StructSignatureInstantiationCapability {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedNormalForm { .. } => formatter.write_str(
+                "this normalized field type is outside the current applied-nominal capability",
+            ),
+            Self::ConstrainedNominalApplication { .. } => formatter.write_str(
+                "conformance evidence for this nested generic struct application is not materialized yet",
+            ),
+        }
+    }
+}
+
+/// A violated checked-program invariant during struct-view instantiation.
+///
+/// Unlike [`StructSignatureInstantiationCapability`], these variants are not
+/// source limitations and must never be softened into a diagnostic that lets
+/// checking continue with different meaning.
+#[derive(Debug)]
+pub(super) enum StructSignatureInstantiationInvariant {
+    ExpectedStructType {
+        checked_type: CheckedTypeTerm,
+    },
+    NormalizationEnvironment {
+        source: CompileTimeNormalizationError,
+    },
+    CheckedTypeNormalization {
+        source: CheckedTypeNormalizationError,
+    },
+    UnknownGenericContent {
+        generic: DeclRef,
+    },
+    MissingStructContent {
+        generic: DeclRef,
+    },
+    PoisonedGenericSignature {
+        generic: DeclRef,
+    },
+    SpecializationEnvironment {
+        generic: DeclRef,
+        source: SubstitutionEnvironmentError,
+    },
+    StructSelection {
+        generic: DeclRef,
+        source: DeclarationSelectionError,
+    },
+    MissingSourceName {
+        generic: DeclRef,
+    },
+    MaterializationDidNotPublish {
+        normal: CompileTimeNormalForm,
+    },
+}
+
+impl std::fmt::Display for StructSignatureInstantiationInvariant {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExpectedStructType { checked_type } => write!(
+                formatter,
+                "struct-signature instantiation received non-struct type {checked_type:?}"
+            ),
+            Self::NormalizationEnvironment { source } => {
+                write!(
+                    formatter,
+                    "could not recover the selected environment: {source}"
+                )
+            }
+            Self::CheckedTypeNormalization { source } => {
+                write!(
+                    formatter,
+                    "canonical checked-type normalization failed: {source}"
+                )
+            }
+            Self::UnknownGenericContent { generic } => {
+                write!(
+                    formatter,
+                    "normalization selected unknown generic content {generic:?}"
+                )
+            }
+            Self::MissingStructContent { generic } => {
+                write!(
+                    formatter,
+                    "generic declaration {generic:?} does not wrap struct content"
+                )
+            }
+            Self::PoisonedGenericSignature { generic } => {
+                write!(
+                    formatter,
+                    "generic declaration {generic:?} has a poisoned signature"
+                )
+            }
+            Self::SpecializationEnvironment { generic, source } => write!(
+                formatter,
+                "could not publish the normalized frame for {generic:?}: {source}"
+            ),
+            Self::StructSelection { generic, source } => write!(
+                formatter,
+                "normalized frame for {generic:?} did not select its struct: {source}"
+            ),
+            Self::MissingSourceName { generic } => {
+                write!(
+                    formatter,
+                    "generic struct {generic:?} has no declaration spelling"
+                )
+            }
+            Self::MaterializationDidNotPublish { normal } => write!(
+                formatter,
+                "materializing {normal:?} did not publish a projectable nominal type"
+            ),
+        }
+    }
+}
+
+/// Typed outcome of deriving one applied struct signature.
+#[derive(Debug)]
+pub(super) enum StructSignatureInstantiationError {
+    Capability(Box<StructSignatureInstantiationCapability>),
+    Invariant(Box<StructSignatureInstantiationInvariant>),
+}
+
+impl StructSignatureInstantiationError {
+    fn capability(capability: StructSignatureInstantiationCapability) -> Self {
+        Self::Capability(Box::new(capability))
+    }
+
+    fn invariant(invariant: StructSignatureInstantiationInvariant) -> Self {
+        Self::Invariant(Box::new(invariant))
+    }
+}
 
 /// One owner-qualified by-value edge in the checked containment graph.
 ///
@@ -41,12 +191,27 @@ struct StructContainmentEdge {
 struct StructContainmentGraph {
     signatures: Vec<StructSignature>,
     edges: Vec<Vec<StructContainmentEdge>>,
+    deferred_generic: Vec<bool>,
 }
 
 impl StructContainmentGraph {
-    /// Builds all nominal edges without classifying primitive field types.
+    /// Builds non-generic nominal edges without classifying primitive fields.
     ///
-    fn new(types: &TypeStore, signatures: Vec<StructSignature>) -> Self {
+    /// Generic source templates have no single closed representation. Their
+    /// outgoing edges and incoming uses are therefore absent from the source
+    /// SCC graph; recursive authority for those applications belongs to the
+    /// reachable-instance planner. The retained signature still supports
+    /// semantic construction and projection before that later boundary.
+    fn new(
+        types: &TypeStore,
+        signatures: Vec<StructSignature>,
+        deferred_generic: Vec<bool>,
+    ) -> Self {
+        assert_eq!(
+            signatures.len(),
+            deferred_generic.len(),
+            "containment deferral supplies one classification per signature",
+        );
         let mut edges = vec![Vec::new(); signatures.len()];
 
         // Field declaration order followed by recursive tuple-element preorder
@@ -60,18 +225,26 @@ impl StructContainmentGraph {
                 owner, expected_index,
                 "containment graphs require signatures in nominal identity order"
             );
+            if deferred_generic[owner] {
+                continue;
+            }
             for field in signature.fields() {
                 collect_struct_containment_edges(
                     types,
                     field.checked_type(),
                     field.field(),
                     signatures.len(),
+                    &deferred_generic,
                     &mut edges[owner],
                 );
             }
         }
 
-        Self { signatures, edges }
+        Self {
+            signatures,
+            edges,
+            deferred_generic,
+        }
     }
 
     /// Finds deterministic strongly connected components with Kosaraju's pass.
@@ -166,22 +339,33 @@ fn collect_struct_containment_edges(
     checked_type: CheckedTypeTerm,
     field: FieldID,
     structure_count: usize,
+    deferred_generic: &[bool],
     edges: &mut Vec<StructContainmentEdge>,
 ) {
     match types.data(checked_type.type_id()) {
         Some(TypeData::Struct(target)) => {
+            let target = target.structure();
             assert!(
                 target.index() < structure_count,
                 "a checked struct field targets a local indexed nominal identity"
             );
-            edges.push(StructContainmentEdge { field, target });
+            if !deferred_generic[target.index()] {
+                edges.push(StructContainmentEdge { field, target });
+            }
         }
         Some(TypeData::Tuple(tuple)) => {
             let tuple = types
                 .tuple_type(tuple)
                 .expect("a checked tuple type retains program-owned structure");
             for element in tuple.elements() {
-                collect_struct_containment_edges(types, *element, field, structure_count, edges);
+                collect_struct_containment_edges(
+                    types,
+                    *element,
+                    field,
+                    structure_count,
+                    deferred_generic,
+                    edges,
+                );
             }
         }
         _ => {}
@@ -322,13 +506,80 @@ impl<'syntax> SemanticChecker<'syntax> {
         let DeclContentKind::Struct(struct_content) = content.kind() else {
             panic!("an indexed struct retains nominal struct content");
         };
-        let structure_type = struct_content.checked_type();
-        let declaration = self.declarations.reference_to_content(indexed.content);
-        let annotation_scope = self
-            .declarations
-            .binding(indexed.binding)
-            .expect("an indexed struct retains its declaration binding")
-            .containing_scope();
+        debug_assert_eq!(struct_content.struct_id(), structure);
+        let (declaration, structure_type, generic_parameters) =
+            if let Some(generic_content) = indexed.generic_content {
+                let generic = self.declarations.reference_to_content(generic_content);
+                let generic_signature = self.query_generic_signature(Some(inference_root), generic);
+                if generic_signature.contains_error() {
+                    (
+                        generic_signature.inner_declaration(),
+                        self.types.error(),
+                        generic_signature.parameters().to_vec(),
+                    )
+                } else {
+                    let arguments = generic_signature
+                        .parameters()
+                        .iter()
+                        .map(|parameter| SpecializationArgument::CompileTime(parameter.term()))
+                        .collect::<Vec<_>>();
+                    let evidence = generic_signature
+                        .requirements()
+                        .iter()
+                        .map(|requirement| ConformanceEvidence::Abstract(requirement.reference()))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice();
+                    let prepared = specialization::prepare_generic_specialization_with_signature(
+                        self.specialization_context(),
+                        generic,
+                        &generic_signature,
+                        arguments,
+                    )
+                    .expect("a generic's own rigid parameters satisfy its telescope")
+                    .with_evidence(self.specialization_context(), evidence)
+                    .expect("a generic's abstract requirements prove its own rigid application");
+                    let declaration = prepared
+                        .commit(&mut self.declarations)
+                        .expect("a rigid generic struct application remains committable");
+                    let selection = self
+                        .declarations
+                        .select_struct_type(structure, declaration)
+                        .expect("the generic frame selects this struct's exact inner content");
+                    let name = format!(
+                        "{}<{}>",
+                        indexed.syntax.name().text(),
+                        generic_signature
+                            .parameters()
+                            .iter()
+                            .map(|parameter| {
+                                format_diagnostic_display(&self.types.display(
+                                    parameter.type_term().unwrap_or(parameter.declared_type()),
+                                ))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
+                    let structure_type = self.types.intern_struct_type(
+                        selection,
+                        indexed.syntax.name().text(),
+                        name,
+                        &mut self.compile_time_terms,
+                    );
+                    (
+                        declaration,
+                        structure_type,
+                        generic_signature.parameters().to_vec(),
+                    )
+                }
+            } else {
+                let declaration = self.declarations.reference_to_content(indexed.content);
+                let structure_type = self
+                    .types
+                    .struct_type_for_declaration(structure, declaration)
+                    .expect("an indexed non-generic struct has one registered nominal type");
+                (declaration, structure_type, Vec::new())
+            };
+        let annotation_scope = indexed.signature_scope;
 
         // Resolve all fields even after one failure so independent annotation
         // diagnostics survive. Non-data type values receive a field-specific
@@ -346,7 +597,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 inference_root,
                 expression,
                 annotation_scope,
-                &[],
+                &generic_parameters,
             );
             if !checked_type.contains_error() && !self.types.is_data_type(checked_type) {
                 let written_type = format_diagnostic_display(&self.types.display(checked_type));
@@ -374,6 +625,286 @@ impl<'syntax> SemanticChecker<'syntax> {
             structure_type,
             checked_field_types,
         )
+    }
+
+    /// Instantiates the one rigid source signature for an applied struct type.
+    ///
+    /// Field and constructor identities remain source-owned. Only the selected
+    /// declaration environment, the result type, and recursively substituted
+    /// field types vary per application. This view is intentionally derived
+    /// from the memoized template rather than rechecking source annotations.
+    pub(super) fn instantiate_struct_signature(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        checked_type: CheckedTypeTerm,
+    ) -> Result<StructSignature, StructSignatureInstantiationError> {
+        let Some(TypeData::Struct(application)) = self.types.data(checked_type.type_id()) else {
+            return Err(StructSignatureInstantiationError::invariant(
+                StructSignatureInstantiationInvariant::ExpectedStructType { checked_type },
+            ));
+        };
+        let template = self.query_struct_signature(parent_root, application.structure());
+        if template.checked_type() == checked_type {
+            return Ok(template);
+        }
+
+        let environment = CompileTimeNormalizer::new(
+            &self.types,
+            &self.declarations,
+            &self.protocols,
+            &self.semantic_database,
+            &self.compile_time_terms,
+        )
+        .environment_for(application.declaration().substitutions())
+        .map_err(|source| {
+            StructSignatureInstantiationError::invariant(
+                StructSignatureInstantiationInvariant::NormalizationEnvironment { source },
+            )
+        })?;
+        let mut fields = Vec::with_capacity(template.fields().len());
+        for field in template.fields() {
+            fields.push(self.instantiate_checked_type(
+                parent_root,
+                field.checked_type(),
+                &environment,
+            )?);
+        }
+        let definition = self
+            .structs
+            .definition(application.structure())
+            .expect("an applied struct retains its source definition")
+            .clone();
+        Ok(StructSignature::new(
+            &self.structs,
+            &self.types,
+            &definition,
+            application.declaration(),
+            checked_type,
+            fields,
+        ))
+    }
+
+    /// Substitutes one checked type through the canonical normalization kernel.
+    ///
+    /// The kernel remains the sole authority for traversing function, tuple,
+    /// and atomic type structure. When it reaches one valid nominal normal form
+    /// with no canonical type yet, this loop materializes exactly that
+    /// declaration-sealed application and retries. Every retry therefore makes
+    /// one monotonic type-store advance; no parallel structural normalizer can
+    /// drift from the kernel's rules.
+    fn instantiate_checked_type(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        checked_type: CheckedTypeTerm,
+        environment: &NormalizationEnvironment,
+    ) -> Result<CheckedTypeTerm, StructSignatureInstantiationError> {
+        loop {
+            let normalized = CompileTimeNormalizer::new(
+                &self.types,
+                &self.declarations,
+                &self.protocols,
+                &self.semantic_database,
+                &self.compile_time_terms,
+            )
+            .normalize_checked_type(checked_type, environment);
+            match normalized {
+                Ok(normalized) => return Ok(normalized),
+                Err(CheckedTypeNormalizationError::UnsupportedNormalForm { normal }) => {
+                    self.materialize_normalized_struct_type(parent_root, &normal)?;
+                }
+                Err(source) => {
+                    return Err(StructSignatureInstantiationError::invariant(
+                        StructSignatureInstantiationInvariant::CheckedTypeNormalization { source },
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Publishes one declaration-sealed nominal type requested by normalization.
+    ///
+    /// This is the only mutation outside the canonical checked-type normalizer.
+    /// It accepts only an unconstrained source generic whose normalized
+    /// arguments already form canonical knowledge. The resulting reverse map
+    /// must immediately project the same normal form, which proves that the
+    /// retry in [`Self::instantiate_checked_type`] will advance.
+    fn materialize_normalized_struct_type(
+        &mut self,
+        parent_root: Option<&ActiveInferenceRoot>,
+        normal: &CompileTimeNormalForm,
+    ) -> Result<(), StructSignatureInstantiationError> {
+        let CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+            declaration: generic,
+            arguments,
+        }) = normal
+        else {
+            return Err(StructSignatureInstantiationError::capability(
+                StructSignatureInstantiationCapability::UnsupportedNormalForm {
+                    normal: normal.clone(),
+                },
+            ));
+        };
+        let generic_content = self.declarations.content(generic.content()).ok_or({
+            StructSignatureInstantiationError::invariant(
+                StructSignatureInstantiationInvariant::UnknownGenericContent { generic: *generic },
+            )
+        })?;
+        let DeclContentKind::Generic(generic_data) = generic_content.kind() else {
+            return Err(StructSignatureInstantiationError::capability(
+                StructSignatureInstantiationCapability::UnsupportedNormalForm {
+                    normal: normal.clone(),
+                },
+            ));
+        };
+        let inner_content = generic_data.inner_content();
+        let DeclContentKind::Struct(struct_data) = self
+            .declarations
+            .content(inner_content)
+            .ok_or({
+                StructSignatureInstantiationError::invariant(
+                    StructSignatureInstantiationInvariant::MissingStructContent {
+                        generic: *generic,
+                    },
+                )
+            })?
+            .kind()
+        else {
+            return Err(StructSignatureInstantiationError::capability(
+                StructSignatureInstantiationCapability::UnsupportedNormalForm {
+                    normal: normal.clone(),
+                },
+            ));
+        };
+        let structure = struct_data.struct_id();
+        let generic_signature = self.query_generic_signature(parent_root, *generic);
+        if generic_signature.contains_error() {
+            return Err(StructSignatureInstantiationError::invariant(
+                StructSignatureInstantiationInvariant::PoisonedGenericSignature {
+                    generic: *generic,
+                },
+            ));
+        }
+        if !generic_signature.requirements().is_empty() {
+            return Err(StructSignatureInstantiationError::capability(
+                StructSignatureInstantiationCapability::ConstrainedNominalApplication {
+                    generic: *generic,
+                },
+            ));
+        }
+
+        let substitutions = self
+            .declarations
+            .intern_substitution_environment(*generic, arguments.clone(), Box::new([]))
+            .map_err(|source| {
+                StructSignatureInstantiationError::invariant(
+                    StructSignatureInstantiationInvariant::SpecializationEnvironment {
+                        generic: *generic,
+                        source,
+                    },
+                )
+            })?;
+        let declaration = DeclRef::new(inner_content, substitutions);
+        if let Some(existing) = self
+            .types
+            .struct_type_for_declaration(structure, declaration)
+        {
+            debug_assert_eq!(
+                self.types.project_type_normal_form(normal),
+                Some(existing),
+                "an existing nominal application retains its normal-form reverse map",
+            );
+            return Ok(());
+        }
+        let selection = self
+            .declarations
+            .select_struct_type(structure, declaration)
+            .map_err(|source| {
+                StructSignatureInstantiationError::invariant(
+                    StructSignatureInstantiationInvariant::StructSelection {
+                        generic: *generic,
+                        source,
+                    },
+                )
+            })?;
+        let source_name = self
+            .declarations
+            .binding_for_reference(*generic)
+            .and_then(|binding| binding.name().text())
+            .ok_or({
+                StructSignatureInstantiationError::invariant(
+                    StructSignatureInstantiationInvariant::MissingSourceName { generic: *generic },
+                )
+            })?
+            .to_owned();
+        let display_name = format!(
+            "{source_name}<{}>",
+            arguments
+                .iter()
+                .map(|argument| self.display_struct_argument(argument))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        self.types.intern_struct_type(
+            selection,
+            &source_name,
+            display_name,
+            &mut self.compile_time_terms,
+        );
+        if self.types.project_type_normal_form(normal).is_none() {
+            return Err(StructSignatureInstantiationError::invariant(
+                StructSignatureInstantiationInvariant::MaterializationDidNotPublish {
+                    normal: normal.clone(),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Formats a canonical generic argument without retaining alias spelling.
+    fn display_struct_argument(&self, normal: &CompileTimeNormalForm) -> String {
+        match normal {
+            CompileTimeNormalForm::Concrete(value) if value.as_type_value().is_some() => {
+                let type_id = value
+                    .as_type_value()
+                    .expect("the guarded concrete value is a type");
+                format_diagnostic_display(&self.types.display(CheckedTypeTerm::new(
+                    CompileTimeTerm::Concrete(*value),
+                    type_id,
+                )))
+            }
+            CompileTimeNormalForm::Concrete(value) => value
+                .as_signed_integer()
+                .map_or_else(|| "<value>".to_owned(), |(_, _, value)| value.to_string()),
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::RigidParameter(parameter)) => {
+                self.declarations
+                    .binding_for_reference(*parameter)
+                    .and_then(|binding| binding.name().text())
+                    .unwrap_or("<parameter>")
+                    .to_owned()
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::Specialization {
+                declaration,
+                arguments,
+            }) => {
+                let name = self
+                    .declarations
+                    .binding_for_reference(*declaration)
+                    .and_then(|binding| binding.name().text())
+                    .unwrap_or("<specialization>");
+                format!(
+                    "{name}<{}>",
+                    arguments
+                        .iter()
+                        .map(|argument| self.display_struct_argument(argument))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+            CompileTimeNormalForm::Neutral(NeutralCompileTimeTerm::IntrinsicApplication {
+                ..
+            }) => "<computed>".to_owned(),
+            CompileTimeNormalForm::Poisoned { .. } => "<error>".to_owned(),
+        }
     }
 
     /// Demands runtime-materialization knowledge for the complete struct graph.
@@ -526,7 +1057,12 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.indexed_structs.len(),
             "whole-graph analysis requires one completed signature per indexed struct"
         );
-        StructContainmentGraph::new(&self.types, signatures)
+        let deferred_generic = self
+            .indexed_structs
+            .iter()
+            .map(|indexed| indexed.generic_content.is_some())
+            .collect();
+        StructContainmentGraph::new(&self.types, signatures, deferred_generic)
     }
 
     /// Emits one stable source diagnostic for a canonical simple cycle witness.
@@ -607,6 +1143,11 @@ fn classify_runtime_structure(
     //
     if let Some(readiness) = &memo[index] {
         return readiness.clone();
+    }
+    if graph.deferred_generic[index] {
+        let readiness = StructRuntimeReadiness::DeferredGeneric;
+        memo[index] = Some(readiness.clone());
+        return readiness;
     }
     if cyclic[index] {
         let readiness = StructRuntimeReadiness::Poisoned;
@@ -721,7 +1262,7 @@ fn classify_runtime_type(
             RuntimeTypeReadiness::Ready
         }
         Some(TypeData::Struct(child)) => match classify_runtime_structure(
-            child.index(),
+            child.structure().index(),
             graph,
             cyclic,
             types,
@@ -733,6 +1274,10 @@ fn classify_runtime_type(
             StructRuntimeReadiness::Unsupported(gap) => RuntimeTypeReadiness::Unsupported {
                 field_path: gap.field_path().to_vec(),
                 unsupported_type: gap.unsupported_type(),
+            },
+            StructRuntimeReadiness::DeferredGeneric => RuntimeTypeReadiness::Unsupported {
+                field_path: Vec::new(),
+                unsupported_type: checked_type,
             },
             StructRuntimeReadiness::Poisoned => RuntimeTypeReadiness::Poisoned,
         },
@@ -790,6 +1335,11 @@ fn classify_copyable_structure(
     //
     if let Some(membership) = &memo[index] {
         return membership.clone();
+    }
+    if graph.deferred_generic[index] {
+        let membership = StructCopyableClosureMembership::DeferredGeneric;
+        memo[index] = Some(membership.clone());
+        return membership;
     }
     if cyclic[index] {
         let membership = StructCopyableClosureMembership::Poisoned;
@@ -902,7 +1452,7 @@ fn classify_copyable_type(
             CopyableTypeMembership::Member
         }
         Some(TypeData::Struct(child)) => match classify_copyable_structure(
-            child.index(),
+            child.structure().index(),
             graph,
             cyclic,
             types,
@@ -914,6 +1464,10 @@ fn classify_copyable_type(
             StructCopyableClosureMembership::Outside(gap) => CopyableTypeMembership::Outside {
                 field_path: gap.field_path().to_vec(),
                 outside_type: gap.outside_type(),
+            },
+            StructCopyableClosureMembership::DeferredGeneric => CopyableTypeMembership::Outside {
+                field_path: Vec::new(),
+                outside_type: checked_type,
             },
             StructCopyableClosureMembership::Poisoned => CopyableTypeMembership::Poisoned,
         },

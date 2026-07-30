@@ -147,7 +147,7 @@ fn pointer_applications_preserve_canonical_constructor_and_pointee_identity() {
         panic!("PointerBox should retain nominal struct identity");
     };
     let fields = checked
-        .struct_signature(pointer_box)
+        .struct_signature(pointer_box.structure())
         .expect("PointerBox should retain its checked signature")
         .fields();
     assert_eq!(fields.len(), 6);
@@ -161,12 +161,12 @@ fn pointer_applications_preserve_canonical_constructor_and_pointee_identity() {
         Some(TypeData::TargetCarrier(TargetCarrier::POSIXSSize)),
     );
     assert_eq!(
-        checked.struct_runtime_readiness(pointer_box),
+        checked.struct_runtime_readiness(pointer_box.structure()),
         Some(&StructRuntimeReadiness::Ready),
         "all authenticated target carriers have executable value transport",
     );
     assert_eq!(
-        checked.struct_copyable_closure_membership(pointer_box),
+        checked.struct_copyable_closure_membership(pointer_box.structure()),
         Some(&StructCopyableClosureMembership::Member),
         "copying opaque pointer fields duplicates carriers, not pointees",
     );
@@ -177,12 +177,12 @@ fn pointer_applications_preserve_canonical_constructor_and_pointee_identity() {
         panic!("NestedPointerBox should retain nominal struct identity");
     };
     assert_eq!(
-        checked.struct_runtime_readiness(nested_pointer_box),
+        checked.struct_runtime_readiness(nested_pointer_box.structure()),
         Some(&StructRuntimeReadiness::Ready),
         "target-carrier readiness closes transitively through nominal fields",
     );
     assert_eq!(
-        checked.struct_copyable_closure_membership(nested_pointer_box),
+        checked.struct_copyable_closure_membership(nested_pointer_box.structure()),
         Some(&StructCopyableClosureMembership::Member),
         "target-carrier copyability closes transitively through nominal fields",
     );
@@ -235,13 +235,13 @@ fn target_carriers_do_not_mask_a_later_struct_closure_gap() {
         panic!("MixedClosure should retain nominal struct identity");
     };
     let unsupported_field = checked
-        .struct_signature(mixed)
+        .struct_signature(mixed.structure())
         .expect("MixedClosure should retain its checked signature")
         .fields()[1]
         .field();
 
     let Some(StructRuntimeReadiness::Unsupported(runtime_gap)) =
-        checked.struct_runtime_readiness(mixed)
+        checked.struct_runtime_readiness(mixed.structure())
     else {
         panic!("the later Int field should remain outside runtime readiness");
     };
@@ -249,7 +249,7 @@ fn target_carriers_do_not_mask_a_later_struct_closure_gap() {
     assert_eq!(runtime_gap.unsupported_type(), checked.types().int());
 
     let Some(StructCopyableClosureMembership::Outside(copyable_gap)) =
-        checked.struct_copyable_closure_membership(mixed)
+        checked.struct_copyable_closure_membership(mixed.structure())
     else {
         panic!("the later Int field should remain outside copyability");
     };
@@ -518,7 +518,10 @@ fn struct_type(program: &CheckedProgram, name: &str) -> lace_sema::CheckedTypeTe
     else {
         panic!("`{name}` should denote a struct");
     };
-    structure.checked_type()
+    program
+        .types()
+        .struct_type_for_declaration(structure.struct_id(), declaration)
+        .expect("the direct struct should retain its canonical empty-environment type")
 }
 
 fn unique_primary_declaration(program: &CheckedProgram, name: &str) -> lace_sema::DeclRef {
