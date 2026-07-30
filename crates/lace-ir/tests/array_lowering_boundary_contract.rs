@@ -4,8 +4,10 @@
 //! type spellings, inferred literals, generic counts and elements, and nested
 //! nominal uses all converge on one compact `ArrayType { count, element }`
 //! term. Executable values retain ordered construction and type-derived count
-//! operations without inventing N fields or lowering a place projection as an
-//! aggregate read.
+//! operations without inventing N fields. Element selection evaluates a value
+//! base before its one target-`Int` index; a place base is designated first and
+//! read after the index. Both forms retain checked bounds evidence for
+//! specialization instead of re-inferring it from runtime values.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -13,8 +15,8 @@ mod kernel_environment;
 use kernel_environment::parse_standard_kernel;
 use lace_frontend_test_support::parse_plain_module;
 use lace_ir::{
-    dump_lir_program, lower_checked_program, GenericLIRCompileTimeTermKind,
-    GenericLIRInstructionKind,
+    dump_lir_program, lower_checked_program, GenericLIRArrayBoundsEvidence,
+    GenericLIRCompileTimeTermKind, GenericLIRInstructionKind,
 };
 use lace_sema::{
     check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
@@ -175,32 +177,158 @@ fn arrays_cross_nested_and_nominal_generic_type_inventories() {
 }
 
 #[test]
-fn checked_array_indexing_stops_at_an_explicit_generic_lir_boundary() {
-    let checked = check(
-        "func select(values: Array<2, Int32>, index: Int) -> Int32 {\n\
+fn indexing_retains_exact_operands_normalization_and_bounds_evidence() {
+    let program = lower(
+        "func known(first: Int32, second: Int32) -> Int32 {\n\
+             return [first, second][1]\n\
+         }\n\
+         func runtime(values: Array<3, Int32>, index: Int) -> Int32 {\n\
+             return values[index]\n\
+         }\n\
+         func deferred<N: Int, I: Int, T: Type>(values: Array<N, T>) -> T {\n\
+             return values[I]\n\
+         }\n",
+    );
+
+    let known = only_array_selection(function_named(&program, "known"));
+    let GenericLIRInstructionKind::SelectArrayElement {
+        base,
+        index,
+        index_span,
+        array_type,
+        normalized_index,
+        bounds_evidence,
+    } = known.kind()
+    else {
+        unreachable!()
+    };
+    let known_instructions = function_named(&program, "known").blocks()[0].instructions();
+    assert_eq!(
+        *base,
+        known_instructions[0].result(),
+        "selection consumes the complete constructed base",
+    );
+    assert_eq!(
+        *index,
+        known_instructions[1].result(),
+        "the index is evaluated after the complete base",
+    );
+    assert_eq!(*array_type, known_instructions[0].result_type());
+    assert!(
+        known.source_span().is_some_and(|span| {
+            span.source_id() == index_span.source_id()
+                && span.start() <= index_span.start()
+                && index_span.end() <= span.end()
+        }),
+        "the exact index range remains inside the complete selection range",
+    );
+    assert!(normalized_index.is_some());
+    assert_eq!(
+        *bounds_evidence,
+        GenericLIRArrayBoundsEvidence::KnownInBounds,
+    );
+
+    let runtime = only_array_selection(function_named(&program, "runtime"));
+    let GenericLIRInstructionKind::SelectArrayElement {
+        normalized_index,
+        bounds_evidence,
+        ..
+    } = runtime.kind()
+    else {
+        unreachable!()
+    };
+    assert!(normalized_index.is_none());
+    assert_eq!(
+        *bounds_evidence,
+        GenericLIRArrayBoundsEvidence::RuntimeGuardRequired,
+    );
+
+    let deferred = only_array_selection(function_named(&program, "deferred"));
+    let GenericLIRInstructionKind::SelectArrayElement {
+        normalized_index,
+        bounds_evidence,
+        ..
+    } = deferred.kind()
+    else {
+        unreachable!()
+    };
+    let normalized_index = normalized_index
+        .and_then(|index| program.term(index))
+        .expect("a normalized rigid index belongs to the lowered program");
+    assert!(matches!(
+        normalized_index.kind(),
+        GenericLIRCompileTimeTermKind::Binder(_),
+    ));
+    assert_eq!(
+        *bounds_evidence,
+        GenericLIRArrayBoundsEvidence::DeferredToSpecialization,
+    );
+}
+
+#[test]
+fn a_divergent_index_emits_no_partial_selection() {
+    let program = lower(
+        "enum Empty {}\n\
+         func unreachable(values: Array<0, Int32>, impossible: Empty) -> Int32 {\n\
+             return values[match impossible {}]\n\
+         }\n",
+    );
+    let function = function_named(&program, "unreachable");
+    assert!(
+        function
+            .blocks()
+            .iter()
+            .flat_map(|block| block.instructions())
+            .all(|instruction| !matches!(
+                instruction.kind(),
+                GenericLIRInstructionKind::SelectArrayElement { .. }
+            )),
+        "a selection exists only after both source operands continue",
+    );
+}
+
+#[test]
+fn a_place_base_is_read_after_its_index_expression() {
+    let program = lower(
+        "func make_index() -> Int { return 1 }\n\
+         func select(source: Array<2, Int32>) -> Int32 {\n\
+             let values = source\n\
+             return values[make_index()]\n\
+         }\n",
+    );
+    let function = function_named(&program, "select");
+    let instructions = function.blocks()[0].instructions();
+    let [index_call, selection] = instructions else {
+        panic!("a local place selection should emit its index then the selection")
+    };
+    assert!(
+        matches!(index_call.kind(), GenericLIRInstructionKind::Call { .. },),
+        "{instructions:#?}",
+    );
+    let GenericLIRInstructionKind::SelectArrayElement { base, index, .. } = selection.kind() else {
+        panic!("the final instruction should publish the completed Array selection")
+    };
+    assert_eq!(*index, index_call.result());
+    assert_eq!(
+        *base,
+        function.parameters()[0].value(),
+        "the current SSA realization of the designated local is read after the call",
+    );
+}
+
+#[test]
+fn the_generic_dump_exposes_normalization_and_bounds_obligations() {
+    let program = lower(
+        "func known(values: Array<2, Int32>) -> Int32 { return values[1] }\n\
+         func runtime(values: Array<2, Int32>, index: Int) -> Int32 {\n\
              return values[index]\n\
          }\n",
     );
-    let error = lower_checked_program(&checked)
-        .expect_err("the semantic Array-selection contract must not reach unsupported lowering");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("one checked Array selection should produce one capability diagnostic");
-    };
-
-    assert_eq!(
-        diagnostic.message(),
-        "generic LIR cannot yet represent fixed Array indexing"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "this checked Array selection has no generic-LIR operation yet"
-    );
-    let [note] = diagnostic.notes() else {
-        panic!("the capability boundary should explain the semantic/runtime split");
-    };
-    assert_eq!(
-        note.message(),
-        "semantic checking accepted this operation; this is a compiler capability limitation"
+    let dump = dump_lir_program(&program);
+    assert!(dump.contains("[normalized: 1, bounds: known]"), "{dump}");
+    assert!(
+        dump.contains("[normalized: runtime, bounds: runtime]"),
+        "{dump}",
     );
 }
 
@@ -218,6 +346,24 @@ fn only_array_count(function: &lace_ir::GenericLIRFunction) -> &lace_ir::Generic
         .collect::<Vec<_>>();
     let [instruction] = matching.as_slice() else {
         panic!("expected one Array count instruction")
+    };
+    instruction
+}
+
+fn only_array_selection(function: &lace_ir::GenericLIRFunction) -> &lace_ir::GenericLIRInstruction {
+    let matching = function
+        .blocks()
+        .iter()
+        .flat_map(|block| block.instructions())
+        .filter(|instruction| {
+            matches!(
+                instruction.kind(),
+                GenericLIRInstructionKind::SelectArrayElement { .. }
+            )
+        })
+        .collect::<Vec<_>>();
+    let [instruction] = matching.as_slice() else {
+        panic!("expected one Array element selection instruction")
     };
     instruction
 }

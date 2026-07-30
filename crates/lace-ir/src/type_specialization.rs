@@ -40,7 +40,10 @@
 //! does not create a physical edge to its element. Materialization copies
 //! aggregate operations and the combined child-first structural ledger
 //! mechanically, leaving fresh program-owned identities to the sealing
-//! boundary.
+//! boundary. Array element selection additionally consumes the planner's
+//! specialization-complete bounds decision. Its private vocabulary has no
+//! deferred state: every selection either carries a concrete in-range index or
+//! explicitly requires a runtime guard.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,13 +63,13 @@ use crate::{
     GenericLIRStoredFieldMutability, GenericLIRStructID, GenericLIRTargetOperationDeclarationID,
     GenericLIRTargetOperationKind, GenericLIRTerminatorKind, GenericLIRValueID,
     LIRCallAuthorization, LIRCallableEffects, LIRForeignABILoweringSignature,
-    LIRForeignSymbolContract, MonomorphizationPlan, PlannedAggregateOperation, PlannedBlockClosure,
-    PlannedCallable, PlannedEnumInstanceID, PlannedEnumSwitchCaseGroup, PlannedExternalCallable,
-    PlannedExternalCallableOrigin, PlannedForeignFunctionID, PlannedForeignSymbolContractID,
-    PlannedFunctionClosure, PlannedFunctionInstance, PlannedFunctionInstanceID,
-    PlannedFunctionOrigin, PlannedIncomingOperand, PlannedInstructionClosure,
-    PlannedRuntimeMaterialization, PlannedStructInstanceID, PlannedTargetOperationID,
-    PlannedTerminatorClosure,
+    LIRForeignSymbolContract, MonomorphizationPlan, PlannedAggregateOperation,
+    PlannedArrayBoundsEvidence, PlannedBlockClosure, PlannedCallable, PlannedEnumInstanceID,
+    PlannedEnumSwitchCaseGroup, PlannedExternalCallable, PlannedExternalCallableOrigin,
+    PlannedForeignFunctionID, PlannedForeignSymbolContractID, PlannedFunctionClosure,
+    PlannedFunctionInstance, PlannedFunctionInstanceID, PlannedFunctionOrigin,
+    PlannedIncomingOperand, PlannedInstructionClosure, PlannedRuntimeMaterialization,
+    PlannedStructInstanceID, PlannedTargetOperationID, PlannedTerminatorClosure,
 };
 
 #[cfg(test)]
@@ -695,6 +698,15 @@ pub(crate) struct TypeSpecializedInstruction {
     pub(crate) kind: TypeSpecializedInstructionKind,
 }
 
+/// A specialization-complete bounds obligation in the private runtime draft.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TypeSpecializedArrayBoundsEvidence {
+    /// Planning proved this exact compile-time index lies within the Array.
+    KnownInBounds { index: i128 },
+    /// Executable lowering must guard the retained runtime index.
+    RuntimeGuardRequired,
+}
+
 /// One runtime operation with all compile-time types and values resolved.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum TypeSpecializedInstructionKind {
@@ -716,6 +728,13 @@ pub(crate) enum TypeSpecializedInstructionKind {
     ArrayCount {
         array_type: TypeSpecializedType,
         evaluated_base: Option<TypeSpecializedValueID>,
+    },
+    /// Selects one Array element under specialization-complete bounds evidence.
+    SelectArrayElement {
+        array_type: TypeSpecializedType,
+        base: TypeSpecializedValueID,
+        index: TypeSpecializedValueID,
+        bounds_evidence: TypeSpecializedArrayBoundsEvidence,
     },
     /// Selects one logical element by its structural position.
     ProjectTupleElement {
@@ -1529,6 +1548,29 @@ fn materialize_instruction(
                         .expect("a planned Array count retains its closed structural type"),
                 ),
                 evaluated_base: evaluated_base.map(|base| identities.get_value(base)),
+            }
+        }
+        GenericLIRInstructionKind::SelectArrayElement { base, index, .. } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            assert!(closed.enum_case_construction.is_none());
+            assert!(closed.array_count_type.is_none());
+            let selection = closed
+                .array_selection
+                .expect("a planned Array selection retains its closed bounds evidence");
+            let bounds_evidence = match selection.bounds_evidence {
+                PlannedArrayBoundsEvidence::KnownInBounds { index } => {
+                    TypeSpecializedArrayBoundsEvidence::KnownInBounds { index }
+                }
+                PlannedArrayBoundsEvidence::RuntimeGuardRequired => {
+                    TypeSpecializedArrayBoundsEvidence::RuntimeGuardRequired
+                }
+            };
+            TypeSpecializedInstructionKind::SelectArrayElement {
+                array_type: TypeSpecializedType::new(selection.array_type),
+                base: identities.get_value(*base),
+                index: identities.get_value(*index),
+                bounds_evidence,
             }
         }
         GenericLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
@@ -2754,6 +2796,65 @@ impl TypeSpecializationDraft<'_> {
                                     .kind(),
                                 CanonicalSpecializationTermKind::ArrayType { .. }
                             ));
+                        }
+                        TypeSpecializedInstructionKind::SelectArrayElement {
+                            array_type,
+                            base,
+                            index,
+                            bounds_evidence,
+                        } => {
+                            let GenericLIRInstructionKind::SelectArrayElement {
+                                base: source_base,
+                                index: source_index,
+                                ..
+                            } = source_instruction.kind()
+                            else {
+                                panic!("a specialized Array selection retains its source operation")
+                            };
+                            let selection = closed_instruction
+                                .array_selection
+                                .expect("a specialized Array selection has one planned closure");
+                            assert_eq!(array_type.term(), selection.array_type);
+                            assert_eq!(*base, identities.get_value(*source_base));
+                            assert_eq!(*index, identities.get_value(*source_index));
+                            assert_eq!(
+                                *bounds_evidence,
+                                match selection.bounds_evidence {
+                                    PlannedArrayBoundsEvidence::KnownInBounds { index } =>
+                                        TypeSpecializedArrayBoundsEvidence::KnownInBounds { index },
+                                    PlannedArrayBoundsEvidence::RuntimeGuardRequired =>
+                                        TypeSpecializedArrayBoundsEvidence::RuntimeGuardRequired,
+                                },
+                            );
+                            let CanonicalSpecializationTermKind::ArrayType { count, element } =
+                                self.plan
+                                    .term(array_type.term())
+                                    .expect(
+                                        "a specialized Array selection type belongs to its plan",
+                                    )
+                                    .kind()
+                            else {
+                                panic!("a specialized Array selection has structural Array type")
+                            };
+                            assert_eq!(*element, instruction.result_type.term());
+                            let CanonicalSpecializationTermKind::Concrete(
+                                CanonicalSpecializationValue::SignedInteger {
+                                    value: count, ..
+                                },
+                            ) = self
+                                .plan
+                                .term(*count)
+                                .expect("a specialized Array count belongs to its plan")
+                                .kind()
+                            else {
+                                panic!("a specialized Array selection has concrete count")
+                            };
+                            assert!(*count > 0);
+                            if let TypeSpecializedArrayBoundsEvidence::KnownInBounds { index } =
+                                bounds_evidence
+                            {
+                                assert!((0..*count).contains(index));
+                            }
                         }
                         TypeSpecializedInstructionKind::ProjectTupleElement { base, ordinal } => {
                             let GenericLIRInstructionKind::ProjectTupleElement {

@@ -1,0 +1,34 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// Fixed-Array indexing remains a logical value operation across both runtime
+// and specialization-time indices. The executable result checks exact selected
+// values without relying on the backend's private aggregate representation.
+
+func select(values: Array<3, Int32>, index: Int) -> Int32
+{
+    return values[index]
+}
+
+func select_specialized<N: Int, I: Int>(
+    values: Array<N, Int32>
+) -> Int32
+{
+    return values[I]
+}
+
+func main() -> Int32
+{
+    let runtime = select([11, 17, 23], 1)
+    if runtime < 18 {} else { return 1 }
+    if runtime < 17 { return 2 }
+
+    let specialized = select_specialized<3, 2>([29, 31, 37])
+    if specialized < 38 {} else { return 3 }
+    if specialized < 37 { return 4 }
+
+    let matrix: Array<2, Array<2, Int32>> = [[41, 43], [47, 0]]
+    let nested = matrix[1][1]
+    return nested
+}

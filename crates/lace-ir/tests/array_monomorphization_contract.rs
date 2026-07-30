@@ -19,9 +19,10 @@ mod kernel_environment;
 use kernel_environment::parse_standard_kernel;
 use lace_frontend_test_support::parse_plain_module;
 use lace_ir::{
-    dump_lir_program, dump_monomorphic_lir, lower_checked_program, monomorphize_lir,
-    MonomorphicLIRFunction, MonomorphicLIRInstructionKind, MonomorphicLIRProgram,
-    MonomorphicLIRStructuralType, MonomorphicLIRType,
+    dump_lir_program, dump_monomorphic_lir, dump_monomorphization_plan, dump_type_specialized_lir,
+    lower_checked_program, monomorphize_lir, plan_monomorphic_specializations,
+    MonomorphicLIRArrayBoundsEvidence, MonomorphicLIRFunction, MonomorphicLIRInstructionKind,
+    MonomorphicLIRProgram, MonomorphicLIRStructuralType, MonomorphicLIRType,
 };
 use lace_sema::{
     check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
@@ -149,6 +150,207 @@ fn specialization_closes_symbolic_count_and_element_without_expansion() {
         program.array_types().len(),
         1,
         "equal closed `(N, T)` pairs share one descriptor instead of expanding into fields",
+    );
+}
+
+#[test]
+fn specialization_resolves_generic_count_and_index_bounds_without_erasing_runtime_operands() {
+    let source = "func select_count<N: Int>(values: Array<N, Int32>, index: Int) -> Int32 {\n\
+             return values[index]\n\
+         }\n\
+         func use_count(values: Array<3, Int32>, index: Int) -> Int32 {\n\
+             return select_count<3>(values, index)\n\
+         }\n\
+         func select_index<I: Int>(values: Array<3, Int32>) -> Int32 {\n\
+             return values[I]\n\
+         }\n\
+         func use_index(values: Array<3, Int32>) -> Int32 {\n\
+             return select_index<1>(values)\n\
+         }\n";
+    let generic = lower(source);
+    let plan = plan_monomorphic_specializations(&generic)
+        .expect("both reachable generic Array selections should close");
+    let plan_dump = dump_monomorphization_plan(&generic, &plan);
+    assert!(
+        plan_dump.contains("[runtime guard]") && plan_dump.contains("[known index 1]"),
+        "the plan dump should expose both discharged bounds states:\n{plan_dump}",
+    );
+    let specialized_dump = dump_type_specialized_lir(&generic, &plan);
+    assert!(
+        specialized_dump.contains("[runtime guard]")
+            && specialized_dump.contains("[known index 1]"),
+        "the private draft should expose both specialization-complete bounds states:\n{specialized_dump}",
+    );
+
+    let program =
+        monomorphize_lir(&generic).expect("specialization-complete Array selections should seal");
+    let monomorphic_dump = dump_monomorphic_lir(&program);
+    assert!(
+        monomorphic_dump.contains("[runtime guard]")
+            && monomorphic_dump.contains("[known index 1]"),
+        "the sealed dump should preserve both executable bounds states:\n{monomorphic_dump}",
+    );
+    let count_selection =
+        only_instruction_matching(function_named(&program, "select_count"), |kind| {
+            matches!(
+                kind,
+                MonomorphicLIRInstructionKind::SelectArrayElement { .. }
+            )
+        });
+    let MonomorphicLIRInstructionKind::SelectArrayElement {
+        array,
+        base,
+        index,
+        bounds_evidence,
+    } = count_selection.kind()
+    else {
+        unreachable!("the selected instruction is an Array element selection")
+    };
+    assert_eq!(
+        program
+            .array_type(*array)
+            .expect("the selected Array belongs to its monomorphic program")
+            .count(),
+        3,
+    );
+    assert_eq!(
+        *bounds_evidence,
+        MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired,
+    );
+    assert_ne!(
+        base, index,
+        "the dynamic selection retains distinct runtime base and index operands",
+    );
+
+    let known_selection =
+        only_instruction_matching(function_named(&program, "select_index"), |kind| {
+            matches!(
+                kind,
+                MonomorphicLIRInstructionKind::SelectArrayElement { .. }
+            )
+        });
+    let MonomorphicLIRInstructionKind::SelectArrayElement {
+        bounds_evidence, ..
+    } = known_selection.kind()
+    else {
+        unreachable!("the selected instruction is an Array element selection")
+    };
+    assert_eq!(
+        *bounds_evidence,
+        MonomorphicLIRArrayBoundsEvidence::KnownInBounds { index: 1 },
+    );
+}
+
+#[test]
+fn specialization_rejects_newly_known_invalid_indices_at_the_generic_index() {
+    for (source, needle, expected_message, expected_label) in [
+        (
+            "func select<N: Int>(values: Array<N, Int32>, index: Int) -> Int32 {\n\
+                 return values[index]\n\
+             }\n\
+             func use(values: Array<0, Int32>, index: Int) -> Int32 {\n\
+                 return select<0>(values, index)\n\
+             }\n",
+            "values[index]",
+            "cannot index an empty Array",
+            "this Array has no elements",
+        ),
+        (
+            "func select<I: Int>(values: Array<3, Int32>) -> Int32 {\n\
+                 return values[I]\n\
+             }\n\
+             func use(values: Array<3, Int32>) -> Int32 {\n\
+                 return select<-1>(values)\n\
+             }\n",
+            "values[I]",
+            "array index -1 is out of range for 3 elements",
+            "valid indices are 0 through 2",
+        ),
+        (
+            "func select<I: Int>(values: Array<3, Int32>) -> Int32 {\n\
+                 return values[I]\n\
+             }\n\
+             func use(values: Array<3, Int32>) -> Int32 {\n\
+                 return select<3>(values)\n\
+             }\n",
+            "values[I]",
+            "array index 3 is out of range for 3 elements",
+            "valid indices are 0 through 2",
+        ),
+        (
+            "func select<I: Int>(values: Array<3, Int32>) -> Int32 {\n\
+                 return values[I]\n\
+             }\n\
+             func use(values: Array<3, Int32>) -> Int32 {\n\
+                 return select<4>(values)\n\
+             }\n",
+            "values[I]",
+            "array index 4 is out of range for 3 elements",
+            "valid indices are 0 through 2",
+        ),
+    ] {
+        let generic = lower(source);
+        let error = plan_monomorphic_specializations(&generic)
+            .expect_err("the reachable specialization makes this index necessarily invalid");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("one invalid specialized selection should produce one diagnostic")
+        };
+        assert_eq!(diagnostic.message(), expected_message);
+        assert_eq!(diagnostic.primary().message(), expected_label);
+        let selection_offset = source
+            .find(needle)
+            .expect("the test source contains its generic selection");
+        let index_start =
+            selection_offset + needle.find('[').expect("the selection contains an index") + 1;
+        let index_end =
+            selection_offset + needle.find(']').expect("the selection closes its index");
+        assert_eq!(diagnostic.primary().span().start().offset(), index_start);
+        assert_eq!(diagnostic.primary().span().end().offset(), index_end,);
+    }
+}
+
+#[test]
+fn specialization_does_not_diagnose_a_deferred_index_in_a_pruned_arm() {
+    let program = monomorphize(
+        "enum Result<Value, Error> {\n\
+             case Success(Value)\n\
+             case Failure(Error)\n\
+         }\n\
+         enum Impossible {}\n\
+         func select<I: Int, Error>(values: Array<3, Int32>, result: Result<Unit, Error>) -> Int32 {\n\
+             match result {\n\
+             case .Success(_): return values[0]\n\
+             case .Failure(_): return values[I]\n\
+             }\n\
+         }\n\
+         func use(values: Array<3, Int32>, result: Result<Unit, Impossible>) -> Int32 {\n\
+             return select<3, Impossible>(values, result)\n\
+         }\n",
+    );
+    let select = function_named(&program, "select");
+    let selections = select
+        .blocks()
+        .iter()
+        .flat_map(|block| block.instructions())
+        .filter(|instruction| {
+            matches!(
+                instruction.kind(),
+                MonomorphicLIRInstructionKind::SelectArrayElement { .. }
+            )
+        })
+        .collect::<Vec<_>>();
+    let [selection] = selections.as_slice() else {
+        panic!("only the possible Success arm should retain an Array selection")
+    };
+    let MonomorphicLIRInstructionKind::SelectArrayElement {
+        bounds_evidence, ..
+    } = selection.kind()
+    else {
+        unreachable!("the selected instruction is an Array element selection")
+    };
+    assert_eq!(
+        *bounds_evidence,
+        MonomorphicLIRArrayBoundsEvidence::KnownInBounds { index: 0 },
     );
 }
 

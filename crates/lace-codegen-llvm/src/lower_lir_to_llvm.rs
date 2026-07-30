@@ -34,10 +34,15 @@
 //! tuples and Arrays child-first. Aggregate operations remain SSA value
 //! operations: construction and functional update produce fresh aggregate
 //! values, projection reads an exact ordinal, and Array count becomes a target
-//! `Int` constant after any value base has already been evaluated. Unit
-//! elements use zero-sized storage even though direct Unit values erase.
-//! Nonempty structural values are always materialized, including all-Unit
-//! shapes whose target store size is zero.
+//! `Int` constant after any value base has already been evaluated. A statically
+//! proven Array index uses direct aggregate extraction. A runtime index expands
+//! to signed lower and upper checks, a trap path, and a continuation-only
+//! backend scratch spill plus inbounds GEP and load. Those scratch slots are
+//! preallocated at function entry, so indexing inside a loop cannot grow the
+//! stack. Unit elements use zero-sized storage even though direct Unit values
+//! erase; dynamic Unit selection retains its guard while omitting all payload
+//! access. Nonempty structural values are always materialized, including
+//! all-Unit shapes whose target store size is zero.
 //!
 //! Enums cross as distinct identified LLVM structs whose backend-private
 //! sum-of-products layouts retain one packed tag and typed products for
@@ -83,19 +88,22 @@ use inkwell::module::Module;
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType};
 use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PhiValue,
+    PointerValue,
 };
 use lace_ir::{
-    LIRKernelValueType, MonomorphicLIRArrayID, MonomorphicLIRBlock, MonomorphicLIRBlockID,
-    MonomorphicLIRBranchDestination, MonomorphicLIRCallable, MonomorphicLIREnumCaseID,
-    MonomorphicLIREnumPayloadInitializer, MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID,
-    MonomorphicLIRFunction, MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand,
-    MonomorphicLIRInstruction, MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic,
-    MonomorphicLIRProgram, MonomorphicLIRStructConstructorID, MonomorphicLIRStructFieldInitializer,
+    LIRKernelValueType, MonomorphicLIRArrayBoundsEvidence, MonomorphicLIRArrayID,
+    MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
+    MonomorphicLIRCallable, MonomorphicLIREnumCaseID, MonomorphicLIREnumPayloadInitializer,
+    MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID, MonomorphicLIRFunction,
+    MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction,
+    MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram,
+    MonomorphicLIRStructConstructorID, MonomorphicLIRStructFieldInitializer,
     MonomorphicLIRTargetOperationID, MonomorphicLIRTargetOperationKind, MonomorphicLIRTerminator,
     MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
 };
 
 mod aggregate_layouts;
+mod checked_array_index;
 mod checked_int32_arithmetic;
 mod checked_int32_division;
 mod foreign_functions;
@@ -209,6 +217,7 @@ struct LLVMFunctionLoweringState<'lir, 'ctx> {
     blocks_by_id: HashMap<MonomorphicLIRBlockID, LoweredBasicBlock<'lir, 'ctx>>,
     values_by_id: HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     phis_by_parameter: HashMap<MonomorphicLIRValueID, PhiValue<'ctx>>,
+    array_selection_spills: HashMap<MonomorphicLIRValueID, PointerValue<'ctx>>,
     pending_edges: Vec<PendingControlFlowEdge<'ctx>>,
 }
 
@@ -222,6 +231,7 @@ impl<'lir, 'ctx> LLVMFunctionLoweringState<'lir, 'ctx> {
             blocks_by_id: HashMap::new(),
             values_by_id: HashMap::new(),
             phis_by_parameter: HashMap::new(),
+            array_selection_spills: HashMap::new(),
             pending_edges: Vec::new(),
         }
     }
@@ -382,6 +392,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             self.precreate_basic_blocks(&mut state);
             self.seed_parameters(function, llvm_function, &mut state.values_by_id);
             self.precreate_block_parameters(&mut state);
+            self.precreate_array_selection_spills(&mut state);
 
             for block in self.reverse_postorder(&state) {
                 self.lower_block(block, &mut state);
@@ -475,6 +486,70 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 );
             }
         }
+    }
+
+    /// Allocates every dynamic materialized Array-selection scratch slot at entry.
+    ///
+    /// LLVM cannot dynamically `extractvalue` from an aggregate SSA value, so
+    /// a runtime index temporarily spills the complete Array before using a
+    /// checked inbounds GEP. Allocating lazily at the selection site would put
+    /// an `alloca` inside a source loop and grow the stack on every iteration.
+    /// This prepass instead creates one backend-private slot per exact LIR
+    /// result in deterministic block/instruction order. Unit selections need
+    /// no slot: their logical guard remains executable, but there is no payload
+    /// to address or load.
+    fn precreate_array_selection_spills(&self, state: &mut LLVMFunctionLoweringState<'_, 'ctx>) {
+        let entry = state.block(state.function.entry_block_id()).llvm;
+        self.builder.position_at_end(entry);
+
+        // Scratch identity follows LIR identity rather than source position.
+        // Iterating the stable CFG layout makes LLVM output reproducible while
+        // preserving one slot for each selection that may execute repeatedly.
+        //
+        let mut expected_spills = 0_usize;
+        for block_id in &state.block_layout {
+            for instruction in state.block(*block_id).lir.instructions() {
+                let MonomorphicLIRInstructionKind::SelectArrayElement {
+                    array,
+                    bounds_evidence: MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired,
+                    ..
+                } = instruction.kind()
+                else {
+                    continue;
+                };
+                if instruction.result_type() == MonomorphicLIRType::Unit {
+                    continue;
+                }
+
+                let (count, _) = self.aggregates.array_layout_shape(*array);
+                assert!(
+                    count > 0,
+                    "a sealed dynamically indexed Array has at least one element",
+                );
+                let name = format!(
+                    "lace.array.selection.{}.spill",
+                    instruction.result().index()
+                );
+                let spill = expect_llvm_builder_result(
+                    "dynamic Array-selection entry allocation",
+                    self.builder
+                        .build_alloca(self.aggregates.array_type(*array), &name),
+                );
+                assert!(
+                    state
+                        .array_selection_spills
+                        .insert(instruction.result(), spill)
+                        .is_none(),
+                    "one dynamic materialized selection owns one private spill",
+                );
+                expected_spills += 1;
+            }
+        }
+        assert_eq!(
+            state.array_selection_spills.len(),
+            expected_spills,
+            "every dynamic materialized selection receives exactly one entry spill",
+        );
     }
 
     /// Orders body emission so dominating ordinary definitions precede uses.
@@ -625,8 +700,12 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         self.builder.position_at_end(block.llvm);
 
         for instruction in block.lir.instructions() {
-            let value =
-                self.lower_instruction(instruction, state.llvm_function, &state.values_by_id);
+            let value = self.lower_instruction(
+                instruction,
+                state.llvm_function,
+                &state.values_by_id,
+                &state.array_selection_spills,
+            );
             assert!(
                 state
                     .values_by_id
@@ -651,6 +730,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         instruction: &MonomorphicLIRInstruction,
         llvm_function: FunctionValue<'ctx>,
         values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+        array_selection_spills: &HashMap<MonomorphicLIRValueID, PointerValue<'ctx>>,
     ) -> LoweredRuntimeValue<'ctx> {
         match instruction.kind() {
             MonomorphicLIRInstructionKind::UnitConstant => LoweredRuntimeValue::ErasedUnit,
@@ -696,6 +776,21 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 array,
                 evaluated_base,
             } => self.lower_array_count(instruction, *array, *evaluated_base, values_by_id),
+            MonomorphicLIRInstructionKind::SelectArrayElement {
+                array,
+                base,
+                index,
+                bounds_evidence,
+            } => self.lower_array_element_selection(
+                instruction,
+                llvm_function,
+                *array,
+                *base,
+                *index,
+                *bounds_evidence,
+                values_by_id,
+                array_selection_spills,
+            ),
             MonomorphicLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
                 self.lower_tuple_projection(instruction, *base, *ordinal, values_by_id)
             }
@@ -907,6 +1002,167 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 .lace_int_constant(i128::from(count))
                 .as_basic_value_enum(),
         )
+    }
+
+    /// Selects one fixed-Array value without exposing its private storage.
+    ///
+    /// A compile-time proof permits direct aggregate extraction at one exact
+    /// ordinal. A runtime index first enters a checked continuation; only then
+    /// may the backend store its already-evaluated Array value into the
+    /// selection's entry-allocated scratch slot and form an inbounds address.
+    /// This ordering ensures an invalid source index traps before any payload
+    /// access. Unit retains both source operand evaluation and the dynamic
+    /// guard, but produces no extraction, spill, address, or load.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_array_element_selection(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        llvm_function: FunctionValue<'ctx>,
+        array: MonomorphicLIRArrayID,
+        base: MonomorphicLIRValueID,
+        index: MonomorphicLIRValueID,
+        bounds_evidence: MonomorphicLIRArrayBoundsEvidence,
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+        array_selection_spills: &HashMap<MonomorphicLIRValueID, PointerValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let LoweredRuntimeValue::Materialized(base) = values_by_id
+            .get(&base)
+            .copied()
+            .expect("a sealed Array selection base is already defined")
+        else {
+            panic!("every sealed Array value has a materialized LLVM carrier")
+        };
+        let LoweredRuntimeValue::Materialized(index) = values_by_id
+            .get(&index)
+            .copied()
+            .expect("a sealed Array selection index is already defined")
+        else {
+            panic!("a sealed Array index has materialized target Int type")
+        };
+
+        // Sealing authenticates the logical descriptor and operand types. The
+        // backend checks that contract before relying on it to choose LLVM
+        // aggregate and integer operations.
+        //
+        let index = index.into_int_value();
+        assert_eq!(
+            index.get_type(),
+            self.backend_target.lace_int_type(),
+            "a sealed Array index uses the selected Lace Int carrier",
+        );
+
+        let (count, element_type) = self.aggregates.array_layout_shape(array);
+        assert_eq!(
+            instruction.result_type(),
+            element_type,
+            "a sealed Array selection produces its descriptor's element type",
+        );
+        assert_eq!(
+            base.get_type(),
+            self.aggregates.array_type(array),
+            "a sealed Array selection base has its descriptor's private carrier",
+        );
+
+        // Bounds evidence determines whether payload access can occur directly
+        // or must be dominated by a fresh runtime proof.
+        //
+        match bounds_evidence {
+            MonomorphicLIRArrayBoundsEvidence::KnownInBounds { index } => {
+                assert!(
+                    0 <= index && index < i128::from(count),
+                    "a sealed known Array index lies within its backend-ready count",
+                );
+                assert!(
+                    !array_selection_spills.contains_key(&instruction.result()),
+                    "a known Array selection needs no dynamic scratch slot",
+                );
+                if element_type == MonomorphicLIRType::Unit {
+                    return LoweredRuntimeValue::ErasedUnit;
+                }
+
+                let ordinal = u32::try_from(index).expect(
+                    "an in-range index fits after Array adapter readiness admitted its count",
+                );
+                let name = format!("lace.value.{}", instruction.result().index());
+                let selected = expect_llvm_builder_result(
+                    "known Array element extraction",
+                    self.builder
+                        .build_extract_value(base.into_array_value(), ordinal, &name),
+                );
+                LoweredRuntimeValue::Materialized(selected)
+            }
+            MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired => {
+                assert!(
+                    count > 0,
+                    "a sealed runtime Array guard has at least one possible valid index",
+                );
+                let count = self.backend_target.lace_int_constant(i128::from(count));
+
+                // The guard helper owns the control-flow proof but deliberately
+                // cannot access the Array representation. Positioning the
+                // builder at its continuation makes every following payload
+                // operation dominated by that proof.
+                //
+                let continuation = checked_array_index::CheckedArrayIndexLowerer::new(
+                    self.context,
+                    self.module,
+                    self.builder,
+                    llvm_function,
+                )
+                .lower(index, count, instruction.result());
+                self.builder.position_at_end(continuation);
+
+                if element_type == MonomorphicLIRType::Unit {
+                    assert!(
+                        !array_selection_spills.contains_key(&instruction.result()),
+                        "an erased Unit selection needs no payload scratch slot",
+                    );
+                    return LoweredRuntimeValue::ErasedUnit;
+                }
+
+                // LLVM has no dynamically indexed `extractvalue`. The valid
+                // path therefore realizes the aggregate in its reusable
+                // entry-allocated slot, then addresses and loads one element.
+                //
+                let spill = *array_selection_spills
+                    .get(&instruction.result())
+                    .expect("a dynamic materialized selection owns one entry scratch slot");
+                expect_llvm_builder_result(
+                    "dynamic Array-selection spill",
+                    self.builder.build_store(spill, base),
+                );
+                let array_type = self.aggregates.array_type(array).into_array_type();
+                let zero = self.context.i32_type().const_zero();
+                let address_name = format!(
+                    "lace.array.selection.{}.address",
+                    instruction.result().index()
+                );
+                // SAFETY: the first index remains at the allocated Array object,
+                // and the only incoming edge to this continuation proves the
+                // signed element index lies in `0..count`.
+                let address = unsafe {
+                    expect_llvm_builder_result(
+                        "dynamic inbounds Array element address",
+                        self.builder.build_in_bounds_gep(
+                            array_type,
+                            spill,
+                            &[zero, index],
+                            &address_name,
+                        ),
+                    )
+                };
+                let element_llvm_type = self
+                    .llvm_materialized_type(element_type)
+                    .expect("only direct Unit values erase at LLVM lowering");
+                let value_name = format!("lace.value.{}", instruction.result().index());
+                let selected = expect_llvm_builder_result(
+                    "dynamic Array element load",
+                    self.builder
+                        .build_load(element_llvm_type, address, &value_name),
+                );
+                LoweredRuntimeValue::Materialized(selected)
+            }
+        }
     }
 
     /// Extracts one materialized tuple element or recreates erased Unit.

@@ -1,0 +1,18 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// Unit elements carry no payload, but their logical indices still have the
+// same checked bounds as materialized elements. Erasure must not erase this
+// runtime guard.
+
+func select(values: Array<2, Unit>, index: Int) -> Unit
+{
+    return values[index]
+}
+
+func main() -> Int32
+{
+    select([(), ()], 2)
+    return 0
+}

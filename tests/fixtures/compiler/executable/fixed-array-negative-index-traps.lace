@@ -1,0 +1,16 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// A runtime index uses signed bounds. The lower check must trap before LLVM
+// forms an inbounds address for a negative value.
+
+func select(values: Array<2, Int32>, index: Int) -> Int32
+{
+    return values[index]
+}
+
+func main() -> Int32
+{
+    return select([0, 1], -1)
+}

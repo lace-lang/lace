@@ -16,7 +16,8 @@ use crate::{
     CanonicalSpecializationTermKind, CanonicalSpecializationValue,
     CanonicalSpecializationWitnessID, GenericLIRBindingName, GenericLIRDeclarationID,
     GenericLIRFunctionID, GenericLIRGenericID, GenericLIRProgram, MonomorphizationPlan,
-    PlannedCallable, PlannedExternalCallable, PlannedIncomingOperand, PlannedTerminatorClosure,
+    PlannedArrayBoundsEvidence, PlannedCallable, PlannedExternalCallable, PlannedIncomingOperand,
+    PlannedTerminatorClosure,
 };
 
 /// Renders a stable, human-readable view of one specialization plan.
@@ -132,6 +133,23 @@ pub fn dump_monomorphization_plan(
             writeln!(output, "  block @{}", block.source_block.index())
                 .expect("writing to a string cannot fail");
             for instruction in &block.instructions {
+                if let Some(selection) = instruction.array_selection {
+                    let bounds = match selection.bounds_evidence {
+                        PlannedArrayBoundsEvidence::KnownInBounds { index } => {
+                            format!("known index {index}")
+                        }
+                        PlannedArrayBoundsEvidence::RuntimeGuardRequired => {
+                            "runtime guard".to_owned()
+                        }
+                    };
+                    writeln!(
+                        output,
+                        "  select %{} -> {} [{bounds}]",
+                        instruction.source_result.index(),
+                        format_term(program, plan, selection.array_type),
+                    )
+                    .expect("writing to a string cannot fail");
+                }
                 let Some(construction) = &instruction.enum_case_construction else {
                     continue;
                 };

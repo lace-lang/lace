@@ -665,6 +665,29 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     "{result} = array count {array_type} : {result_type}"
                 ));
             }
+            GenericLIRInstructionKind::SelectArrayElement {
+                base,
+                index,
+                index_span: _,
+                array_type,
+                normalized_index,
+                bounds_evidence,
+            } => {
+                let array_type = self.render_type(*array_type);
+                let normalized_index = normalized_index
+                    .map(|index| self.render_term(index))
+                    .unwrap_or_else(|| "runtime".to_owned());
+                let bounds = match bounds_evidence {
+                    crate::GenericLIRArrayBoundsEvidence::KnownInBounds => "known",
+                    crate::GenericLIRArrayBoundsEvidence::RuntimeGuardRequired => "runtime",
+                    crate::GenericLIRArrayBoundsEvidence::DeferredToSpecialization => "deferred",
+                };
+                self.line(format_args!(
+                    "{result} = select array {}[{}] as {array_type} [normalized: {normalized_index}, bounds: {bounds}] : {result_type}",
+                    value_name(*base),
+                    value_name(*index),
+                ));
+            }
             GenericLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
                 self.line(format_args!(
                     "{result} = project tuple[{ordinal}] from {} : {result_type}",

@@ -26,9 +26,12 @@
 //! Separate runtime-layout evidence records whether a carrier is needed; a
 //! zero-count Array has no physical containment edge to its element. One
 //! child-first structural ledger orders mixed tuple/Array dependencies, while
-//! construction, projection, and count retain only their checked logical
-//! operands. This representation gives backends complete type structure while
-//! leaving physical aggregation and zero-sized layout open.
+//! construction, projection, count, and element selection retain only their
+//! checked logical operands. Selection bounds evidence is executable and
+//! specialization-complete: a backend either receives one exact in-range index
+//! or an obligation to guard the runtime index. This representation gives
+//! backends complete type structure while leaving physical aggregation and
+//! zero-sized layout open.
 //!
 //! Reachable enums cross as complete nominal definitions with owner-qualified
 //! case and payload-slot identities. The complete source inventory remains
@@ -72,15 +75,16 @@ use lace_target::{ABIIntegerLayout, ABIPointerLayout, TargetDescription};
 
 use crate::specialization_plan_dump::format_witness;
 use crate::type_specialization::{
-    materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedBlock,
-    TypeSpecializedBlockID, TypeSpecializedBranchDestination, TypeSpecializedCallable,
-    TypeSpecializedEnumCaseID, TypeSpecializedEnumDefinition, TypeSpecializedEnumID,
-    TypeSpecializedEnumPayloadSlotID, TypeSpecializedExternalCallable, TypeSpecializedFieldID,
-    TypeSpecializedForeignFunction, TypeSpecializedFunction, TypeSpecializedFunctionID,
-    TypeSpecializedIncomingOperand, TypeSpecializedInstruction, TypeSpecializedInstructionKind,
-    TypeSpecializedStructConstructorID, TypeSpecializedStructDefinition, TypeSpecializedStructID,
-    TypeSpecializedTargetOperation, TypeSpecializedTerminator, TypeSpecializedTerminatorKind,
-    TypeSpecializedType, TypeSpecializedValueID,
+    materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedArrayBoundsEvidence,
+    TypeSpecializedBlock, TypeSpecializedBlockID, TypeSpecializedBranchDestination,
+    TypeSpecializedCallable, TypeSpecializedEnumCaseID, TypeSpecializedEnumDefinition,
+    TypeSpecializedEnumID, TypeSpecializedEnumPayloadSlotID, TypeSpecializedExternalCallable,
+    TypeSpecializedFieldID, TypeSpecializedForeignFunction, TypeSpecializedFunction,
+    TypeSpecializedFunctionID, TypeSpecializedIncomingOperand, TypeSpecializedInstruction,
+    TypeSpecializedInstructionKind, TypeSpecializedStructConstructorID,
+    TypeSpecializedStructDefinition, TypeSpecializedStructID, TypeSpecializedTargetOperation,
+    TypeSpecializedTerminator, TypeSpecializedTerminatorKind, TypeSpecializedType,
+    TypeSpecializedValueID,
 };
 use crate::{
     plan_monomorphic_specializations, CanonicalSpecializationTermID,
@@ -1763,6 +1767,19 @@ impl MonomorphicLIRInstruction {
     }
 }
 
+/// Executable bounds evidence for one fixed-Array element selection.
+///
+/// There is deliberately no deferred state at this boundary. A native backend
+/// may omit a guard only for the exact compile-time index retained by
+/// `KnownInBounds`; every other valid selection must guard its runtime operand.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MonomorphicLIRArrayBoundsEvidence {
+    /// Specialization proved this exact index lies within the closed Array.
+    KnownInBounds { index: i128 },
+    /// Native lowering must trap unless the runtime index lies within bounds.
+    RuntimeGuardRequired,
+}
+
 /// Executable operations only; generic materialization has no counterpart.
 #[derive(Debug)]
 pub enum MonomorphicLIRInstructionKind {
@@ -1784,6 +1801,13 @@ pub enum MonomorphicLIRInstructionKind {
     ArrayCount {
         array: MonomorphicLIRArrayID,
         evaluated_base: Option<MonomorphicLIRValueID>,
+    },
+    /// Selects one logical Array element under complete bounds evidence.
+    SelectArrayElement {
+        array: MonomorphicLIRArrayID,
+        base: MonomorphicLIRValueID,
+        index: MonomorphicLIRValueID,
+        bounds_evidence: MonomorphicLIRArrayBoundsEvidence,
     },
     /// Selects one logical tuple element by zero-based position.
     ProjectTupleElement {
@@ -2711,6 +2735,24 @@ fn seal_instruction(
         } => MonomorphicLIRInstructionKind::ArrayCount {
             array: body_sealing.type_identities.get_array(array_type.term()),
             evaluated_base: evaluated_base.map(|base| identities.get_value(base)),
+        },
+        TypeSpecializedInstructionKind::SelectArrayElement {
+            array_type,
+            base,
+            index,
+            bounds_evidence,
+        } => MonomorphicLIRInstructionKind::SelectArrayElement {
+            array: body_sealing.type_identities.get_array(array_type.term()),
+            base: identities.get_value(*base),
+            index: identities.get_value(*index),
+            bounds_evidence: match bounds_evidence {
+                TypeSpecializedArrayBoundsEvidence::KnownInBounds { index } => {
+                    MonomorphicLIRArrayBoundsEvidence::KnownInBounds { index: *index }
+                }
+                TypeSpecializedArrayBoundsEvidence::RuntimeGuardRequired => {
+                    MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired
+                }
+            },
         },
         TypeSpecializedInstructionKind::ProjectTupleElement { base, ordinal } => {
             MonomorphicLIRInstructionKind::ProjectTupleElement {

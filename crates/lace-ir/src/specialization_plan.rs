@@ -60,7 +60,12 @@
 //! requires `N` to become one concrete nonnegative target-`Int` value before
 //! native publication. Logical closure always retains `T`; runtime-layout
 //! closure follows it only when `N` is positive, so `Array<0, T>` can name its
-//! exact element type without demanding a carrier for `T`.
+//! exact element type without demanding a carrier for `T`. A reachable element
+//! selection adds a stricter obligation: planning closes its count and optional
+//! normalized index together, rejects a zero-count or statically invalid
+//! specialization at the source index, and publishes either a concrete bounds
+//! proof or an explicit runtime-guard requirement. Deferred evidence therefore
+//! cannot escape into an executable draft.
 //!
 //! Runtime structural shapes share one child-first dependency ledger across
 //! tuples and Arrays. Runtime type closure separately follows physical
@@ -77,13 +82,13 @@ use lace_source::Span;
 use lace_target::{LaceIntegerLayout, TargetDescription};
 
 use crate::{
-    GenericLIRBinderID, GenericLIRBlockID, GenericLIRBuiltinType, GenericLIRCallableReference,
-    GenericLIRCompileTimeIntrinsic, GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind,
-    GenericLIRCompileTimeTermType, GenericLIRConcreteValue, GenericLIRConformanceRequirementID,
-    GenericLIRConformanceWitnessID, GenericLIRDeclarationID, GenericLIRDeclarationKind,
-    GenericLIREnumCaseID, GenericLIREnumID, GenericLIREnumPayloadSlotID, GenericLIREvidence,
-    GenericLIRFieldID, GenericLIRForeignFunctionDeclarationID, GenericLIRFunction,
-    GenericLIRFunctionID, GenericLIRGenericID, GenericLIRImplementationID,
+    GenericLIRArrayBoundsEvidence, GenericLIRBinderID, GenericLIRBlockID, GenericLIRBuiltinType,
+    GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic, GenericLIRCompileTimeTermID,
+    GenericLIRCompileTimeTermKind, GenericLIRCompileTimeTermType, GenericLIRConcreteValue,
+    GenericLIRConformanceRequirementID, GenericLIRConformanceWitnessID, GenericLIRDeclarationID,
+    GenericLIRDeclarationKind, GenericLIREnumCaseID, GenericLIREnumID, GenericLIREnumPayloadSlotID,
+    GenericLIREvidence, GenericLIRFieldID, GenericLIRForeignFunctionDeclarationID,
+    GenericLIRFunction, GenericLIRFunctionID, GenericLIRGenericID, GenericLIRImplementationID,
     GenericLIRIncomingOperand, GenericLIRInstructionKind, GenericLIRKernelIntrinsic,
     GenericLIRProgram, GenericLIRProtocolConstructorID,
     GenericLIRRequirementImplementationReference, GenericLIRStructID,
@@ -511,6 +516,29 @@ pub(crate) struct PlannedInstructionClosure {
     pub(crate) enum_case_construction: Option<PlannedEnumCaseConstruction>,
     /// Closed Array identity retained by one structural `.count` operation.
     pub(crate) array_count_type: Option<CanonicalSpecializationTermID>,
+    /// Closed Array identity and discharged bounds obligation for a selection.
+    pub(crate) array_selection: Option<PlannedArrayElementSelection>,
+}
+
+/// Specialization-complete meaning for one reachable Array element selection.
+///
+/// The generic operation still owns its runtime base and index values. This
+/// record owns only the compile-time facts planning must close exactly once:
+/// the structural Array identity and a bounds decision from which the deferred
+/// state has been eliminated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PlannedArrayElementSelection {
+    pub(crate) array_type: CanonicalSpecializationTermID,
+    pub(crate) bounds_evidence: PlannedArrayBoundsEvidence,
+}
+
+/// A bounds obligation that is ready for executable materialization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PlannedArrayBoundsEvidence {
+    /// Specialization proved one exact ordinal lies within the closed Array.
+    KnownInBounds { index: i128 },
+    /// The runtime target-`Int` operand must be checked before selection.
+    RuntimeGuardRequired,
 }
 
 /// Resolves the planned closed type aligned with one exact source SSA value.
@@ -2022,6 +2050,101 @@ impl<'program> Planner<'program> {
         Ok(*value)
     }
 
+    /// Closes one reachable Array selection and eliminates deferred evidence.
+    ///
+    /// Semantic checking can prove a concrete selection, require a runtime
+    /// guard, or defer either the count or normalized index while a generic
+    /// binder remains rigid. This is the unique refinement point: both terms
+    /// are now closed under the selected instance, necessarily invalid
+    /// specializations are diagnosed at the source index, and every surviving
+    /// operation receives one of the two executable bounds states.
+    fn close_array_element_selection(
+        &mut self,
+        source_array_type: GenericLIRType,
+        source_normalized_index: Option<GenericLIRCompileTimeTermID>,
+        source_evidence: GenericLIRArrayBoundsEvidence,
+        context: &ClosingContext,
+        index_span: Span,
+    ) -> Result<PlannedArrayElementSelection, MonomorphizationPlanningError> {
+        let array_type =
+            self.close_runtime_type(source_array_type.term(), context, Some(index_span))?;
+        let CanonicalSpecializationTermKind::ArrayType {
+            count: count_term, ..
+        } = &self
+            .terms
+            .get(array_type.index)
+            .filter(|term| term.id() == array_type)
+            .expect("a closed Array selection type belongs to its plan")
+            .kind
+        else {
+            panic!("generic-LIR validation proves an Array selection has structural Array type")
+        };
+        let count = self.require_nonnegative_array_count(*count_term, Some(index_span))?;
+
+        let normalized_index = source_normalized_index
+            .map(|index| self.close_term(index, context, Some(index_span)))
+            .transpose()?
+            .map(|index| {
+                let CanonicalSpecializationTermKind::Concrete(
+                    CanonicalSpecializationValue::SignedInteger { value, .. },
+                ) = &self
+                    .terms
+                    .get(index.index)
+                    .filter(|term| term.id() == index)
+                    .expect("a closed normalized Array index belongs to its plan")
+                    .kind
+                else {
+                    return Err(self.diagnostic(
+                        "native specialization requires a concrete fixed-array index",
+                        Some(index_span),
+                        "this reachable normalized index did not reduce to one concrete Int value",
+                    ));
+                };
+                Ok(*value)
+            })
+            .transpose()?;
+
+        if count == 0 {
+            return Err(self.diagnostic(
+                "cannot index an empty Array",
+                Some(index_span),
+                "this Array has no elements",
+            ));
+        }
+
+        let bounds_evidence = if let Some(index) = normalized_index {
+            if index < 0 || index >= count {
+                let message = format!("array index {index} is out of range for {count} elements");
+                let label = format!("valid indices are 0 through {}", count - 1);
+                return Err(self.diagnostic(&message, Some(index_span), &label));
+            }
+            PlannedArrayBoundsEvidence::KnownInBounds { index }
+        } else {
+            PlannedArrayBoundsEvidence::RuntimeGuardRequired
+        };
+
+        match source_evidence {
+            GenericLIRArrayBoundsEvidence::KnownInBounds => assert!(
+                matches!(
+                    bounds_evidence,
+                    PlannedArrayBoundsEvidence::KnownInBounds { .. }
+                ),
+                "semantic KnownInBounds evidence closes to the same concrete proof",
+            ),
+            GenericLIRArrayBoundsEvidence::RuntimeGuardRequired => assert_eq!(
+                bounds_evidence,
+                PlannedArrayBoundsEvidence::RuntimeGuardRequired,
+                "semantic runtime-guard evidence remains dynamic after specialization",
+            ),
+            GenericLIRArrayBoundsEvidence::DeferredToSpecialization => {}
+        }
+
+        Ok(PlannedArrayElementSelection {
+            array_type,
+            bounds_evidence,
+        })
+    }
+
     fn reserve_enum_instance(
         &mut self,
         source: GenericLIREnumID,
@@ -3090,6 +3213,7 @@ impl<'program> Planner<'program> {
                 let mut aggregate = None;
                 let mut enum_case_construction = None;
                 let mut array_count_type = None;
+                let mut array_selection = None;
                 match instruction.kind() {
                     GenericLIRInstructionKind::UnitConstant
                     | GenericLIRInstructionKind::BooleanConstant(_)
@@ -3104,6 +3228,21 @@ impl<'program> Planner<'program> {
                             array_type.term(),
                             &context,
                             instruction.source_span().or(declaration_span),
+                        )?);
+                    }
+                    GenericLIRInstructionKind::SelectArrayElement {
+                        index_span,
+                        array_type,
+                        normalized_index,
+                        bounds_evidence,
+                        ..
+                    } => {
+                        array_selection = Some(self.close_array_element_selection(
+                            *array_type,
+                            *normalized_index,
+                            *bounds_evidence,
+                            &context,
+                            *index_span,
                         )?);
                     }
                     GenericLIRInstructionKind::ConstructStruct {
@@ -3168,6 +3307,7 @@ impl<'program> Planner<'program> {
                     aggregate,
                     enum_case_construction,
                     array_count_type,
+                    array_selection,
                 });
             }
             let terminator = reachable_terminators
@@ -4214,6 +4354,88 @@ impl MonomorphizationPlan {
                         }
                         (_, Some(_)) => {
                             panic!("only enum constructions carry planned case closure")
+                        }
+                        (_, None) => {}
+                    }
+                    match (source.kind(), closed.array_selection) {
+                        (
+                            GenericLIRInstructionKind::SelectArrayElement {
+                                base,
+                                index,
+                                bounds_evidence,
+                                ..
+                            },
+                            Some(selection),
+                        ) => {
+                            assert_eq!(
+                                planned_value_type(function, closure, *base),
+                                selection.array_type,
+                                "a planned Array selection closes its exact base type",
+                            );
+                            assert!(matches!(
+                                self.term(planned_value_type(function, closure, *index))
+                                    .expect("a planned Array index type belongs to its plan")
+                                    .kind(),
+                                CanonicalSpecializationTermKind::Concrete(
+                                    CanonicalSpecializationValue::BuiltinType(
+                                        GenericLIRBuiltinType::Int
+                                    )
+                                )
+                            ));
+                            let CanonicalSpecializationTermKind::ArrayType { count, element } =
+                                self.term(selection.array_type)
+                                    .expect("a planned Array selection type belongs to its plan")
+                                    .kind()
+                            else {
+                                panic!("a planned Array selection retains structural Array type")
+                            };
+                            assert_eq!(
+                                *element, closed.result_type,
+                                "a planned Array selection produces its exact element type",
+                            );
+                            let CanonicalSpecializationTermKind::Concrete(
+                                CanonicalSpecializationValue::SignedInteger {
+                                    value: count, ..
+                                },
+                            ) = self
+                                .term(*count)
+                                .expect("a published Array count belongs to its plan")
+                                .kind()
+                            else {
+                                panic!("a published Array selection has a concrete count")
+                            };
+                            let count = *count;
+                            assert!(count >= 0, "a published Array count is nonnegative");
+                            assert!(
+                                count > 0,
+                                "a published Array selection has at least one logical element",
+                            );
+                            match selection.bounds_evidence {
+                                PlannedArrayBoundsEvidence::KnownInBounds { index } => {
+                                    assert!(
+                                        (0..count).contains(&index),
+                                        "a planned known Array index lies within its closed count",
+                                    );
+                                }
+                                PlannedArrayBoundsEvidence::RuntimeGuardRequired => {}
+                            }
+                            match bounds_evidence {
+                                GenericLIRArrayBoundsEvidence::KnownInBounds => assert!(matches!(
+                                    selection.bounds_evidence,
+                                    PlannedArrayBoundsEvidence::KnownInBounds { .. }
+                                )),
+                                GenericLIRArrayBoundsEvidence::RuntimeGuardRequired => assert_eq!(
+                                    selection.bounds_evidence,
+                                    PlannedArrayBoundsEvidence::RuntimeGuardRequired,
+                                ),
+                                GenericLIRArrayBoundsEvidence::DeferredToSpecialization => {}
+                            }
+                        }
+                        (GenericLIRInstructionKind::SelectArrayElement { .. }, None) => {
+                            panic!("every Array selection has one planned bounds closure")
+                        }
+                        (_, Some(_)) => {
+                            panic!("only Array selections carry planned bounds closure")
                         }
                         (_, None) => {}
                     }

@@ -3856,6 +3856,23 @@ impl GenericLIRInstruction {
     }
 }
 
+/// The stage at which one fixed-Array selection discharges its bounds check.
+///
+/// Generic LIR preserves semantic evidence instead of inferring it again from
+/// operands. A known selection needs no runtime guard, a runtime selection has
+/// a concrete count but no normalized source index, and a deferred selection
+/// retains at least one rigid term for specialization to resolve.
+///
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRArrayBoundsEvidence {
+    /// Semantic checking proved `0 <= index < count`.
+    KnownInBounds,
+    /// A concrete count requires a dynamic check of the runtime index.
+    RuntimeGuardRequired,
+    /// A rigid count or normalized rigid index requires specialization.
+    DeferredToSpecialization,
+}
+
 /// Executable operations preserved before specialization.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GenericLIRInstructionKind {
@@ -3893,6 +3910,26 @@ pub enum GenericLIRInstructionKind {
         array_type: GenericLIRType,
         /// The evaluated value base, or `None` for a place designation.
         evaluated_base: Option<GenericLIRValueID>,
+    },
+    /// Selects one logical element after evaluating the Array and index once.
+    ///
+    /// The operation remains independent of physical storage. Its exact Array
+    /// type carries the normalized count and element type; the optional
+    /// normalized index and bounds evidence tell specialization whether it can
+    /// remove, must retain, or must finish deciding the dynamic guard.
+    SelectArrayElement {
+        /// The complete Array value available when selection occurs.
+        base: GenericLIRValueID,
+        /// The target-`Int` index evaluated after value production or place designation.
+        index: GenericLIRValueID,
+        /// The exact source range of the index operand.
+        index_span: Span,
+        /// The exact structural Array type of `base`.
+        array_type: GenericLIRType,
+        /// The normalized source index, when semantic evaluation found one.
+        normalized_index: Option<GenericLIRCompileTimeTermID>,
+        /// The retained semantic or specialization-time bounds obligation.
+        bounds_evidence: GenericLIRArrayBoundsEvidence,
     },
     /// Selects one logical element from an already-evaluated tuple value.
     ProjectTupleElement {

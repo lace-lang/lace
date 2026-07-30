@@ -18,14 +18,14 @@ use std::collections::{HashMap, HashSet};
 use crate::cfg_validation::Dominance;
 
 use super::{
-    MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
-    MonomorphicLIRCallable, MonomorphicLIREnumID, MonomorphicLIRExternalCallable,
-    MonomorphicLIRForeignFunctionID, MonomorphicLIRForeignSymbolContractID, MonomorphicLIRFunction,
-    MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction,
-    MonomorphicLIRInstructionKind, MonomorphicLIRProgram, MonomorphicLIRStructID,
-    MonomorphicLIRStructuralType, MonomorphicLIRTargetIntegerType,
-    MonomorphicLIRTargetOperationKind, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
-    MonomorphicLIRValueID,
+    MonomorphicLIRArrayBoundsEvidence, MonomorphicLIRBlock, MonomorphicLIRBlockID,
+    MonomorphicLIRBranchDestination, MonomorphicLIRCallable, MonomorphicLIREnumID,
+    MonomorphicLIRExternalCallable, MonomorphicLIRForeignFunctionID,
+    MonomorphicLIRForeignSymbolContractID, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
+    MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction, MonomorphicLIRInstructionKind,
+    MonomorphicLIRProgram, MonomorphicLIRStructID, MonomorphicLIRStructuralType,
+    MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetOperationKind,
+    MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
 };
 use crate::{LIRForeignABIResult, LIRForeignABIValueType};
 
@@ -1277,6 +1277,43 @@ impl<'program> FunctionValidator<'program> {
                         MonomorphicLIRType::Array(*array),
                         "an evaluated Array count base has its retained structural type",
                     );
+                }
+            }
+            MonomorphicLIRInstructionKind::SelectArrayElement {
+                array,
+                base,
+                index,
+                bounds_evidence,
+            } => {
+                let array_type = self
+                    .program
+                    .array_type(*array)
+                    .expect("an Array selection type belongs to its sealed program");
+                assert!(
+                    array_type.count() > 0,
+                    "a sealed Array selection has at least one logical element",
+                );
+                assert_eq!(
+                    self.require_available_value(*base, use_location),
+                    MonomorphicLIRType::Array(*array),
+                    "an Array selection base has its retained structural type",
+                );
+                assert_eq!(
+                    self.require_available_value(*index, use_location),
+                    MonomorphicLIRType::Int,
+                    "an Array selection index has the canonical Lace Int type",
+                );
+                assert_eq!(
+                    instruction.result_type,
+                    array_type.element(),
+                    "an Array selection result has its structural element type",
+                );
+                match bounds_evidence {
+                    MonomorphicLIRArrayBoundsEvidence::KnownInBounds { index } => assert!(
+                        (0..array_type.count()).contains(index),
+                        "a sealed known Array index lies within its closed count",
+                    ),
+                    MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired => {}
                 }
             }
             MonomorphicLIRInstructionKind::ProjectTupleElement { base, ordinal } => {

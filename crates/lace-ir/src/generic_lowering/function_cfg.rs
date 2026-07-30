@@ -75,8 +75,9 @@
 use std::collections::{HashMap, HashSet};
 
 use lace_sema::{
-    CheckedTypeTerm, DeclContentKind, DeclRef, HIRArrayCountBase, HIRArrayCountExpression,
-    HIRArrayExpression, HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRBlock,
+    CheckedTypeTerm, DeclContentKind, DeclRef, HIRArrayBoundsEvidence, HIRArrayCountBase,
+    HIRArrayCountExpression, HIRArrayExpression, HIRArrayIndexBase, HIRArrayIndexExpression,
+    HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRBlock,
     HIRBooleanLiteralExpression, HIRCallAuthorization, HIRCoercionExpression,
     HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression, HIRFunctionCompletion,
     HIRIntegerLiteralExpression, HIRLocalBinding, HIRMatchDecisionPlan, HIRMatchExpression,
@@ -89,9 +90,9 @@ use lace_source::Span;
 
 use crate::generic_cfg_builder::{GenericLIRCFGConstructionError, GenericLIRFunctionBuilder};
 use crate::{
-    GenericLIRBlockID, GenericLIRBranchDestination, GenericLIRCallableReference,
-    GenericLIREnumPayloadInitializer, GenericLIREnumSwitchCaseGroup, GenericLIRFunction,
-    GenericLIRFunctionID, GenericLIRIncomingOperand, GenericLIRInstructionKind,
+    GenericLIRArrayBoundsEvidence, GenericLIRBlockID, GenericLIRBranchDestination,
+    GenericLIRCallableReference, GenericLIREnumPayloadInitializer, GenericLIREnumSwitchCaseGroup,
+    GenericLIRFunction, GenericLIRFunctionID, GenericLIRIncomingOperand, GenericLIRInstructionKind,
     GenericLIRStructFieldInitializer, GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
     LIRCallAuthorization,
 };
@@ -1356,9 +1357,7 @@ impl CheckedFunctionCFGLowerer {
             HIRExpression::Tuple(tuple) => self.lower_tuple(tuple, lowerer),
             HIRExpression::Array(array) => self.lower_array(array, lowerer),
             HIRExpression::ArrayCount(count) => self.lower_array_count(count, lowerer),
-            HIRExpression::ArrayIndex(_) => {
-                unreachable!("Array indexing is rejected by generic-LIR readiness preflight")
-            }
+            HIRExpression::ArrayIndex(index) => self.lower_array_index(index, lowerer),
         };
 
         let semantic_flow = lowerer.program.expression_control_flow_summary(expression);
@@ -1460,6 +1459,79 @@ impl CheckedFunctionCFGLowerer {
         ))
     }
 
+    /// Evaluates base then index and publishes one evidence-bearing selection.
+    ///
+    /// A value base is produced completely before index evaluation. A place
+    /// base is instead designated before the index and read afterward through
+    /// the shared current-value path. That distinction lets an effectful index
+    /// update the designated storage before selection without making the base
+    /// expression run twice. A diverging operand prevents publication of a
+    /// partial selection.
+    ///
+    fn lower_array_index(
+        &mut self,
+        indexed: &HIRArrayIndexExpression,
+        lowerer: &mut Lowerer<'_>,
+    ) -> LoweredExpression {
+        let evaluated_value_base = match indexed.base() {
+            HIRArrayIndexBase::Value(base) => {
+                let LoweredExpression::Continues(base) = self.lower_expression(base, lowerer)
+                else {
+                    return LoweredExpression::DoesNotContinue;
+                };
+                Some(base)
+            }
+            HIRArrayIndexBase::Place(place) => {
+                assert!(
+                    place.capabilities().is_readable(),
+                    "a checked Array value selection reads a readable place",
+                );
+                None
+            }
+        };
+        let LoweredExpression::Continues(index) = self.lower_expression(indexed.index(), lowerer)
+        else {
+            return LoweredExpression::DoesNotContinue;
+        };
+        let base = match (evaluated_value_base, indexed.base()) {
+            (Some(base), HIRArrayIndexBase::Value(_)) => base,
+            (None, HIRArrayIndexBase::Place(place)) => {
+                self.lower_current_place_value(place, lowerer)
+            }
+            _ => unreachable!("an Array base preserves one value-or-place lowering path"),
+        };
+
+        let array_type =
+            lowerer.lower_checked_type(indexed.selection().array_type(), &self.normalization);
+        let index_type =
+            lowerer.lower_checked_type(indexed.index().checked_type(), &self.normalization);
+        let normalized_index = indexed
+            .normalized_known_index()
+            .map(|normal| lowerer.lower_normal(normal, index_type, &self.normalization));
+        let bounds_evidence = match indexed.bounds_evidence() {
+            HIRArrayBoundsEvidence::KnownInBounds => GenericLIRArrayBoundsEvidence::KnownInBounds,
+            HIRArrayBoundsEvidence::RuntimeGuardRequired => {
+                GenericLIRArrayBoundsEvidence::RuntimeGuardRequired
+            }
+            HIRArrayBoundsEvidence::DeferredToSpecialization => {
+                GenericLIRArrayBoundsEvidence::DeferredToSpecialization
+            }
+        };
+        let result_type = lowerer.lower_checked_type(indexed.checked_type(), &self.normalization);
+        LoweredExpression::Continues(self.emit_instruction(
+            result_type,
+            Some(indexed.span()),
+            GenericLIRInstructionKind::SelectArrayElement {
+                base,
+                index,
+                index_span: indexed.index().span(),
+                array_type,
+                normalized_index,
+                bounds_evidence,
+            },
+        ))
+    }
+
     /// Lowers an already-selected ordinal after evaluating its tuple base once.
     fn lower_tuple_element_projection(
         &mut self,
@@ -1512,29 +1584,44 @@ impl CheckedFunctionCFGLowerer {
             "a checked place read has its place's exact stored type"
         );
 
-        let place = read.place().root_local();
+        self.lower_current_place_value(read.place(), lowerer)
+    }
+
+    /// Reads one local-rooted place through its checked aggregate projections.
+    ///
+    /// Every value-producing consumer of a place shares this path. Keeping the
+    /// current-local lookup and projection walk here prevents Array selection,
+    /// ordinary reads, and later place consumers from acquiring subtly
+    /// different accounts of the same storage designation.
+    ///
+    fn lower_current_place_value(
+        &mut self,
+        place: &HIRPlace,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        let root = place.root_local();
         assert_eq!(
-            place.binding().owner(),
+            root.binding().owner(),
             self.semantic_function,
-            "a checked local read belongs to the function body that contains it"
+            "a checked local place belongs to the function body that contains it"
         );
         let lowered = self
             .local_values
-            .get(place.binding())
-            .expect("a checked local read follows its binding on the same lexical CFG path");
+            .get(root.binding())
+            .expect("a checked local place use follows its binding on the same lexical CFG path");
         assert_eq!(
             lowered.stored_type,
-            place.stored_type(),
-            "a checked local use preserves its binding's canonical stored type"
+            root.stored_type(),
+            "a checked local place use preserves its binding's canonical stored type"
         );
         assert_eq!(
             lowered.value.function(),
             self.function,
-            "a local read reuses a value owned by its lowered function"
+            "a current local value belongs to its lowered function"
         );
         let mut value = lowered.value;
-        if let HIRPlace::Projected(place) = read.place() {
-            for projection in place.projections() {
+        if let HIRPlace::Projected(projected) = place {
+            for projection in projected.projections() {
                 value = self.emit_place_projection(value, *projection, lowerer);
             }
         }

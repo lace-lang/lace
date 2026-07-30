@@ -1,0 +1,19 @@
+// PROFILE: hosted-native-test
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit llvm-ir 2>&1 | %{filecheck} %s
+
+// A rigid index may become necessarily invalid only after a reachable generic
+// instance is selected. Specialization reports that fact at the original
+// generic index expression, before LLVM receives a partial operation.
+
+func select<I: Int>(values: Array<2, Int32>) -> Int32
+{
+    return values[I]
+}
+
+func main() -> Int32
+{
+    return select<2>([0, 1])
+}
+
+// CHECK: error: array index 2 is out of range for 2 elements
+// CHECK: fixed-array-specialized-index-bounds.lace:10:19: valid indices are 0 through 1

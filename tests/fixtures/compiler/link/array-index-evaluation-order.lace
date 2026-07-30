@@ -1,0 +1,45 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// Selection evaluates its complete Array base once before evaluating its index
+// once. A stateful sidecar observes that sequence independently of the selected
+// value, so a backend cannot satisfy this fixture by folding the result.
+
+import C
+
+foreign("C", symbol: "lace_fixture_observe_array_index")
+unsafe func observe_array_index(position expected_position: C.Int);
+
+foreign("C", symbol: "lace_fixture_array_index_status")
+unsafe func array_index_status() -> C.Int;
+
+func observed_values() -> Array<2, Int32>
+{
+    unsafe observe_array_index(position: 0)
+    return [0, 1]
+}
+
+func observed_index() -> Int
+{
+    unsafe observe_array_index(position: 1)
+    return 0
+}
+
+func main() -> Int32
+{
+    let selected = observed_values()[observed_index()]
+    if selected < 1 {} else { return 1 }
+    if C.equal(left: unsafe array_index_status(), right: 0) { return 0 }
+    return 2
+}

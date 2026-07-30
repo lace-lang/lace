@@ -1,0 +1,13 @@
+// PROFILE: minimal-host-test
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
+
+// A statically unavoidable invalid access is rejected at its source index
+// rather than being deferred to the native runtime guard.
+
+func invalid(values: Array<3, Int32>) -> Int32
+{
+    return values[3]
+}
+
+// CHECK: error: array index 3 is out of range for 3 elements
+// CHECK: fixed-array-static-index-bounds.lace:9:19: valid indices are 0 through 2

@@ -285,6 +285,29 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         writeln!(output, "    %{result} = array count {array_type} : {type_}")
                             .expect("writing to a string cannot fail");
                     }
+                    TypeSpecializedInstructionKind::SelectArrayElement {
+                        array_type,
+                        base,
+                        index,
+                        bounds_evidence,
+                    } => {
+                        let array_type = format_term(draft.source, draft.plan, array_type.term());
+                        let bounds = match bounds_evidence {
+                            super::type_specialization::TypeSpecializedArrayBoundsEvidence::KnownInBounds {
+                                index,
+                            } => format!("known index {index}"),
+                            super::type_specialization::TypeSpecializedArrayBoundsEvidence::RuntimeGuardRequired => {
+                                "runtime guard".to_owned()
+                            }
+                        };
+                        writeln!(
+                            output,
+                            "    %{result} = select %{}[%{}] from {array_type} [{bounds}] : {type_}",
+                            base.index(),
+                            index.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     TypeSpecializedInstructionKind::ProjectTupleElement { base, ordinal } => {
                         writeln!(
                             output,

@@ -34,6 +34,24 @@ fn counts_beyond_the_current_adapter_capacity_fail_at_one_structured_preflight()
 }
 
 #[test]
+fn a_valid_known_index_does_not_preempt_the_backend_count_boundary() {
+    let program = monomorphic_array_program(
+        "oversized-known-index-backend-readiness.lace",
+        "func first(value: Array<4294967296, Unit>) -> Unit {\n\
+             return value[0]\n\
+         }\n",
+    );
+    let error = generate_target_artifact_with_llvm(&program, TargetArtifactFormat::TextualLLVMIR)
+        .expect_err("adapter readiness must reject the Array before converting its known ordinal");
+
+    assert_eq!(error.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
+    assert_eq!(
+        error.to_string(),
+        "fixed Array count 4294967296 exceeds the current LLVM adapter capacity 4294967295",
+    );
+}
+
+#[test]
 fn a_zero_array_does_not_realize_an_oversized_array_element() {
     let program = monomorphic_array_program(
         "zero-outer-array-backend-readiness.lace",

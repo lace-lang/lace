@@ -3,11 +3,14 @@
 //! Array identity remains the compact logical pair `(N, T)` in sealed LIR.
 //! LLVM may choose a private aggregate carrier, but construction must preserve
 //! source element order, every nonempty Array must cross calls and control-flow
-//! joins as one value, and structural count must remain the target `Int`
-//! constant selected by that identity. Zero-count Arrays are more exacting:
-//! they remain materialized with an element-independent empty carrier while
-//! requiring no storage, layout, or containment edge for `T`. Unit elements
-//! likewise retain `N` logical slots even when every slot has zero store size.
+//! joins as one value, and structural operations must preserve their checked
+//! LIR contracts. A proven index extracts one ordinal directly. A runtime index
+//! tests both signed bounds before a backend-private spill, address, and load;
+//! entry allocation keeps that mechanism safe inside loops. Zero-count Arrays
+//! are more exacting: they remain materialized with an element-independent
+//! empty carrier while requiring no storage, layout, or containment edge for
+//! `T`. Unit elements likewise retain `N` logical slots and runtime bounds
+//! checks even when every slot has zero store size.
 
 #[path = "support/array_program.rs"]
 mod array_program;
@@ -254,6 +257,248 @@ fn count_results_use_target_int_phis() {
 }
 
 #[test]
+fn known_and_runtime_indices_choose_direct_extraction_or_a_guarded_payload_access() {
+    let program = monomorphic_array_program(
+        "array-selection-code-generation-contract.lace",
+        "func known(values: Array<3, Int32>) -> Int32 {\n\
+             return values[1]\n\
+         }\n\
+         func dynamic(values: Array<3, Int32>, index: Int) -> Int32 {\n\
+             return values[index]\n\
+         }\n",
+    );
+    let llvm_ir = generate_llvm_ir(&program);
+    let object = generate_object(&program);
+    let known =
+        llvm_function_definition(&llvm_ir, function_named(&program, "known").linkage_name());
+    let dynamic =
+        llvm_function_definition(&llvm_ir, function_named(&program, "dynamic").linkage_name());
+
+    assert!(
+        known
+            .lines()
+            .any(|line| line.contains("extractvalue [3 x i32]") && line.ends_with(", 1")),
+        "a proven source index should become one exact aggregate extraction:\n{known}",
+    );
+    for runtime_operation in ["llvm.trap", "alloca ", "getelementptr", "load "] {
+        assert!(
+            !known.contains(runtime_operation),
+            "a proven source index must not need `{runtime_operation}`:\n{known}",
+        );
+    }
+
+    for guard_operation in [
+        "icmp slt",
+        "icmp sge",
+        " or i1 ",
+        "@llvm.trap()",
+        "unreachable",
+    ] {
+        assert!(
+            dynamic.contains(guard_operation),
+            "a runtime index must include `{guard_operation}` before payload access:\n{dynamic}",
+        );
+    }
+    for payload_operation in [
+        "alloca [3 x i32]",
+        "store [3 x i32]",
+        "getelementptr inbounds [3 x i32]",
+        "load i32",
+    ] {
+        assert!(
+            dynamic.contains(payload_operation),
+            "a valid runtime index must use `{payload_operation}` to select the payload:\n\
+             {dynamic}",
+        );
+    }
+    assert_text_order(
+        dynamic,
+        ".continue:",
+        "store [3 x i32]",
+        "the Array carrier may be spilled only in the proven-valid continuation",
+    );
+    assert!(!object.is_empty());
+}
+
+#[test]
+fn unit_selection_preserves_runtime_bounds_without_manufacturing_payload_access() {
+    let program = monomorphic_array_program(
+        "unit-array-selection-code-generation-contract.lace",
+        "func known(values: Array<3, Unit>) -> Unit {\n\
+             return values[1]\n\
+         }\n\
+         func dynamic(values: Array<3, Unit>, index: Int) -> Unit {\n\
+             return values[index]\n\
+         }\n",
+    );
+    let llvm_ir = generate_llvm_ir(&program);
+    let object = generate_object(&program);
+    let known =
+        llvm_function_definition(&llvm_ir, function_named(&program, "known").linkage_name());
+    let dynamic =
+        llvm_function_definition(&llvm_ir, function_named(&program, "dynamic").linkage_name());
+
+    for unnecessary_operation in [
+        "extractvalue",
+        "alloca ",
+        "store ",
+        "getelementptr",
+        "load ",
+    ] {
+        assert!(
+            !known.contains(unnecessary_operation),
+            "a proven Unit selection has no payload operation `{unnecessary_operation}`:\n{known}",
+        );
+        assert!(
+            !dynamic.contains(unnecessary_operation),
+            "a runtime Unit selection has no payload operation `{unnecessary_operation}`:\n\
+             {dynamic}",
+        );
+    }
+    assert!(
+        !known.contains("@llvm.trap()"),
+        "a proven Unit selection needs no runtime guard:\n{known}",
+    );
+    for guard_operation in [
+        "icmp slt",
+        "icmp sge",
+        " or i1 ",
+        "@llvm.trap()",
+        "unreachable",
+    ] {
+        assert!(
+            dynamic.contains(guard_operation),
+            "Unit erasure must retain the runtime guard operation `{guard_operation}`:\n{dynamic}",
+        );
+    }
+    assert!(!object.is_empty());
+}
+
+#[test]
+fn runtime_selection_consumes_current_call_phi_and_nested_array_values() {
+    let program = monomorphic_array_program(
+        "array-selection-ssa-code-generation-contract.lace",
+        "func make(first: Int32, second: Int32) -> Array<2, Int32> {\n\
+             return [first, second]\n\
+         }\n\
+         func from_call(first: Int32, second: Int32, index: Int) -> Int32 {\n\
+             return make(first, second)[index]\n\
+         }\n\
+         func current(\n\
+             original: Array<2, Int32>,\n\
+             replacement: Array<2, Int32>,\n\
+             index: Int) -> Int32 {\n\
+             var values = original\n\
+             values = replacement\n\
+             return values[index]\n\
+         }\n\
+         func from_phi(\n\
+             condition: Bool,\n\
+             first: Array<2, Int32>,\n\
+             second: Array<2, Int32>,\n\
+             index: Int) -> Int32 {\n\
+             var values = first\n\
+             if condition { values = second }\n\
+             return values[index]\n\
+         }\n\
+         func nested(\n\
+             values: Array<2, Array<2, Int32>>,\n\
+             row: Int,\n\
+             column: Int) -> Int32 {\n\
+             return values[row][column]\n\
+         }\n",
+    );
+    let llvm_ir = generate_llvm_ir(&program);
+    let object = generate_object(&program);
+    let from_call = llvm_function_definition(
+        &llvm_ir,
+        function_named(&program, "from_call").linkage_name(),
+    );
+    let current =
+        llvm_function_definition(&llvm_ir, function_named(&program, "current").linkage_name());
+    let from_phi = llvm_function_definition(
+        &llvm_ir,
+        function_named(&program, "from_phi").linkage_name(),
+    );
+    let nested =
+        llvm_function_definition(&llvm_ir, function_named(&program, "nested").linkage_name());
+
+    assert!(
+        from_call.contains("call [2 x i32]") && from_call.contains("store [2 x i32]"),
+        "selection should consume the aggregate returned by a call:\n{from_call}",
+    );
+    assert!(
+        current
+            .lines()
+            .any(|line| line.contains("store [2 x i32] %replacement")),
+        "selection after assignment must consume the current SSA value, not its initializer:\n\
+         {current}",
+    );
+    assert!(
+        from_phi.contains(" = phi [2 x i32]") && from_phi.contains("store [2 x i32]"),
+        "a selected Array may arrive through an ordinary aggregate phi:\n{from_phi}",
+    );
+    assert_eq!(
+        nested.matches("@llvm.trap()").count(),
+        2,
+        "both dimensions of a nested dynamic selection require their own guard:\n{nested}",
+    );
+    assert_eq!(
+        nested.matches("getelementptr inbounds").count(),
+        2,
+        "both dimensions should be addressed only after their corresponding guards:\n{nested}",
+    );
+    assert!(
+        nested.contains("load [2 x i32]"),
+        "the first selection should produce the inner Array carrier:\n{nested}",
+    );
+    assert!(!object.is_empty());
+}
+
+#[test]
+fn runtime_selection_inside_a_loop_uses_entry_allocations_and_a_physical_backedge() {
+    let program = monomorphic_array_program(
+        "loop-array-selection-code-generation-contract.lace",
+        "func repeat(\n\
+             values: Array<2, Int32>,\n\
+             index: Int,\n\
+             running: Bool) -> Int32 {\n\
+             var selected = values[index]\n\
+             while running { selected = values[index] }\n\
+             return selected\n\
+         }\n",
+    );
+    let llvm_ir = generate_llvm_ir(&program);
+    let object = generate_object(&program);
+    let repeat =
+        llvm_function_definition(&llvm_ir, function_named(&program, "repeat").linkage_name());
+    let header_offset = repeat
+        .find("while.0.header:")
+        .unwrap_or_else(|| panic!("the source loop should retain its LLVM header:\n{repeat}"));
+    let allocation_offsets = repeat
+        .match_indices("alloca [2 x i32]")
+        .map(|(offset, _)| offset)
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        allocation_offsets.len(),
+        2,
+        "each dynamic selection should own one reusable scratch slot:\n{repeat}",
+    );
+    assert!(
+        allocation_offsets
+            .iter()
+            .all(|offset| *offset < header_offset),
+        "all dynamic-selection scratch slots must be allocated before the loop header:\n{repeat}",
+    );
+    assert!(
+        has_guard_continuation_branch_to(repeat, "while.0.header"),
+        "the checked continuation in the loop body must own the physical backedge:\n{repeat}",
+    );
+    assert!(!object.is_empty());
+}
+
+#[test]
 fn arrays_nest_inside_nominal_products_and_sums() {
     let program = monomorphic_array_program(
         "nominal-array-code-generation-contract.lace",
@@ -361,4 +606,37 @@ fn function_named<'program>(
         .iter()
         .find(|function| function.display_name() == name)
         .unwrap_or_else(|| panic!("expected one monomorphic function named `{name}`"))
+}
+
+fn assert_text_order(text: &str, first: &str, second: &str, contract: &str) {
+    let first_offset = text
+        .find(first)
+        .unwrap_or_else(|| panic!("missing `{first}` while checking {contract}:\n{text}"));
+    let second_offset = text
+        .find(second)
+        .unwrap_or_else(|| panic!("missing `{second}` while checking {contract}:\n{text}"));
+    assert!(
+        first_offset < second_offset,
+        "{contract}; expected `{first}` before `{second}`:\n{text}",
+    );
+}
+
+fn has_guard_continuation_branch_to(definition: &str, destination: &str) -> bool {
+    let expected_branch = format!("br label %{destination}");
+    let mut is_guard_continuation = false;
+
+    for line in definition.lines() {
+        let block_label = line
+            .split_once(';')
+            .map_or(line, |(label, _)| label)
+            .trim_end();
+        if !line.starts_with(char::is_whitespace) && block_label.ends_with(':') {
+            is_guard_continuation = block_label.ends_with(".continue:");
+            continue;
+        }
+        if is_guard_continuation && line.trim() == expected_branch {
+            return true;
+        }
+    }
+    false
 }

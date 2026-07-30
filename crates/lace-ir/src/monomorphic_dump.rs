@@ -281,6 +281,29 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         writeln!(output, "    %{result} = array count {array_type} : {type_}")
                             .expect("writing to a string cannot fail");
                     }
+                    MonomorphicLIRInstructionKind::SelectArrayElement {
+                        array,
+                        base,
+                        index,
+                        bounds_evidence,
+                    } => {
+                        let array_type = format_type(program, MonomorphicLIRType::Array(*array));
+                        let bounds = match bounds_evidence {
+                            super::MonomorphicLIRArrayBoundsEvidence::KnownInBounds { index } => {
+                                format!("known index {index}")
+                            }
+                            super::MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired => {
+                                "runtime guard".to_owned()
+                            }
+                        };
+                        writeln!(
+                            output,
+                            "    %{result} = select %{}[%{}] from {array_type} [{bounds}] : {type_}",
+                            base.index(),
+                            index.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     MonomorphicLIRInstructionKind::ProjectTupleElement { base, ordinal } => {
                         writeln!(
                             output,

@@ -2,9 +2,10 @@
 //!
 //! These tests corrupt one source-derived monomorphic program at a time. The
 //! publication validator must independently prove canonical `(N, T)` identity,
-//! nonnegative cardinality, exact construction operands, type-derived count
-//! operations, owner isolation, and mixed structural dependency order before a
-//! backend can trust the compact descriptors.
+//! nonnegative cardinality, exact construction and selection operands,
+//! specialization-complete bounds evidence, type-derived count operations,
+//! owner isolation, and mixed structural dependency order before a backend can
+//! trust the compact descriptors.
 
 use super::super::*;
 
@@ -16,6 +17,18 @@ const SOURCE: &str = "func make(first: Int32, second: Int32, marker: Unit) -> Ar
  }\n\
  func mixed(values: Array<2, Int32>) -> Tuple<Array<2, Int32>, Unit> {\n\
      return (values, ())\n\
+ }\n\
+ func dynamic(values: Array<2, Int32>, index: Int) -> Int32 {\n\
+     return values[index]\n\
+ }\n\
+ func known(values: Array<2, Int32>) -> Int32 {\n\
+     return values[1]\n\
+ }\n\
+ func empty(values: Array<0, Int32>) -> Array<0, Int32> {\n\
+     return values\n\
+ }\n\
+ func other(values: Array<3, Int32>) -> Array<3, Int32> {\n\
+     return values\n\
  }\n";
 
 #[test]
@@ -66,14 +79,25 @@ fn a_foreign_program_array_identity_is_rejected() {
 #[should_panic(expected = "a structural child descriptor precedes its parent")]
 fn mixed_structural_dependency_order_is_rechecked() {
     let mut program = fixture();
-    assert!(matches!(
-        program.structural_types.as_slice(),
-        [
-            MonomorphicLIRStructuralType::Array(_),
-            MonomorphicLIRStructuralType::Tuple(_)
-        ]
-    ));
-    program.structural_types.swap(0, 1);
+    let array = program
+        .structural_types
+        .iter()
+        .position(|shape| {
+            let MonomorphicLIRStructuralType::Array(array) = shape else {
+                return false;
+            };
+            program
+                .array_type(*array)
+                .is_some_and(|array| array.count() == 2)
+        })
+        .expect("the mixed tuple retains its positive Array child");
+    let tuple = program
+        .structural_types
+        .iter()
+        .position(|shape| matches!(shape, MonomorphicLIRStructuralType::Tuple(_)))
+        .expect("the fixture retains one tuple parent");
+    assert!(array < tuple);
+    program.structural_types.swap(array, tuple);
     program.assert_structural_invariants();
 }
 
@@ -165,10 +189,118 @@ fn count_rejects_a_wrong_typed_evaluated_base() {
     program.assert_structural_invariants();
 }
 
+#[test]
+#[should_panic(expected = "a sealed Array selection has at least one logical element")]
+fn selection_rejects_a_zero_count_array_even_with_dynamic_evidence() {
+    let mut program = fixture();
+    let empty = program
+        .array_types
+        .iter()
+        .find(|array| array.count == 0)
+        .expect("the fixture retains one empty Array")
+        .id;
+    let MonomorphicLIRInstructionKind::SelectArrayElement { array, .. } =
+        &mut array_instruction_mut(&mut program, "dynamic", ArrayCase::Select).kind
+    else {
+        unreachable!("the helper selected an Array element selection")
+    };
+    *array = empty;
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a sealed known Array index lies within its closed count")]
+fn selection_rejects_out_of_range_known_evidence() {
+    let mut program = fixture();
+    let MonomorphicLIRInstructionKind::SelectArrayElement {
+        bounds_evidence, ..
+    } = &mut array_instruction_mut(&mut program, "known", ArrayCase::Select).kind
+    else {
+        unreachable!("the helper selected an Array element selection")
+    };
+    *bounds_evidence = MonomorphicLIRArrayBoundsEvidence::KnownInBounds { index: 2 };
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "an Array selection index has the canonical Lace Int type")]
+fn selection_rejects_a_wrong_typed_runtime_index() {
+    let mut program = fixture();
+    let MonomorphicLIRInstructionKind::SelectArrayElement { base, index, .. } =
+        &mut array_instruction_mut(&mut program, "dynamic", ArrayCase::Select).kind
+    else {
+        unreachable!("the helper selected an Array element selection")
+    };
+    *index = *base;
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "an Array selection base has its retained structural type")]
+fn selection_rejects_an_array_identity_that_does_not_match_its_base() {
+    let mut program = fixture();
+    let other = program
+        .array_types
+        .iter()
+        .find(|array| array.count == 3)
+        .expect("the fixture retains one distinct positive Array")
+        .id;
+    let MonomorphicLIRInstructionKind::SelectArrayElement { array, .. } =
+        &mut array_instruction_mut(&mut program, "dynamic", ArrayCase::Select).kind
+    else {
+        unreachable!("the helper selected an Array element selection")
+    };
+    *array = other;
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "an Array selection base has its retained structural type")]
+fn selection_rejects_a_wrong_typed_runtime_base() {
+    let mut program = fixture();
+    let MonomorphicLIRInstructionKind::SelectArrayElement { base, index, .. } =
+        &mut array_instruction_mut(&mut program, "dynamic", ArrayCase::Select).kind
+    else {
+        unreachable!("the helper selected an Array element selection")
+    };
+    *base = *index;
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "an Array selection result has its structural element type")]
+fn selection_rejects_a_wrong_result_element_type() {
+    let mut program = fixture();
+    array_instruction_mut(&mut program, "dynamic", ArrayCase::Select).result_type =
+        MonomorphicLIRType::Unit;
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "an Array selection type belongs to its sealed program")]
+fn selection_rejects_a_foreign_program_array_identity() {
+    let foreign = fixture();
+    let foreign_array = foreign
+        .array_types
+        .iter()
+        .find(|array| array.count == 2)
+        .expect("the foreign fixture retains the selected Array")
+        .id;
+    let mut program = fixture();
+    let MonomorphicLIRInstructionKind::SelectArrayElement { array, .. } =
+        &mut array_instruction_mut(&mut program, "dynamic", ArrayCase::Select).kind
+    else {
+        unreachable!("the helper selected an Array element selection")
+    };
+    *array = foreign_array;
+    program.assert_structural_invariants();
+}
+
 #[derive(Clone, Copy)]
 enum ArrayCase {
     Construct,
     Count,
+    Select,
 }
 
 fn array_instruction_mut<'program>(
@@ -189,6 +321,9 @@ fn array_instruction_mut<'program>(
                 ) | (
                     MonomorphicLIRInstructionKind::ArrayCount { .. },
                     ArrayCase::Count
+                ) | (
+                    MonomorphicLIRInstructionKind::SelectArrayElement { .. },
+                    ArrayCase::Select
                 )
             )
         })
