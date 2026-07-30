@@ -35,16 +35,16 @@
 //! values erase. A nonempty tuple is always materialized, including singleton
 //! and all-Unit shapes whose target store size is zero.
 //!
-//! Payload-free enums cross as distinct identified LLVM structs. An inhabited
-//! enum contains the private tag selected by the aggregate-layout boundary;
-//! construction materializes that definition-owned carrier, while internal
-//! calls, returns, aggregates, and phis transport it without learning its tag
-//! policy. A logical enum switch extracts the tag and uses one backend-only
-//! trampoline per logical case group so downstream phis see the same edge
-//! structure as monomorphic LIR. LLVM's required physical default instead ends
-//! in `unreachable` and is never a Lace wildcard/default arm. Empty enums have
-//! a legal empty carrier but no construction; their grounded LIR terminator
-//! emits `unreachable` without producing a value.
+//! Enums cross as distinct identified LLVM structs whose backend-private
+//! sum-of-products layouts retain one packed tag and typed products for
+//! payload-bearing runtime cases. Construction evaluates source operands before
+//! assembling only the selected product. A logical enum switch extracts the
+//! tag and uses one backend-only trampoline per logical case group; an exact
+//! case trampoline may then extract the payload positions requested by its LIR
+//! edge and supply them to downstream phis. LLVM's required physical default
+//! instead ends in `unreachable` and is never a Lace wildcard/default arm.
+//! Empty enums have a legal empty carrier but no construction; their grounded
+//! LIR terminator emits `unreachable` without producing a value.
 //!
 //! Bool carries one bit of runtime information and maps to LLVM `i1` throughout
 //! this generated module. That backend representation is not a promise about a
@@ -76,7 +76,8 @@ use inkwell::values::{
 };
 use lace_ir::{
     MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
-    MonomorphicLIRCallable, MonomorphicLIRFieldID, MonomorphicLIRFunction,
+    MonomorphicLIRCallable, MonomorphicLIREnumCaseID, MonomorphicLIREnumPayloadInitializer,
+    MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID, MonomorphicLIRFunction,
     MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction,
     MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram,
     MonomorphicLIRStructConstructorID, MonomorphicLIRStructFieldInitializer,
@@ -165,7 +166,23 @@ struct PendingControlFlowEdge<'ctx> {
     /// The physical LLVM tail that actually owns the outgoing branch.
     predecessor: BasicBlock<'ctx>,
     target: MonomorphicLIRBlockID,
-    arguments: Vec<MonomorphicLIRValueID>,
+    incoming: Vec<PendingControlFlowOperand<'ctx>>,
+}
+
+/// One delayed phi operand, preserving whether its edge produced the value.
+///
+/// Ordinary branches forward existing SSA identities. Exact enum-case
+/// trampolines instead materialize requested payload positions in their own
+/// physical block, so the resulting LLVM value cannot enter the function-wide
+/// LIR value ledger. Retaining the exact slot identity here lets final phi
+/// patching check the edge-local value against the semantic parameter type.
+#[derive(Clone, Copy)]
+enum PendingControlFlowOperand<'ctx> {
+    Existing(MonomorphicLIRValueID),
+    EnumPayload {
+        slot: MonomorphicLIREnumPayloadSlotID,
+        value: LoweredRuntimeValue<'ctx>,
+    },
 }
 
 /// Exact identities and delayed work for lowering one function body.
@@ -215,12 +232,8 @@ impl<'lir, 'ctx> LLVMFunctionLoweringState<'lir, 'ctx> {
             .expect("the sealed monomorphic value is available at its use")
     }
 
-    /// Records one backend-ready edge after proving every operand already exists.
-    ///
-    /// The readiness preflight rejects payload-bearing enums before function
-    /// lowering. Encountering an edge-produced payload here would therefore
-    /// mean that boundary was bypassed or its inventory became inconsistent.
-    fn record_edge(
+    /// Records an ordinary edge whose operands are existing SSA definitions.
+    fn record_value_edge(
         &mut self,
         predecessor: BasicBlock<'ctx>,
         destination: &MonomorphicLIRBranchDestination,
@@ -228,16 +241,35 @@ impl<'lir, 'ctx> LLVMFunctionLoweringState<'lir, 'ctx> {
         self.pending_edges.push(PendingControlFlowEdge {
             predecessor,
             target: destination.target(),
-            arguments: destination
+            incoming: destination
                 .incoming()
                 .iter()
                 .map(|incoming| {
                     let MonomorphicLIRIncomingOperand::Value(value) = incoming else {
-                        panic!("LLVM readiness rejects enum payload operands before edge lowering")
+                        panic!("only an enum-switch trampoline can produce payload operands")
                     };
-                    *value
+                    PendingControlFlowOperand::Existing(*value)
                 })
                 .collect(),
+        });
+    }
+
+    /// Records an exact enum edge after its requested payloads are extracted.
+    fn record_enum_edge(
+        &mut self,
+        predecessor: BasicBlock<'ctx>,
+        destination: &MonomorphicLIRBranchDestination,
+        incoming: Vec<PendingControlFlowOperand<'ctx>>,
+    ) {
+        assert_eq!(
+            incoming.len(),
+            destination.incoming().len(),
+            "an exact enum edge preserves its sealed incoming arity"
+        );
+        self.pending_edges.push(PendingControlFlowEdge {
+            predecessor,
+            target: destination.target(),
+            incoming,
         });
     }
 }
@@ -660,15 +692,8 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 initializers,
                 values_by_id,
             ),
-            MonomorphicLIRInstructionKind::ConstructEnumCase { case, .. } => {
-                assert_eq!(
-                    instruction.result_type(),
-                    MonomorphicLIRType::Enum(case.enumeration()),
-                    "a sealed enum construction returns its case's exact nominal owner"
-                );
-                LoweredRuntimeValue::Materialized(
-                    self.aggregates.enum_case_value(*case).as_basic_value_enum(),
-                )
+            MonomorphicLIRInstructionKind::ConstructEnumCase { case, initializers } => {
+                self.lower_enum_construction(instruction, *case, initializers, values_by_id)
             }
             MonomorphicLIRInstructionKind::ProjectField { base, field } => {
                 self.lower_field_projection(instruction, *base, *field, values_by_id)
@@ -907,6 +932,106 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         }
 
         LoweredRuntimeValue::Materialized(aggregate.as_basic_value_enum())
+    }
+
+    /// Builds one selected enum product inside its private nominal carrier.
+    ///
+    /// Initializer operands are already SSA values because ordinary instruction
+    /// lowering follows monomorphic LIR order. This routine therefore performs
+    /// no source evaluation: it only checks the exact case-local slot identity,
+    /// preserves declaration order, and inserts each materialized value once.
+    /// Unit occupies its logical product position but needs no LLVM insertion.
+    /// Unselected case products remain zero without becoming semantically
+    /// observable, because only an exact case edge may extract a product.
+    fn lower_enum_construction(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        case: MonomorphicLIREnumCaseID,
+        initializers: &[MonomorphicLIREnumPayloadInitializer],
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let enumeration = case.enumeration();
+        assert_eq!(
+            instruction.result_type(),
+            MonomorphicLIRType::Enum(enumeration),
+            "a sealed enum construction returns its case's exact nominal owner"
+        );
+
+        let mut carrier = self.aggregates.enum_type(enumeration).const_zero();
+        let tag = self.aggregates.enum_case_tag(case);
+        let tag_name = format!("lace.value.{}.tag", instruction.result().index());
+        carrier = expect_llvm_builder_result(
+            "enum tag insertion",
+            self.builder.build_insert_value(carrier, tag, 0, &tag_name),
+        )
+        .into_struct_value();
+
+        let payload_layout = self.aggregates.enum_case_payload(case);
+        assert_eq!(
+            payload_layout.is_some(),
+            !initializers.is_empty(),
+            "a sealed payload-bearing case has its complete initializer product"
+        );
+        if let Some(payload_layout) = payload_layout {
+            let mut payload = payload_layout.llvm_type().const_zero();
+            for initializer in initializers {
+                let slot = self.aggregates.stored_enum_payload_slot(initializer.slot());
+                assert_eq!(
+                    initializer.slot().case(),
+                    case,
+                    "a sealed enum initializer belongs to the selected exact case"
+                );
+                let value = *values_by_id
+                    .get(&initializer.value())
+                    .expect("a sealed enum initializer operand is already defined");
+                match (slot.logical_type(), value) {
+                    (MonomorphicLIRType::Unit, LoweredRuntimeValue::ErasedUnit) => {}
+                    (
+                        MonomorphicLIRType::Bool
+                        | MonomorphicLIRType::Int32
+                        | MonomorphicLIRType::TargetInteger(_)
+                        | MonomorphicLIRType::TargetPointer(_)
+                        | MonomorphicLIRType::Tuple(_)
+                        | MonomorphicLIRType::Enum(_)
+                        | MonomorphicLIRType::Struct(_),
+                        LoweredRuntimeValue::Materialized(value),
+                    ) => {
+                        let name = format!(
+                            "lace.value.{}.payload.{}",
+                            instruction.result().index(),
+                            slot.product_ordinal()
+                        );
+                        payload = expect_llvm_builder_result(
+                            "enum payload insertion",
+                            self.builder.build_insert_value(
+                                payload,
+                                value,
+                                slot.product_ordinal(),
+                                &name,
+                            ),
+                        )
+                        .into_struct_value();
+                    }
+                    _ => panic!(
+                        "sealed enum construction and Unit erasure classify every slot alike"
+                    ),
+                }
+            }
+
+            let payload_name = format!("lace.value.{}.payload", instruction.result().index());
+            carrier = expect_llvm_builder_result(
+                "enum case-product insertion",
+                self.builder.build_insert_value(
+                    carrier,
+                    payload,
+                    payload_layout.carrier_ordinal(),
+                    &payload_name,
+                ),
+            )
+            .into_struct_value();
+        }
+
+        LoweredRuntimeValue::Materialized(carrier.as_basic_value_enum())
     }
 
     /// Extracts one materialized field or recreates the erased Unit singleton.
@@ -1241,7 +1366,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     "unconditional branch terminator",
                     self.builder.build_unconditional_branch(target),
                 );
-                state.record_edge(predecessor, destination);
+                state.record_value_edge(predecessor, destination);
             }
             MonomorphicLIRTerminatorKind::ConditionalBranch {
                 condition,
@@ -1264,8 +1389,8 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     self.builder
                         .build_conditional_branch(condition, when_true, when_false),
                 );
-                state.record_edge(predecessor, true_destination);
-                state.record_edge(predecessor, false_destination);
+                state.record_value_edge(predecessor, true_destination);
+                state.record_value_edge(predecessor, false_destination);
             }
             MonomorphicLIRTerminatorKind::SwitchEnum {
                 scrutinee,
@@ -1325,24 +1450,38 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                         );
                         physical_cases.push((self.aggregates.enum_case_tag(*case), trampoline));
                     }
-                    group_trampolines.push((trampoline, group.destination()));
+                    group_trampolines.push((
+                        group_ordinal,
+                        trampoline,
+                        group.cases(),
+                        group.destination(),
+                    ));
                 }
                 expect_llvm_builder_result(
                     "enum switch terminator",
                     self.builder.build_switch(tag, invalid, &physical_cases),
                 );
-                for (trampoline, destination) in group_trampolines {
+                for (group_ordinal, trampoline, cases, destination) in group_trampolines {
                     // Several physical tags can select one grouped source arm.
                     // The trampoline turns those parallel switch edges into
                     // the group's one physical predecessor for downstream
                     // phis, matching the one edge represented in sealed LIR.
+                    // A payload-producing edge must select one exact case;
+                    // sealing has rejected payload origins on a grouped arm.
                     self.builder.position_at_end(trampoline);
+                    let incoming = self.lower_enum_switch_edge_incoming(
+                        scrutinee,
+                        logical_block,
+                        group_ordinal,
+                        cases,
+                        destination,
+                    );
                     let target = state.block(destination.target()).llvm;
                     expect_llvm_builder_result(
                         "enum case-group trampoline",
                         self.builder.build_unconditional_branch(target),
                     );
-                    state.record_edge(trampoline, destination);
+                    state.record_enum_edge(trampoline, destination, incoming);
                 }
 
                 self.builder.position_at_end(invalid);
@@ -1363,23 +1502,115 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         }
     }
 
+    /// Materializes only payload slots requested by one enum-switch edge.
+    ///
+    /// Existing values remain delayed LIR identities. A payload operand is
+    /// legal only for a singleton exact-case group, so its case-local product
+    /// can be interpreted without a second tag test. The product is extracted
+    /// lazily and at most once even when the arm binds several slots. A direct
+    /// Unit binding remains an edge-produced logical value but never causes
+    /// product or slot extraction.
+    fn lower_enum_switch_edge_incoming(
+        &self,
+        scrutinee: BasicValueEnum<'ctx>,
+        logical_block: MonomorphicLIRBlockID,
+        group_ordinal: usize,
+        cases: &[MonomorphicLIREnumCaseID],
+        destination: &MonomorphicLIRBranchDestination,
+    ) -> Vec<PendingControlFlowOperand<'ctx>> {
+        let mut case_product = None;
+        destination
+            .incoming()
+            .iter()
+            .map(|operand| match operand {
+                MonomorphicLIRIncomingOperand::Value(value) => {
+                    PendingControlFlowOperand::Existing(*value)
+                }
+                MonomorphicLIRIncomingOperand::Payload(slot) => {
+                    let [case] = cases else {
+                        panic!("a sealed payload-producing enum edge selects one exact case")
+                    };
+                    assert_eq!(
+                        slot.case(),
+                        *case,
+                        "a sealed enum edge extracts a slot from its selected case"
+                    );
+                    let stored = self.aggregates.stored_enum_payload_slot(*slot);
+                    let value = if stored.logical_type() == MonomorphicLIRType::Unit {
+                        LoweredRuntimeValue::ErasedUnit
+                    } else {
+                        let product = *case_product.get_or_insert_with(|| {
+                            let layout = self.aggregates.enum_case_payload(*case).expect(
+                                "a materialized payload slot belongs to a stored case product",
+                            );
+                            let product_name = format!(
+                                "lace.enum.payload.{}.{}",
+                                logical_block.index(),
+                                group_ordinal
+                            );
+                            expect_llvm_builder_result(
+                                "enum case-product extraction",
+                                self.builder.build_extract_value(
+                                    scrutinee.into_struct_value(),
+                                    layout.carrier_ordinal(),
+                                    &product_name,
+                                ),
+                            )
+                            .into_struct_value()
+                        });
+                        let value_name = format!(
+                            "lace.enum.payload.{}.{}.{}",
+                            logical_block.index(),
+                            group_ordinal,
+                            stored.product_ordinal()
+                        );
+                        let value = expect_llvm_builder_result(
+                            "enum payload-slot extraction",
+                            self.builder.build_extract_value(
+                                product,
+                                stored.product_ordinal(),
+                                &value_name,
+                            ),
+                        );
+                        LoweredRuntimeValue::Materialized(value)
+                    };
+                    PendingControlFlowOperand::EnumPayload { slot: *slot, value }
+                }
+            })
+            .collect()
+    }
+
     /// Supplies each materialized phi after every possible argument exists.
     ///
-    /// Pairing happens in the original LIR parameter/argument order. Only then
-    /// does this boundary erase matched Unit traffic, which prevents Unit in a
-    /// mixed interface from shifting later materialized incoming values.
+    /// Pairing happens in the original LIR parameter/operand order. Ordinary
+    /// edges resolve existing SSA values here, while enum trampolines retain
+    /// their already-extracted edge-local values. Only then does this boundary
+    /// erase matched Unit traffic, which prevents Unit in a mixed interface
+    /// from shifting later materialized incoming values.
     fn patch_phi_incoming_values(&self, state: &LLVMFunctionLoweringState<'_, 'ctx>) {
         for edge in &state.pending_edges {
             let target = state.block(edge.target);
             assert_eq!(
                 target.lir.parameters().len(),
-                edge.arguments.len(),
+                edge.incoming.len(),
                 "sealed monomorphic edges preserve target block arity"
             );
 
-            for (parameter, argument) in target.lir.parameters().iter().zip(&edge.arguments) {
+            for (parameter, operand) in target.lir.parameters().iter().zip(&edge.incoming) {
                 let parameter_value = state.value(parameter.value());
-                let argument_value = state.value(*argument);
+                let argument_value = match *operand {
+                    PendingControlFlowOperand::Existing(argument) => state.value(argument),
+                    PendingControlFlowOperand::EnumPayload { slot, value } => {
+                        assert_eq!(
+                            self.aggregates
+                                .stored_enum_payload_slot(slot)
+                                .logical_type(),
+                            parameter.type_(),
+                            "an edge-produced payload retains its exact semantic slot type"
+                        );
+                        value
+                    }
+                };
                 match (parameter.type_(), parameter_value, argument_value) {
                     (
                         MonomorphicLIRType::Unit,

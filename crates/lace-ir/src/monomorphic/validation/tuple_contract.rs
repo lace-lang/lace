@@ -26,9 +26,11 @@ fn duplicate_equal_tuple_descriptors_are_rejected() {
     let mut program = fixture();
     let elements = program.tuple_types[0].elements.clone();
     let id = MonomorphicLIRTupleID::new(program.id, program.tuple_types.len());
-    program
-        .tuple_types
-        .push(MonomorphicLIRTupleType { id, elements });
+    program.tuple_types.push(MonomorphicLIRTupleType {
+        id,
+        elements,
+        requires_runtime_layout: true,
+    });
     program.assert_structural_invariants();
 }
 

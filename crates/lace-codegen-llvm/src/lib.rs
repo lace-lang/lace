@@ -10,11 +10,11 @@
 //! before this boundary, so backend code cannot observe or reinterpret symbolic
 //! substitutions, evidence, or compile-time materialization. The physically
 //! supported sealed vocabulary—Bool, Int32, erased direct Unit, tuples, closed
-//! nominal structs and payload-free enums, target-owned C/POSIX integers and
-//! pointers, authenticated target operations, and scalar foreign functions—has
-//! a complete lowering here. Payload-free enum tag values, widths, storage, and
-//! invalid physical defaults are backend-private choices rather than source or
-//! foreign-ABI promises.
+//! nominal structs and enums, target-owned C/POSIX integers and pointers,
+//! authenticated target operations, and scalar foreign functions—has a
+//! complete lowering here. Enum tag values, case-product storage, padding,
+//! widths, and invalid physical defaults are backend-private choices rather
+//! than source or foreign-ABI promises.
 //! Target integer widths and foreign calling conventions come only from the
 //! compiler-neutral target description retained by monomorphic LIR; neither
 //! Rust carrier sizes, LLVM defaults, nor unrelated Lace built-ins participate
@@ -52,12 +52,6 @@ pub fn generate_target_artifact_with_llvm(
     lir_program: &MonomorphicLIRProgram,
     target_artifact_format: TargetArtifactFormat,
 ) -> Result<TargetArtifact, LLVMCodeGenerationError> {
-    // Sealed LIR intentionally grows ahead of this backend. Refuse logical
-    // constructs whose physical LLVM contract has not been implemented before
-    // namespace formation or layout construction can accidentally erase them.
-
-    backend_readiness::validate_llvm_backend_readiness(lir_program)?;
-
     // First join the separately sealed Lace and foreign inventories under
     // LLVM's one global namespace. Failure here is a structured unsupported
     // request, never an assertion inside private declaration lowering.
@@ -90,7 +84,6 @@ pub fn generate_target_artifact_with_llvm(
 // The three responsibilities are implemented as separate submodules so their
 // contracts remain explicit at the orchestration boundary:
 
-mod backend_readiness;
 mod backend_target;
 mod llvm_global_namespace;
 mod lower_lir_to_llvm;

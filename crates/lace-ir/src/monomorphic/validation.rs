@@ -568,6 +568,10 @@ fn visit_struct_definition(
     let definition = program
         .struct_definition(structure)
         .expect("nominal containment visits only program-owned definitions");
+    assert!(
+        definition.requires_runtime_layout,
+        "every struct reached from a runtime-layout root carries physical-layout evidence",
+    );
     match struct_states[structure.index()] {
         NominalTraversalState::Visited => return,
         NominalTraversalState::Visiting => {
@@ -592,6 +596,10 @@ fn visit_enum_definition(
     let definition = program
         .enum_definition(enumeration)
         .expect("enum containment visits only program-owned definitions");
+    assert!(
+        definition.requires_runtime_layout,
+        "every enum reached from a runtime-layout root carries physical-layout evidence",
+    );
     match enum_states[enumeration.index()] {
         NominalTraversalState::Visited => return,
         NominalTraversalState::Visiting => {
@@ -629,6 +637,10 @@ fn visit_contained_type(
             let tuple = program
                 .tuple_type(tuple)
                 .expect("nominal containment traverses program-owned tuple shapes");
+            assert!(
+                tuple.requires_runtime_layout,
+                "every tuple reached from a runtime-layout root carries physical-layout evidence",
+            );
             for element in tuple.elements() {
                 visit_contained_type(program, *element, enum_states, struct_states);
             }

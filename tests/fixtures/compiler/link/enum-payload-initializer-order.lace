@@ -1,0 +1,67 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// Enum construction consumes each already-checked initializer exactly once in
+// written order before publishing the selected case. The explicit sidecar
+// observes both value-producing and Unit-producing calls; the exact-case match
+// then keeps the materialized results observable after construction.
+
+import C
+
+foreign("C", symbol: "lace_fixture_observe_enum_payload_value")
+unsafe func observe_enum_payload_value(
+    position expected_position: C.Int,
+    value result: C.Int
+) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_observe_enum_payload_unit")
+unsafe func observe_enum_payload_unit(position expected_position: C.Int);
+
+foreign("C", symbol: "lace_fixture_enum_payload_status")
+unsafe func enum_payload_status() -> C.Int;
+
+enum OrderedPayload
+{
+    case Values(first: C.Int, Unit, third: C.Int)
+}
+
+func first(value: OrderedPayload) -> C.Int
+{
+    return match value
+    {
+    case .Values(let result, _, _): result
+    }
+}
+
+func third(value: OrderedPayload) -> C.Int
+{
+    return match value
+    {
+    case .Values(_, _, let result): result
+    }
+}
+
+func main() -> Int32
+{
+    let value = OrderedPayload.Values(
+        first: unsafe observe_enum_payload_value(position: 0, value: 11),
+        unsafe observe_enum_payload_unit(position: 1),
+        third: unsafe observe_enum_payload_value(position: 2, value: 13)
+    )
+
+    if C.equal(left: first(value), right: 11) {} else { return 1 }
+    if C.equal(left: third(value), right: 13) {} else { return 2 }
+    if C.equal(left: unsafe enum_payload_status(), right: 0) { return 0 }
+    return 3
+}

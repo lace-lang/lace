@@ -1,20 +1,17 @@
-//! Black-box contracts for enum lowering and readiness at the LLVM boundary.
+//! Black-box contracts for private enum lowering at the LLVM boundary.
 //!
 //! Sealed monomorphic LIR already decides nominal identity, case identity,
 //! exhaustive best-match selection, and grouped control-flow destinations.
 //! LLVM may privately choose how to encode those facts. These tests observe
 //! verified textual and object artifacts without freezing a tag width, numeric
-//! tag value, foreign ABI, or stable aggregate layout. Payload-bearing enums
-//! remain valid sealed LIR, but are rejected explicitly until LLVM owns a
-//! complete payload layout and operation contract.
+//! tag value, case-product offset, foreign ABI, or stable aggregate layout.
+//! Payload tests instead require construction, exact-case extraction, logical
+//! Unit preservation, and nominal separation to survive verified artifacts.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
 
-use lace_codegen_llvm::{
-    generate_target_artifact_with_llvm, LLVMCodeGenerationErrorKind, TargetArtifact,
-    TargetArtifactFormat,
-};
+use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
 use lace_ir::{
     lower_checked_program, monomorphize_lir, MonomorphicLIRFunction, MonomorphicLIRProgram,
 };
@@ -28,6 +25,8 @@ use lace_syntax::ModuleSyntax;
 
 const HOSTED_ENUM_FIXTURE: &str =
     include_str!("../../../tests/fixtures/compiler/executable/payload-free-enum-match.lace");
+const HOSTED_PAYLOAD_ENUM_FIXTURE: &str =
+    include_str!("../../../tests/fixtures/compiler/executable/enum-payload-match.lace");
 
 #[test]
 fn payload_free_enum_fixture_forms_verified_textual_and_object_artifacts() {
@@ -123,21 +122,101 @@ fn payload_free_enum_fixture_forms_verified_textual_and_object_artifacts() {
 }
 
 #[test]
-fn payload_bearing_enums_are_rejected_before_payload_free_lowering_can_erase_operands() {
-    let program = monomorphic_program_with_prelude(
-        "enum Message { case Live(code: Int32, Bool) }\n\
-         func make(code: Int32) -> Message {\n\
-             return Message.Live(code: code, true)\n\
-         }\n",
+fn payload_enum_fixture_forms_verified_textual_and_object_artifacts() {
+    let program = monomorphic_program_with_prelude(HOSTED_PAYLOAD_ENUM_FIXTURE);
+    let llvm_ir = generate_llvm_ir(&program);
+    assert_eq!(
+        generate_llvm_ir(&program),
+        llvm_ir,
+        "private payload layout and extraction presentation should be deterministic"
     );
 
-    let error = generate_target_artifact_with_llvm(&program, TargetArtifactFormat::TextualLLVMIR)
-        .expect_err("payload-bearing enums need an explicit LLVM layout checkpoint");
-    assert_eq!(error.kind(), LLVMCodeGenerationErrorKind::UnsupportedLIR);
-    assert_eq!(
-        error.to_string(),
-        "LLVM code generation does not yet support payload-bearing enum `Message`",
+    let parse_digit = llvm_function_definition(
+        &llvm_ir,
+        function_named(&program, "parseDigit").linkage_name(),
     );
+    assert!(
+        parse_digit.contains("insertvalue") && !parse_digit.contains("alloca"),
+        "constructing either result should assemble an SSA enum carrier:\n{parse_digit}"
+    );
+
+    for name in [
+        "digitValue",
+        "failureCode",
+        "failedAboveDigits",
+        "selectValue",
+    ] {
+        let definition =
+            llvm_function_definition(&llvm_ir, function_named(&program, name).linkage_name());
+        assert!(
+            definition.contains("switch i") && definition.contains("extractvalue"),
+            "`{name}` should select and extract an exact requested payload:\n{definition}"
+        );
+    }
+
+    let digit_marker = llvm_function_definition(
+        &llvm_ir,
+        function_named(&program, "digitMarker").linkage_name(),
+    );
+    assert_eq!(
+        digit_marker.matches("extractvalue").count(),
+        1,
+        "a direct Unit payload remains logical and needs only tag extraction:\n{digit_marker}"
+    );
+    assert!(
+        digit_marker.contains("ret void") && !digit_marker.contains(" = phi "),
+        "a Unit match result should remain erased after exact-case selection:\n{digit_marker}"
+    );
+
+    for name in ["wrap", "unwrap"] {
+        let definition =
+            llvm_function_definition(&llvm_ir, function_named(&program, name).linkage_name());
+        assert!(
+            definition.contains("insertvalue") || definition.contains("extractvalue"),
+            "`{name}` should carry a payload enum through its enclosing enum:\n{definition}"
+        );
+    }
+    assert!(
+        !generate_object(&program).is_empty(),
+        "the complete payload value graph should form host object code"
+    );
+}
+
+#[test]
+fn impossible_recursive_payload_metadata_does_not_demand_an_llvm_layout() {
+    let program = monomorphic_program_with_prelude(
+        "enum Impossible {}\n\
+         enum Recursive { case Again(Recursive, Impossible) }\n\
+         enum Envelope {\n\
+             case Dead(Tuple<Recursive, Unit>, Impossible)\n\
+             case Empty\n\
+         }\n\
+         func makeEnvelope() -> Envelope { return Envelope.Empty() }\n",
+    );
+
+    let recursive = program
+        .enum_definitions()
+        .iter()
+        .find(|definition| definition.display_name() == "Recursive")
+        .expect("impossible payload metadata retains the recursive definition");
+    assert!(
+        !recursive.requires_runtime_layout(),
+        "metadata-only recursive products must not request physical storage"
+    );
+    assert!(
+        program
+            .tuple_types()
+            .iter()
+            .any(|tuple| !tuple.requires_runtime_layout()),
+        "the impossible payload's structural product should remain metadata-only"
+    );
+    let llvm_ir = generate_llvm_ir(&program);
+    let recursive_llvm_definition = format!("%lace.enum.{} = type", recursive.id().index());
+    assert!(
+        !llvm_ir.contains(&recursive_llvm_definition),
+        "metadata-only recursive nominal sums should have no LLVM carrier:\n{llvm_ir}"
+    );
+    assert!(!generate_object(&program).is_empty());
 }
 
 #[test]
@@ -186,8 +265,8 @@ fn logical_switches_receive_only_a_backend_unreachable_physical_default() {
 #[test]
 fn equal_shaped_enums_keep_distinct_private_nominal_carriers() {
     let program = monomorphic_program_with_prelude(
-        "enum Left { case First; case Second }\n\
-         enum Right { case First; case Second }\n\
+        "enum Left { case First(Int32); case Second(Bool) }\n\
+         enum Right { case First(Int32); case Second(Bool) }\n\
          func relayLeft(value: Left) -> Left { return value }\n\
          func relayRight(value: Right) -> Right { return value }\n",
     );
@@ -242,7 +321,7 @@ fn an_empty_enum_path_is_grounded_unreachable_without_a_switch_or_return_value()
 
 fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> String {
     let artifact = generate_target_artifact_with_llvm(program, TargetArtifactFormat::TextualLLVMIR)
-        .expect("payload-free enums should lower to verified textual LLVM IR");
+        .expect("supported enums should lower to verified textual LLVM IR");
     let TargetArtifact::TextualLLVMIR(llvm_ir) = artifact else {
         unreachable!("a textual LLVM request returned object code")
     };
@@ -251,7 +330,7 @@ fn generate_llvm_ir(program: &MonomorphicLIRProgram) -> String {
 
 fn generate_object(program: &MonomorphicLIRProgram) -> Vec<u8> {
     let artifact = generate_target_artifact_with_llvm(program, TargetArtifactFormat::ObjectCode)
-        .expect("payload-free enums should lower to verified host object code");
+        .expect("supported enums should lower to verified host object code");
     let TargetArtifact::ObjectCode(object) = artifact else {
         unreachable!("an object-code request returned textual LLVM IR")
     };
@@ -314,10 +393,10 @@ fn monomorphic_program_with_prelude(source: &str) -> MonomorphicLIRProgram {
     )
     .expect("the embedded prelude and hosted enum source should check");
     let generic =
-        lower_checked_program(&checked).expect("payload-free enums should lower to generic LIR");
+        lower_checked_program(&checked).expect("supported enums should lower to generic LIR");
     monomorphize_lir(&generic).unwrap_or_else(|error| {
         panic!(
-            "payload-free enums should seal as monomorphic LIR: {:?}",
+            "supported enums should seal as monomorphic LIR: {:?}",
             error.diagnostics()
         )
     })

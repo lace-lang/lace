@@ -187,6 +187,8 @@ fn planning_and_monomorphization_preserve_complete_and_runtime_case_inventories(
     let [dead, live] = message.cases() else {
         panic!("sealed Message should retain both source cases");
     };
+    assert!(message.requires_runtime_layout());
+    assert!(!impossible.requires_runtime_layout());
     assert!(impossible.runtime_possible_cases().is_empty());
     assert_eq!(message.runtime_possible_cases(), [live.id()]);
     assert_eq!(live.id().ordinal(), 1);
@@ -353,6 +355,11 @@ fn impossible_payload_metadata_may_retain_an_exact_recursive_nominal_graph() {
     assert_eq!(
         dead.payload()[0].type_(),
         MonomorphicLIRType::Struct(loop_.id()),
+    );
+    assert!(envelope.requires_runtime_layout());
+    assert!(
+        !loop_.requires_runtime_layout(),
+        "an exact recursive definition behind an impossible case remains metadata-only",
     );
     assert_eq!(
         loop_.fields()[0].type_(),

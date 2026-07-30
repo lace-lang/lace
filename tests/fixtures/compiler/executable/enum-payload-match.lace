@@ -1,0 +1,148 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// This proof treats a digit parse as ordinary closed-sum data. Success and
+// failure carry different products; success also carries a structural tuple
+// and a direct Unit slot. `ImpossibleResult` remains in the source inventory
+// but cannot reach storage, while `End` proves that payload-free cases continue
+// to share the same enum machinery.
+
+enum Impossible {}
+
+enum DigitResult
+{
+    case Digit(value: Int32, Tuple<Bool, Unit>, Unit)
+    case Failure(code: Int32, Bool)
+    case End
+    case ImpossibleResult(Impossible)
+}
+
+enum WrappedResult
+{
+    case Value(DigitResult, Unit)
+    case Empty
+}
+
+struct ResultPair
+{
+    let first: DigitResult
+    let second: DigitResult
+}
+
+func parseDigit(code: Int32) -> DigitResult
+{
+    if code < 48
+    {
+        return DigitResult.Failure(code: code, false)
+    }
+    if code < 58
+    {
+        return DigitResult.Digit(
+            value: code - 48,
+            (true, ()),
+            ()
+        )
+    }
+    return DigitResult.Failure(code: code, true)
+}
+
+func digitValue(result: DigitResult, fallback: Int32) -> Int32
+{
+    return match result
+    {
+    case .Digit(let value, _, _): value
+    case .Failure(_, _): fallback
+    case .End: fallback
+    }
+}
+
+func failureCode(result: DigitResult, fallback: Int32) -> Int32
+{
+    return match result
+    {
+    case .Failure(let code, _): code
+    default: fallback
+    }
+}
+
+func failedAboveDigits(result: DigitResult) -> Bool
+{
+    return match result
+    {
+    case .Failure(_, let above): above
+    default: false
+    }
+}
+
+func digitMarker(result: DigitResult) -> Unit
+{
+    return match result
+    {
+    case .Digit(_, _, let marker): marker
+    default: ()
+    }
+}
+
+func selectValue(result: DigitResult, fallback: Int32) -> Int32
+{
+    var selected = fallback
+    match result
+    {
+    case .Digit(let value, _, _):
+        selected = value
+    case .Failure(let code, _):
+        selected = code
+    case .End:
+        selected = fallback
+    }
+    return selected
+}
+
+func wrap(result: DigitResult) -> WrappedResult
+{
+    return WrappedResult.Value(result, ())
+}
+
+func unwrap(result: WrappedResult) -> DigitResult
+{
+    return match result
+    {
+    case .Value(let value, _): value
+    case .Empty: DigitResult.End()
+    }
+}
+
+func equal(left: Int32, right: Int32) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func main() -> Int32
+{
+    let digit = parseDigit(53)
+    let lowFailure = parseDigit(45)
+    let highFailure = parseDigit(80)
+    let end = DigitResult.End()
+
+    if equal(digitValue(digit, 99), 5) {} else { return 1 }
+    if equal(failureCode(lowFailure, 99), 45) {} else { return 2 }
+    if failedAboveDigits(lowFailure) { return 3 }
+    if failedAboveDigits(highFailure) {} else { return 4 }
+    if equal(digitValue(end, 99), 99) {} else { return 5 }
+    digitMarker(digit)
+
+    // Copying an enum duplicates the complete selected payload value. The
+    // nested struct keeps both copies independently address-free.
+    let copy = digit
+    let pair = ResultPair(first: digit, second: copy)
+    if equal(selectValue(pair.first, 99), 5) {} else { return 6 }
+    if equal(selectValue(pair.second, 99), 5) {} else { return 7 }
+
+    let wrapped = wrap(pair.second)
+    if equal(digitValue(unwrap(wrapped), 99), 5) {} else { return 8 }
+    if equal(digitValue(unwrap(WrappedResult.Empty()), 99), 99) {} else { return 9 }
+    return 0
+}

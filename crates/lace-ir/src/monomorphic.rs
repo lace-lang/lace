@@ -8,21 +8,24 @@
 //! substitution frames, unresolved evidence, or compile-time materialization
 //! because none of those concepts occur in the public monomorphic vocabulary.
 //!
-//! Reachable nominal products cross this boundary as program-owned definitions
+//! Retained nominal products cross this boundary as program-owned definitions
 //! rather than anonymous field sequences. A struct, its memberwise constructor,
 //! and each stored field have distinct typed identities, while the constructor
 //! remains a one-to-one view of the struct instead of allocating a redundant
 //! arena. Sealing predeclares every struct identity before closing any field or
 //! function type, so forward and nested/transitive nominal references never
-//! depend on definition order. Logical fields include `Unit`; physical layout
-//! and zero-sized erasure remain backend-lowering decisions.
+//! depend on definition order. Explicit runtime-layout evidence distinguishes
+//! executable storage from metadata retained only to type an impossible enum
+//! payload. Logical fields include `Unit`; physical layout and zero-sized
+//! erasure remain backend-lowering decisions.
 //!
 //! Structural tuples cross the same boundary without acquiring nominal
-//! declarations. The program interns each runtime-reachable nonempty ordered
-//! shape under a compact `Copy` identity, with nested tuple descriptors ordered
-//! child-first. Construction and projection retain only ordered operands and a
-//! logical ordinal. This representation gives backends complete checked type
-//! structure while leaving physical aggregation and zero-sized layout open.
+//! declarations. The program interns each retained nonempty ordered shape under
+//! a compact `Copy` identity, with nested tuple descriptors ordered child-first,
+//! and separately records whether reachable runtime use requires its carrier.
+//! Construction and projection retain only ordered operands and a logical
+//! ordinal. This representation gives backends complete checked type structure
+//! while leaving physical aggregation and zero-sized layout open.
 //!
 //! Reachable enums cross as complete nominal definitions with owner-qualified
 //! case and payload-slot identities. The complete source inventory remains
@@ -31,9 +34,11 @@
 //! disjoint groups of runtime-possible cases and typed destinations under the
 //! sealed owner.
 //! Empty-enum paths retain their dominating uninhabited source value in an
-//! explicit unreachable terminator. This logical boundary chooses no tag
-//! number, width, or payload storage. A native backend must make those later
-//! representation decisions explicitly or refuse the program.
+//! explicit unreachable terminator. Each retained enum also says whether
+//! reachable runtime use requires its carrier. This logical boundary chooses no
+//! tag number, width, or payload storage; a native backend makes those
+//! representation decisions only for definitions carrying that explicit
+//! evidence.
 //!
 //! A function's control flow is identified independently from how its blocks
 //! happen to be ordered for presentation. Each block identity combines the
@@ -989,6 +994,7 @@ impl MonomorphicLIRStoredField {
 pub struct MonomorphicLIRTupleType {
     id: MonomorphicLIRTupleID,
     elements: Vec<MonomorphicLIRType>,
+    requires_runtime_layout: bool,
 }
 
 impl MonomorphicLIRTupleType {
@@ -1006,6 +1012,14 @@ impl MonomorphicLIRTupleType {
     pub fn elements(&self) -> &[MonomorphicLIRType] {
         &self.elements
     }
+
+    /// Returns whether reachable runtime use requires this tuple carrier.
+    ///
+    /// A metadata-only tuple may be retained to type an impossible enum case
+    /// without forcing physical layout of its transitive elements.
+    pub const fn requires_runtime_layout(&self) -> bool {
+        self.requires_runtime_layout
+    }
 }
 
 /// One reachable nominal enum with distinct source and runtime inventories.
@@ -1017,6 +1031,7 @@ pub struct MonomorphicLIREnumDefinition {
     indexed_case_count: usize,
     cases: Vec<MonomorphicLIREnumCase>,
     runtime_possible_cases: Vec<MonomorphicLIREnumCaseID>,
+    requires_runtime_layout: bool,
 }
 
 impl MonomorphicLIREnumDefinition {
@@ -1051,6 +1066,14 @@ impl MonomorphicLIREnumDefinition {
     /// its original source ordinal.
     pub fn runtime_possible_cases(&self) -> &[MonomorphicLIREnumCaseID] {
         &self.runtime_possible_cases
+    }
+
+    /// Returns whether reachable runtime use requires this enum carrier.
+    ///
+    /// Complete metadata for an impossible outer payload can retain an enum
+    /// whose physical carrier is never required.
+    pub const fn requires_runtime_layout(&self) -> bool {
+        self.requires_runtime_layout
     }
 
     /// Resolves a case only when owner, ordinal, and stored identity agree.
@@ -1160,6 +1183,7 @@ pub struct MonomorphicLIRStructDefinition {
     /// sequence is complete without exposing redundant state to clients.
     indexed_field_count: usize,
     fields: Vec<MonomorphicLIRStoredField>,
+    requires_runtime_layout: bool,
 }
 
 impl MonomorphicLIRStructDefinition {
@@ -1191,6 +1215,14 @@ impl MonomorphicLIRStructDefinition {
     /// Returns complete logical fields in declaration order.
     pub fn fields(&self) -> &[MonomorphicLIRStoredField] {
         &self.fields
+    }
+
+    /// Returns whether reachable runtime use requires this struct carrier.
+    ///
+    /// Metadata-only definitions remain exact logical types but do not ask a
+    /// backend to realize potentially recursive fields.
+    pub const fn requires_runtime_layout(&self) -> bool {
+        self.requires_runtime_layout
     }
 
     /// Resolves a field only when owner, ordinal, and stored identity agree.
@@ -2259,6 +2291,7 @@ fn seal_enum_definition(
         indexed_case_count: source.cases().len(),
         cases,
         runtime_possible_cases,
+        requires_runtime_layout: definition.requires_runtime_layout,
     })
 }
 
@@ -2326,6 +2359,7 @@ fn seal_struct_definition(
         source_span: source.source_span(),
         indexed_field_count: source.fields().len(),
         fields,
+        requires_runtime_layout: definition.requires_runtime_layout,
     })
 }
 
@@ -2823,6 +2857,7 @@ impl MonomorphicTypeIdentityMap {
                 Ok(MonomorphicLIRTupleType {
                     id: self.get_tuple(*term_id),
                     elements,
+                    requires_runtime_layout: draft.plan.tuple_requires_runtime_layout(*term_id),
                 })
             })
             .collect()

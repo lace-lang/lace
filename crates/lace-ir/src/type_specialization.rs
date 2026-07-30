@@ -26,6 +26,10 @@
 //! Logical enum switches additionally consume the planner's selected closed
 //! enum instance and rehome every owner-qualified source case under that one
 //! specialized identity while preserving case grouping and incoming provenance.
+//! Nominal definitions also retain the planner's explicit runtime-layout
+//! evidence. Complete metadata behind an impossible case therefore remains
+//! available without asking the later native backend to realize its potentially
+//! recursive storage.
 //!
 //! Structural tuples need no parallel definition arena in this private draft.
 //! Their closed canonical term already identifies the result or base type,
@@ -534,6 +538,8 @@ pub(crate) struct TypeSpecializedEnumDefinition {
     pub(crate) cases: Vec<TypeSpecializedEnumCase>,
     /// Source-ordered subset whose payload products can occur at runtime.
     pub(crate) runtime_possible_cases: Vec<TypeSpecializedEnumCaseID>,
+    /// Whether reachable runtime use requires a physical enum carrier.
+    pub(crate) requires_runtime_layout: bool,
 }
 
 impl TypeSpecializedEnumDefinition {
@@ -592,6 +598,8 @@ pub(crate) struct TypeSpecializedStructDefinition {
     pub(crate) source: GenericLIRStructID,
     pub(crate) type_: TypeSpecializedType,
     pub(crate) fields: Vec<TypeSpecializedStoredField>,
+    /// Whether reachable runtime use requires a physical struct carrier.
+    pub(crate) requires_runtime_layout: bool,
 }
 
 impl TypeSpecializedStructDefinition {
@@ -1106,6 +1114,7 @@ fn materialize_enum_definition(
         type_: TypeSpecializedType(instance.key().type_()),
         cases,
         runtime_possible_cases,
+        requires_runtime_layout: instance.requires_runtime_layout(),
     }
 }
 
@@ -1286,6 +1295,7 @@ fn materialize_struct_definition(
         source: source_definition.id(),
         type_: TypeSpecializedType(instance.key().type_()),
         fields,
+        requires_runtime_layout: instance.requires_runtime_layout(),
     }
 }
 
@@ -2315,6 +2325,10 @@ impl TypeSpecializationDraft<'_> {
             assert_eq!(planned.key().source(), source.id());
             assert_eq!(enumeration.type_.term(), planned.key().type_());
             assert_eq!(
+                enumeration.requires_runtime_layout,
+                planned.requires_runtime_layout(),
+            );
+            assert_eq!(
                 self.enum_definition_for_type(enumeration.type_)
                     .map(|definition| definition.id),
                 Some(enumeration.id),
@@ -2389,6 +2403,10 @@ impl TypeSpecializationDraft<'_> {
                 .expect("a draft nominal definition retains its generic-LIR source");
             assert_eq!(planned.key().source(), source.id());
             assert_eq!(structure.type_.term(), planned.key().type_());
+            assert_eq!(
+                structure.requires_runtime_layout,
+                planned.requires_runtime_layout(),
+            );
             assert_eq!(
                 self.struct_definition_for_type(structure.type_)
                     .map(|definition| definition.id),

@@ -42,11 +42,12 @@
 //!
 //! Structural tuple types remain recursive canonical terms. Closing a term is
 //! independent from runtime reachability because the same tuple shape can
-//! appear only as generic specialization data. Runtime type closure separately
-//! follows tuple elements, reserves nominal leaves, and records nonempty tuple
-//! shapes child-first. The sealed IR can therefore publish exactly the runtime
-//! structural inventory without treating every compile-time type argument as a
-//! backend type.
+//! appear only as generic specialization data or payload metadata for an
+//! impossible case. Runtime type closure separately follows tuple elements,
+//! reserves nominal leaves, and marks nonempty tuple shapes as requiring
+//! physical layout. The sealed IR can therefore retain the complete structural
+//! inventory while giving the backend explicit evidence for only the shapes
+//! whose reachable runtime uses require physical carriers.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -665,6 +666,7 @@ pub struct PlannedEnumInstance {
     cases: Option<Vec<PlannedEnumCaseClosure>>,
     runtime_possible_cases: Vec<GenericLIREnumCaseID>,
     metadata_identity_closure_complete: bool,
+    runtime_reachability_closed: bool,
 }
 
 impl PlannedEnumInstance {
@@ -691,6 +693,15 @@ impl PlannedEnumInstance {
     /// tags and do not replace the case IDs' source ordinals.
     pub fn runtime_possible_cases(&self) -> &[GenericLIREnumCaseID] {
         &self.runtime_possible_cases
+    }
+
+    /// Returns whether reachable runtime use requires this enum carrier.
+    ///
+    /// Complete payload metadata may reserve an enum solely to preserve the
+    /// type of an impossible outer case. Such an instance remains part of the
+    /// logical plan but must not force a backend layout.
+    pub const fn requires_runtime_layout(&self) -> bool {
+        self.runtime_reachability_closed
     }
 }
 
@@ -762,6 +773,15 @@ impl PlannedStructInstance {
         self.fields
             .as_deref()
             .expect("every published nominal instance has closed fields")
+    }
+
+    /// Returns whether reachable runtime use requires this struct carrier.
+    ///
+    /// A false result identifies complete representational metadata retained
+    /// only through an impossible enum payload. The backend must preserve its
+    /// logical identity without attempting to realize its fields physically.
+    pub const fn requires_runtime_layout(&self) -> bool {
+        self.runtime_reachability_closed
     }
 }
 
@@ -1059,6 +1079,7 @@ pub struct MonomorphizationPlan {
     enums: Vec<PlannedEnumInstance>,
     structs: Vec<PlannedStructInstance>,
     runtime_tuple_types: Vec<CanonicalSpecializationTermID>,
+    runtime_layout_tuple_types: HashSet<CanonicalSpecializationTermID>,
     terms: Vec<CanonicalSpecializationTerm>,
     environments: Vec<CanonicalSpecializationEnvironment>,
     witnesses: Vec<CanonicalSpecializationWitness>,
@@ -1174,6 +1195,14 @@ impl MonomorphizationPlan {
     /// Returns runtime-reachable tuple shapes in deterministic child-first order.
     pub(crate) fn runtime_tuple_types(&self) -> &[CanonicalSpecializationTermID] {
         &self.runtime_tuple_types
+    }
+
+    /// Returns whether one retained tuple shape occurs in executable storage.
+    pub(crate) fn tuple_requires_runtime_layout(
+        &self,
+        type_: CanonicalSpecializationTermID,
+    ) -> bool {
+        self.runtime_layout_tuple_types.contains(&type_)
     }
 
     /// Resolves an instance only when its identity belongs to this exact plan.
@@ -1305,6 +1334,7 @@ struct Planner<'program> {
     struct_keys: HashMap<PlannedStructSpecializationKey, PlannedStructInstanceID>,
     runtime_tuple_types: Vec<CanonicalSpecializationTermID>,
     runtime_tuple_type_set: HashSet<CanonicalSpecializationTermID>,
+    runtime_layout_tuple_types: HashSet<CanonicalSpecializationTermID>,
     terms: Vec<CanonicalSpecializationTerm>,
     term_interning: HashMap<
         (
@@ -1357,6 +1387,7 @@ impl<'program> Planner<'program> {
             struct_keys: HashMap::new(),
             runtime_tuple_types: Vec::new(),
             runtime_tuple_type_set: HashSet::new(),
+            runtime_layout_tuple_types: HashSet::new(),
             terms: Vec::new(),
             term_interning: HashMap::new(),
             environments: vec![CanonicalSpecializationEnvironment {
@@ -1405,6 +1436,7 @@ impl<'program> Planner<'program> {
             enums: self.enums,
             structs: self.structs,
             runtime_tuple_types: self.runtime_tuple_types,
+            runtime_layout_tuple_types: self.runtime_layout_tuple_types,
             terms: self.terms,
             environments: self.environments,
             witnesses: self.witnesses,
@@ -1651,6 +1683,7 @@ impl<'program> Planner<'program> {
             if self.runtime_tuple_type_set.insert(closed) {
                 self.runtime_tuple_types.push(closed);
             }
+            self.runtime_layout_tuple_types.insert(closed);
         }
         Ok(())
     }
@@ -1675,6 +1708,7 @@ impl<'program> Planner<'program> {
             cases: None,
             runtime_possible_cases: definition.runtime_possible_cases().to_vec(),
             metadata_identity_closure_complete: false,
+            runtime_reachability_closed: false,
         });
         self.enum_keys.insert(key, id);
         id
@@ -1870,6 +1904,9 @@ impl<'program> Planner<'program> {
         lineage: &mut Vec<AggregateTemplate>,
     ) -> Result<(), MonomorphizationPlanningError> {
         self.close_enum_definition(id, span)?;
+        if self.enums[id.index].runtime_reachability_closed {
+            return Ok(());
+        }
         let source = self.enums[id.index].key.source;
         let template = AggregateTemplate::Enum(source);
         if lineage.contains(&template) {
@@ -1906,6 +1943,7 @@ impl<'program> Planner<'program> {
         }
         assert_eq!(lineage.pop(), Some(template));
         self.reserve_payload_type_identities(self.enums[id.index].key.type_, span)?;
+        self.enums[id.index].runtime_reachability_closed = true;
         Ok(())
     }
 
@@ -2055,6 +2093,7 @@ impl<'program> Planner<'program> {
                 if self.runtime_tuple_type_set.insert(closed) {
                     self.runtime_tuple_types.push(closed);
                 }
+                self.runtime_layout_tuple_types.insert(closed);
                 Ok(())
             }
             CanonicalSpecializationTermKind::Concrete(
@@ -3692,6 +3731,12 @@ impl MonomorphizationPlan {
                 }
             }
         }
+        assert!(
+            self.runtime_layout_tuple_types
+                .iter()
+                .all(|type_| runtime_tuple_positions.contains_key(type_)),
+            "every runtime-layout tuple is retained in the complete tuple registry",
+        );
         for root in &self.roots {
             self.instance(*root)
                 .expect("a monomorphization root belongs to its plan");

@@ -1,8 +1,9 @@
 //! Foreign-boundary contract for ordinary Lace enum types.
 //!
-//! A payload-free enum can have a private native representation without
-//! acquiring a C aggregate ABI. Foreign signature checking therefore rejects
-//! the same nominal enum in parameter and result positions before LLVM.
+//! An enum can have a private native representation without acquiring a C
+//! aggregate ABI. Foreign signature checking therefore rejects both
+//! payload-free and payload-bearing nominal enums in parameter and result
+//! positions before LLVM, even when every payload resembles a target carrier.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -13,7 +14,7 @@ use lace_source::Span;
 use lace_target::{resolve_target, ForeignCallingConvention, Target};
 
 #[test]
-fn payload_free_enums_do_not_acquire_a_foreign_aggregate_abi() {
+fn enums_do_not_acquire_a_foreign_aggregate_abi_from_their_private_layout() {
     if !host_supports_c_foreign_calls() {
         return;
     }
@@ -28,6 +29,18 @@ fn payload_free_enums_do_not_acquire_a_foreign_aggregate_abi() {
         ),
         (
             "enum Direction { case North; case South }\n\
+             foreign(\"C\", symbol: \"produce\") unsafe func produce() -> Direction;\n",
+            "Direction",
+        ),
+        (
+            "enum Direction { case Code(C.Int); case Missing }\n\
+             foreign(\"C\", symbol: \"consume\") unsafe func consume(\
+                 value: Direction\
+             );\n",
+            "Direction",
+        ),
+        (
+            "enum Direction { case Code(C.Int); case Missing }\n\
              foreign(\"C\", symbol: \"produce\") unsafe func produce() -> Direction;\n",
             "Direction",
         ),
