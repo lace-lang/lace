@@ -2222,6 +2222,11 @@ fn seal_external_callable(
 }
 
 /// Seals one complete enum after all enum IDs are available.
+///
+/// The generic-LIR source inventory supplies deterministic presentation, but
+/// exact source IDs select the specialized cases and slots. The seal therefore
+/// cannot silently treat equal-length vectors as proof that their nominal
+/// contents correspond.
 fn seal_enum_definition(
     draft: &TypeSpecializationDraft<'_>,
     definition: &TypeSpecializedEnumDefinition,
@@ -2240,20 +2245,28 @@ fn seal_enum_definition(
     );
     assert_eq!(definition.cases.len(), source.cases().len());
     let id = identities.get_enum(definition.id);
-    let cases = definition
-        .cases
+    let cases = source
+        .cases()
         .iter()
-        .zip(source.cases())
-        .map(|(case, source_case)| {
-            assert_eq!(case.source, source_case.id());
+        .map(|source_case| {
+            let case = definition
+                .cases
+                .iter()
+                .find(|case| case.source == source_case.id())
+                .expect("a specialized enum retains every exact source case identity");
             assert_eq!(case.payload.len(), source_case.payload().len());
             let id = identities.get_enum_case(draft, case.id);
-            let payload = case
-                .payload
+            let payload = source_case
+                .payload()
                 .iter()
-                .zip(source_case.payload())
-                .map(|(slot, source_slot)| {
-                    assert_eq!(slot.source, source_slot.id());
+                .map(|source_slot| {
+                    let slot = case
+                        .payload
+                        .iter()
+                        .find(|slot| slot.source == source_slot.id())
+                        .expect(
+                            "a specialized enum case retains every exact source payload identity",
+                        );
                     Ok(MonomorphicLIREnumPayloadSlot {
                         id: identities.get_enum_payload_slot(draft, slot.id),
                         external_label: slot.external_label.clone(),

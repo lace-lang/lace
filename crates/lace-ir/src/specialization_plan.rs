@@ -10,9 +10,13 @@
 //! their keys, and records exact call edges. Closing runtime types also reserves
 //! exact nominal instances. Enum instances retain complete source payload
 //! products and a distinct runtime-possible case subset without choosing tag or
-//! payload representation. A reachable logical switch closes its scrutinee
-//! type, exact nominal instance, and runtime case groups so later
-//! materialization can rehome every case without repeating type interpretation.
+//! payload representation. Closed generic enum applications substitute their
+//! rigid payload equations and share one least fixed point over the resulting
+//! finite nominal graph. This proves exact recursive cycles uninhabited unless
+//! they have a finite base, independently from the later proof that every
+//! runtime-possible by-value path has finite storage. A reachable logical switch
+//! closes its scrutinee type, exact nominal instance, and runtime case groups so
+//! later materialization can rehome every case without repeating type interpretation.
 //! A separate worklist closes struct instances' ordered stored fields and
 //! transitively discovers every contained nominal type, without copying unused
 //! generic-LIR definitions.
@@ -1293,6 +1297,28 @@ fn struct_source_for_generic_declaration(
     Some(structure)
 }
 
+/// Resolves the nominal Enum layer wrapped by one Generic declaration.
+///
+/// A closed application names the outer telescope as its declaration but keeps
+/// case and payload identity on the inner enum. Planning follows this checked
+/// declaration edge instead of inferring the source enum from an arena
+/// position or display name.
+fn enum_source_for_generic_declaration(
+    program: &GenericLIRProgram,
+    declaration: GenericLIRDeclarationID,
+) -> Option<GenericLIREnumID> {
+    let declaration = program.declaration(declaration)?;
+    let GenericLIRDeclarationKind::Generic(generic_id) = declaration.kind() else {
+        return None;
+    };
+    let generic = program.generic(generic_id)?;
+    let inner = program.declaration(generic.inner_declaration())?;
+    let GenericLIRDeclarationKind::Enum(enumeration) = inner.kind() else {
+        return None;
+    };
+    Some(enumeration)
+}
+
 /// One nominal source template active on a by-value containment path.
 ///
 /// Source template identity, rather than a particular closed application,
@@ -1309,6 +1335,165 @@ enum AggregateTemplate {
 enum MetadataAggregateInstance {
     Enum(PlannedEnumInstanceID),
     Struct(PlannedStructInstanceID),
+}
+
+/// One monotone finite-construction equation over canonical closed types.
+///
+/// Products require every component, sums require one complete alternative,
+/// and an ordinary runtime carrier contributes an immediate construction.
+/// Starting from the empty set and repeatedly applying these equations yields
+/// the least fixed point, so a recursive nominal cycle needs a finite base
+/// before any case on that cycle can occur.
+#[derive(Clone, Debug)]
+enum PlannedTypeInhabitationRule {
+    ImmediatePossibility,
+    Product(Vec<CanonicalSpecializationTermID>),
+    Sum(Vec<Vec<CanonicalSpecializationTermID>>),
+}
+
+impl PlannedTypeInhabitationRule {
+    /// Reports whether current fixed-point evidence constructs this type.
+    fn may_have_construction(&self, inhabited: &HashSet<CanonicalSpecializationTermID>) -> bool {
+        match self {
+            Self::ImmediatePossibility => true,
+            Self::Product(elements) => elements.iter().all(|element| inhabited.contains(element)),
+            Self::Sum(cases) => cases
+                .iter()
+                .any(|case| case.iter().all(|element| inhabited.contains(element))),
+        }
+    }
+}
+
+/// Recomputes exact application-specific enum inhabitation from plan data.
+///
+/// This function is deliberately independent of each enum's published
+/// `runtime_possible_cases`. Planning uses the result for publication, while
+/// validation recomputes it to reject added, removed, or reordered cases.
+/// Source Generic LIR remains an upper bound on every enum equation: a case
+/// disproved before specialization cannot become evidence that inhabits a
+/// dependent closed type.
+fn expected_runtime_possible_enum_cases(
+    program: &GenericLIRProgram,
+    terms: &[CanonicalSpecializationTerm],
+    enums: &[PlannedEnumInstance],
+    structs: &[PlannedStructInstance],
+) -> Vec<Vec<GenericLIREnumCaseID>> {
+    let rules = terms
+        .iter()
+        .map(|term| {
+            (
+                term.id(),
+                inhabitation_rule_for_planned_type(program, terms, enums, structs, term.id()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut inhabited = HashSet::new();
+    loop {
+        let newly_inhabited = rules
+            .iter()
+            .filter(|(type_, rule)| {
+                !inhabited.contains(type_) && rule.may_have_construction(&inhabited)
+            })
+            .map(|(type_, _)| *type_)
+            .collect::<Vec<_>>();
+        if newly_inhabited.is_empty() {
+            break;
+        }
+        inhabited.extend(newly_inhabited);
+    }
+
+    enums
+        .iter()
+        .map(|enumeration| {
+            let source_upper_bound = program
+                .enum_definition(enumeration.key.source)
+                .expect("a planned enum retains its Generic-LIR source")
+                .runtime_possible_cases();
+            enumeration
+                .cases()
+                .iter()
+                .filter(|case| {
+                    source_upper_bound.contains(&case.source())
+                        && case
+                            .payload()
+                            .iter()
+                            .all(|slot| inhabited.contains(&slot.type_()))
+                })
+                .map(|case| case.source())
+                .collect()
+        })
+        .collect()
+}
+
+/// Forms one construction equation without trusting published enum subsets.
+fn inhabitation_rule_for_planned_type(
+    program: &GenericLIRProgram,
+    terms: &[CanonicalSpecializationTerm],
+    enums: &[PlannedEnumInstance],
+    structs: &[PlannedStructInstance],
+    type_: CanonicalSpecializationTermID,
+) -> PlannedTypeInhabitationRule {
+    let term = terms
+        .get(type_.index)
+        .filter(|term| term.id() == type_)
+        .expect("an inhabitation equation names one exact plan-owned term");
+    let enum_source = match term.kind() {
+        CanonicalSpecializationTermKind::Concrete(
+            CanonicalSpecializationValue::NominalEnumType(source),
+        ) => Some(*source),
+        CanonicalSpecializationTermKind::Specialization { declaration, .. } => {
+            enum_source_for_generic_declaration(program, *declaration)
+        }
+        _ => None,
+    };
+    if let Some(source) = enum_source {
+        let key = PlannedEnumSpecializationKey { source, type_ };
+        let Some(instance) = enums.iter().find(|instance| instance.key == key) else {
+            return PlannedTypeInhabitationRule::ImmediatePossibility;
+        };
+        let source_upper_bound = program
+            .enum_definition(source)
+            .expect("a planned enum equation retains its Generic-LIR source")
+            .runtime_possible_cases();
+        return PlannedTypeInhabitationRule::Sum(
+            instance
+                .cases()
+                .iter()
+                .filter(|case| source_upper_bound.contains(&case.source()))
+                .map(|case| case.payload().iter().map(|slot| slot.type_()).collect())
+                .collect(),
+        );
+    }
+
+    let struct_source = match term.kind() {
+        CanonicalSpecializationTermKind::Concrete(
+            CanonicalSpecializationValue::NominalStructType(source),
+        ) => Some(*source),
+        CanonicalSpecializationTermKind::Specialization { declaration, .. } => {
+            struct_source_for_generic_declaration(program, *declaration)
+        }
+        _ => None,
+    };
+    if let Some(source) = struct_source {
+        let key = PlannedStructSpecializationKey { source, type_ };
+        let Some(instance) = structs.iter().find(|instance| instance.key == key) else {
+            return PlannedTypeInhabitationRule::ImmediatePossibility;
+        };
+        return PlannedTypeInhabitationRule::Product(
+            instance
+                .fields()
+                .iter()
+                .map(|field| field.type_())
+                .collect(),
+        );
+    }
+
+    match term.kind() {
+        CanonicalSpecializationTermKind::TupleType { elements } => {
+            PlannedTypeInhabitationRule::Product(elements.clone())
+        }
+        _ => PlannedTypeInhabitationRule::ImmediatePossibility,
+    }
 }
 
 struct Planner<'program> {
@@ -1697,8 +1882,7 @@ impl<'program> Planner<'program> {
         if let Some(existing) = self.enum_keys.get(&key) {
             return *existing;
         }
-        let definition = self
-            .program
+        self.program
             .enum_definition(source)
             .expect("a reachable enum type names a local generic-LIR definition");
         let id = PlannedEnumInstanceID::new(self.id, self.enums.len());
@@ -1706,12 +1890,80 @@ impl<'program> Planner<'program> {
             id,
             key,
             cases: None,
-            runtime_possible_cases: definition.runtime_possible_cases().to_vec(),
+            runtime_possible_cases: Vec::new(),
             metadata_identity_closure_complete: false,
             runtime_reachability_closed: false,
         });
         self.enum_keys.insert(key, id);
         id
+    }
+
+    /// Reconstructs the telescope context encoded by one planned enum key.
+    ///
+    /// The key's canonical type is the authority for the application. Matching
+    /// each source binder to that type's closed argument closes rigid payload
+    /// slots without consulting construction order, surviving-case order, or
+    /// any other occurrence-specific vector.
+    fn enum_closing_context(
+        &self,
+        key: PlannedEnumSpecializationKey,
+        span: Option<Span>,
+    ) -> Result<ClosingContext, MonomorphizationPlanningError> {
+        match &self.terms[key.type_.index].kind {
+            CanonicalSpecializationTermKind::Concrete(
+                CanonicalSpecializationValue::NominalEnumType(source),
+            ) => {
+                assert_eq!(
+                    *source, key.source,
+                    "a direct planned key names its exact source enum",
+                );
+                Ok(ClosingContext::default())
+            }
+            CanonicalSpecializationTermKind::Specialization {
+                declaration,
+                environment,
+                arguments,
+            } => {
+                assert_eq!(
+                    enum_source_for_generic_declaration(self.program, *declaration),
+                    Some(key.source),
+                    "a generic planned key applies the wrapper of its exact source enum",
+                );
+                let declaration = self
+                    .program
+                    .declaration(*declaration)
+                    .expect("a closed enum application retains its Generic declaration");
+                let GenericLIRDeclarationKind::Generic(generic_id) = declaration.kind() else {
+                    unreachable!("the source-chain proof established a Generic declaration")
+                };
+                let generic = self
+                    .program
+                    .generic(generic_id)
+                    .expect("a closed enum application retains its source telescope");
+                if !generic.requirements().is_empty() {
+                    return Err(self.diagnostic(
+                        "native specialization cannot close a constrained generic enum",
+                        span,
+                        "this enum application requires conformance evidence outside the current native subset",
+                    ));
+                }
+                assert_eq!(
+                    arguments.len(),
+                    generic.binders().len(),
+                    "a closed enum application supplies one argument per source binder",
+                );
+                let mut context = self.context_for_environment(*environment);
+                context.binders.extend(
+                    generic
+                        .binders()
+                        .iter()
+                        .copied()
+                        .zip(arguments.iter().copied()),
+                );
+                Ok(context)
+            }
+            _ => panic!("a planned enum key is a direct or specialized enum type"),
+        }
     }
 
     /// Closes source payload types before following runtime containment.
@@ -1754,7 +2006,15 @@ impl<'program> Planner<'program> {
             })
             .collect::<Vec<_>>();
 
-        let context = ClosingContext::default();
+        let context = self.enum_closing_context(
+            self.enums[id.index].key,
+            span.or(Some(
+                self.program
+                    .enum_definition(source)
+                    .expect("a planned enum retains its source definition")
+                    .name_span(),
+            )),
+        )?;
         let mut cases = Vec::with_capacity(source_cases.len());
         for (source, payload) in source_cases {
             let mut closed_payload = Vec::with_capacity(payload.len());
@@ -1896,6 +2156,35 @@ impl<'program> Planner<'program> {
         Ok(())
     }
 
+    /// Refines every reserved enum application by one shared least fixed point.
+    ///
+    /// Complete metadata closure runs first, so each nominal dependency is a
+    /// finite plan-owned node. The fixed point then starts with no inhabited
+    /// types and admits only types whose construction equation is satisfied.
+    /// This makes exact recursive cycles impossible without a base, while an
+    /// empty product remains an immediate construction. The published
+    /// Generic-LIR inventory remains an upper bound, so conservative planner
+    /// leaves cannot reintroduce a case already disproved upstream.
+    /// Recomputing all reserved applications together prevents the answer from
+    /// depending on which function or payload happened to reserve an instance
+    /// first.
+    fn refine_runtime_possible_enum_cases(&mut self) {
+        let expected = expected_runtime_possible_enum_cases(
+            self.program,
+            &self.terms,
+            &self.enums,
+            &self.structs,
+        );
+        assert_eq!(
+            expected.len(),
+            self.enums.len(),
+            "inhabitation refinement covers every reserved enum application",
+        );
+        for (enumeration, possible) in self.enums.iter_mut().zip(expected) {
+            enumeration.runtime_possible_cases = possible;
+        }
+    }
+
     /// Follows only payloads that can occur in a runtime enum value.
     fn close_enum_instance(
         &mut self,
@@ -1904,6 +2193,8 @@ impl<'program> Planner<'program> {
         lineage: &mut Vec<AggregateTemplate>,
     ) -> Result<(), MonomorphizationPlanningError> {
         self.close_enum_definition(id, span)?;
+        self.reserve_payload_type_identities(self.enums[id.index].key.type_, span)?;
+        self.refine_runtime_possible_enum_cases();
         if self.enums[id.index].runtime_reachability_closed {
             return Ok(());
         }
@@ -1942,7 +2233,6 @@ impl<'program> Planner<'program> {
             }
         }
         assert_eq!(lineage.pop(), Some(template));
-        self.reserve_payload_type_identities(self.enums[id.index].key.type_, span)?;
         self.enums[id.index].runtime_reachability_closed = true;
         Ok(())
     }
@@ -1955,6 +2245,9 @@ impl<'program> Planner<'program> {
             CanonicalSpecializationTermKind::Concrete(
                 CanonicalSpecializationValue::NominalEnumType(enumeration),
             ) => Some(*enumeration),
+            CanonicalSpecializationTermKind::Specialization { declaration, .. } => {
+                enum_source_for_generic_declaration(self.program, *declaration)
+            }
             _ => None,
         }
     }
@@ -3611,6 +3904,8 @@ impl MonomorphizationPlan {
                 }
             }
         }
+        let expected_runtime_possible_cases =
+            expected_runtime_possible_enum_cases(program, &self.terms, &self.enums, &self.structs);
         for (index, enumeration) in self.enums.iter().enumerate() {
             assert_eq!(
                 enumeration.id,
@@ -3623,14 +3918,19 @@ impl MonomorphizationPlan {
             let term = self
                 .term(enumeration.key.type_)
                 .expect("a planned enum key retains a plan-owned type term");
-            assert!(
-                matches!(
-                    term.kind(),
-                    CanonicalSpecializationTermKind::Concrete(
-                        CanonicalSpecializationValue::NominalEnumType(id)
-                    ) if *id == source.id()
-                ),
-                "a planned enum key denotes its exact source definition",
+            let closed_source = match term.kind() {
+                CanonicalSpecializationTermKind::Concrete(
+                    CanonicalSpecializationValue::NominalEnumType(id),
+                ) => Some(*id),
+                CanonicalSpecializationTermKind::Specialization { declaration, .. } => {
+                    enum_source_for_generic_declaration(program, *declaration)
+                }
+                _ => None,
+            };
+            assert_eq!(
+                closed_source,
+                Some(source.id()),
+                "a planned enum key denotes an exact application of its source definition",
             );
             assert_eq!(enumeration.cases().len(), source.cases().len());
             for (closed, source_case) in enumeration.cases().iter().zip(source.cases()) {
@@ -3653,8 +3953,8 @@ impl MonomorphizationPlan {
             }
             assert_eq!(
                 enumeration.runtime_possible_cases(),
-                source.runtime_possible_cases(),
-                "planning preserves the source-ordered runtime-possible subset",
+                expected_runtime_possible_cases[index],
+                "runtime-possible cases equal the exact source-bounded least-fixed-point result",
             );
             assert!(
                 enumeration.metadata_identity_closure_complete,
@@ -4379,6 +4679,125 @@ mod tests {
         assert_eq!(parent_arguments, child_arguments);
         assert_eq!(context.binders[&first_binder], parent_arguments[0]);
         assert_eq!(context.binders[&second_binder], child_arguments[0]);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "runtime-possible cases equal the exact source-bounded least-fixed-point result"
+    )]
+    fn publication_rejects_reordered_application_specific_enum_cases() {
+        let program = lower(
+            "enum Result<Value, Error> {\n\
+                 case Success(Value)\n\
+                 case Failure(Error)\n\
+             }\n\
+             func identity(value: Result<Int32, Bool>) -> Result<Int32, Bool> {\n\
+                 return value\n\
+             }\n",
+        );
+        let mut plan = plan_monomorphic_specializations(&program)
+            .expect("the exact Result application should plan");
+        let result = plan
+            .enums
+            .iter_mut()
+            .find(|enumeration| enumeration.runtime_possible_cases.len() == 2)
+            .expect("Result<Int32, Bool> should retain both source cases");
+
+        result.runtime_possible_cases.swap(0, 1);
+        plan.assert_structural_invariants(&program);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "runtime-possible cases equal the exact source-bounded least-fixed-point result"
+    )]
+    fn publication_rejects_deleted_application_specific_enum_cases() {
+        let program = lower(
+            "enum Result<Value, Error> {\n\
+                 case Success(Value)\n\
+                 case Failure(Error)\n\
+             }\n\
+             func identity(value: Result<Int32, Bool>) -> Result<Int32, Bool> {\n\
+                 return value\n\
+             }\n",
+        );
+        let mut plan = plan_monomorphic_specializations(&program)
+            .expect("the exact Result application should plan");
+        let result = plan
+            .enums
+            .iter_mut()
+            .find(|enumeration| enumeration.runtime_possible_cases.len() == 2)
+            .expect("Result<Int32, Bool> should retain both source cases");
+
+        result.runtime_possible_cases.pop();
+        plan.assert_structural_invariants(&program);
+    }
+
+    #[test]
+    fn source_disproved_case_cannot_supply_transitive_inhabitation_evidence() {
+        let program = lower(
+            "enum Impossible {}\n\
+             enum Seed {\n\
+                 case Rejected(Impossible)\n\
+             }\n\
+             struct Box<Value> { let value: Value }\n\
+             enum Dependent<Value> {\n\
+                 case Widened(Box<Value>)\n\
+             }\n\
+             func identity(value: Dependent<Seed>) -> Dependent<Seed> {\n\
+                 return value\n\
+             }\n",
+        );
+        let mut plan = plan_monomorphic_specializations(&program)
+            .expect("the source-disproved dependency graph should have finite metadata");
+        let seed_source = program
+            .enum_definitions()
+            .iter()
+            .find(|enumeration| {
+                enumeration
+                    .cases()
+                    .iter()
+                    .any(|case| case.name() == "Rejected")
+            })
+            .expect("the fixture retains the source-disproved Seed case")
+            .id();
+        let dependent_source = program
+            .enum_definitions()
+            .iter()
+            .find(|enumeration| {
+                enumeration
+                    .cases()
+                    .iter()
+                    .any(|case| case.name() == "Widened")
+            })
+            .expect("the fixture retains the generic dependent case")
+            .id();
+        let seed = plan
+            .enums
+            .iter_mut()
+            .find(|enumeration| enumeration.key.source == seed_source)
+            .expect("Seed metadata should be reserved through Dependent<Seed>");
+
+        // Make the rejected case look locally constructive. The equation must
+        // still exclude it by source identity before evidence can flow through
+        // Box<Seed> and into the generic Dependent<Seed> application.
+        seed.cases
+            .as_mut()
+            .expect("the planned Seed definition is complete")[0]
+            .payload
+            .clear();
+        let expected =
+            expected_runtime_possible_enum_cases(&program, &plan.terms, &plan.enums, &plan.structs);
+        let dependent_index = plan
+            .enums
+            .iter()
+            .position(|enumeration| enumeration.key.source == dependent_source)
+            .expect("Dependent<Seed> should have one reserved application");
+
+        assert!(
+            expected[dependent_index].is_empty(),
+            "a source-disproved case must not widen a dependent generic application",
+        );
     }
 
     fn generic_function_named<'program>(

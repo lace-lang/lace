@@ -1058,6 +1058,11 @@ pub(crate) fn materialize_type_specializations<'input>(
 }
 
 /// Fills one complete enum after all draft-owned enum IDs exist.
+///
+/// Source order controls presentation, while owner-qualified source IDs select
+/// each planned case and payload slot. Keeping those roles separate prevents a
+/// pruned application or an internal vector permutation from reinterpreting a
+/// payload type under the wrong source position.
 fn materialize_enum_definition(
     source: &GenericLIRProgram,
     instance: &crate::PlannedEnumInstance,
@@ -1071,17 +1076,23 @@ fn materialize_enum_definition(
     let cases = source_definition
         .cases()
         .iter()
-        .zip(instance.cases())
-        .map(|(case, closed)| {
-            assert_eq!(closed.source(), case.id());
+        .map(|case| {
+            let closed = instance
+                .cases()
+                .iter()
+                .find(|closed| closed.source() == case.id())
+                .expect("a planned enum closes every exact source case identity");
             assert_eq!(closed.payload().len(), case.payload().len());
             let id = TypeSpecializedEnumCaseID::new(id, case.id().ordinal());
             let payload = case
                 .payload()
                 .iter()
-                .zip(closed.payload())
-                .map(|(slot, closed_slot)| {
-                    assert_eq!(closed_slot.source(), slot.id());
+                .map(|slot| {
+                    let closed_slot = closed
+                        .payload()
+                        .iter()
+                        .find(|closed_slot| closed_slot.source() == slot.id())
+                        .expect("a planned enum case closes every exact source payload identity");
                     TypeSpecializedEnumPayloadSlot {
                         id: TypeSpecializedEnumPayloadSlotID::new(id, slot.id().ordinal()),
                         source: slot.id(),
