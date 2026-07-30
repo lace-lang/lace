@@ -15,20 +15,30 @@
 //! applicability, specificity, exhaustiveness, and unreachable-arm detection
 //! in one semantic operation while statement and expression arms retain their
 //! different body representations.
+//!
+//! The initial positional payload sub-patterns, `_` and `let <name>`, are
+//! irrefutable after an exact case tag matches, so they do not refine
+//! applicability or coverage beyond that case. Semantic checking instead joins
+//! each position to its declaration-owned payload slot. It plans that shape
+//! without local identities, then materializes immutable function-owned
+//! bindings immediately before traversing the corresponding arm body.
 
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
-use lace_syntax::{MatchArmPatternSyntax, MatchExpressionSyntax, MatchStatementSyntax};
+use lace_syntax::{
+    EnumCasePayloadSubpatternSyntax, MatchArmPatternSyntax, MatchExpressionSyntax,
+    MatchStatementSyntax,
+};
 
 use crate::{
     declaration_visibility::IndexedDeclarationAvailability,
     elaboration::{CheckedExpressionDraft, DeferredExpression, PrecheckedExpression},
     solver::{ActiveInferenceRoot, InferenceDraftOwner, SolvedInferenceRoot, SolverError},
-    CheckedTypeTerm, DeclContentKind, EnumCaseID, EnumCaseUseSiteInventory, EnumID,
-    FunctionBodyEnvironment, HIRBlock, HIRControlFlowSummary, HIRErrorExpression, HIRExpression,
-    NameLookup, SemanticChecker, TypeData,
+    CheckedTypeTerm, DeclContentKind, EnumCaseID, EnumCasePayloadSlotID, EnumCaseUseSiteInventory,
+    EnumID, FunctionBodyEnvironment, HIRBlock, HIRControlFlowSummary, HIRErrorExpression,
+    HIRExpression, HIRLocalBinding, LocalBindingMutability, NameLookup, SemanticChecker, TypeData,
 };
 
 /// Identifies one source-written arm within its owning HIR match.
@@ -53,14 +63,16 @@ impl HIRMatchArmIndex {
 }
 
 /// Semantic pattern retained by a checked narrow match arm.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HIRMatchPattern {
-    /// One exact owner-qualified enum case without payload destructuring.
+    /// One exact owner-qualified enum case and its positional payload shape.
     EnumCase {
         /// The stable semantic case tested by this pattern.
         case: EnumCaseID,
         /// The exact source extent of the written case pattern.
         span: Span,
+        /// One checked sub-pattern per exact declaration-owned payload slot.
+        payload: Box<[HIREnumCasePayloadPattern]>,
     },
     /// The general pattern denoted by either `case _` or `default`.
     Wildcard {
@@ -71,18 +83,122 @@ pub enum HIRMatchPattern {
 
 impl HIRMatchPattern {
     /// Returns the source extent of this checked pattern.
-    pub fn span(self) -> Span {
+    pub fn span(&self) -> Span {
         match self {
-            Self::EnumCase { span, .. } | Self::Wildcard { span } => span,
+            Self::EnumCase { span, .. } | Self::Wildcard { span } => *span,
         }
     }
 
     /// Returns the exact enum case tested by this pattern, when present.
-    pub fn enum_case(self) -> Option<EnumCaseID> {
+    pub fn enum_case(&self) -> Option<EnumCaseID> {
         match self {
-            Self::EnumCase { case, .. } => Some(case),
+            Self::EnumCase { case, .. } => Some(*case),
             Self::Wildcard { .. } => None,
         }
+    }
+
+    /// Returns exact positional payload patterns, or `None` for a general arm.
+    pub fn payload(&self) -> Option<&[HIREnumCasePayloadPattern]> {
+        match self {
+            Self::EnumCase { payload, .. } => Some(payload),
+            Self::Wildcard { .. } => None,
+        }
+    }
+
+    /// Iterates immutable locals introduced by positional binding sub-patterns.
+    pub fn introduced_locals(&self) -> impl Iterator<Item = &HIRLocalBinding> {
+        self.payload()
+            .into_iter()
+            .flatten()
+            .filter_map(HIREnumCasePayloadPattern::binding)
+    }
+}
+
+/// One exact payload slot and the positional action selected by source.
+///
+/// Keeping the slot identity on both variants prevents later lowering from
+/// reconstructing declaration order. A named variant additionally carries the
+/// complete function-owned local metadata needed to seed that arm's local
+/// environment; a wildcard remains explicit and consumes no local identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HIREnumCasePayloadPattern {
+    /// Extract this exact slot into one immutable arm-local binding.
+    Binding(Box<HIREnumCasePayloadBindingPattern>),
+    /// Match and deliberately ignore this exact slot.
+    Wildcard {
+        /// The declaration-owned slot ignored at this position.
+        slot: EnumCasePayloadSlotID,
+        /// The source wildcard extent.
+        span: Span,
+    },
+}
+
+impl HIREnumCasePayloadPattern {
+    /// Returns the exact declaration-owned payload position.
+    pub fn slot(&self) -> EnumCasePayloadSlotID {
+        match self {
+            Self::Binding(binding) => binding.slot(),
+            Self::Wildcard { slot, .. } => *slot,
+        }
+    }
+
+    /// Returns the introduced local only for a binding sub-pattern.
+    pub fn binding(&self) -> Option<&HIRLocalBinding> {
+        match self {
+            Self::Binding(binding) => Some(binding.binding()),
+            Self::Wildcard { .. } => None,
+        }
+    }
+
+    /// Returns the exact source sub-pattern extent.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Binding(binding) => binding.span(),
+            Self::Wildcard { span, .. } => *span,
+        }
+    }
+}
+
+/// Checked evidence joining one payload slot to its stable arm-local place.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIREnumCasePayloadBindingPattern {
+    slot: EnumCasePayloadSlotID,
+    span: Span,
+    binding: HIRLocalBinding,
+}
+
+impl HIREnumCasePayloadBindingPattern {
+    fn new(
+        slot: EnumCasePayloadSlotID,
+        span: Span,
+        expected_type: CheckedTypeTerm,
+        binding: HIRLocalBinding,
+    ) -> Self {
+        assert_eq!(
+            binding.stored_type(),
+            expected_type,
+            "a payload binding stores its exact declaration-slot type",
+        );
+        Self {
+            slot,
+            span,
+            binding,
+        }
+    }
+
+    /// Returns the exact declaration-owned payload position.
+    pub fn slot(&self) -> EnumCasePayloadSlotID {
+        self.slot
+    }
+
+    /// Returns the complete positional source extent.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the immutable function-owned local introduced by this slot.
+    pub fn binding(&self) -> &HIRLocalBinding {
+        &self.binding
     }
 }
 
@@ -230,8 +346,8 @@ impl HIRMatchStatementArm {
     }
 
     /// Returns the checked exact or general pattern.
-    pub fn pattern(&self) -> HIRMatchPattern {
-        self.pattern
+    pub fn pattern(&self) -> &HIRMatchPattern {
+        &self.pattern
     }
 
     /// Returns the checked statement sequence executed by this arm.
@@ -329,8 +445,8 @@ impl HIRMatchExpressionArm {
     }
 
     /// Returns the checked exact or general pattern.
-    pub fn pattern(&self) -> HIRMatchPattern {
-        self.pattern
+    pub fn pattern(&self) -> &HIRMatchPattern {
+        &self.pattern
     }
 
     /// Returns the checked value produced by this arm.
@@ -409,8 +525,40 @@ fn assert_arm_index_order<Arm>(arms: &[Arm], arm_index: impl Fn(&Arm) -> HIRMatc
 
 /// Shared checked pattern and selection result before arm bodies diverge.
 struct PlannedMatch {
-    patterns: Vec<HIRMatchPattern>,
+    patterns: Vec<ResolvedMatchPattern>,
     decision: HIRMatchDecisionPlan,
+}
+
+/// Checked case/slot shape before function-local identities are allocated.
+///
+/// Coverage must resolve every arm before any body is checked, but local
+/// ordinals follow source traversal through each arm and its body. Retaining
+/// this identity-free intermediate form lets those requirements coexist:
+/// planning is order-independent, while materialization occurs immediately
+/// before the corresponding arm body or expression.
+enum ResolvedMatchPattern {
+    EnumCase {
+        case: EnumCaseID,
+        span: Span,
+        payload: Box<[ResolvedEnumCasePayloadPattern]>,
+    },
+    Wildcard {
+        span: Span,
+    },
+}
+
+enum ResolvedEnumCasePayloadPattern {
+    Binding {
+        slot: EnumCasePayloadSlotID,
+        span: Span,
+        name: String,
+        name_span: Span,
+        checked_type: CheckedTypeTerm,
+    },
+    Wildcard {
+        slot: EnumCasePayloadSlotID,
+        span: Span,
+    },
 }
 
 /// First source arm selected for one semantic pattern.
@@ -426,7 +574,7 @@ struct MatchPatternSelection {
 /// giving duplicate diagnostics stable provenance, that invariant means the
 /// canonical decision plan cannot accidentally grant later arms priority.
 struct ResolvedMatchPatterns {
-    patterns: Vec<HIRMatchPattern>,
+    patterns: Vec<ResolvedMatchPattern>,
     exact: HashMap<EnumCaseID, MatchPatternSelection>,
     fallback: Option<MatchPatternSelection>,
 }
@@ -436,7 +584,7 @@ struct ResolvedMatchPatterns {
 enum MatchCoverage {
     Exhaustive,
     Missing {
-        visible_cases: Vec<EnumCaseID>,
+        visible_potentially_inhabited_cases: Vec<EnumCaseID>,
         has_opaque_remainder: bool,
     },
     RedundantFallback,
@@ -448,24 +596,28 @@ fn analyze_match_coverage(
     exact_cases: &HashSet<EnumCaseID>,
     has_fallback: bool,
 ) -> MatchCoverage {
-    let visible_cases = inventory
-        .visible_cases()
+    let visible_potentially_inhabited_cases = inventory
+        .visible_potentially_inhabited_cases()
         .iter()
         .copied()
         .filter(|case| !exact_cases.contains(case))
         .collect::<Vec<_>>();
     if has_fallback {
-        if visible_cases.is_empty() && !inventory.has_additional_inhabited_cases() {
+        if visible_potentially_inhabited_cases.is_empty()
+            && !inventory.has_additional_potentially_inhabited_cases()
+        {
             MatchCoverage::RedundantFallback
         } else {
             MatchCoverage::Exhaustive
         }
-    } else if visible_cases.is_empty() && !inventory.has_additional_inhabited_cases() {
+    } else if visible_potentially_inhabited_cases.is_empty()
+        && !inventory.has_additional_potentially_inhabited_cases()
+    {
         MatchCoverage::Exhaustive
     } else {
         MatchCoverage::Missing {
-            visible_cases,
-            has_opaque_remainder: inventory.has_additional_inhabited_cases(),
+            visible_potentially_inhabited_cases,
+            has_opaque_remainder: inventory.has_additional_potentially_inhabited_cases(),
         }
     }
 }
@@ -487,6 +639,74 @@ fn assemble_match_decision(enumeration: EnumID, resolved: ResolvedMatchPatterns)
     PlannedMatch {
         patterns: resolved.patterns,
         decision,
+    }
+}
+
+impl ResolvedMatchPattern {
+    /// Allocates pattern locals at the exact source-traversal boundary.
+    fn materialize(
+        self,
+        identities: &crate::local_scope::LocalBindingIdentityAllocator,
+    ) -> HIRMatchPattern {
+        match self {
+            Self::Wildcard { span } => HIRMatchPattern::Wildcard { span },
+            Self::EnumCase {
+                case,
+                span,
+                payload,
+            } => {
+                let payload = payload
+                    .into_vec()
+                    .into_iter()
+                    .map(|payload| match payload {
+                        ResolvedEnumCasePayloadPattern::Wildcard { slot, span } => {
+                            HIREnumCasePayloadPattern::Wildcard { slot, span }
+                        }
+                        ResolvedEnumCasePayloadPattern::Binding {
+                            slot,
+                            span,
+                            name,
+                            name_span,
+                            checked_type,
+                        } => {
+                            let reserved = identities.reserve(name, name_span);
+                            let binding = HIRLocalBinding::new(
+                                reserved,
+                                span,
+                                checked_type,
+                                LocalBindingMutability::Immutable,
+                            );
+                            HIREnumCasePayloadPattern::Binding(Box::new(
+                                HIREnumCasePayloadBindingPattern::new(
+                                    slot,
+                                    span,
+                                    checked_type,
+                                    binding,
+                                ),
+                            ))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                for (ordinal, subpattern) in payload.iter().enumerate() {
+                    assert_eq!(
+                        subpattern.slot().case(),
+                        case,
+                        "a checked case pattern retains only slots owned by that exact case",
+                    );
+                    assert_eq!(
+                        subpattern.slot().ordinal(),
+                        ordinal,
+                        "a checked case pattern retains the declaration's positional slot order",
+                    );
+                }
+                HIRMatchPattern::EnumCase {
+                    case,
+                    span,
+                    payload,
+                }
+            }
+        }
     }
 }
 
@@ -619,10 +839,18 @@ impl SemanticChecker<'_> {
         let mut arms = Vec::with_capacity(statement.arms().len());
         let mut every_body_is_valid = true;
         for (arm, pattern) in statement.arms().iter().zip(planned.patterns) {
+            let pattern = pattern.materialize(
+                environment
+                    .local_binding_identities
+                    .expect("a function match owns one local identity stream"),
+            );
             let body = self.check_nested_statement_sequence(
                 statement_root,
-                code_block_index,
-                arm.body(),
+                crate::MatchArmStatementInput {
+                    code_block_index,
+                    body: arm.body(),
+                    pattern: &pattern,
+                },
                 return_type,
                 environment,
                 sequence,
@@ -671,16 +899,26 @@ impl SemanticChecker<'_> {
         ) else {
             return self.error_match_expression(expression.span());
         };
-        let arms = expression
-            .arms()
-            .iter()
-            .zip(planned.patterns)
-            .map(|(arm, pattern)| DeferredMatchExpressionArm {
+        let mut arms = Vec::with_capacity(expression.arms().len());
+        for (arm, pattern) in expression.arms().iter().zip(planned.patterns) {
+            let pattern = pattern.materialize(
+                environment
+                    .local_binding_identities
+                    .expect("a function match owns one local identity stream"),
+            );
+            let scope = crate::MatchPatternBindingScope {
+                pattern: &pattern,
+                parent: environment.match_pattern_bindings,
+            };
+            let arm_environment = environment.with_match_pattern_bindings(&scope);
+            let arm_expression =
+                self.precheck_expression(inference_root, arm.expression(), &arm_environment);
+            arms.push(DeferredMatchExpressionArm {
                 span: arm.span(),
                 pattern,
-                expression: self.precheck_expression(inference_root, arm.expression(), environment),
-            })
-            .collect();
+                expression: arm_expression,
+            });
+        }
 
         PrecheckedExpression::Deferred(DeferredExpression::Match(Box::new(
             DeferredMatchExpression {
@@ -880,10 +1118,35 @@ impl SemanticChecker<'_> {
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<PlannedMatch> {
         let source_patterns = source_patterns.into_iter().collect::<Vec<_>>();
+
+        // One fixed-point analysis classifies the complete private inventory.
+        // Reusing this opaque set for exact-arm diagnostics and the later
+        // visibility projection prevents repeated traversal while keeping
+        // hidden identities inside the planner.
+        let potentially_inhabited_cases = {
+            let inhabitation = crate::inhabitation::InhabitationAnalysis::new(
+                &self.types,
+                &self.enums,
+                &self.structs,
+                &self.semantic_database,
+            );
+            self.enums
+                .definition(enumeration)
+                .expect("a match scrutinee retains one local enum")
+                .cases()
+                .iter()
+                .filter_map(|case| {
+                    inhabitation
+                        .enum_case_may_be_inhabited(case.id())
+                        .then_some(case.id())
+                })
+                .collect::<HashSet<_>>()
+        };
         let resolved = self.resolve_match_patterns(
             inference_root,
             &source_patterns,
             enumeration,
+            &potentially_inhabited_cases,
             environment,
         )?;
 
@@ -893,7 +1156,9 @@ impl SemanticChecker<'_> {
         let inventory = {
             let visibility = IndexedDeclarationAvailability::new(&self.declarations);
             self.enums
-                .case_use_site_inventory(enumeration, &visibility)
+                .potentially_inhabited_case_use_site_inventory(enumeration, &visibility, |case| {
+                    potentially_inhabited_cases.contains(&case)
+                })
                 .expect("a match scrutinee retains one visible local enum")
         };
         if !self.require_visibility_safe_match_coverage(
@@ -920,6 +1185,7 @@ impl SemanticChecker<'_> {
         inference_root: &ActiveInferenceRoot,
         source_patterns: &[&MatchArmPatternSyntax],
         enumeration: EnumID,
+        potentially_inhabited_cases: &HashSet<EnumCaseID>,
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<ResolvedMatchPatterns> {
         let mut patterns = Vec::with_capacity(source_patterns.len());
@@ -954,7 +1220,7 @@ impl SemanticChecker<'_> {
                             span: pattern.span(),
                         });
                     }
-                    patterns.push(HIRMatchPattern::Wildcard { span: token.span() });
+                    patterns.push(ResolvedMatchPattern::Wildcard { span: token.span() });
                 }
                 MatchArmPatternSyntax::EnumCase(case_pattern) => {
                     let Some(case) = self.resolve_match_enum_case(
@@ -963,6 +1229,35 @@ impl SemanticChecker<'_> {
                         enumeration,
                         environment,
                     ) else {
+                        valid = false;
+                        continue;
+                    };
+                    if !potentially_inhabited_cases.contains(&case) {
+                        let owner = self
+                            .enums
+                            .definition(case.owner())
+                            .expect("a resolved pattern case retains its owner");
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                "unreachable match arm",
+                                Label::new(
+                                    case_pattern.span(),
+                                    format!(
+                                        "case `{}.{}` has an uninhabited payload",
+                                        owner.name(),
+                                        case_pattern.case_name().text(),
+                                    ),
+                                ),
+                            ),
+                        );
+                        valid = false;
+                        continue;
+                    }
+                    let Some(payload) =
+                        self.resolve_match_payload_pattern(inference_root, case_pattern, case)
+                    else {
                         valid = false;
                         continue;
                     };
@@ -1002,9 +1297,10 @@ impl SemanticChecker<'_> {
                             valid = false;
                         }
                     }
-                    patterns.push(HIRMatchPattern::EnumCase {
+                    patterns.push(ResolvedMatchPattern::EnumCase {
                         case,
                         span: case_pattern.span(),
+                        payload,
                     });
                 }
             }
@@ -1018,6 +1314,98 @@ impl SemanticChecker<'_> {
             exact,
             fallback,
         })
+    }
+
+    /// Checks one positional payload pattern against the case's exact slots.
+    ///
+    /// Arity is settled before any local identity is reserved. A successful
+    /// traversal then joins each source position to the declaration-owned slot
+    /// at that ordinal. The identity-free result is materialized immediately
+    /// before its arm body, preserving function traversal order without making
+    /// names visible while sibling patterns are planned.
+    fn resolve_match_payload_pattern(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        pattern: &lace_syntax::EnumCasePatternSyntax,
+        case: EnumCaseID,
+    ) -> Option<Box<[ResolvedEnumCasePayloadPattern]>> {
+        let signature = self.query_enum_signature(Some(inference_root), case.owner());
+        let slots = signature
+            .payload_for_case(case)
+            .expect("a resolved case belongs to its checked enum signature");
+        let source = pattern
+            .payload()
+            .map_or(&[][..], |payload| payload.subpatterns());
+        if source.len() != slots.len() {
+            let case_name = self
+                .enums
+                .case(case)
+                .expect("a resolved pattern case belongs to its enum")
+                .name();
+            let provided = source.len();
+            let expected = slots.len();
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "enum case pattern `.{case_name}` expects {expected} payload positions, but {provided} were provided"
+                    ),
+                    Label::new(pattern.span(), "this pattern has the wrong payload arity"),
+                )
+                .with_secondary_label(Label::new(
+                    self.enums
+                        .case(case)
+                        .expect("a resolved pattern case belongs to its enum")
+                        .name_span(),
+                    "case declared here",
+                )),
+            );
+            return None;
+        }
+
+        let mut first_names = HashMap::<String, Span>::new();
+        let mut checked = Vec::with_capacity(slots.len());
+        let mut valid = true;
+        for (source, slot) in source.iter().zip(slots) {
+            match source {
+                EnumCasePayloadSubpatternSyntax::Wildcard(wildcard) => {
+                    checked.push(ResolvedEnumCasePayloadPattern::Wildcard {
+                        slot: slot.id(),
+                        span: wildcard.span(),
+                    });
+                }
+                EnumCasePayloadSubpatternSyntax::Binding(binding) => {
+                    let name = binding.name().text().to_owned();
+                    if let Some(first_span) = first_names.get(&name) {
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                format!("duplicate match-pattern binding `{name}`"),
+                                Label::new(
+                                    binding.name().span(),
+                                    "this name is already bound by the same case pattern",
+                                ),
+                            )
+                            .with_secondary_label(Label::new(*first_span, "first bound here")),
+                        );
+                        valid = false;
+                    } else {
+                        first_names.insert(name.clone(), binding.name().span());
+                    }
+                    checked.push(ResolvedEnumCasePayloadPattern::Binding {
+                        slot: slot.id(),
+                        span: binding.span(),
+                        name,
+                        name_span: binding.name().span(),
+                        checked_type: slot.checked_type(),
+                    });
+                }
+            }
+        }
+
+        valid.then(|| checked.into_boxed_slice())
     }
 
     /// Accepts coverage or emits a diagnostic using only use-site-visible cases.
@@ -1038,7 +1426,7 @@ impl SemanticChecker<'_> {
         match analyze_match_coverage(inventory, &exact_cases, resolved.fallback.is_some()) {
             MatchCoverage::Exhaustive => {}
             MatchCoverage::Missing {
-                visible_cases,
+                visible_potentially_inhabited_cases,
                 has_opaque_remainder,
             } => {
                 let owner_name = self
@@ -1056,7 +1444,7 @@ impl SemanticChecker<'_> {
                         ),
                     ),
                 );
-                for case in visible_cases {
+                for case in visible_potentially_inhabited_cases {
                     let case = self
                         .enums
                         .case(case)
@@ -1066,7 +1454,7 @@ impl SemanticChecker<'_> {
                 }
                 if has_opaque_remainder {
                     diagnostic = diagnostic.with_note(
-                        "additional inhabited cases are not visible here; add a general arm",
+                        "additional potentially inhabited cases are not visible here; add a general arm",
                     );
                 }
                 self.emit_inference_diagnostic(inference_root, diagnostic);
@@ -1302,7 +1690,7 @@ mod tests {
         assert_eq!(
             analyze_match_coverage(&inventory, &exact_cases, false),
             MatchCoverage::Missing {
-                visible_cases: Vec::new(),
+                visible_potentially_inhabited_cases: Vec::new(),
                 has_opaque_remainder: true,
             }
         );

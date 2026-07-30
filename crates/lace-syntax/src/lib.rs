@@ -2838,7 +2838,7 @@ impl MatchArmHeadSyntax {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MatchArmPatternSyntax {
     /// An exact case of the scrutinee's nominal enum.
-    EnumCase(EnumCasePatternSyntax),
+    EnumCase(Box<EnumCasePatternSyntax>),
     /// The explicit `case _` general pattern.
     Wildcard(SyntaxToken),
     /// The `default` sugar for a wildcard arm.
@@ -2855,13 +2855,14 @@ impl MatchArmPatternSyntax {
     }
 }
 
-/// A payload-free enum-case pattern, optionally qualified by its owner.
+/// One exact enum-case pattern, optionally qualified by its owner.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumCasePatternSyntax {
     span: Span,
     qualification: Option<IdentifierExpressionSyntax>,
     dot: SyntaxToken,
     case_name: SyntaxToken,
+    payload: Option<EnumCasePayloadPatternSyntax>,
 }
 
 impl EnumCasePatternSyntax {
@@ -2883,6 +2884,92 @@ impl EnumCasePatternSyntax {
     /// Returns the owner-local case spelling.
     pub fn case_name(&self) -> &SyntaxToken {
         &self.case_name
+    }
+
+    /// Returns the positional payload pattern when one was written.
+    pub fn payload(&self) -> Option<&EnumCasePayloadPatternSyntax> {
+        self.payload.as_ref()
+    }
+}
+
+/// Source-faithful punctuation and sub-patterns for one enum-case payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnumCasePayloadPatternSyntax {
+    span: Span,
+    left_parenthesis: SyntaxToken,
+    subpatterns: Vec<EnumCasePayloadSubpatternSyntax>,
+    comma_tokens: Vec<SyntaxToken>,
+    right_parenthesis: SyntaxToken,
+}
+
+impl EnumCasePayloadPatternSyntax {
+    /// Returns the complete parenthesized source extent.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening parenthesis.
+    pub fn left_parenthesis(&self) -> &SyntaxToken {
+        &self.left_parenthesis
+    }
+
+    /// Returns payload sub-patterns in positional order.
+    pub fn subpatterns(&self) -> &[EnumCasePayloadSubpatternSyntax] {
+        &self.subpatterns
+    }
+
+    /// Returns separators in source order.
+    pub fn comma_tokens(&self) -> &[SyntaxToken] {
+        &self.comma_tokens
+    }
+
+    /// Returns the closing parenthesis.
+    pub fn right_parenthesis(&self) -> &SyntaxToken {
+        &self.right_parenthesis
+    }
+}
+
+/// One payload position in the initial positional enum-pattern subset.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EnumCasePayloadSubpatternSyntax {
+    /// `let <identifier>` introduces one immutable arm-local binding.
+    Binding(EnumCasePayloadBindingPatternSyntax),
+    /// `_` explicitly ignores the payload position.
+    Wildcard(SyntaxToken),
+}
+
+impl EnumCasePayloadSubpatternSyntax {
+    /// Returns the complete source extent of this positional sub-pattern.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Binding(binding) => binding.span(),
+            Self::Wildcard(wildcard) => wildcard.span(),
+        }
+    }
+}
+
+/// Source evidence for one `let <identifier>` payload binding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnumCasePayloadBindingPatternSyntax {
+    span: Span,
+    let_token: SyntaxToken,
+    name: SyntaxToken,
+}
+
+impl EnumCasePayloadBindingPatternSyntax {
+    /// Returns the complete `let <identifier>` source extent.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `let` introducer.
+    pub fn let_token(&self) -> &SyntaxToken {
+        &self.let_token
+    }
+
+    /// Returns the introduced arm-local spelling.
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
     }
 }
 
@@ -6924,30 +7011,29 @@ impl<'code> Parser<'code> {
             } else {
                 None
             };
-            let dot = self.expect_token_kind(
-                TokenKind::Dot,
-                "`.` before a payload-free enum case pattern",
-            )?;
+            let dot = self.expect_token_kind(TokenKind::Dot, "`.` before an enum case pattern")?;
             let case_name = self.expect_user_defined_name("enum case pattern name")?;
-            if self.current_token_kind() == Some(&TokenKind::LeftParenthesis)
+            let payload = if self.current_token_kind() == Some(&TokenKind::LeftParenthesis)
                 && !self.current_token_starts_line()
             {
-                return Err(self.error_at_current(
-                    "enum case payload patterns are not implemented yet",
-                    "match this payload-free case without parameters",
-                ));
-            }
-            MatchArmPatternSyntax::EnumCase(EnumCasePatternSyntax {
+                Some(self.parse_enum_case_payload_pattern()?)
+            } else {
+                None
+            };
+            MatchArmPatternSyntax::EnumCase(Box::new(EnumCasePatternSyntax {
                 span: span_between(
                     qualification
                         .as_ref()
                         .map_or_else(|| dot.span(), IdentifierExpressionSyntax::span),
-                    case_name.span(),
+                    payload
+                        .as_ref()
+                        .map_or_else(|| case_name.span(), EnumCasePayloadPatternSyntax::span),
                 ),
                 qualification,
                 dot,
                 case_name,
-            })
+                payload,
+            }))
         };
 
         if self.current_token_is_contextual_identifier("where") {
@@ -6962,6 +7048,82 @@ impl<'code> Parser<'code> {
             case_token: Some(case_token),
             pattern,
             colon,
+        })
+    }
+
+    /// Parses the deliberately narrow positional payload-pattern surface.
+    ///
+    /// Enum declaration labels are construction vocabulary, not destructuring
+    /// properties. Accepting only `let <identifier>` and `_` here keeps that
+    /// distinction grammatical and leaves richer recursive patterns for a
+    /// later, explicit expansion of the match subset.
+    fn parse_enum_case_payload_pattern(
+        &mut self,
+    ) -> Result<EnumCasePayloadPatternSyntax, ParseError> {
+        let left_parenthesis =
+            self.expect_token_kind(TokenKind::LeftParenthesis, "opening payload parenthesis")?;
+        if self.current_token_kind() == Some(&TokenKind::RightParenthesis) {
+            return Err(self.error_at_span(
+                left_parenthesis.span(),
+                "payload-free enum case patterns omit parentheses",
+                "remove this empty payload clause",
+            ));
+        }
+
+        let mut subpatterns = Vec::new();
+        let mut comma_tokens = Vec::new();
+        loop {
+            let subpattern = if self.current_token_kind() == Some(&TokenKind::Wildcard) {
+                EnumCasePayloadSubpatternSyntax::Wildcard(self.consume_current_token()?)
+            } else if self.current_token_is_contextual_identifier("let") {
+                let let_token = self.consume_current_token()?;
+                if self.current_token_kind() == Some(&TokenKind::Wildcard) {
+                    return Err(self.error_at_current(
+                        "`let` payload sub-pattern must introduce a name",
+                        "write `_` directly to ignore this payload position",
+                    ));
+                }
+                let name = self.expect_user_defined_name("enum payload binding name")?;
+                EnumCasePayloadSubpatternSyntax::Binding(EnumCasePayloadBindingPatternSyntax {
+                    span: span_between(let_token.span(), name.span()),
+                    let_token,
+                    name,
+                })
+            } else if self.current_token_kind() == Some(&TokenKind::Identifier)
+                && self.next_token_kind() == Some(&TokenKind::Colon)
+            {
+                return Err(self.error_at_current(
+                    "enum case payload patterns are positional",
+                    "remove this declaration-site label",
+                ));
+            } else {
+                return Err(self.error_at_current(
+                    "enum payload sub-pattern must be `let <name>` or `_`",
+                    "introduce an arm-local name with `let`, or ignore this position with `_`",
+                ));
+            };
+            subpatterns.push(subpattern);
+
+            if self.current_token_kind() != Some(&TokenKind::Comma) {
+                break;
+            }
+            comma_tokens.push(self.consume_current_token()?);
+            if self.current_token_kind() == Some(&TokenKind::RightParenthesis) {
+                return Err(self.error_at_current(
+                    "trailing commas are not accepted in enum payload patterns",
+                    "remove this trailing comma",
+                ));
+            }
+        }
+
+        let right_parenthesis =
+            self.expect_token_kind(TokenKind::RightParenthesis, "closing payload parenthesis")?;
+        Ok(EnumCasePayloadPatternSyntax {
+            span: span_between(left_parenthesis.span(), right_parenthesis.span()),
+            left_parenthesis,
+            subpatterns,
+            comma_tokens,
+            right_parenthesis,
         })
     }
 

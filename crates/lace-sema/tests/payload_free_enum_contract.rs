@@ -230,8 +230,11 @@ fn a_use_site_inventory_hides_case_details_behind_one_opaque_fact() {
         .expect("the enum should form one use-site case inventory");
 
     assert_eq!(inventory.enum_id(), direction.id());
-    assert_eq!(inventory.visible_cases(), [north.id()]);
-    assert!(inventory.has_additional_inhabited_cases());
+    assert_eq!(
+        inventory.visible_potentially_inhabited_cases(),
+        [north.id()]
+    );
+    assert!(inventory.has_additional_potentially_inhabited_cases());
     assert_eq!(
         checked
             .enums()
@@ -246,8 +249,12 @@ fn a_use_site_inventory_hides_case_details_behind_one_opaque_fact() {
             .expect("the enum owner should be local"),
         None,
     );
-    assert!(!inventory.visible_cases().contains(&south.id()));
-    assert!(!inventory.visible_cases().contains(&east.id()));
+    assert!(!inventory
+        .visible_potentially_inhabited_cases()
+        .contains(&south.id()));
+    assert!(!inventory
+        .visible_potentially_inhabited_cases()
+        .contains(&east.id()));
 }
 
 #[test]
@@ -910,7 +917,7 @@ fn returned_match_expression(function: &HIRFunction) -> &lace_sema::HIRMatchExpr
 fn selected_statement_pattern(
     statement: &lace_sema::HIRMatchStatement,
     case: lace_sema::EnumCaseID,
-) -> HIRMatchPattern {
+) -> &HIRMatchPattern {
     let selected = statement
         .decision()
         .selected_arm(case)
@@ -921,7 +928,7 @@ fn selected_statement_pattern(
 fn selected_expression_pattern(
     expression: &lace_sema::HIRMatchExpression,
     case: lace_sema::EnumCaseID,
-) -> HIRMatchPattern {
+) -> &HIRMatchPattern {
     let selected = expression
         .decision()
         .selected_arm(case)

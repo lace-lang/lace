@@ -108,6 +108,19 @@ positional-only. Declaration-site construction labels are not repeated or
 accepted in a pattern, and names introduced by `let` sub-patterns are
 independent of those labels.
 
+The initial executable subset admits exactly two payload sub-patterns: `_`
+discards the value in that position, while `let <identifier>` introduces one
+immutable arm-local binding with the declared payload-slot type. The number of
+sub-patterns must exactly equal the case's payload arity. Parenthesized payload
+syntax is not accepted for a payload-free case.
+
+Every name introduced by one case pattern must be distinct. Those names enter
+scope together only in that arm's statement sequence or result expression.
+They may refer neither to one another from the pattern nor escape to a sibling
+arm or the continuation after a statement match. Each arm remains a nested
+lexical scope, so an arm binding may shadow an outer local while ordinary outer
+locals remain visible within the arm.
+
 Enum case patterns are refutable and therefore belong in matching contexts,
 most commonly using [implicit member syntax](#implicit-member-patterns).
 Labeled constructor patterns for structs and records remain a separate,

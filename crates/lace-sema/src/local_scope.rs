@@ -36,7 +36,7 @@
 //! failure, while inferred failures remain error-typed. Solver-owned drafts
 //! never cross that publication boundary.
 
-use std::collections::VecDeque;
+use std::{cell::Cell, collections::VecDeque};
 
 use lace_source::Span;
 
@@ -86,6 +86,47 @@ pub(super) struct ReservedLocalBinding {
     pub(super) id: LocalBindingID,
     pub(super) name: String,
     pub(super) name_span: Span,
+}
+
+/// Function-wide allocator for stable local-binding identities.
+///
+/// Lexical frames answer where a name is visible; this allocator answers which
+/// durable local a successful introduction denotes. Keeping those concerns
+/// separate lets statement-arm frames and expression-arm pattern scopes share
+/// one source-order identity stream without making expression prechecking
+/// mutate sequential visibility state. The cell is deliberately limited to a
+/// monotonic ordinal: no name or type meaning is hidden behind interior
+/// mutability.
+#[derive(Debug)]
+pub(super) struct LocalBindingIdentityAllocator {
+    owner: DeclRef,
+    next_ordinal: Cell<usize>,
+}
+
+impl LocalBindingIdentityAllocator {
+    /// Begins one function-owned identity stream.
+    pub(super) fn new(owner: DeclRef) -> Self {
+        Self {
+            owner,
+            next_ordinal: Cell::new(0),
+        }
+    }
+
+    /// Reserves one durable identity without publishing lexical meaning.
+    pub(super) fn reserve(&self, name: impl Into<String>, name_span: Span) -> ReservedLocalBinding {
+        let ordinal = self.next_ordinal.get();
+        self.next_ordinal.set(ordinal + 1);
+        ReservedLocalBinding {
+            id: LocalBindingID::new(self.owner, ordinal),
+            name: name.into(),
+            name_span,
+        }
+    }
+
+    /// Returns the function declaration that owns every reserved identity.
+    pub(super) fn owner(&self) -> DeclRef {
+        self.owner
+    }
 }
 
 /// One reached introduction while its statement inference root is open.
@@ -212,7 +253,6 @@ impl SequentialLocalScope {
 #[derive(Debug)]
 pub(super) struct LocalBindingEnvironment {
     owner: DeclRef,
-    next_ordinal: usize,
     scopes: Vec<SequentialLocalScope>,
 }
 
@@ -221,7 +261,6 @@ impl LocalBindingEnvironment {
     pub(super) fn new(owner: DeclRef, future: Vec<FutureLocalBinding>) -> Self {
         Self {
             owner,
-            next_ordinal: 0,
             scopes: vec![SequentialLocalScope::new(future)],
         }
     }
@@ -273,11 +312,14 @@ impl LocalBindingEnvironment {
     pub(super) fn begin_introductions(
         &mut self,
         bindings: impl IntoIterator<Item = (String, Span)>,
+        identities: &LocalBindingIdentityAllocator,
     ) -> Vec<LocalBindingIntroduction> {
         let bindings = bindings.into_iter().collect::<Vec<_>>();
-        let owner = self.owner;
-        let first_ordinal = self.next_ordinal;
-        self.next_ordinal += bindings.len();
+        assert_eq!(
+            identities.owner(),
+            self.owner,
+            "one function-local scope and identity stream must share an owner",
+        );
         let scope = self.current_scope_mut();
         let mut introductions: Vec<LocalBindingIntroduction> = Vec::with_capacity(bindings.len());
 
@@ -308,11 +350,7 @@ impl LocalBindingEnvironment {
                         .find(|introduction| introduction.reserved.name == name)
                         .map(|introduction| introduction.reserved.name_span)
                 });
-            let reserved = ReservedLocalBinding {
-                id: LocalBindingID::new(owner, first_ordinal + introductions.len()),
-                name,
-                name_span,
-            };
+            let reserved = identities.reserve(name, name_span);
             introductions.push(LocalBindingIntroduction {
                 reserved,
                 future,
@@ -321,6 +359,31 @@ impl LocalBindingEnvironment {
         }
 
         introductions
+    }
+
+    /// Publishes an already-checked match-pattern local in the current arm.
+    ///
+    /// Pattern checking reserves identities before an arm body is entered so
+    /// expression and statement matches use one representation. A statement
+    /// arm then installs those immutable locals at the front of its fresh
+    /// sequential frame. Body declarations consequently diagnose duplicate
+    /// names against pattern binders, while leaving the frame discards both.
+    pub(super) fn publish_match_pattern_binding(&mut self, binding: HIRLocalBinding) {
+        assert_eq!(
+            binding.id().owner(),
+            self.owner,
+            "a match-pattern binding belongs to its enclosing function",
+        );
+        assert!(
+            self.current_scope()
+                .active
+                .iter()
+                .all(|active| active.name() != binding.name()),
+            "semantic pattern checking rejects duplicate arm bindings before publication",
+        );
+        self.current_scope_mut()
+            .active
+            .push(ActiveLocalBinding::Checked(binding));
     }
 
     /// Publishes one fully checked, unique binding to subsequent statements.

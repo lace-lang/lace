@@ -10,8 +10,8 @@ use lace_literate::{DocumentCodeBlock, TokenRange};
 use lace_source::{BytePosition, SourceManager};
 use lace_syntax::{
     parse_resolved_enum_body_scrap_reference, DeclarationSyntax, EnumBodyElementSyntax,
-    EnumCaseDeclarationSyntax, ExpressionSyntax, MatchArmPatternSyntax, MatchArmSyntax,
-    ModuleSyntax, StatementSyntax,
+    EnumCaseDeclarationSyntax, EnumCasePayloadSubpatternSyntax, ExpressionSyntax,
+    MatchArmPatternSyntax, MatchArmSyntax, ModuleSyntax, StatementSyntax,
 };
 
 #[test]
@@ -306,6 +306,58 @@ fn statement_matches_preserve_direct_case_and_general_arm_forms() {
 }
 
 #[test]
+fn enum_case_payload_patterns_preserve_positional_binding_and_wildcard_spelling() {
+    let module = parse_module(
+        "func inspect(shape: Shape) -> Int32 {\n\
+             match shape {\n\
+             case Shape.Rectangle(let width, _): return width\n\
+             case .Circle(let radius): return radius\n\
+             }\n\
+         }\n",
+    );
+    let [StatementSyntax::Match(statement)] = only_function(&module).body().statements() else {
+        panic!("the function should contain one match statement");
+    };
+    let [rectangle, circle] = statement.arms() else {
+        panic!("the match should retain both payload patterns");
+    };
+
+    let MatchArmPatternSyntax::EnumCase(rectangle) = rectangle.pattern() else {
+        panic!("Rectangle should remain an exact case pattern");
+    };
+    let payload = rectangle
+        .payload()
+        .expect("Rectangle should retain its positional payload clause");
+    assert_eq!(payload.left_parenthesis().text(), "(");
+    assert_eq!(payload.right_parenthesis().text(), ")");
+    assert_eq!(payload.comma_tokens()[0].text(), ",");
+    let [width, height] = payload.subpatterns() else {
+        panic!("Rectangle should retain both positional subpatterns");
+    };
+    let EnumCasePayloadSubpatternSyntax::Binding(width) = width else {
+        panic!("the first slot should retain its explicit binding form");
+    };
+    assert_eq!(width.let_token().text(), "let");
+    assert_eq!(width.name().text(), "width");
+    let EnumCasePayloadSubpatternSyntax::Wildcard(height) = height else {
+        panic!("the second slot should retain its wildcard");
+    };
+    assert_eq!(height.text(), "_");
+
+    let MatchArmPatternSyntax::EnumCase(circle) = circle.pattern() else {
+        panic!("Circle should remain an exact case pattern");
+    };
+    assert_eq!(
+        circle
+            .payload()
+            .expect("Circle should retain its payload")
+            .subpatterns()
+            .len(),
+        1,
+    );
+}
+
+#[test]
 fn match_expressions_keep_one_expression_result_per_pattern() {
     let module = parse_module(
         "func classify(direction: Direction) -> Int32 {\n\
@@ -443,12 +495,6 @@ fn match_parser_rejects_surface_owned_by_later_milestones() {
     );
     assert_parse_error(
         "func classify(direction: Direction) -> Int32 {\n\
-             match direction { case .North(value): return value default: return 0 }\n\
-         }\n",
-        "enum case payload patterns are not implemented yet",
-    );
-    assert_parse_error(
-        "func classify(direction: Direction) -> Int32 {\n\
              match direction {\n\
              case .North:\n\
              case .South:\n\
@@ -468,6 +514,30 @@ fn match_parser_rejects_surface_owned_by_later_milestones() {
              }\n\
          }\n",
         "multiple case labels per match arm are not implemented yet",
+    );
+}
+
+#[test]
+fn enum_payload_patterns_reject_labels_bare_names_and_noncanonical_empty_forms() {
+    assert_parse_error(
+        "func f(value: Message) { match value { case .Routed(from: let source): return } }\n",
+        "enum case payload patterns are positional",
+    );
+    assert_parse_error(
+        "func f(value: Message) { match value { case .Routed(source): return } }\n",
+        "enum payload sub-pattern must be `let <name>` or `_`",
+    );
+    assert_parse_error(
+        "func f(value: Message) { match value { case .Routed(let _): return } }\n",
+        "`let` payload sub-pattern must introduce a name",
+    );
+    assert_parse_error(
+        "func f(value: Message) { match value { case .Empty(): return } }\n",
+        "payload-free enum case patterns omit parentheses",
+    );
+    assert_parse_error(
+        "func f(value: Message) { match value { case .Routed(let source,): return } }\n",
+        "trailing commas are not accepted in enum payload patterns",
     );
 }
 

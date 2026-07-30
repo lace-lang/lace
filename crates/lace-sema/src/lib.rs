@@ -109,6 +109,7 @@ mod foreign_symbol_contracts;
 mod generic_constraints;
 mod identity;
 mod implicit_conversions;
+mod inhabitation;
 mod integer_literals;
 mod kernel;
 mod local_scope;
@@ -169,8 +170,9 @@ pub use declarations::{
 pub use enum_checking::{EnumCasePayloadSlot, EnumCaseSignature, EnumSignature};
 pub use enum_construction::{HIREnumCaseConstructionExpression, HIREnumCasePayloadInitializer};
 pub use enum_matching::{
-    HIRMatchArmIndex, HIRMatchCaseDecision, HIRMatchDecisionPlan, HIRMatchExpression,
-    HIRMatchExpressionArm, HIRMatchPattern, HIRMatchStatement, HIRMatchStatementArm,
+    HIREnumCasePayloadBindingPattern, HIREnumCasePayloadPattern, HIRMatchArmIndex,
+    HIRMatchCaseDecision, HIRMatchDecisionPlan, HIRMatchExpression, HIRMatchExpressionArm,
+    HIRMatchPattern, HIRMatchStatement, HIRMatchStatementArm,
 };
 pub use enums::{
     EnumCase, EnumCaseScrapDefinitionSource, EnumCaseScrapExpansion, EnumCaseScrapReferenceSource,
@@ -285,7 +287,8 @@ use implicit_conversions::{ImplicitConversionGraph, ImplicitConversionSearchSess
 use integer_literals::{decode_int32_literal_value, Int32LiteralDecodeError};
 use local_scope::{
     ActiveLocalAssignmentResolution, ActiveLocalResolution, ActiveLocalTypeShadow,
-    FutureLocalBinding, LocalBindingEnvironment, LocalBindingIntroduction,
+    FutureLocalBinding, LocalBindingEnvironment, LocalBindingIdentityAllocator,
+    LocalBindingIntroduction,
 };
 use modules::SemanticModuleLayout;
 use operator_metadata::{OperatorCallableSource, OperatorMetadataIndexer};
@@ -703,7 +706,67 @@ impl CheckedProgram {
         &self,
         expression: &HIRExpression,
     ) -> HIRControlFlowSummary {
-        summarize_hir_expression_control_flow(&self.types, &self.enums, expression)
+        summarize_hir_expression_control_flow(
+            &self.types,
+            &self.enums,
+            &self.structs,
+            &self.semantic_database,
+            expression,
+        )
+    }
+
+    /// Reports whether one exact enum case may have a finite value.
+    ///
+    /// `Some(false)` is a static proof that the complete payload product is
+    /// uninhabited. `Some(true)` includes both a concrete finite construction
+    /// witness and conservative uncertainty. `None` means the case is foreign
+    /// or unknown. The complete payload contract remains compiler-owned; this
+    /// query never publishes hidden slot names or source evidence.
+    pub fn enum_case_may_be_inhabited(&self, case: EnumCaseID) -> Option<bool> {
+        self.enums.case(case).ok()?;
+        Some(
+            inhabitation::InhabitationAnalysis::new(
+                &self.types,
+                &self.enums,
+                &self.structs,
+                &self.semantic_database,
+            )
+            .enum_case_may_be_inhabited(case),
+        )
+    }
+
+    /// Reports whether semantic checking can prove that a type has no values.
+    pub fn type_is_statically_uninhabited(&self, checked_type: CheckedTypeTerm) -> bool {
+        !inhabitation::InhabitationAnalysis::new(
+            &self.types,
+            &self.enums,
+            &self.structs,
+            &self.semantic_database,
+        )
+        .type_may_be_inhabited(checked_type)
+    }
+
+    /// Projects visible enum cases that may contribute values to coverage.
+    ///
+    /// The returned sequence includes conservative unknowns. Hidden cases that
+    /// may be inhabited collapse to one opaque remainder bit. Proven
+    /// uninhabited cases contribute nothing, and neither path publishes hidden
+    /// identities, payload shapes, counts, or source locations.
+    pub fn enum_case_use_site_inventory<V: DeclarationVisibility + ?Sized>(
+        &self,
+        enumeration: EnumID,
+        visibility: &V,
+    ) -> Result<EnumCaseUseSiteInventory, EnumStoreError> {
+        let inhabitation = inhabitation::InhabitationAnalysis::new(
+            &self.types,
+            &self.enums,
+            &self.structs,
+            &self.semantic_database,
+        );
+        self.enums
+            .potentially_inhabited_case_use_site_inventory(enumeration, visibility, |case| {
+                inhabitation.enum_case_may_be_inhabited(case)
+            })
     }
 
     /// Returns an enum's exact checked declaration, type, and payload contract.
@@ -2058,37 +2121,65 @@ impl HIRExpression {
 /// Replays the checked expression-flow algebra from immutable semantic facts.
 ///
 /// Semantic checking and later CFG lowering share this one implementation so
-/// an uninhabited source cannot regain a continuation merely because the two
-/// stages walk different representation code.
+/// a statically uninhabited enum result cannot regain a continuation merely
+/// because the two stages walk different representation code. The result
+/// boundary intentionally excludes uninhabited product types until executable
+/// LIR can carry that broader proof.
 fn summarize_hir_expression_control_flow(
     types: &TypeStore,
     enums: &EnumStore,
+    structs: &StructStore,
+    semantic_database: &SemanticDatabase,
     expression: &HIRExpression,
 ) -> HIRControlFlowSummary {
-    let result_flow = |type_| summarize_hir_expression_result_control_flow(types, enums, type_);
+    let result_flow = |type_| {
+        summarize_hir_expression_result_control_flow(
+            types,
+            enums,
+            structs,
+            semantic_database,
+            type_,
+        )
+    };
     match expression {
         HIRExpression::Error(_) => HIRControlFlowSummary::normal(),
-        HIRExpression::Coercion(expression) => {
-            summarize_hir_expression_control_flow(types, enums, expression.operand())
-                .then(&result_flow(expression.checked_type()))
-        }
+        HIRExpression::Coercion(expression) => summarize_hir_expression_control_flow(
+            types,
+            enums,
+            structs,
+            semantic_database,
+            expression.operand(),
+        )
+        .then(&result_flow(expression.checked_type())),
         HIRExpression::Call(expression) => expression
             .arguments()
             .iter()
             .fold(HIRControlFlowSummary::normal(), |summary, argument| {
                 summary.then(&summarize_hir_expression_control_flow(
-                    types, enums, argument,
+                    types,
+                    enums,
+                    structs,
+                    semantic_database,
+                    argument,
                 ))
             })
             .then(&result_flow(expression.checked_type())),
-        HIRExpression::StoredFieldProjection(expression) => {
-            summarize_hir_expression_control_flow(types, enums, expression.base())
-                .then(&result_flow(expression.checked_type()))
-        }
-        HIRExpression::TupleElementProjection(expression) => {
-            summarize_hir_expression_control_flow(types, enums, expression.base())
-                .then(&result_flow(expression.checked_type()))
-        }
+        HIRExpression::StoredFieldProjection(expression) => summarize_hir_expression_control_flow(
+            types,
+            enums,
+            structs,
+            semantic_database,
+            expression.base(),
+        )
+        .then(&result_flow(expression.checked_type())),
+        HIRExpression::TupleElementProjection(expression) => summarize_hir_expression_control_flow(
+            types,
+            enums,
+            structs,
+            semantic_database,
+            expression.base(),
+        )
+        .then(&result_flow(expression.checked_type())),
         HIRExpression::StructConstruction(expression) => expression
             .initializers()
             .iter()
@@ -2096,6 +2187,8 @@ fn summarize_hir_expression_control_flow(
                 summary.then(&summarize_hir_expression_control_flow(
                     types,
                     enums,
+                    structs,
+                    semantic_database,
                     initializer.value(),
                 ))
             })
@@ -2107,6 +2200,8 @@ fn summarize_hir_expression_control_flow(
                 summary.then(&summarize_hir_expression_control_flow(
                     types,
                     enums,
+                    structs,
+                    semantic_database,
                     initializer.value(),
                 ))
             })
@@ -2116,7 +2211,11 @@ fn summarize_hir_expression_control_flow(
             .iter()
             .fold(HIRControlFlowSummary::normal(), |summary, element| {
                 summary.then(&summarize_hir_expression_control_flow(
-                    types, enums, element,
+                    types,
+                    enums,
+                    structs,
+                    semantic_database,
+                    element,
                 ))
             })
             .then(&result_flow(expression.checked_type())),
@@ -2124,11 +2223,25 @@ fn summarize_hir_expression_control_flow(
             let arm_flows = expression
                 .arms()
                 .iter()
-                .map(|arm| summarize_hir_expression_control_flow(types, enums, arm.expression()))
+                .map(|arm| {
+                    summarize_hir_expression_control_flow(
+                        types,
+                        enums,
+                        structs,
+                        semantic_database,
+                        arm.expression(),
+                    )
+                })
                 .collect::<Vec<_>>();
-            summarize_hir_expression_control_flow(types, enums, expression.scrutinee())
-                .then_alternatives(&arm_flows)
-                .then(&result_flow(expression.checked_type()))
+            summarize_hir_expression_control_flow(
+                types,
+                enums,
+                structs,
+                semantic_database,
+                expression.scrutinee(),
+            )
+            .then_alternatives(&arm_flows)
+            .then(&result_flow(expression.checked_type()))
         }
         HIRExpression::Unit(_)
         | HIRExpression::BooleanLiteral(_)
@@ -2141,26 +2254,44 @@ fn summarize_hir_expression_control_flow(
 fn summarize_hir_expression_result_control_flow(
     types: &TypeStore,
     enums: &EnumStore,
+    structs: &StructStore,
+    semantic_database: &SemanticDatabase,
     source_type: CheckedTypeTerm,
 ) -> HIRControlFlowSummary {
-    if checked_type_is_statically_uninhabited(types, enums, source_type) {
+    if checked_type_has_lowerable_uninhabited_evidence(
+        types,
+        enums,
+        structs,
+        semantic_database,
+        source_type,
+    ) {
         HIRControlFlowSummary::untargeted_noncontinuation()
     } else {
         HIRControlFlowSummary::normal()
     }
 }
 
-fn checked_type_is_statically_uninhabited(
+/// Recognizes the uninhabited proof carried by today's executable LIR.
+///
+/// Semantic inhabitation is broader: products containing an impossible field
+/// also have no values. Generic LIR's evidence-bearing `unreachable`, however,
+/// currently authenticates a nominal enum source. Keeping this boundary
+/// explicit prevents semantic precision from silently producing an invalid
+/// downstream graph. Payload-bearing enums cannot reach Generic LIR yet, so the
+/// recursive enum result is safe here; match coverage and public queries still
+/// use the complete product-and-sum analysis.
+fn checked_type_has_lowerable_uninhabited_evidence(
     types: &TypeStore,
     enums: &EnumStore,
+    structs: &StructStore,
+    semantic_database: &SemanticDatabase,
     source_type: CheckedTypeTerm,
 ) -> bool {
-    let Some(TypeData::Enum(data)) = types.data(source_type.type_id()) else {
+    if !matches!(types.data(source_type.type_id()), Some(TypeData::Enum(_))) {
         return false;
-    };
-    enums
-        .definition(data.enum_id())
-        .is_ok_and(|definition| definition.cases().is_empty())
+    }
+    !inhabitation::InhabitationAnalysis::new(types, enums, structs, semantic_database)
+        .type_may_be_inhabited(source_type)
 }
 
 /// HIR for the unique value of Lace's `Unit` type.
@@ -3029,6 +3160,27 @@ impl GenericSignature {
     }
 }
 
+/// One immutable lexical frame of expression-arm payload bindings.
+///
+/// Expression arms do not own a statement sequence in which bindings can be
+/// published, so nested matches form this linked view instead. The current
+/// pattern precedes its parent in lexical lookup; sibling arms never share a
+/// frame.
+struct MatchPatternBindingScope<'hir> {
+    pattern: &'hir HIRMatchPattern,
+    parent: Option<&'hir MatchPatternBindingScope<'hir>>,
+}
+
+impl MatchPatternBindingScope<'_> {
+    /// Finds the nearest payload binding in nested expression-match arms.
+    fn find(&self, name: &str) -> Option<&HIRLocalBinding> {
+        self.pattern
+            .introduced_locals()
+            .find(|binding| binding.name() == name)
+            .or_else(|| self.parent.and_then(|parent| parent.find(name)))
+    }
+}
+
 /// Immutable lexical and semantic context for checking one function body.
 ///
 /// Passing this context explicitly keeps nested literate scrap bodies and
@@ -3040,6 +3192,15 @@ struct FunctionBodyEnvironment<'hir> {
     generic_parameters: &'hir [GenericParameterSignature],
     generic_requirements: &'hir [GenericConformanceRequirement],
     function_parameters: &'hir [HIRParameter],
+    /// Function-wide stable identity stream shared by every lexical arm.
+    local_binding_identities: Option<&'hir LocalBindingIdentityAllocator>,
+    /// Immutable payload bindings owned by nested expression-match arms.
+    ///
+    /// Statement arms publish their bindings into a fresh sequential frame
+    /// because declarations follow them. Expression arms have no statement
+    /// sequence to mutate, so this linked view supplies the same lookup
+    /// precedence without cloning the enclosing environment.
+    match_pattern_bindings: Option<&'hir MatchPatternBindingScope<'hir>>,
     /// Active sequential locals for the statement currently being checked.
     ///
     /// Signature checking and focused semantic tests have no function-local
@@ -3067,6 +3228,8 @@ impl<'hir> FunctionBodyEnvironment<'hir> {
             generic_parameters: self.generic_parameters,
             generic_requirements: self.generic_requirements,
             function_parameters: self.function_parameters,
+            local_binding_identities: self.local_binding_identities,
+            match_pattern_bindings: self.match_pattern_bindings,
             local_bindings: Some(local_bindings),
             current_local_introductions: &[],
         }
@@ -3084,13 +3247,41 @@ impl<'hir> FunctionBodyEnvironment<'hir> {
             generic_parameters: self.generic_parameters,
             generic_requirements: self.generic_requirements,
             function_parameters: self.function_parameters,
+            local_binding_identities: self.local_binding_identities,
+            match_pattern_bindings: self.match_pattern_bindings,
             local_bindings: Some(local_bindings),
             current_local_introductions: introductions,
         }
     }
 
+    /// Adds one expression-arm pattern scope in front of the enclosing view.
+    fn with_match_pattern_bindings<'arm>(
+        &'arm self,
+        scope: &'arm MatchPatternBindingScope<'arm>,
+    ) -> FunctionBodyEnvironment<'arm> {
+        FunctionBodyEnvironment {
+            body_scope: self.body_scope,
+            exit_target: self.exit_target,
+            generic_parameters: self.generic_parameters,
+            generic_requirements: self.generic_requirements,
+            function_parameters: self.function_parameters,
+            local_binding_identities: self.local_binding_identities,
+            match_pattern_bindings: Some(scope),
+            local_bindings: self.local_bindings,
+            current_local_introductions: self.current_local_introductions,
+        }
+    }
+
     /// Resolves durable active-local meaning before declaration-index lookup.
     fn resolve_active_local(&self, name: &str, span: Span) -> Option<ActiveLocalResolution> {
+        if let Some(binding) = self
+            .match_pattern_bindings
+            .and_then(|scope| scope.find(name))
+        {
+            return Some(ActiveLocalResolution::Place(HIRPlace::Local(
+                HIRLocalPlace::at_use(binding, span),
+            )));
+        }
         self.local_bindings?.resolve_active(name, span)
     }
 
@@ -3100,6 +3291,14 @@ impl<'hir> FunctionBodyEnvironment<'hir> {
         name: &str,
         span: Span,
     ) -> Option<ActiveLocalAssignmentResolution> {
+        if let Some(binding) = self
+            .match_pattern_bindings
+            .and_then(|scope| scope.find(name))
+        {
+            return Some(ActiveLocalAssignmentResolution::Place(HIRPlace::Local(
+                HIRLocalPlace::at_use(binding, span),
+            )));
+        }
         self.local_bindings?.resolve_active_assignment(name, span)
     }
 
@@ -3161,6 +3360,13 @@ struct StatementSliceInput<'syntax> {
 struct StatementInput<'syntax> {
     code_block_index: usize,
     syntax: &'syntax StatementSyntax,
+}
+
+/// Syntax and checked pattern that jointly establish one statement-arm scope.
+struct MatchArmStatementInput<'arm> {
+    code_block_index: usize,
+    body: &'arm StatementSequenceSyntax,
+    pattern: &'arm HIRMatchPattern,
 }
 
 /// Returns every identifier leaf of one binding pattern in source order.
@@ -3262,6 +3468,7 @@ enum TypeExpressionResolutionEnvironment<'signature> {
         starting_scope: ScopeID,
         generic_parameters: &'signature [GenericParameterSignature],
         local_bindings: Option<&'signature LocalBindingEnvironment>,
+        match_pattern_bindings: Option<&'signature MatchPatternBindingScope<'signature>>,
     },
     Telescope(GenericTelescopeTypeEnvironment<'signature>),
 }
@@ -3289,9 +3496,17 @@ impl<'signature> TypeExpressionResolutionEnvironment<'signature> {
 
     fn active_local_type_shadow(self, name: &str) -> Option<ActiveLocalTypeShadow> {
         match self {
-            Self::Body { local_bindings, .. } => {
-                local_bindings.and_then(|locals| locals.find_active_type_shadow(name))
-            }
+            Self::Body {
+                local_bindings,
+                match_pattern_bindings,
+                ..
+            } => match_pattern_bindings
+                .and_then(|scope| scope.find(name))
+                .map(|binding| ActiveLocalTypeShadow {
+                    stored_type: binding.stored_type(),
+                    introduction_span: binding.name_span(),
+                })
+                .or_else(|| local_bindings.and_then(|locals| locals.find_active_type_shadow(name))),
             Self::Scoped { .. } | Self::Telescope(_) => None,
         }
     }
@@ -8101,6 +8316,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 generic_parameters: parameters,
                 generic_requirements: available_requirements,
                 function_parameters: &[],
+                local_binding_identities: None,
+                match_pattern_bindings: None,
                 local_bindings: None,
                 current_local_introductions: &[],
             };
@@ -8710,6 +8927,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 starting_scope: environment.body_scope,
                 generic_parameters: environment.generic_parameters,
                 local_bindings: environment.local_bindings,
+                match_pattern_bindings: environment.match_pattern_bindings,
             },
         )
     }
@@ -10252,12 +10470,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             })
             .collect::<Vec<_>>();
         let exit_target = HIRControlTransferTargetID::function_exit(declaration);
+        let local_binding_identities = LocalBindingIdentityAllocator::new(declaration);
         let environment = FunctionBodyEnvironment {
             body_scope: function_kind.body_scope(),
             exit_target: Some(exit_target),
             generic_parameters,
             generic_requirements,
             function_parameters: &parameters,
+            local_binding_identities: Some(&local_binding_identities),
+            match_pattern_bindings: None,
             local_bindings: None,
             current_local_introductions: &[],
         };
@@ -10888,7 +11109,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                 let mutability =
                     (!leaves.is_empty()).then(|| local_binding_mutability(binding.introducer()));
                 (
-                    sequence.local_bindings.begin_introductions(leaves),
+                    sequence.local_bindings.begin_introductions(
+                        leaves,
+                        environment
+                            .local_binding_identities
+                            .expect("a function statement owns one local identity stream"),
+                    ),
                     mutability,
                 )
             }
@@ -11316,12 +11542,16 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn check_nested_statement_sequence(
         &mut self,
         statement_root: &ActiveInferenceRoot,
-        code_block_index: usize,
-        body: &StatementSequenceSyntax,
+        arm: MatchArmStatementInput<'_>,
         return_type: CheckedTypeTerm,
         environment: &FunctionBodyEnvironment<'_>,
         sequence: &mut EffectiveStatementSequence,
     ) -> Option<HIRBlock> {
+        let MatchArmStatementInput {
+            code_block_index,
+            body,
+            pattern,
+        } = arm;
         let module = self
             .declarations
             .scope(environment.body_scope)
@@ -11335,6 +11565,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             &mut future_local_bindings,
         );
         sequence.local_bindings.enter_scope(future_local_bindings);
+        for binding in pattern.introduced_locals() {
+            sequence
+                .local_bindings
+                .publish_match_pattern_binding(binding.clone());
+        }
         let outer_reachability = std::mem::replace(
             &mut sequence.reachability,
             SequenceReachability::reachable_entry(),
@@ -11360,9 +11595,10 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// still deferred remains the inference root's responsibility, while an
     /// earlier error type suppresses a redundant value-handling diagnostic.
     /// The source-type decision delegates noncontinuation to the expression-flow
-    /// summary. Its result-type predicate is the seam through which later implementation
-    /// will admit `Never` and structurally uninhabited types without converting
-    /// them to Unit or restoring normal continuation.
+    /// summary. Its result-type predicate already admits enum types with no
+    /// finite value. It remains the seam through which later implementation can add
+    /// `Never`, and through which later LIR work can admit uninhabited product
+    /// types, without converting either to Unit or restoring continuation.
     fn check_expression_statement(
         &mut self,
         statement_root: &ActiveInferenceRoot,
@@ -11408,9 +11644,10 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Classifies source types that may complete an ordinary expression statement.
     ///
     /// Error recovery is already diagnosed and Unit resumes normally without a
-    /// value to discard. Statically uninhabited types will extend this policy at
-    /// the same boundary: they may end the current continuation, but must not be
-    /// converted to Unit or otherwise acquire a normal successor.
+    /// value to discard. An enum with no finite value ends the current
+    /// continuation and therefore needs no discard. Non-enum product types may
+    /// also be statically uninhabited, but remain inadmissible here until
+    /// executable LIR can authenticate their noncontinuation.
     fn expression_statement_source_is_admissible(&self, expression: &HIRExpression) -> bool {
         let source_type = expression.checked_type();
         self.types.is_error(source_type)
@@ -11425,13 +11662,20 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Calls evaluate arguments from left to right, and coercions cannot
     /// restore continuation lost while evaluating their operand. Invalid HIR
     /// deliberately continues normally so error recovery cannot manufacture
-    /// an unreachable suffix. The result-type predicate is the single seam for
-    /// adding Lace's future statically uninhabited type.
+    /// an unreachable suffix. The result-type predicate recognizes every
+    /// statically uninhabited enum, while deliberately withholding equivalent
+    /// product-type evidence from the current executable pipeline.
     fn summarize_expression_control_flow(
         &self,
         expression: &HIRExpression,
     ) -> HIRControlFlowSummary {
-        summarize_hir_expression_control_flow(&self.types, &self.enums, expression)
+        summarize_hir_expression_control_flow(
+            &self.types,
+            &self.enums,
+            &self.structs,
+            &self.semantic_database,
+            expression,
+        )
     }
 
     /// Supplies the lexical view appropriate to one binding pattern.
@@ -12363,6 +12607,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         starting_scope: environment.body_scope,
                         generic_parameters: environment.generic_parameters,
                         local_bindings: environment.local_bindings,
+                        match_pattern_bindings: environment.match_pattern_bindings,
                     };
                     let Some(selection) = self.select_qualified_type_member(
                         inference_root,
@@ -14332,18 +14577,39 @@ impl<'program> HIRTreeDumper<'program> {
         });
     }
 
-    fn dump_match_pattern(&mut self, pattern: HIRMatchPattern) {
+    fn dump_match_pattern(&mut self, pattern: &HIRMatchPattern) {
         match pattern {
-            HIRMatchPattern::EnumCase { case, .. } => {
+            HIRMatchPattern::EnumCase { case, payload, .. } => {
                 let owner = self
                     .enums
                     .definition(case.owner())
                     .expect("a checked match pattern retains one local enum owner");
                 let case = self
                     .enums
-                    .case(case)
+                    .case(*case)
                     .expect("a checked match pattern retains one local enum case");
                 self.line(format_args!("pattern {}.{}", owner.name(), case.name()));
+                self.indented(|dumper| {
+                    for payload_pattern in payload.iter() {
+                        match payload_pattern {
+                            HIREnumCasePayloadPattern::Binding(binding) => {
+                                let local = binding.binding();
+                                dumper.line(format_args!(
+                                    "payload {} -> local#{} {} : {}",
+                                    binding.slot().ordinal(),
+                                    local.id().ordinal(),
+                                    local.name(),
+                                    format_diagnostic_display(
+                                        &dumper.types.display(local.stored_type())
+                                    ),
+                                ));
+                            }
+                            HIREnumCasePayloadPattern::Wildcard { slot, .. } => {
+                                dumper.line(format_args!("payload {} -> _", slot.ordinal()));
+                            }
+                        }
+                    }
+                });
             }
             HIRMatchPattern::Wildcard { .. } => self.line("pattern _"),
         }
@@ -14751,6 +15017,8 @@ mod tests {
             generic_parameters: &[],
             generic_requirements: &[],
             function_parameters: &[],
+            local_binding_identities: None,
+            match_pattern_bindings: None,
             local_bindings: None,
             current_local_introductions: &[],
         }

@@ -11,9 +11,11 @@
 //! reference-to-definition edge that reached it. Flattening therefore does not
 //! erase the evidence required by visibility or diagnostics.
 //!
-//! Visibility is a projection over the complete compiler-owned definition. A
-//! use site receives visible, nameable case identities and only one opaque fact
-//! about additional inhabited cases. It cannot observe hidden names, counts,
+//! Visibility and coverage are projections over the complete compiler-owned
+//! definition. The declaration-only store can conservatively project every
+//! visible source case. A checked program refines that view to visible cases
+//! that may be inhabited plus one opaque fact about hidden alternatives that
+//! may be inhabited. Neither projection exposes hidden names, counts,
 //! identities, or source coordinates.
 
 use std::collections::HashMap;
@@ -299,25 +301,29 @@ impl EnumDefinition {
     }
 }
 
-/// Visibility-safe case inventory for one use site.
+/// Visibility-safe coverage inventory for one enum use site.
+///
+/// This is not a lookup inventory: an impossible but visible case remains
+/// nameable for the focused unreachable-pattern diagnostic, while it is absent
+/// here because it contributes no value to exhaustiveness.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumCaseUseSiteInventory {
     enumeration: EnumID,
-    visible_cases: Box<[EnumCaseID]>,
-    has_additional_inhabited_cases: bool,
+    visible_potentially_inhabited_cases: Box<[EnumCaseID]>,
+    has_additional_potentially_inhabited_cases: bool,
 }
 
 impl EnumCaseUseSiteInventory {
     #[cfg(test)]
     pub(crate) fn for_test(
         enumeration: EnumID,
-        visible_cases: impl Into<Box<[EnumCaseID]>>,
-        has_additional_inhabited_cases: bool,
+        visible_potentially_inhabited_cases: impl Into<Box<[EnumCaseID]>>,
+        has_additional_potentially_inhabited_cases: bool,
     ) -> Self {
         Self {
             enumeration,
-            visible_cases: visible_cases.into(),
-            has_additional_inhabited_cases,
+            visible_potentially_inhabited_cases: visible_potentially_inhabited_cases.into(),
+            has_additional_potentially_inhabited_cases,
         }
     }
 
@@ -326,17 +332,22 @@ impl EnumCaseUseSiteInventory {
         self.enumeration
     }
 
-    /// Returns exactly the cases the use site may name.
-    pub fn visible_cases(&self) -> &[EnumCaseID] {
-        &self.visible_cases
+    /// Returns visible cases that may contribute values to coverage.
+    ///
+    /// The sequence contains conservative unknowns as well as cases with a
+    /// concrete construction witness. Absence proves that a visible case is
+    /// uninhabited; presence does not expose its payload evidence.
+    pub fn visible_potentially_inhabited_cases(&self) -> &[EnumCaseID] {
+        &self.visible_potentially_inhabited_cases
     }
 
-    /// Reports opaquely whether a hidden, inhabited case also exists.
+    /// Reports opaquely whether a hidden case may contribute to coverage.
     ///
-    /// Payload-free cases are all inhabited. The flag deliberately reveals no
-    /// hidden count, identity, spelling, or source location.
-    pub fn has_additional_inhabited_cases(&self) -> bool {
-        self.has_additional_inhabited_cases
+    /// `true` includes conservative unknowns as well as proven construction
+    /// witnesses. The flag deliberately reveals no hidden count, identity,
+    /// spelling, source location, or payload evidence.
+    pub fn has_additional_potentially_inhabited_cases(&self) -> bool {
+        self.has_additional_potentially_inhabited_cases
     }
 }
 
@@ -567,29 +578,56 @@ impl EnumStore {
             .filter(|case| visibility.is_declaration_visible(case.source().syntax())))
     }
 
-    /// Projects the compiler-owned definition into one visibility-safe view.
+    /// Conservatively projects the compiler-owned source inventory.
+    ///
+    /// The declaration store does not own checked payload types, so this
+    /// low-level view treats every source case as potentially inhabited. Match
+    /// checking and downstream clients with a [`crate::CheckedProgram`] should
+    /// use its inhabitation-aware projection instead.
     pub fn case_use_site_inventory<V: DeclarationVisibility + ?Sized>(
         &self,
         enumeration: EnumID,
         visibility: &V,
     ) -> Result<EnumCaseUseSiteInventory, EnumStoreError> {
+        self.potentially_inhabited_case_use_site_inventory(enumeration, visibility, |_| true)
+    }
+
+    /// Projects only cases not disproved by compiler-owned inhabitation evidence.
+    ///
+    /// The predicate runs inside the complete enum boundary, before visibility
+    /// projection. A hidden case that is not disproved contributes only the
+    /// aggregate remainder bit; its identity is never returned to the use-site
+    /// client.
+    pub(crate) fn potentially_inhabited_case_use_site_inventory<
+        V: DeclarationVisibility + ?Sized,
+        I: FnMut(EnumCaseID) -> bool,
+    >(
+        &self,
+        enumeration: EnumID,
+        visibility: &V,
+        mut may_be_inhabited: I,
+    ) -> Result<EnumCaseUseSiteInventory, EnumStoreError> {
         let definition = self.definition(enumeration)?;
         if !visibility.is_declaration_visible(definition.syntax()) {
             return Err(EnumStoreError::EnumNotVisible { enumeration });
         }
-        let mut visible_cases = Vec::new();
-        let mut has_additional_inhabited_cases = false;
+        let mut visible_potentially_inhabited_cases = Vec::new();
+        let mut has_additional_potentially_inhabited_cases = false;
         for case in definition.cases() {
+            if !may_be_inhabited(case.id()) {
+                continue;
+            }
             if visibility.is_declaration_visible(case.source().syntax()) {
-                visible_cases.push(case.id());
+                visible_potentially_inhabited_cases.push(case.id());
             } else {
-                has_additional_inhabited_cases = true;
+                has_additional_potentially_inhabited_cases = true;
             }
         }
         Ok(EnumCaseUseSiteInventory {
             enumeration,
-            visible_cases: visible_cases.into_boxed_slice(),
-            has_additional_inhabited_cases,
+            visible_potentially_inhabited_cases: visible_potentially_inhabited_cases
+                .into_boxed_slice(),
+            has_additional_potentially_inhabited_cases,
         })
     }
 
@@ -724,11 +762,13 @@ mod tests {
             SyntaxID::new(program, 3),
         ]);
         let inventory = store.case_use_site_inventory(direction, &selected).unwrap();
-        assert_eq!(inventory.visible_cases(), [north]);
-        assert!(inventory.has_additional_inhabited_cases());
+        assert_eq!(inventory.visible_potentially_inhabited_cases(), [north]);
+        assert!(inventory.has_additional_potentially_inhabited_cases());
         let empty_inventory = store.case_use_site_inventory(empty, &selected).unwrap();
-        assert!(empty_inventory.visible_cases().is_empty());
-        assert!(!empty_inventory.has_additional_inhabited_cases());
+        assert!(empty_inventory
+            .visible_potentially_inhabited_cases()
+            .is_empty());
+        assert!(!empty_inventory.has_additional_potentially_inhabited_cases());
 
         let hidden_owner = TestVisibility::new([SyntaxID::new(program, 1)]);
         assert_eq!(

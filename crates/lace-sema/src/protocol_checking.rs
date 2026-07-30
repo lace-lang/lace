@@ -1326,6 +1326,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             generic_parameters: parameters,
             generic_requirements: &[],
             function_parameters: &[],
+            local_binding_identities: None,
+            match_pattern_bindings: None,
             local_bindings: None,
             current_local_introductions: &[],
         };

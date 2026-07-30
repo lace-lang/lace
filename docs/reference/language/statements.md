@@ -797,6 +797,14 @@ leak private case names, payloads, counts, or source locations.
 Duplicate or equivalent arms and arms that can never match are errors rather
 than silent dead code.
 
+An exact arm for a case with an uninhabited payload is therefore an error even
+when a general arm is also present. Exhaustiveness ignores that impossible
+case. If no inhabited case remains, any written arm is unreachable and the
+empty match is the only valid arm set. For an enum with hidden cases, this
+analysis may reveal only whether some hidden inhabited alternative still
+requires a general arm; diagnostics must not reveal which hidden case was
+discarded as uninhabited or any fact about its payload.
+
 ### Case Ordering and Specificity
 
 Lace uses **best-match** semantics. It determines every applicable arm and
