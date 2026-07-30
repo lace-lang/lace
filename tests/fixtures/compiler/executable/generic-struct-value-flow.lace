@@ -1,0 +1,106 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// Two applications of one Pair template cross construction, calls, returns,
+// projection, and functional update without sharing nominal or mutable state.
+// Marked nests one applied Pair in a tuple with Unit, while two Tag applications
+// prove that equal zero-field layouts remain distinct passable nominal values.
+
+struct Pair<First, Second>
+{
+    var first: First
+    var second: Second
+}
+
+struct Marked<Value>
+{
+    let payload: Tuple<Value, Unit>
+    var marker: Unit
+}
+
+struct Tag<Phantom> {}
+
+func makeForward(value: Int32, flag: Bool) -> Pair<Int32, Bool>
+{
+    return Pair<Int32, Bool>(first: value, second: flag)
+}
+
+func makeSwapped(flag: Bool, value: Int32) -> Pair<Bool, Int32>
+{
+    return Pair<Bool, Int32>(first: flag, second: value)
+}
+
+func relayForward(value: Pair<Int32, Bool>) -> Pair<Int32, Bool>
+{
+    return value
+}
+
+func relaySwapped(value: Pair<Bool, Int32>) -> Pair<Bool, Int32>
+{
+    return value
+}
+
+func replaceForward(
+    value: Pair<Int32, Bool>,
+    replacement: Int32
+) -> Pair<Int32, Bool>
+{
+    var copy = value
+    copy.first = replacement
+    return copy
+}
+
+func mark(value: Pair<Int32, Bool>) -> Marked<Pair<Int32, Bool>>
+{
+    return Marked<Pair<Int32, Bool>>(payload: (value, ()), marker: ())
+}
+
+func observeMarker(value: Marked<Pair<Int32, Bool>>) -> Unit
+{
+    return value.marker
+}
+
+func relayIntTag(value: Tag<Int32>) -> Tag<Int32>
+{
+    return value
+}
+
+func relayBoolTag(value: Tag<Bool>) -> Tag<Bool>
+{
+    return value
+}
+
+func equal(left: Int32, right: Int32) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func main() -> Int32
+{
+    let original = relayForward(makeForward(7, true))
+    let changed = relayForward(replaceForward(original, 42))
+    let swapped = relaySwapped(makeSwapped(true, 3))
+    let wrapped = mark(original)
+
+    // Replacing one field in the copied value cannot mutate the original.
+    if equal(original.first, 7) {} else { return 1 }
+    if equal(changed.first, 42) {} else { return 2 }
+
+    // Both applied layouts retain their independently substituted field types.
+    if original.second {} else { return 3 }
+    if swapped.first {} else { return 4 }
+    if equal(swapped.second, 3) {} else { return 5 }
+
+    // Nested tuple projection and stored Unit remain logical operations.
+    observeMarker(wrapped)
+    if equal(wrapped.payload.0.first, 7) {} else { return 6 }
+
+    // Both zero-field applications cross construction, parameter, and return
+    // without becoming interchangeable merely because their payloads are empty.
+    let _ = relayIntTag(Tag<Int32>())
+    let _ = relayBoolTag(Tag<Bool>())
+    return 0
+}

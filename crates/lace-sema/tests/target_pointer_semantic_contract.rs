@@ -468,6 +468,35 @@ fn assert_pointer_data(
     assert!(program.types().is_data_type(pointer));
 }
 
+#[test]
+fn a_target_carrier_field_does_not_grant_its_generic_struct_a_foreign_abi() {
+    let source = "import C\n\
+                  struct Cell<Value> { let value: Value }\n\
+                  foreign(\"C\", symbol: \"consume_cell\") unsafe func consumeCell(\
+                      value: Cell<C.Int>\
+                  ) -> Unit;\n";
+    let failure = check_target_program_result(source)
+        .expect_err("an ordinary generic struct remains outside the foreign-signature closure");
+    let error = semantic_error(failure);
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one inadmissible generic aggregate should produce one focused diagnostic")
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "type `Cell<C.Int>` is not admissible in a foreign function signature",
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "use exact Unit or an authenticated C/POSIX object carrier",
+    );
+    let span = diagnostic.primary().span();
+    assert_eq!(
+        &source[span.start().offset()..span.end().offset()],
+        "Cell<C.Int>",
+    );
+}
+
 fn carrier_type(program: &CheckedProgram, carrier: TargetCarrier) -> lace_sema::CheckedTypeTerm {
     program
         .target_facilities()

@@ -24,7 +24,9 @@ use kernel_environment::StandardKernelModule;
 use lace_ir::{
     lower_checked_program, monomorphize_lir, plan_monomorphic_specializations,
     CanonicalSpecializationTermKind, CanonicalSpecializationValue, GenericLIRBuiltinType,
-    GenericLIRDeclarationKind, GenericLIRProgram, MonomorphizationPlan, PlannedStructInstance,
+    GenericLIRDeclarationKind, GenericLIRProgram, MonomorphicLIRTargetIntegerType,
+    MonomorphicLIRTargetPointerType, MonomorphicLIRType, MonomorphizationPlan,
+    PlannedStructInstance,
 };
 use lace_sema::{check_module, CheckedProgram};
 use target_program::{check_target_program, TargetModules};
@@ -194,6 +196,32 @@ fn target_carriers_and_pointer_pointees_are_internal_non_containment_leaves() {
     assert!(lir.foreign_function_declarations().is_empty());
     assert!(plan.foreign_functions().is_empty());
     assert!(plan.foreign_symbol_contracts().is_empty());
+
+    let program =
+        monomorphize_lir(&lir).expect("a planned target-carrier struct should publish exactly");
+    let read = monomorphic_function_named(&program, "read");
+    let [cell_parameter] = read.parameters() else {
+        panic!("read should retain its Cell<C.Int> parameter")
+    };
+    let MonomorphicLIRType::Struct(cell_id) = cell_parameter.type_() else {
+        panic!("read should receive the exact planned Cell<C.Int> instance")
+    };
+    let cell = program
+        .struct_definition(cell_id)
+        .expect("the reachable Cell<C.Int> identity should resolve");
+    let [value, pointer] = cell.fields() else {
+        panic!("Cell should retain its two logical fields")
+    };
+    assert_eq!(
+        value.type_(),
+        MonomorphicLIRType::TargetInteger(MonomorphicLIRTargetIntegerType::CInt),
+    );
+    assert!(matches!(
+        pointer.type_(),
+        MonomorphicLIRType::TargetPointer(MonomorphicLIRTargetPointerType::CPtr(_))
+    ));
+    assert!(program.foreign_functions().is_empty());
+    assert!(program.reachable_foreign_symbol_contracts().is_empty());
 }
 
 #[test]
@@ -313,20 +341,213 @@ fn constrained_concrete_generic_structs_remain_a_typed_capability_boundary() {
 }
 
 #[test]
-fn planning_succeeds_before_the_explicit_monomorphic_publication_boundary() {
+fn every_planned_generic_struct_instance_crosses_monomorphic_publication() {
     let lir = lower(
-        "struct Box<Value> { let value: Value }\n\
-         func consume(value: Box<Int32>) -> Unit { return () }\n",
+        "struct Pair<First, Second> {\n\
+             var first: First\n\
+             let second: Second\n\
+         }\n\
+         struct Marked<Value> {\n\
+             let marker: Unit\n\
+             let value: Value\n\
+         }\n\
+         struct Outer<Value> { let child: Inner<Value> }\n\
+         struct Inner<Value> { let value: Value }\n\
+         struct Tag<Phantom> {}\n\
+         func make_forward(first: Int32, second: Bool) -> Pair<Int32, Bool> {\n\
+             return Pair<Int32, Bool>(first: first, second: second)\n\
+         }\n\
+         func make_swapped(first: Bool, second: Int32) -> Pair<Bool, Int32> {\n\
+             return Pair<Bool, Int32>(first: first, second: second)\n\
+         }\n\
+         func relay_forward(value: Pair<Int32, Bool>) -> Pair<Int32, Bool> { return value }\n\
+         func relay_swapped(value: Pair<Bool, Int32>) -> Pair<Bool, Int32> { return value }\n\
+         func replace_forward(value: Pair<Int32, Bool>, replacement: Int32) -> Pair<Int32, Bool> {\n\
+             var copy = value\n\
+             copy.first = replacement\n\
+             return copy\n\
+         }\n\
+         func read_swapped(value: Pair<Bool, Int32>) -> Int32 { return value.second }\n\
+         func relay_marked(value: Marked<Pair<Int32, Bool>>) -> Marked<Pair<Int32, Bool>> {\n\
+             return value\n\
+         }\n\
+         func relay_outer(value: Outer<Int32>) -> Outer<Int32> { return value }\n\
+         func relay_int_tag(value: Tag<Int32>) -> Tag<Int32> { return value }\n\
+         func relay_bool_tag(value: Tag<Bool>) -> Tag<Bool> { return value }\n",
     );
 
     let plan = plan(&lir);
-    assert_eq!(plan.struct_instances().len(), 1);
+    assert_eq!(plan.struct_instances().len(), 7);
 
-    let error = monomorphize_lir(&lir)
-        .expect_err("type-specialized and monomorphic publication belong to increment 3");
+    let program = monomorphize_lir(&lir)
+        .expect("every authoritative planned instance should publish as monomorphic LIR");
     assert_eq!(
-        error.diagnostics()[0].message(),
-        "monomorphic LIR cannot represent this logical runtime type",
+        program.struct_definitions().len(),
+        plan.struct_instances().len()
+    );
+    let first = returned_struct(&program, "relay_forward");
+    let second = returned_struct(&program, "relay_swapped");
+    assert_ne!(
+        first.id(),
+        second.id(),
+        "distinct planned applications need distinct monomorphic nominal identities",
+    );
+    assert!(first
+        .fields()
+        .iter()
+        .all(|field| field.id().structure() == first.id()));
+    assert!(second
+        .fields()
+        .iter()
+        .all(|field| field.id().structure() == second.id()));
+    assert_eq!(
+        first
+            .fields()
+            .iter()
+            .map(|field| field.type_())
+            .collect::<Vec<_>>(),
+        vec![MonomorphicLIRType::Int32, MonomorphicLIRType::Bool],
+    );
+    assert_eq!(
+        second
+            .fields()
+            .iter()
+            .map(|field| field.type_())
+            .collect::<Vec<_>>(),
+        vec![MonomorphicLIRType::Bool, MonomorphicLIRType::Int32],
+    );
+
+    let forward_construction = monomorphic_instructions_named(&program, "make_forward")
+        .iter()
+        .find_map(|instruction| {
+            let lace_ir::MonomorphicLIRInstructionKind::ConstructStruct {
+                constructor,
+                initializers,
+            } = instruction.kind()
+            else {
+                return None;
+            };
+            Some((*constructor, initializers))
+        })
+        .expect("the forward memberwise construction should survive sealing");
+    assert_eq!(forward_construction.0.structure(), first.id());
+    assert_eq!(
+        forward_construction
+            .1
+            .iter()
+            .map(|initializer| initializer.field())
+            .collect::<Vec<_>>(),
+        first
+            .fields()
+            .iter()
+            .map(|field| field.id())
+            .collect::<Vec<_>>(),
+    );
+    let swapped_construction = monomorphic_instructions_named(&program, "make_swapped")
+        .iter()
+        .find_map(|instruction| {
+            let lace_ir::MonomorphicLIRInstructionKind::ConstructStruct {
+                constructor,
+                initializers,
+            } = instruction.kind()
+            else {
+                return None;
+            };
+            Some((*constructor, initializers))
+        })
+        .expect("the swapped memberwise construction should survive sealing");
+    assert_eq!(swapped_construction.0.structure(), second.id());
+    assert_eq!(
+        swapped_construction
+            .1
+            .iter()
+            .map(|initializer| initializer.field())
+            .collect::<Vec<_>>(),
+        second
+            .fields()
+            .iter()
+            .map(|field| field.id())
+            .collect::<Vec<_>>(),
+    );
+
+    let replaced_field = monomorphic_instructions_named(&program, "replace_forward")
+        .iter()
+        .find_map(|instruction| {
+            let lace_ir::MonomorphicLIRInstructionKind::UpdateField { field, .. } =
+                instruction.kind()
+            else {
+                return None;
+            };
+            Some(*field)
+        })
+        .expect("the specialized functional field update should survive sealing");
+    assert_eq!(replaced_field, first.fields()[0].id());
+    let projected_field = monomorphic_instructions_named(&program, "read_swapped")
+        .iter()
+        .find_map(|instruction| {
+            let lace_ir::MonomorphicLIRInstructionKind::ProjectField { field, .. } =
+                instruction.kind()
+            else {
+                return None;
+            };
+            Some(*field)
+        })
+        .expect("the specialized field projection should survive sealing");
+    assert_eq!(projected_field, second.fields()[1].id());
+
+    let marked = returned_struct(&program, "relay_marked");
+    let [marker, value] = marked.fields() else {
+        panic!("Marked should retain Unit before its applied value")
+    };
+    assert_eq!(marker.id().structure(), marked.id());
+    assert_eq!(marker.id().ordinal(), 0);
+    assert_eq!(marker.type_(), MonomorphicLIRType::Unit);
+    assert_eq!(value.id().structure(), marked.id());
+    assert_eq!(value.id().ordinal(), 1);
+    assert_eq!(value.type_(), first.type_());
+
+    let outer = returned_struct(&program, "relay_outer");
+    let [child] = outer.fields() else {
+        panic!("Outer should retain its one transitive child")
+    };
+    let MonomorphicLIRType::Struct(inner_id) = child.type_() else {
+        panic!("Outer<Int32> should close its forward Inner<Int32> field")
+    };
+    let inner = program
+        .struct_definition(inner_id)
+        .expect("the transitive forward child should publish");
+    assert_eq!(
+        inner
+            .fields()
+            .iter()
+            .map(|field| field.type_())
+            .collect::<Vec<_>>(),
+        vec![MonomorphicLIRType::Int32],
+    );
+
+    let int_tag = returned_struct(&program, "relay_int_tag");
+    let bool_tag = returned_struct(&program, "relay_bool_tag");
+    assert_ne!(
+        int_tag.id(),
+        bool_tag.id(),
+        "equal-shaped applications with different arguments remain nominally distinct",
+    );
+    assert!(int_tag.fields().is_empty());
+    assert!(bool_tag.fields().is_empty());
+
+    let published_ids = program
+        .struct_definitions()
+        .iter()
+        .map(|definition| definition.id())
+        .collect::<Vec<_>>();
+    let unique_ids = published_ids
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        unique_ids.len(),
+        plan.struct_instances().len(),
+        "each exact planned instance publishes one and only one nominal identity",
     );
 }
 
@@ -423,6 +644,46 @@ fn struct_named<'program>(
                 == Some(expected_name)
         })
         .unwrap_or_else(|| panic!("generic LIR should contain struct `{expected_name}`"))
+}
+
+fn monomorphic_function_named<'program>(
+    program: &'program lace_ir::MonomorphicLIRProgram,
+    name: &str,
+) -> &'program lace_ir::MonomorphicLIRFunction {
+    let matches = program
+        .functions()
+        .iter()
+        .filter(|function| function.display_name() == name)
+        .collect::<Vec<_>>();
+    let [function] = matches.as_slice() else {
+        panic!("expected one monomorphic function named `{name}`")
+    };
+    function
+}
+
+fn returned_struct<'program>(
+    program: &'program lace_ir::MonomorphicLIRProgram,
+    function_name: &str,
+) -> &'program lace_ir::MonomorphicLIRStructDefinition {
+    let MonomorphicLIRType::Struct(structure) =
+        monomorphic_function_named(program, function_name).return_type()
+    else {
+        panic!("`{function_name}` should return one exact nominal instance")
+    };
+    program
+        .struct_definition(structure)
+        .expect("the exact nominal return type should resolve in its program")
+}
+
+fn monomorphic_instructions_named<'program>(
+    program: &'program lace_ir::MonomorphicLIRProgram,
+    function_name: &str,
+) -> Vec<&'program lace_ir::MonomorphicLIRInstruction> {
+    monomorphic_function_named(program, function_name)
+        .blocks()
+        .iter()
+        .flat_map(|block| block.instructions())
+        .collect()
 }
 
 fn plan(program: &GenericLIRProgram) -> MonomorphizationPlan {

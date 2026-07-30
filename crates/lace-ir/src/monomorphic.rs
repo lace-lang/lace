@@ -2380,6 +2380,21 @@ impl MonomorphicTypeIdentityMap {
             .expect("every specialized nominal reference names a declared struct")
     }
 
+    /// Finds the exact nominal identity planned for one closed runtime type.
+    ///
+    /// The plan's closed type-to-instance relation is authoritative for both
+    /// direct and applied nominal types. This lookup deliberately does not
+    /// recover an instance from a source struct ID, field shape, or display
+    /// name: unrelated canonical terms return `None`.
+    fn find_struct_for_type(
+        &self,
+        draft: &TypeSpecializationDraft<'_>,
+        type_: TypeSpecializedType,
+    ) -> Option<MonomorphicLIRStructID> {
+        let definition = draft.struct_definition_for_type(type_)?;
+        Some(self.get_struct(definition.id))
+    }
+
     /// Resolves one canonical structural term to its predeclared tuple identity.
     fn get_tuple(&self, source: CanonicalSpecializationTermID) -> MonomorphicLIRTupleID {
         *self
@@ -2578,6 +2593,15 @@ fn seal_type(
         .plan
         .term(type_.term())
         .expect("a specialized runtime type belongs to its plan");
+
+    // A planned nominal instance may be represented by a direct nominal term
+    // or by a closed generic application. Resolve both through the exact plan
+    // key before interpreting the remaining structural runtime vocabulary.
+    //
+    if let Some(structure) = struct_identities.find_struct_for_type(draft, type_) {
+        return Ok(MonomorphicLIRType::Struct(structure));
+    }
+
     match term.kind() {
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
             GenericLIRBuiltinType::Bool,
@@ -2626,18 +2650,8 @@ fn seal_type(
             ))
         }
         CanonicalSpecializationTermKind::Concrete(
-            CanonicalSpecializationValue::NominalStructType(source),
-        ) => {
-            let specialized = draft
-                .struct_definition_for_type(type_)
-                .expect("a sealed nominal type retains its specialized definition");
-            let structure = struct_identities.get_struct(specialized.id);
-            assert_eq!(
-                specialized.source, *source,
-                "a closed nominal type retains its exact generic-LIR origin"
-            );
-            Ok(MonomorphicLIRType::Struct(structure))
-        }
+            CanonicalSpecializationValue::NominalStructType(_),
+        ) => panic!("a reachable direct nominal type has one exact planned instance"),
         CanonicalSpecializationTermKind::FunctionType { .. } => Err(readiness_error(
             "monomorphic LIR does not support first-class function values yet",
             "this runtime use of a function type requires function-value representation and ABI lowering",

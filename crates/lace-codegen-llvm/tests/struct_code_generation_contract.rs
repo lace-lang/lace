@@ -13,6 +13,7 @@ mod kernel_environment;
 use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
 use lace_ir::{
     lower_checked_program, monomorphize_lir, MonomorphicLIRFunction, MonomorphicLIRProgram,
+    MonomorphicLIRType,
 };
 use lace_literate::TokenRange;
 use lace_sema::{
@@ -58,6 +59,109 @@ fn hosted_value_copy_fixture_forms_textual_and_object_artifacts() {
         replace.lines().any(|line| line.contains("insertvalue")),
         "nested functional replacement should rebuild aggregate values:\n{replace}"
     );
+}
+
+#[test]
+fn applied_generic_products_keep_distinct_nominal_llvm_types() {
+    let program = monomorphic_program(
+        "struct Pair<First, Second> {\n\
+             var first: First\n\
+             var second: Second\n\
+         }\n\
+         struct Marked<Value> {\n\
+             let marker: Unit\n\
+             let value: Value\n\
+         }\n\
+         struct Tag<Phantom> {}\n\
+         func relay_forward(value: Pair<Int32, Bool>) -> Pair<Int32, Bool> { return value }\n\
+         func relay_swapped(value: Pair<Bool, Int32>) -> Pair<Bool, Int32> { return value }\n\
+         func relay_marked(value: Marked<Pair<Int32, Bool>>) -> Marked<Pair<Int32, Bool>> {\n\
+             return value\n\
+         }\n\
+         func relay_int_tag(value: Tag<Int32>) -> Tag<Int32> { return value }\n\
+         func relay_bool_tag(value: Tag<Bool>) -> Tag<Bool> { return value }\n",
+    );
+    let forward = function_named(&program, "relay_forward");
+    let swapped = function_named(&program, "relay_swapped");
+    let MonomorphicLIRType::Struct(forward_id) = forward.return_type() else {
+        panic!("the forward Pair application should seal as a nominal type")
+    };
+    let MonomorphicLIRType::Struct(swapped_id) = swapped.return_type() else {
+        panic!("the swapped Pair application should seal as a nominal type")
+    };
+    assert_ne!(
+        forward_id, swapped_id,
+        "applied definitions need stable instance-owned identities before LLVM"
+    );
+    assert_eq!(
+        program
+            .struct_definition(forward_id)
+            .expect("the forward Pair identity should resolve")
+            .fields()
+            .iter()
+            .map(|field| field.type_())
+            .collect::<Vec<_>>(),
+        vec![MonomorphicLIRType::Int32, MonomorphicLIRType::Bool],
+    );
+    assert_eq!(
+        program
+            .struct_definition(swapped_id)
+            .expect("the swapped Pair identity should resolve")
+            .fields()
+            .iter()
+            .map(|field| field.type_())
+            .collect::<Vec<_>>(),
+        vec![MonomorphicLIRType::Bool, MonomorphicLIRType::Int32],
+    );
+
+    let llvm_ir = generate_llvm_ir(&program);
+    let forward_type = llvm_return_type(llvm_function_header(&llvm_ir, forward.linkage_name()));
+    let swapped_type = llvm_return_type(llvm_function_header(&llvm_ir, swapped.linkage_name()));
+    assert_ne!(
+        forward_type, swapped_type,
+        "distinct applied nominal identities must not collapse by equal source declaration"
+    );
+    assert_eq!(identified_type_body(&llvm_ir, forward_type), "{ i32, i1 }");
+    assert_eq!(identified_type_body(&llvm_ir, swapped_type), "{ i1, i32 }");
+
+    let marked_type = llvm_return_type(llvm_function_header(
+        &llvm_ir,
+        function_named(&program, "relay_marked").linkage_name(),
+    ));
+    let marked_body = identified_type_body(&llvm_ir, marked_type);
+    assert!(
+        marked_body.contains("{}") && marked_body.contains(forward_type),
+        "a nested generic application should retain stored Unit and its exact Pair instance: {marked_body}"
+    );
+    let int_tag = function_named(&program, "relay_int_tag");
+    let bool_tag = function_named(&program, "relay_bool_tag");
+    let MonomorphicLIRType::Struct(int_tag_id) = int_tag.return_type() else {
+        panic!("Tag<Int32> should seal as an exact nominal application")
+    };
+    let MonomorphicLIRType::Struct(bool_tag_id) = bool_tag.return_type() else {
+        panic!("Tag<Bool> should seal as an exact nominal application")
+    };
+    assert_ne!(
+        int_tag_id, bool_tag_id,
+        "equal-shaped applied definitions remain nominally distinct before LLVM"
+    );
+    let int_tag_type = llvm_return_type(llvm_function_header(&llvm_ir, int_tag.linkage_name()));
+    let bool_tag_type = llvm_return_type(llvm_function_header(&llvm_ir, bool_tag.linkage_name()));
+    assert_ne!(
+        int_tag_type, bool_tag_type,
+        "equal empty layouts retain their applied nominal identities"
+    );
+    assert_eq!(
+        identified_type_body(&llvm_ir, int_tag_type),
+        "{}",
+        "Tag<Int32> remains a zero-field nominal product"
+    );
+    assert_eq!(
+        identified_type_body(&llvm_ir, bool_tag_type),
+        "{}",
+        "Tag<Bool> remains a zero-field nominal product"
+    );
+    assert!(!generate_object(&program).is_empty());
 }
 
 #[test]

@@ -965,10 +965,14 @@ containment edge.
 This is a prototype capability boundary, not the definition of a valid Lace
 struct or data type. In particular, storing those carriers or tuples in a Lace
 struct does not give that struct a C aggregate layout. Unused generic templates
-do not require a native layout. A closed generic struct currently stops after
-successful specialization planning at the explicit monomorphic-publication
-capability boundary; type-specialized LIR, LLVM lowering, and execution follow
-in the next implementation increment.
+do not require a native layout. Every planned closed application materializes
+one type-specialized nominal definition, seals as one distinct monomorphic
+definition with owner-qualified fields, and receives its own internal LLVM
+aggregate type. Construction, projection, update, parameter passage, and return
+select that exact instance. Distinct applications retain distinct nominal,
+monomorphic, and internal LLVM type identities even when their physical shapes
+and layouts coincide; none of those internal identities or layouts creates a
+stable Lace or C aggregate ABI.
 
 For example, `Never` remains a valid data type and may make a struct
 uninhabited, but it is outside this executable closure. A valid logical field

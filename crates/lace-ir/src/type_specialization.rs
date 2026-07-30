@@ -3036,6 +3036,58 @@ mod tests {
     }
 
     #[test]
+    fn planned_nominal_types_resolve_exactly_without_source_identity_fallback() {
+        let program = lower(
+            "struct Pair<First, Second> {\n\
+                 let first: First\n\
+                 let second: Second\n\
+             }\n\
+             func relay_forward(value: Pair<Int32, Bool>) -> Pair<Int32, Bool> {\n\
+                 return value\n\
+             }\n\
+             func relay_swapped(value: Pair<Bool, Int32>) -> Pair<Bool, Int32> {\n\
+                 return value\n\
+             }\n\
+             func observe() -> Unit { return () }\n",
+        );
+        let plan =
+            plan_monomorphic_specializations(&program).expect("the Pair fixture should plan");
+        let draft = materialize_type_specializations(&program, &plan);
+
+        assert_eq!(draft.structs.len(), plan.struct_instances().len());
+        for planned in plan.struct_instances() {
+            let type_ = TypeSpecializedType::new(planned.key().type_());
+            let definition = draft
+                .struct_definition_for_type(type_)
+                .expect("every planned closed nominal type should resolve");
+            assert_eq!(definition.planned_instance, planned.id());
+            assert_eq!(definition.source, planned.key().source());
+            assert_eq!(definition.type_, type_);
+        }
+
+        let unrelated_unit = plan
+            .instances()
+            .iter()
+            .map(|instance| instance.closure().return_type)
+            .find(|type_| {
+                matches!(
+                    plan.term(*type_).map(|term| term.kind()),
+                    Some(CanonicalSpecializationTermKind::Concrete(
+                        CanonicalSpecializationValue::BuiltinType(
+                            crate::GenericLIRBuiltinType::Unit
+                        )
+                    ))
+                )
+            })
+            .map(TypeSpecializedType::new)
+            .expect("the observe root should retain canonical Unit");
+        assert!(
+            draft.struct_definition_for_type(unrelated_unit).is_none(),
+            "a non-nominal term must not resolve through a shared source identity or display name"
+        );
+    }
+
+    #[test]
     fn cfg_dump_separates_stable_block_identity_from_display_metadata() {
         let program = generic_diamond_program(BlockPresentation::Reversed);
         let plan = plan_monomorphic_specializations(&program).expect("the fixture should plan");
