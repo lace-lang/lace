@@ -1,4 +1,4 @@
-//! Checking assignment as one atomic update of a local-rooted place.
+//! Checking assignment as one atomic update of a writable place.
 //!
 //! Assignment has two semantic phases with a strict order. The left-hand side
 //! must resolve to an existing writable place without reading or evaluating
@@ -8,13 +8,13 @@
 //! value while the old local version remains visible and replace that version
 //! only after evaluation continues normally.
 //!
-//! The admitted destinations are an unprojected local or an aggregate path
-//! rooted at one local. Member elaboration retains exact nominal-field and
-//! structural-tuple edges instead of reading the place, and this checker
-//! verifies the root and every edge before supplying the terminal stored type
-//! to the right-hand side. Parameters, calls, constructions, and other values
-//! never acquire place meaning merely because a component can be projected
-//! from their result.
+//! The admitted destinations are an unprojected mutable local, a direct
+//! `inout` parameter, or an aggregate path rooted at either. Member elaboration
+//! retains exact nominal-field and structural-tuple edges instead of reading
+//! the place, and this checker verifies the root and every edge before
+//! supplying the terminal stored type to the right-hand side. Value
+//! parameters, calls, constructions, and other values never acquire place
+//! meaning merely because a component can be projected from their result.
 //!
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
@@ -25,8 +25,8 @@ use super::{
     elaboration::{CheckedExpressionDraft, PrecheckedExpression},
     local_scope::ActiveLocalAssignmentResolution,
     solver::{ActiveInferenceRoot, InferenceDraftOwner, SolvedInferenceRoot, SolverError},
-    DeclContentKind, FunctionBodyEnvironment, HIRAssignmentStatement, HIRPlace, NameLookup,
-    SemanticChecker, StoredFieldMutability,
+    DeclContentKind, FunctionBodyEnvironment, HIRAssignmentStatement, HIRInoutParameterPlace,
+    HIRPlace, NameLookup, ParameterPassingMode, SemanticChecker, StoredFieldMutability,
 };
 
 /// One assignment withheld from durable HIR until its value has zonked.
@@ -89,7 +89,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         })
     }
 
-    /// Resolves and requires one writable local-rooted place.
+    /// Resolves and requires one writable local- or `inout`-rooted place.
     ///
     /// Destination failure returns before the caller even prechecks the
     /// replacement expression. Member lookup, path mutability, and category
@@ -149,14 +149,29 @@ impl<'syntax> SemanticChecker<'syntax> {
                             DeclContentKind::FunctionParameter(_)
                         ) =>
                     {
+                        let parameter = environment
+                            .function_parameters
+                            .iter()
+                            .find(|parameter| {
+                                parameter.declaration().content()
+                                    == candidate.declaration().content()
+                            })
+                            .expect("a visible function parameter belongs to this body");
+                        if parameter.passing_mode() == ParameterPassingMode::Inout {
+                            return Some(HIRPlace::InoutParameter(HIRInoutParameterPlace::at_use(
+                                parameter.declaration(),
+                                destination.span(),
+                                parameter.checked_type(),
+                            )));
+                        }
                         self.emit_inference_diagnostic(
                             inference_root,
                             Diagnostic::new(
                                 Severity::Error,
-                                format!("cannot assign to parameter `{name}` yet"),
+                                format!("cannot assign to value parameter `{name}`"),
                                 Label::new(
                                     destination.span(),
-                                    "the current assignment subset accepts only places rooted at a local `var` binding",
+                                    "only an `inout` parameter designates writable caller storage",
                                 ),
                             ),
                         );
@@ -166,7 +181,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         self.diagnose_non_place_assignment_destination(
                             inference_root,
                             destination,
-                            "this name denotes a value or declaration, not a local place",
+                            "this name denotes a value or declaration, not a storage place",
                         );
                         None
                     }
@@ -211,7 +226,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.diagnose_non_place_assignment_destination(
                     inference_root,
                     destination,
-                    "this expression does not designate a local place",
+                    "this expression does not designate a writable storage place",
                 );
                 None
             }
@@ -254,8 +269,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                     ),
                 );
             }
+            HIRPlace::InoutParameter(_) => {
+                unreachable!("a direct inout parameter root is always writable")
+            }
             HIRPlace::Projected(projected_place) => {
-                if !projected_place.root_local().capabilities().is_writable() {
+                if !projected_place.root().capabilities().is_writable() {
                     let root_name = Self::assignment_root_local_name(destination_syntax);
                     self.emit_inference_diagnostic(
                         inference_root,
@@ -263,7 +281,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             Severity::Error,
                             format!("cannot assign through immutable local `{root_name}`"),
                             Label::new(
-                                projected_place.root_local().span(),
+                                projected_place.root().span(),
                                 "this `let` local is the first read-only component of the destination",
                             ),
                         ),
@@ -313,7 +331,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             expression = member.base().unparenthesized();
         }
         let ExpressionSyntax::Identifier(identifier) = expression else {
-            unreachable!("a projected aggregate place has a written local root")
+            unreachable!(
+                "a non-writable projected root without a read-only field is an immutable local"
+            )
         };
         identifier.name().text()
     }

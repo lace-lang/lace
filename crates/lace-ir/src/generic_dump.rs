@@ -572,7 +572,8 @@ impl<'program> GenericLIRTreeDumper<'program> {
             .iter()
             .map(|parameter| {
                 format!(
-                    "{}: {}",
+                    "{}{}: {}",
+                    parameter.passing_mode().source_prefix(),
                     self.declaration_name(parameter.declaration()),
                     self.render_type(parameter.type_())
                 )
@@ -581,16 +582,26 @@ impl<'program> GenericLIRTreeDumper<'program> {
             .join(", ");
         let name = self.declaration_name(function.declaration());
         let result = self.render_type(function.return_type());
+        let logical_result = if function.logical_result_type() != function.return_type() {
+            format!(
+                " [logical result: {}]",
+                self.render_type(function.logical_result_type())
+            )
+        } else {
+            String::new()
+        };
         let effect = if function.effects().requires_unsafe_authorization() {
             "unsafe "
         } else {
             ""
         };
         if parameters.is_empty() {
-            self.line(format_args!("{effect}function {name} -> {result}"));
+            self.line(format_args!(
+                "{effect}function {name} -> {result}{logical_result}"
+            ));
         } else {
             self.line(format_args!(
-                "{effect}function {name}({parameters}) -> {result}"
+                "{effect}function {name}({parameters}) -> {result}{logical_result}"
             ));
         }
         self.indented(|dumper| {
@@ -1003,9 +1014,10 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     .iter()
                     .map(|parameter| {
                         let type_ = self.render_type(parameter.type_());
+                        let mode = parameter.passing_mode().source_prefix();
                         match parameter.external_label() {
-                            Some(label) => format!("{label}: {type_}"),
-                            None => type_,
+                            Some(label) => format!("{mode}{label}: {type_}"),
+                            None => format!("{mode}{type_}"),
                         }
                     })
                     .collect::<Vec<_>>()

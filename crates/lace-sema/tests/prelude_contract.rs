@@ -816,7 +816,8 @@ fn assert_exact_kernel_wrapper(
         panic!("a binary kernel call should retain two arguments");
     };
     for (argument, parameter) in [(left_argument, left), (right_argument, right)] {
-        let HIRExpression::ParameterReference(reference) = strip_identity_coercions(argument)
+        let HIRExpression::ParameterReference(reference) =
+            strip_identity_coercions(argument.value())
         else {
             panic!("each kernel operand should directly reference its wrapper parameter");
         };

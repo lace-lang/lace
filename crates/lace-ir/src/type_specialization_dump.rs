@@ -165,16 +165,29 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
             .iter()
             .map(|parameter| {
                 format!(
-                    "%{}: {}",
+                    "{}%{}: {}",
+                    parameter.passing_mode.source_prefix(),
                     parameter.value.index(),
                     format_term(draft.source, draft.plan, parameter.type_.term())
                 )
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let logical_result = if function.logical_result_type != function.return_type {
+            format!(
+                " [logical result: {}]",
+                format_term(
+                    draft.source,
+                    draft.plan,
+                    function.logical_result_type.term()
+                )
+            )
+        } else {
+            String::new()
+        };
         writeln!(
             output,
-            "{}function {name} [linkage: {}]({parameters}) -> {}",
+            "{}function {name} [linkage: {}]({parameters}) -> {}{logical_result}",
             if function.effects.requires_unsafe_authorization() {
                 "unsafe "
             } else {

@@ -95,7 +95,10 @@ fn a_unique_outer_parameter_propagates_its_expected_type_to_a_nested_call() {
     );
     let caller = unique_function_named(&checked, "caller");
     let outer = coercion_operand_as_call(returned_expression(caller));
-    let [HIRExpression::Coercion(nested_result)] = outer.arguments() else {
+    let [argument] = outer.arguments() else {
+        panic!("the outer parameter should complete the nested deferred call");
+    };
+    let HIRExpression::Coercion(nested_result) = argument.value() else {
         panic!("the outer parameter should complete the nested deferred call");
     };
     let TypeConvertibilityWitness::Identity(_) = nested_result.witness() else {

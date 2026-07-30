@@ -27,6 +27,7 @@ use super::{
     MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetOperationKind,
     MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
 };
+use crate::LIRParameterPassingMode;
 use crate::{LIRForeignABIResult, LIRForeignABIValueType};
 
 fn assert_contains_span(outer: lace_source::Span, inner: lace_source::Span, message: &str) {
@@ -302,6 +303,7 @@ impl MonomorphicLIRProgram {
             for parameter in &function.parameters {
                 self.assert_type_belongs(parameter.type_);
             }
+            self.assert_type_belongs(function.logical_result_type);
             self.assert_type_belongs(function.return_type);
             for block in &function.blocks {
                 for parameter in &block.parameters {
@@ -621,6 +623,12 @@ impl MonomorphicLIRProgram {
             }
             visit_contained_type(
                 self,
+                function.logical_result_type,
+                &mut enum_states,
+                &mut struct_states,
+            );
+            visit_contained_type(
+                self,
                 function.return_type,
                 &mut enum_states,
                 &mut struct_states,
@@ -800,6 +808,44 @@ impl<'program> FunctionValidator<'program> {
         self.validate_reachability();
         self.calculate_dominance();
         self.validate_operations_and_uses();
+        self.validate_outcome_contract();
+    }
+
+    /// Rechecks the internal state-threading convention over sealed types.
+    ///
+    /// This proof follows instruction and terminator validation so malformed
+    /// executable relationships retain their most local invariant failure.
+    fn validate_outcome_contract(&self) {
+        let threaded_parameters = self
+            .function
+            .parameters
+            .iter()
+            .filter(|parameter| parameter.passing_mode == LIRParameterPassingMode::Inout)
+            .map(|parameter| parameter.type_)
+            .collect::<Vec<_>>();
+        if threaded_parameters.is_empty() {
+            assert_eq!(
+                self.function.return_type, self.function.logical_result_type,
+                "a sealed value-only function returns its logical result directly"
+            );
+            return;
+        }
+
+        let MonomorphicLIRType::Tuple(outcome) = self.function.return_type else {
+            panic!("a sealed inout function has a structural tuple outcome")
+        };
+        let outcome = self
+            .program
+            .tuple_type(outcome)
+            .expect("an inout outcome tuple belongs to its sealed program");
+        let mut expected_elements = Vec::with_capacity(threaded_parameters.len() + 1);
+        expected_elements.push(self.function.logical_result_type);
+        expected_elements.extend(threaded_parameters);
+        assert_eq!(
+            outcome.elements(),
+            expected_elements,
+            "a sealed inout outcome retains logical result and writebacks in source order"
+        );
     }
 
     /// Resolves descriptive dispatch targets before executable body proof.

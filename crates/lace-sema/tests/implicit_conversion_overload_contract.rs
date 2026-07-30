@@ -36,7 +36,10 @@ fn a_user_conversion_makes_one_argument_overload_applicable_and_remains_exact_in
     let call = coercion_operand_as_call(return_coercion);
     let selected =
         overloaded_function_with_parameter_type(&checked, "choose", checked.types().int());
-    let [HIRExpression::Coercion(argument)] = call.arguments() else {
+    let [call_argument] = call.arguments() else {
+        panic!("the selected call should apply one conversion to its argument");
+    };
+    let HIRExpression::Coercion(argument) = call_argument.value() else {
         panic!("the selected call should apply one conversion to its argument");
     };
 
@@ -87,7 +90,10 @@ fn argument_identity_beats_user_conversion_in_both_orders_without_committing_the
         let call = coercion_operand_as_call(return_coercion);
         let selected =
             overloaded_function_with_parameter_type(&checked, "choose", checked.types().int32());
-        let [HIRExpression::Coercion(argument)] = call.arguments() else {
+        let [call_argument] = call.arguments() else {
+            panic!("the selected call should retain its identity argument evidence");
+        };
+        let HIRExpression::Coercion(argument) = call_argument.value() else {
             panic!("the selected call should retain its identity argument evidence");
         };
 

@@ -456,9 +456,10 @@ pub(crate) fn format_term(
                 .iter()
                 .map(|parameter| {
                     let type_ = format_term(program, plan, parameter.type_());
+                    let mode = parameter.passing_mode().source_prefix();
                     match parameter.external_label() {
-                        Some(label) => format!("{label}: {type_}"),
-                        None => type_,
+                        Some(label) => format!("{mode}{label}: {type_}"),
+                        None => format!("{mode}{type_}"),
                     }
                 })
                 .collect::<Vec<_>>()

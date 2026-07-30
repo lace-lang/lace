@@ -1070,7 +1070,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// questions introduced while prechecking its arguments unsolved. Recovery
     /// therefore walks only deferred structure and poisons those owned
     /// questions without performing overload selection.
-    fn recover_deferred_expression_questions(
+    pub(super) fn recover_deferred_expression_questions(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         expression: &PrecheckedExpression,

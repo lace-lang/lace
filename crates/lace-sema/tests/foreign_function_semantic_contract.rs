@@ -593,15 +593,15 @@ fn an_authorized_call_retains_the_exact_foreign_callee_and_every_logical_argumen
     assert_span_matches(marker_span, source, "unsafe", 1);
     assert_eq!(call.arguments().len(), 5);
     assert_eq!(
-        nested_call(&call.arguments()[0]).callee(),
+        nested_call(call.arguments()[0].value()).callee(),
         function_named(&checked, "before").declaration(),
     );
     assert_eq!(
-        nested_call(&call.arguments()[2]).callee(),
+        nested_call(call.arguments()[2].value()).callee(),
         function_named(&checked, "between").declaration(),
     );
     assert_eq!(
-        nested_call(&call.arguments()[4]).callee(),
+        nested_call(call.arguments()[4].value()).callee(),
         function_named(&checked, "after").declaration(),
     );
     assert_eq!(

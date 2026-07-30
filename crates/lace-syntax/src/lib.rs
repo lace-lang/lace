@@ -37,7 +37,9 @@
 //! constructs postfix expressions, preserves the contextual `Array [N] T`
 //! semi-keyword form as its own source-faithful expression, preserves symbolic
 //! infix sequences for semantic association, and performs bounded probing where
-//! generic angle delimiters overlap operator syntax.
+//! generic angle delimiters overlap operator syntax. Parameter and call nodes
+//! retain each explicit non-default passing-mode marker independently from the
+//! type or value expression to which later semantic checking applies it.
 //!
 //! This crate depends only on earlier source, lexical, literate, and diagnostic
 //! layers. The driver is the construction client and `lace-sema` is the primary
@@ -2383,6 +2385,7 @@ pub struct ParameterSyntax {
     span: Span,
     external_label: Option<SyntaxToken>,
     internal_name: SyntaxToken,
+    passing_mode: Option<PassingModeSyntax>,
     annotation: Option<ColonAnnotationSyntax>,
 }
 
@@ -2402,6 +2405,15 @@ impl ParameterSyntax {
     ///
     pub fn internal_name(&self) -> &SyntaxToken {
         &self.internal_name
+    }
+
+    /// Returns the explicitly written non-default passing mode.
+    ///
+    /// Absence represents the default value mode; Lace provides no explicit
+    /// source marker for that mode.
+    ///
+    pub fn passing_mode(&self) -> Option<&PassingModeSyntax> {
+        self.passing_mode.as_ref()
     }
 
     /// Returns the separating colon token.
@@ -2424,6 +2436,36 @@ impl ParameterSyntax {
     /// Returns whether this is the contextual, annotation-free `this` form.
     pub fn has_elided_this_annotation(&self) -> bool {
         self.internal_name.text() == "this" && self.annotation.is_none()
+    }
+}
+
+/// A source-written non-default parameter-passing mode.
+///
+/// The syntax representation preserves the exact keyword token rather than
+/// reducing it to a semantic mode. This lets later checking distinguish source
+/// provenance from the canonical mode that participates in callable identity.
+/// Default value passing has no syntax node because Lace requires it to remain
+/// implicit.
+///
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PassingModeSyntax {
+    /// An exclusive read-write borrow introduced by `inout`.
+    Inout(SyntaxToken),
+}
+
+impl PassingModeSyntax {
+    /// Returns the source span of the passing-mode keyword.
+    ///
+    pub fn span(&self) -> Span {
+        self.keyword().span()
+    }
+
+    /// Returns the exact contextual keyword that introduces this mode.
+    ///
+    pub fn keyword(&self) -> &SyntaxToken {
+        match self {
+            PassingModeSyntax::Inout(keyword) => keyword,
+        }
     }
 }
 
@@ -3915,12 +3957,13 @@ impl FunctionTypeParameterListSyntax {
     }
 }
 
-/// One optional external label and type expression inside a function type.
+/// One optional external label, passing mode, and type inside a function type.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionTypeParameterSyntax {
     span: Span,
     label_clause: Option<ExternalLabelClauseSyntax>,
+    passing_mode: Option<PassingModeSyntax>,
     type_expression: ExpressionSyntax,
 }
 
@@ -3951,6 +3994,12 @@ impl FunctionTypeParameterSyntax {
         self.label_clause
             .as_ref()
             .map(ExternalLabelClauseSyntax::colon)
+    }
+
+    /// Returns the explicitly written non-default passing mode.
+    ///
+    pub fn passing_mode(&self) -> Option<&PassingModeSyntax> {
+        self.passing_mode.as_ref()
     }
 
     /// Returns the ordinary expression written as the parameter type.
@@ -4600,16 +4649,17 @@ impl CallExpressionSyntax {
     }
 }
 
-/// One optional external label and value expression at a call site.
+/// One optional external label, passing mode, and value at a call site.
 ///
-/// Keeping label punctuation and the value in one record preserves source
-/// provenance and prevents semantic clients from accidentally pairing parallel
-/// label and expression arrays by index.
+/// Keeping label punctuation, an explicit mode marker, and the value in one
+/// record preserves source provenance and prevents semantic clients from
+/// accidentally pairing parallel argument properties by index.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallArgumentSyntax {
     span: Span,
     label_clause: Option<ExternalLabelClauseSyntax>,
+    passing_mode: Option<PassingModeSyntax>,
     expression: ExpressionSyntax,
 }
 
@@ -4640,6 +4690,12 @@ impl CallArgumentSyntax {
         self.label_clause
             .as_ref()
             .map(ExternalLabelClauseSyntax::colon)
+    }
+
+    /// Returns the explicitly written non-default passing mode.
+    ///
+    pub fn passing_mode(&self) -> Option<&PassingModeSyntax> {
+        self.passing_mode.as_ref()
     }
 
     /// Returns the value expression supplied by this argument.
@@ -7024,17 +7080,27 @@ impl<'code> Parser<'code> {
             None
         };
         let internal_name = self.expect_user_defined_name("parameter name")?;
-        let annotation = if self.current_token_kind() == Some(&TokenKind::Colon) {
+        let (passing_mode, annotation) = if self.current_token_kind() == Some(&TokenKind::Colon) {
             let colon = self.consume_current_token()?;
+            let passing_mode = self.parse_optional_passing_mode()?;
+            if passing_mode.is_some() && !self.current_token_can_start_primary_expression() {
+                return Err(self.error_at_current(
+                    "expected a parameter type after `inout`",
+                    "this passing mode has no parameter type",
+                ));
+            }
             let type_expression = self.parse_expression()?;
             let span = span_between(colon.span(), type_expression.span());
-            Some(ColonAnnotationSyntax {
-                span,
-                colon,
-                expression: type_expression,
-            })
+            (
+                passing_mode,
+                Some(ColonAnnotationSyntax {
+                    span,
+                    colon,
+                    expression: type_expression,
+                }),
+            )
         } else if internal_name.text() == "this" {
-            None
+            (None, None)
         } else {
             return Err(self.error_at_current(
                 "expected `:` after parameter name",
@@ -7053,6 +7119,7 @@ impl<'code> Parser<'code> {
             span,
             external_label,
             internal_name,
+            passing_mode,
             annotation,
         })
     }
@@ -9038,15 +9105,25 @@ impl<'code> Parser<'code> {
         } else {
             None
         };
+        let passing_mode = self.parse_optional_passing_mode()?;
+        if passing_mode.is_some() && !self.current_token_can_start_primary_expression() {
+            return Err(self.error_at_current(
+                "expected an argument expression after `inout`",
+                "this passing mode has no argument expression",
+            ));
+        }
         let expression = self.parse_expression()?;
-        let span = label_clause.as_ref().map_or_else(
-            || expression.span(),
-            |clause| span_between(clause.span(), expression.span()),
-        );
+        let start_span = label_clause
+            .as_ref()
+            .map(ExternalLabelClauseSyntax::span)
+            .or_else(|| passing_mode.as_ref().map(PassingModeSyntax::span))
+            .unwrap_or_else(|| expression.span());
+        let span = span_between(start_span, expression.span());
 
         Ok(CallArgumentSyntax {
             span,
             label_clause,
+            passing_mode,
             expression,
         })
     }
@@ -9148,23 +9225,53 @@ impl<'code> Parser<'code> {
         } else {
             None
         };
+        let passing_mode = self.parse_optional_passing_mode()?;
         if !self.current_token_can_start_primary_expression() {
-            return Err(self.error_at_current(
-                "expected a function-type parameter type",
-                "this parameter has no type expression",
-            ));
+            let (message, label) = if passing_mode.is_some() {
+                (
+                    "expected a function-type parameter type after `inout`",
+                    "this passing mode has no function-type parameter type",
+                )
+            } else {
+                (
+                    "expected a function-type parameter type",
+                    "this parameter has no type expression",
+                )
+            };
+            return Err(self.error_at_current(message, label));
         }
         let type_expression = self.parse_expression()?;
-        let span = label_clause.as_ref().map_or_else(
-            || type_expression.span(),
-            |clause| span_between(clause.span(), type_expression.span()),
-        );
+        let start_span = label_clause
+            .as_ref()
+            .map(ExternalLabelClauseSyntax::span)
+            .or_else(|| passing_mode.as_ref().map(PassingModeSyntax::span))
+            .unwrap_or_else(|| type_expression.span());
+        let span = span_between(start_span, type_expression.span());
 
         Ok(FunctionTypeParameterSyntax {
             span,
             label_clause,
+            passing_mode,
             type_expression,
         })
+    }
+
+    /// Parses the contextual marker for a non-default passing mode.
+    ///
+    /// `inout` is reserved only after declaration or function-type label syntax
+    /// and after an optional call-argument label. Label parsing therefore runs
+    /// first, preserving `inout:` as an ordinary external label. Returning a
+    /// token-bearing syntax case leaves semantic availability and callable
+    /// compatibility to later checking.
+    ///
+    fn parse_optional_passing_mode(&mut self) -> Result<Option<PassingModeSyntax>, ParseError> {
+        if !self.current_token_is_contextual_identifier("inout") {
+            return Ok(None);
+        }
+
+        self.consume_current_token()
+            .map(PassingModeSyntax::Inout)
+            .map(Some)
     }
 
     /// Consumes an identifier-shaped label and its colon without name semantics.

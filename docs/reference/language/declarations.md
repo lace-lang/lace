@@ -170,6 +170,36 @@ swap(a: inout x, b: inout y)
 
 This requirement makes it visible at the call site that a variable may be mutated or consumed by the call.
 
+#### Direct `inout` Functions
+
+The direct `inout` subset gives ordinary synchronous functions one non-default passing mode with complete call semantics.
+An ordinary function parameter written `name: inout T` denotes an exclusive, read-write borrow of a caller-owned place whose stored type is exactly `T`.
+The parameter itself is a writable place of type `T` throughout the function body, and every write performed through it is visible in the caller after the function returns normally.
+
+```
+func increment(value: inout Int32)
+{
+    value = value + 1
+}
+
+var count: Int32 = 0
+increment(inout count)
+```
+
+A direct `inout` argument must be an existing writable place.
+Its stored type must be identical to the parameter type; an implicit conversion cannot create a temporary place or mediate the write back.
+The exclusive access starts when that argument's place is prepared during left-to-right argument evaluation and lasts until the synchronous invocation returns.
+Every later argument is therefore checked while earlier `inout` arguments remain exclusively borrowed.
+Every pair of simultaneous `inout` arguments must be proven to designate non-overlapping places.
+
+This initial contract applies to direct calls of ordinary functions, including generic ordinary functions.
+It does not apply to a `this` parameter or dot-call receiver, an interface requirement or satisfying declaration, a property or subscript accessor, an operator, a foreign, kernel, or target-facility declaration, an anonymous function or callable value, or an asynchronous or concurrent invocation.
+An `inout` borrow cannot be returned, captured, stored, or otherwise outlive the direct call.
+The `borrow`, `out`, `consume`, and `ref` families remain part of the broader passing-mode design, but are not alternatives admitted by this direct subset.
+
+The source-level contract is about places and exclusive access rather than addresses.
+An implementation may pass values and return updated values internally; the mode grants neither pointer identity nor a stable native ABI.
+
 For a detailed discussion of the underlying type-system concepts---including the distinction between borrow types and memory reference types---see [Reference Types](./types.md#reference-types).
 
 ### Return Type
@@ -1324,9 +1354,9 @@ With the mutable form, `my_collection[i] = new_value` and `modify(inout my_colle
 These examples describe the intended behavior once borrowed subscript results
 can form places. The exact writable-place formation and assignment rules for
 subscripts are deferred; the initial assignment contract covers only writable
-local places and aggregate projection paths rooted at such locals. Those paths
-may contain stored-field and tuple-element projections, but not borrowed
-subscript results.
+local or direct-`inout`-parameter places and aggregate projection paths rooted
+at either kind. Those paths may contain stored-field and tuple-element
+projections, but not borrowed subscript results.
 
 By-reference getters are limited to returning borrows of storage that outlives the call frame---they cannot return references to temporaries or locally computed values.
 The lifetime of the returned borrow is tied to the lifetime of the `this` argument at the call site: as long as the borrow of the element is live, the borrow of the collection is extended to cover it.
@@ -1470,9 +1500,10 @@ With this declaration, `user.name = "Alice"` compiles and modifies `stored_name`
 
 This is intended behavior once borrowed property results can form places. The
 exact writable-place formation and assignment rules for properties are
-deferred; the initial assignment contract covers only writable local places
-and aggregate projection paths rooted at such locals. Those paths may contain
-stored-field and tuple-element projections, but not borrowed property results.
+deferred; the initial assignment contract covers only writable local or
+direct-`inout`-parameter places and aggregate projection paths rooted at either
+kind. Those paths may contain stored-field and tuple-element projections, but
+not borrowed property results.
 
 **Read-only accessor coroutine.**
 A `property accessor func` may yield an immutable borrow, performing setup or conversion before yielding:

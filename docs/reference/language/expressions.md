@@ -679,6 +679,28 @@ swap(inout a, inout b)
 
 This makes the passing mode visible at the call site, so that a reader can see which arguments may be mutated or borrowed without consulting the function signature.
 
+The direct `inout` subset requires the marker even when only one overload could possibly be selected:
+
+```
+func reset(value: inout Int32) { value = 0 }
+
+var count: Int32 = 4
+reset(inout count) // valid
+reset(count)       // error: the `inout` marker is missing
+```
+
+Conversely, an `inout` marker is invalid for a value parameter.
+The marker belongs to the complete argument record after its optional external label, so `reset(value: inout count)` preserves `value:`, `inout`, and `count` as three distinct pieces of source syntax.
+
+For a selected `inout` parameter, the operand must designate an existing writable place whose stored type is identical to the parameter type.
+Literals, call results, other temporary values, immutable places, and places that require a conversion are invalid arguments.
+The compiler prepares arguments from left to right exactly once.
+Preparing an `inout` place begins its exclusive access, which remains active while every later argument is evaluated and through the duration of the direct synchronous call.
+Consequently a later argument cannot read or write an earlier `inout` argument's place unless the accesses can be proven not to overlap.
+No two simultaneous mutable borrows are allowed unless their places can be proven not to overlap; sequential calls may reuse the same place after the earlier call returns.
+
+The [direct `inout` function contract](./declarations.md#direct-inout-functions) defines the callable forms to which these rules apply and the forms deliberately excluded from this initial subset.
+
 ### Constructor Calls
 
 When the callee of a function-call expression denotes a `struct` type, the call

@@ -576,6 +576,9 @@ impl SemanticChecker<'_> {
             .into_iter()
             .zip(call.arguments())
             .all(|(expected_parameter, argument)| {
+                let Some(argument) = argument.as_value() else {
+                    return false;
+                };
                 matches!(
                     strip_identity_coercions(argument),
                     HIRExpression::ParameterReference(reference)

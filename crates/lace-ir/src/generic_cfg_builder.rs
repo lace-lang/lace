@@ -18,7 +18,7 @@ use crate::{
     GenericLIRBlock, GenericLIRBlockID, GenericLIRBlockParameter, GenericLIRDeclarationID,
     GenericLIRFunction, GenericLIRFunctionID, GenericLIRInstruction, GenericLIRInstructionKind,
     GenericLIRParameter, GenericLIRTerminator, GenericLIRTerminatorKind, GenericLIRType,
-    GenericLIRValueID, LIRCallableEffects,
+    GenericLIRValueID, LIRCallableEffects, LIRParameterPassingMode,
 };
 
 /// Reports why one generic-LIR CFG construction operation cannot be completed.
@@ -29,7 +29,7 @@ pub(crate) enum GenericLIRCFGConstructionError {
     UnterminatedBlock(GenericLIRBlockID),
     BlockAlreadyTerminated(GenericLIRBlockID),
     EntryBlockAlreadySelected,
-    FunctionParameterAfterBlockAllocation,
+    FunctionSignatureAfterBlockAllocation,
     BlockParameterAfterInstruction(GenericLIRBlockID),
 }
 
@@ -44,6 +44,7 @@ pub(crate) struct GenericLIRFunctionBuilder {
     linkage_stem: String,
     effects: LIRCallableEffects,
     parameters: Vec<GenericLIRParameter>,
+    logical_result_type: GenericLIRType,
     return_type: GenericLIRType,
     entry_block: Option<GenericLIRBlockID>,
     blocks: Vec<GenericLIRBlockDraft>,
@@ -68,6 +69,7 @@ impl GenericLIRFunctionBuilder {
             linkage_stem,
             effects,
             parameters: Vec::new(),
+            logical_result_type: return_type,
             return_type,
             entry_block: None,
             blocks: Vec::new(),
@@ -85,8 +87,9 @@ impl GenericLIRFunctionBuilder {
             function.source_span,
             function.linkage_stem.clone(),
             function.effects,
-            function.return_type,
+            function.logical_result_type,
         );
+        builder.return_type = function.return_type;
         builder.parameters = function.parameters.clone();
         builder.next_value_index = builder
             .parameters
@@ -103,23 +106,58 @@ impl GenericLIRFunctionBuilder {
     /// value identities cannot collide even though they dominate at different
     /// program points.
     ///
-    /// Returns `FunctionParameterAfterBlockAllocation` once body construction
+    /// Returns `FunctionSignatureAfterBlockAllocation` once body construction
     /// has begun.
+    #[cfg(test)]
     pub(crate) fn append_function_parameter(
         &mut self,
         declaration: GenericLIRDeclarationID,
         type_: GenericLIRType,
     ) -> Result<GenericLIRValueID, GenericLIRCFGConstructionError> {
+        self.append_function_parameter_with_mode(declaration, LIRParameterPassingMode::Value, type_)
+    }
+
+    /// Appends one runtime parameter with its checked transfer contract.
+    ///
+    /// Both modes define an ordinary entry SSA value. The mode determines only
+    /// whether function completion must also publish the value's final version
+    /// through the hidden outcome consumed by direct callers.
+    ///
+    pub(crate) fn append_function_parameter_with_mode(
+        &mut self,
+        declaration: GenericLIRDeclarationID,
+        passing_mode: LIRParameterPassingMode,
+        type_: GenericLIRType,
+    ) -> Result<GenericLIRValueID, GenericLIRCFGConstructionError> {
         if !self.blocks.is_empty() {
-            return Err(GenericLIRCFGConstructionError::FunctionParameterAfterBlockAllocation);
+            return Err(GenericLIRCFGConstructionError::FunctionSignatureAfterBlockAllocation);
         }
         let value = self.allocate_value();
         self.parameters.push(GenericLIRParameter {
             value,
             declaration,
+            passing_mode,
             type_,
         });
         Ok(value)
+    }
+
+    /// Replaces the internal result with one hidden state-threaded outcome.
+    ///
+    /// Lowering invokes this only before block allocation and only when at least
+    /// one `inout` parameter exists. Keeping the logical result separate makes
+    /// the transformation an internal calling convention rather than a change
+    /// to the Lace callable contract.
+    ///
+    pub(crate) fn select_hidden_outcome_type(
+        &mut self,
+        outcome_type: GenericLIRType,
+    ) -> Result<(), GenericLIRCFGConstructionError> {
+        if !self.blocks.is_empty() {
+            return Err(GenericLIRCFGConstructionError::FunctionSignatureAfterBlockAllocation);
+        }
+        self.return_type = outcome_type;
+        Ok(())
     }
 
     /// Allocates one unterminated block with optional human-oriented metadata.
@@ -256,6 +294,7 @@ impl GenericLIRFunctionBuilder {
             linkage_stem: self.linkage_stem,
             effects: self.effects,
             parameters: self.parameters,
+            logical_result_type: self.logical_result_type,
             return_type: self.return_type,
             entry_block_id: entry_block,
             blocks,

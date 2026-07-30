@@ -20,7 +20,7 @@ func mismatched_value() -> Int32
 }
 
 // CHECK: error: assignment destination must be a writable place
-// CHECK: this expression does not designate a local place
+// CHECK: this expression does not designate a writable storage place
 // CHECK: error: unknown name `missing`
 // CHECK: name is not bound in this scope
 // CHECK: error: expected `Int32`, found `Unit`

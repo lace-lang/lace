@@ -111,7 +111,13 @@ fn builder_reports_entry_selection_and_parameter_order_errors() {
                 source.parameters()[0].type_(),
             )
             .unwrap_err(),
-        GenericLIRCFGConstructionError::FunctionParameterAfterBlockAllocation
+        GenericLIRCFGConstructionError::FunctionSignatureAfterBlockAllocation
+    );
+    assert_eq!(
+        builder
+            .select_hidden_outcome_type(source.return_type())
+            .unwrap_err(),
+        GenericLIRCFGConstructionError::FunctionSignatureAfterBlockAllocation
     );
     builder
         .append_instruction(

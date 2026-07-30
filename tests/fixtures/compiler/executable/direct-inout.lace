@@ -1,0 +1,114 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// Direct `inout` is a value-result calling convention: the callee reads and
+// replaces its private SSA version, and a normal return transfers both the
+// explicit result and every final argument value back to the caller. This one
+// executable observes that contract across scalar, projected aggregate,
+// generic, control-flow, recursive, and sequential calls.
+
+struct Pair
+{
+    var first: Int32
+    var second: Int32
+}
+
+func equal(left: Int32, right: Int32) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func increment(value: inout Int32)
+{
+    value = value + 1
+}
+
+func replace_and_report(value: inout Int32, replacement: Int32) -> Int32
+{
+    let previous = value
+    value = replacement
+    return previous
+}
+
+func replace_pair(value: inout Pair, first: Int32, second: Int32)
+{
+    value.first = first
+    value.second = second
+}
+
+func swap<Value>(left: inout Value, right: inout Value)
+{
+    let temporary = left
+    left = right
+    right = temporary
+}
+
+func increment_until(limit: Int32, value: inout Int32) -> Bool
+{
+    value = value + 1
+    return value < limit
+}
+
+func clear_recursively(value: inout Int32)
+{
+    if value < 1
+    {
+        return ()
+    }
+    value = value - 1
+    clear_recursively(inout value)
+}
+
+func main() -> Int32
+{
+    var scalar: Int32 = 10
+    increment(inout scalar)
+    let previous = replace_and_report(inout scalar, 17)
+    if equal(previous, 11) {} else { return 1 }
+    if equal(scalar, 17) {} else { return 2 }
+
+    var pair = Pair(first: 1, second: 2)
+    replace_pair(inout pair, 3, 4)
+    if equal(pair.first, 3) {} else { return 3 }
+    if equal(pair.second, 4) {} else { return 4 }
+
+    // A projected argument writes its returned value back through the field
+    // path, rebuilding the enclosing aggregate before its next observation.
+    increment(inout pair.first)
+    if equal(pair.first, 4) {} else { return 5 }
+
+    var left: Int32 = 5
+    var right: Int32 = 9
+    swap(inout left, inout right)
+    if equal(left, 9) {} else { return 6 }
+    if equal(right, 5) {} else { return 7 }
+
+    // A call in the condition mutates a loop-carried local on every condition
+    // evaluation, including the final evaluation that exits the loop.
+    var condition_value: Int32 = 0
+    while increment_until(3, inout condition_value) {}
+    if equal(condition_value, 3) {} else { return 8 }
+
+    // A call nested in the body must likewise publish its new version to the
+    // loop backedge rather than resetting from the preheader value.
+    var body_value: Int32 = 0
+    while body_value < 3
+    {
+        increment(inout body_value)
+    }
+    if equal(body_value, 3) {} else { return 9 }
+
+    var recursive_value: Int32 = 4
+    clear_recursively(inout recursive_value)
+    if equal(recursive_value, 0) {} else { return 10 }
+
+    // Once each call completes, the same place may begin another independent
+    // exclusive access.
+    increment(inout scalar)
+    increment(inout scalar)
+    if equal(scalar, 19) {} else { return 11 }
+    return 0
+}

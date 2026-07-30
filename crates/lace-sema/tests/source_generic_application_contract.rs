@@ -140,7 +140,10 @@ fn one_source_application_carries_type_and_dependent_value_arguments_into_a_call
             CompileTimeNormalForm::Concrete(checked.types().int32_value(4)),
         ]
     );
-    let [HIRExpression::IntegerLiteral(argument)] = call.arguments() else {
+    let [call_argument] = call.arguments() else {
+        panic!("the runtime argument should remain a checked integer literal");
+    };
+    let HIRExpression::IntegerLiteral(argument) = call_argument.value() else {
         panic!("the runtime argument should remain a checked integer literal");
     };
     assert_eq!(argument.text(), "5");
@@ -206,9 +209,10 @@ fn rigid_type_argument_specializes_a_call_without_losing_parametric_types() {
     let [argument] = call.arguments() else {
         panic!("relay should pass one checked runtime argument to identity<U>");
     };
-    let HIRExpression::ParameterReference(argument) =
-        identity_operand(argument, "the checked runtime argument to identity<U>")
-    else {
+    let HIRExpression::ParameterReference(argument) = identity_operand(
+        argument.value(),
+        "the checked runtime argument to identity<U>",
+    ) else {
         panic!("relay should pass its checked runtime parameter to identity<U>");
     };
     assert_eq!(

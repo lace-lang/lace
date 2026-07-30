@@ -1,11 +1,12 @@
 //! Public semantic contracts for function types.
 //!
 //! A function type is a canonical program-owned type whose parameter slots
-//! retain optional external labels and checked types, followed by one checked
-//! result type. Its identity is structural and label-exact, but contains no
-//! source spans or internal binding names. These tests follow that identity
-//! through compile-time aliases, annotations, generic specialization, protocol
-//! matching, and diagnostic display.
+//! retain optional external labels, canonical passing modes, and checked types,
+//! followed by one checked result type. Its identity is structural,
+//! label-exact, and mode-exact, but contains no source spans or internal
+//! binding names. These tests follow that identity through compile-time aliases,
+//! annotations, generic specialization, protocol matching, and diagnostic
+//! display.
 //!
 //! Function-type identity does not imply that the prototype can materialize or
 //! invoke function values. The final contracts keep runtime value use and
@@ -21,8 +22,9 @@ use lace_sema::{
     check_module, CallableSignature, CheckedProgram, CheckedTypeTerm, CompileTimeNormalForm,
     ConformanceTemplate, DeclRef, GenericSignature, HIRCallExpression, HIRDeclaration,
     HIRExpression, HIRFunction, HIRStatement, ImplementationSignature, NameLookup,
-    ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature, SemanticError, SemanticFact,
-    SemanticQuery, SpecializedProtocolSignature, TypeConvertibilityWitness, TypeStoreError,
+    ParameterPassingMode, ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature,
+    SemanticError, SemanticFact, SemanticQuery, SpecializedProtocolSignature,
+    TypeConvertibilityWitness, TypeStoreError,
 };
 use lace_source::Span;
 
@@ -39,6 +41,7 @@ fn function_type_identity_is_structural_and_label_exact() {
     let checked = check(
         "alias Original = Func (Int32, to: Bool) -> Unit\n\
          alias Repeated = Func (Int32, to: Bool) -> Unit\n\
+         alias InoutFirst = Func (inout Int32, to: Bool) -> Unit\n\
          alias AddedLabel = Func (from: Int32, to: Bool) -> Unit\n\
          alias ReplacedLabel = Func (Int32, into: Bool) -> Unit\n\
          alias Reordered = Func (to: Bool, Int32) -> Unit\n\
@@ -50,6 +53,7 @@ fn function_type_identity_is_structural_and_label_exact() {
     assert_eq!(original, repeated);
     for distinct_name in [
         "AddedLabel",
+        "InoutFirst",
         "ReplacedLabel",
         "Reordered",
         "DifferentResult",
@@ -66,10 +70,25 @@ fn function_type_identity_is_structural_and_label_exact() {
         panic!("Original should retain two canonical parameter slots");
     };
     assert_eq!(first.external_label(), None);
+    assert_eq!(first.passing_mode(), ParameterPassingMode::Value);
     assert_eq!(first.checked_type(), checked.types().int32());
     assert_eq!(second.external_label(), Some("to"));
+    assert_eq!(second.passing_mode(), ParameterPassingMode::Value);
     assert_eq!(second.checked_type(), checked.types().bool_type());
     assert_eq!(data.result_type(), checked.types().unit());
+
+    let inout = function_type_data(&checked, alias_type(&checked, "InoutFirst"));
+    assert_eq!(
+        inout.parameters()[0].passing_mode(),
+        ParameterPassingMode::Inout,
+    );
+    assert_eq!(
+        format!(
+            "{}",
+            checked.types().display(alias_type(&checked, "InoutFirst"))
+        ),
+        "Func (inout Int32, to: Bool) -> Unit",
+    );
 }
 
 #[test]

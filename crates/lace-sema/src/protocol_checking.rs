@@ -642,10 +642,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         let signature = self.check_callable_signature_syntax(
             inference_root,
             indexed.syntax.signature(),
-            indexed.signature_scope,
-            visible.parameters(),
-            Some(this_type),
-            &[],
+            crate::CallableSignatureCheckingContext {
+                inout_surface: crate::CallableInoutSurface::InterfaceRequirement,
+                signature_scope: indexed.signature_scope,
+                generic_parameters: visible.parameters(),
+                contextual_this_type: Some(this_type),
+                opaque_parameter_types: &[],
+            },
         );
         let content = self
             .declarations
@@ -911,6 +914,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .map(|parameter| {
                     CallableParameterSignature::new(
                         parameter.external_label().map(str::to_owned),
+                        parameter.passing_mode(),
                         instantiate_type(parameter.checked_type()),
                     )
                 })
@@ -964,6 +968,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .map(|parameter| {
                 CallableParameterSignature::new(
                     parameter.external_label().map(str::to_owned),
+                    parameter.passing_mode(),
                     self.rebind_local_rigid_type(parameter.checked_type(), replacements),
                 )
             })

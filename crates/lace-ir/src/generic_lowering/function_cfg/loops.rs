@@ -1,26 +1,26 @@
 //! Generic-LIR CFG construction for checked `while` statements.
 //!
 //! Loop lowering has to choose its SSA interface before emitting the condition
-//! or body. It therefore inspects checked HIR only for exact assignment
-//! destinations, intersects those identities with the preheader environment,
-//! and allocates typed header parameters in function-local source order. This
-//! is not a second semantic analysis: checked HIR has already resolved every
-//! assignment place, lexical scope, condition conversion, and control-flow
-//! outcome. Once the header interface exists, the condition lowers before body
-//! or exit allocation; a diverging condition therefore leaves no unreachable
-//! successor blocks.
+//! or body. It therefore inventories every checked place mutation in both
+//! regions: explicit assignments and writebacks from direct `inout` calls,
+//! including those nested inside larger expressions. Intersecting those roots
+//! with the preheader environment gives the complete typed header interface
+//! without repeating semantic lookup or exclusivity analysis. Once that
+//! interface exists, the condition lowers before body or exit allocation; a
+//! diverging condition therefore leaves no unreachable successor blocks.
 
 use std::collections::HashSet;
 
 use lace_sema::{
-    HIRBlock, HIRControlTransferTargetID, HIRStatement, HIRWhileStatement, LocalBindingID,
+    HIRArrayCountBase, HIRArrayIndexBase, HIRBlock, HIRCallArgument, HIRControlTransferTargetID,
+    HIRExpression, HIRPlaceRootIdentity, HIRStatement, HIRWhileStatement,
 };
 
 use crate::{
     GenericLIRBlockID, GenericLIRBranchDestination, GenericLIRTerminatorKind, GenericLIRValueID,
 };
 
-use super::{CheckedFunctionCFGLowerer, CurrentLocalValues, LoweredExpression, LoweredLocalValue};
+use super::{CheckedFunctionCFGLowerer, CurrentPlaceValues, LoweredExpression, LoweredPlaceValue};
 use crate::generic_lowering::Lowerer;
 
 /// The physical destinations associated with one exact semantic loop target.
@@ -34,7 +34,7 @@ struct ActiveLoopLoweringFrame {
     target: HIRControlTransferTargetID,
     header: GenericLIRBlockID,
     exit: GenericLIRBlockID,
-    carried_bindings: Vec<LocalBindingID>,
+    carried_roots: Vec<HIRPlaceRootIdentity>,
 }
 
 /// Properly nested loop frames indexed by exact semantic target identity.
@@ -96,19 +96,23 @@ impl CheckedFunctionCFGLowerer {
             "a checked loop target belongs to its enclosing function"
         );
 
-        let preheader_values = self.local_values.fork();
+        let preheader_values = self.place_values.fork();
         let ordinal = self.next_while_ordinal;
         self.next_while_ordinal += 1;
         let header = self.function_builder.create_block(
             Some(format!("while.{ordinal}.header")),
             Some(loop_statement.condition().span()),
         );
-        let carried_bindings = assigned_preheader_locals(loop_statement.body(), &preheader_values);
+        let carried_roots = mutated_preheader_roots(
+            loop_statement.condition(),
+            loop_statement.body(),
+            &preheader_values,
+        );
         let (header_values, header_arguments) = self.predeclare_loop_header_parameters(
             header,
             loop_statement,
             &preheader_values,
-            &carried_bindings,
+            &carried_roots,
             lowerer,
         );
 
@@ -120,14 +124,15 @@ impl CheckedFunctionCFGLowerer {
             )),
         );
 
-        self.local_values.reset_to(&header_values);
+        self.place_values.reset_to(&header_values);
         self.activate_block(header);
         let LoweredExpression::Continues(condition) =
             self.lower_expression(loop_statement.condition(), lowerer)
         else {
-            self.local_values = header_values;
+            self.place_values = header_values;
             return;
         };
+        let condition_values = self.place_values.fork();
 
         // The condition must produce a Bool before body or exit blocks can be
         // reachable. Delaying their allocation prevents a noncontinuing
@@ -150,13 +155,13 @@ impl CheckedFunctionCFGLowerer {
             },
         );
 
-        self.local_values.reset_to(&header_values);
+        self.place_values.reset_to(&condition_values);
         self.activate_block(body);
         self.active_loop_frames.enter(ActiveLoopLoweringFrame {
             target: loop_statement.target(),
             header,
             exit,
-            carried_bindings: carried_bindings.clone(),
+            carried_roots: carried_roots.clone(),
         });
 
         self.lower_block(loop_statement.body(), lowerer);
@@ -170,7 +175,7 @@ impl CheckedFunctionCFGLowerer {
             // at a source transfer nested anywhere inside this body.
             let active_frame = self.active_loop_frames.get(loop_statement.target()).clone();
             let backedge_arguments =
-                current_values_for(&self.local_values, &active_frame.carried_bindings);
+                current_values_for(&self.place_values, &active_frame.carried_roots);
             self.terminate_active(
                 Some(loop_statement.body().span()),
                 GenericLIRTerminatorKind::Branch(GenericLIRBranchDestination::new(
@@ -183,9 +188,9 @@ impl CheckedFunctionCFGLowerer {
         let completed_frame = self.active_loop_frames.leave(loop_statement.target());
         assert_eq!(completed_frame.header, header);
         assert_eq!(completed_frame.exit, exit);
-        assert_eq!(completed_frame.carried_bindings, carried_bindings);
+        assert_eq!(completed_frame.carried_roots, carried_roots);
 
-        self.local_values = header_values;
+        self.place_values = condition_values;
         self.activate_block(completed_frame.exit);
     }
 
@@ -194,16 +199,16 @@ impl CheckedFunctionCFGLowerer {
         &mut self,
         header: GenericLIRBlockID,
         loop_statement: &HIRWhileStatement,
-        preheader_values: &CurrentLocalValues,
-        carried_bindings: &[LocalBindingID],
+        preheader_values: &CurrentPlaceValues,
+        carried_roots: &[HIRPlaceRootIdentity],
         lowerer: &mut Lowerer<'_>,
-    ) -> (CurrentLocalValues, Vec<GenericLIRValueID>) {
+    ) -> (CurrentPlaceValues, Vec<GenericLIRValueID>) {
         let mut header_values = preheader_values.fork();
-        let mut preheader_arguments = Vec::with_capacity(carried_bindings.len());
+        let mut preheader_arguments = Vec::with_capacity(carried_roots.len());
 
-        for binding in carried_bindings {
+        for root in carried_roots {
             let old = preheader_values
-                .get(*binding)
+                .get(*root)
                 .expect("every selected loop carrier is visible at the preheader");
             let type_ = lowerer.lower_checked_type(old.stored_type, &self.normalization);
             let parameter = self
@@ -211,8 +216,8 @@ impl CheckedFunctionCFGLowerer {
                 .append_block_parameter(header, type_, Some(loop_statement.span()))
                 .expect("loop header parameters precede condition instructions");
             let previous = header_values.insert(
-                *binding,
-                LoweredLocalValue {
+                *root,
+                LoweredPlaceValue {
                     value: parameter,
                     stored_type: old.stored_type,
                 },
@@ -229,68 +234,158 @@ impl CheckedFunctionCFGLowerer {
     }
 }
 
-/// Finds assigned locals that already exist in the loop's preheader view.
+/// Finds mutated roots that already exist in the loop's preheader view.
 ///
 /// Filtering the preheader's source-ordered identities, instead of iterating
 /// the discovered set, simultaneously performs the visibility intersection,
 /// deduplication, deterministic ordering, and exclusion of body-local shadows.
-fn assigned_preheader_locals(
+fn mutated_preheader_roots(
+    condition: &HIRExpression,
     body: &HIRBlock,
-    preheader_values: &CurrentLocalValues,
-) -> Vec<LocalBindingID> {
-    let mut assigned = HashSet::new();
-    collect_assignment_destinations(body, &mut assigned);
+    preheader_values: &CurrentPlaceValues,
+) -> Vec<HIRPlaceRootIdentity> {
+    let mut mutated = HashSet::new();
+    collect_expression_mutations(condition, &mut mutated);
+    collect_mutated_roots(body, &mut mutated);
     preheader_values
-        .bindings_in_source_order()
+        .roots_in_stable_order()
         .into_iter()
-        .filter(|binding| assigned.contains(binding))
+        .filter(|root| mutated.contains(root))
         .collect()
 }
 
-/// Recursively records exact assignment destinations from executable body HIR.
-fn collect_assignment_destinations(body: &HIRBlock, assigned: &mut HashSet<LocalBindingID>) {
+/// Recursively records every checked mutation from executable statement HIR.
+fn collect_mutated_roots(body: &HIRBlock, mutated: &mut HashSet<HIRPlaceRootIdentity>) {
     for statement in body.statements() {
         match statement {
+            HIRStatement::Expression(statement) => {
+                collect_expression_mutations(statement.expression(), mutated)
+            }
+            HIRStatement::Binding(binding) => {
+                collect_expression_mutations(binding.initializer(), mutated)
+            }
             HIRStatement::Assignment(assignment) => {
-                let destination = assignment.destination().root_local();
-                assigned.insert(destination.binding());
+                mutated.insert(assignment.destination().root_identity());
+                collect_expression_mutations(assignment.value(), mutated);
             }
             HIRStatement::Conditional(conditional) => {
                 for arm in conditional.arms() {
-                    collect_assignment_destinations(arm.body(), assigned);
+                    collect_expression_mutations(arm.condition(), mutated);
+                    collect_mutated_roots(arm.body(), mutated);
                 }
                 if let Some(else_block) = conditional.else_block() {
-                    collect_assignment_destinations(else_block, assigned);
+                    collect_mutated_roots(else_block, mutated);
                 }
             }
             HIRStatement::While(nested) => {
-                collect_assignment_destinations(nested.body(), assigned);
+                collect_expression_mutations(nested.condition(), mutated);
+                collect_mutated_roots(nested.body(), mutated);
             }
             HIRStatement::Match(matched) => {
+                collect_expression_mutations(matched.scrutinee(), mutated);
                 for arm in matched.arms() {
-                    collect_assignment_destinations(arm.body(), assigned);
+                    collect_mutated_roots(arm.body(), mutated);
                 }
+            }
+            HIRStatement::Return(returned) => {
+                collect_expression_mutations(returned.expression(), mutated)
             }
             HIRStatement::ScrapReference(scrap) => {
                 for definition in scrap.definition_bodies() {
-                    collect_assignment_destinations(definition, assigned);
+                    collect_mutated_roots(definition, mutated);
                 }
             }
-            HIRStatement::Expression(_) | HIRStatement::Binding(_) | HIRStatement::Return(_) => {}
+        }
+    }
+}
+
+/// Recursively records hidden call writebacks from one checked expression.
+///
+/// Value operands may themselves contain calls. `Inout` operands directly name
+/// the roots changed when their enclosing call returns; their disjointness
+/// proof has already been established by semantic checking.
+fn collect_expression_mutations(
+    expression: &HIRExpression,
+    mutated: &mut HashSet<HIRPlaceRootIdentity>,
+) {
+    match expression {
+        HIRExpression::Error(_)
+        | HIRExpression::Unit(_)
+        | HIRExpression::BooleanLiteral(_)
+        | HIRExpression::IntegerLiteral(_)
+        | HIRExpression::ParameterReference(_)
+        | HIRExpression::PlaceRead(_) => {}
+        HIRExpression::Coercion(coercion) => {
+            collect_expression_mutations(coercion.operand(), mutated)
+        }
+        HIRExpression::Call(call) => {
+            for argument in call.arguments() {
+                match argument {
+                    HIRCallArgument::Value(expression) => {
+                        collect_expression_mutations(expression, mutated)
+                    }
+                    HIRCallArgument::Inout(argument) => {
+                        mutated.insert(argument.place().root_identity());
+                    }
+                }
+            }
+        }
+        HIRExpression::StoredFieldProjection(projection) => {
+            collect_expression_mutations(projection.base(), mutated)
+        }
+        HIRExpression::TupleElementProjection(projection) => {
+            collect_expression_mutations(projection.base(), mutated)
+        }
+        HIRExpression::StructConstruction(construction) => {
+            for initializer in construction.initializers() {
+                collect_expression_mutations(initializer.value(), mutated);
+            }
+        }
+        HIRExpression::EnumCaseConstruction(construction) => {
+            for initializer in construction.initializers() {
+                collect_expression_mutations(initializer.value(), mutated);
+            }
+        }
+        HIRExpression::Tuple(tuple) => {
+            for element in tuple.elements() {
+                collect_expression_mutations(element, mutated);
+            }
+        }
+        HIRExpression::Array(array) => {
+            for element in array.elements() {
+                collect_expression_mutations(element, mutated);
+            }
+        }
+        HIRExpression::ArrayCount(count) => {
+            if let HIRArrayCountBase::Value(base) = count.base() {
+                collect_expression_mutations(base, mutated);
+            }
+        }
+        HIRExpression::ArrayIndex(index) => {
+            if let HIRArrayIndexBase::Value(base) = index.base() {
+                collect_expression_mutations(base, mutated);
+            }
+            collect_expression_mutations(index.index(), mutated);
+        }
+        HIRExpression::Match(matched) => {
+            collect_expression_mutations(matched.scrutinee(), mutated);
+            for arm in matched.arms() {
+                collect_expression_mutations(arm.expression(), mutated);
+            }
         }
     }
 }
 
 /// Resolves the current SSA version for every ordered loop carrier.
 fn current_values_for(
-    local_values: &CurrentLocalValues,
-    carried_bindings: &[LocalBindingID],
+    place_values: &CurrentPlaceValues,
+    carried_roots: &[HIRPlaceRootIdentity],
 ) -> Vec<GenericLIRValueID> {
-    carried_bindings
+    carried_roots
         .iter()
-        .map(|binding| {
-            local_values
-                .get(*binding)
+        .map(|root| {
+            place_values
+                .get(*root)
                 .expect("a loop body retains every preheader-visible carrier")
                 .value
         })

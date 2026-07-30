@@ -53,6 +53,13 @@
 //! to the reserved enum instance. In both cases the destination parameter
 //! records the required closed type independently.
 //!
+//! Function closure preserves both sides of the direct-`inout` convention.
+//! Parameter modes remain identity-bearing metadata, the source-visible
+//! logical result closes independently, and the executable result closes the
+//! hidden tuple that carries every final `inout` value. Calls continue to use
+//! ordinary positional SSA operands and results, so planning needs no pointer
+//! representation or aliasing contract.
+//!
 //! Structural tuples and fixed Arrays remain recursive canonical terms. Closing
 //! a term is independent from runtime reachability because the same shape can
 //! appear only as generic specialization data or payload metadata for an
@@ -94,7 +101,8 @@ use crate::{
     GenericLIRRequirementImplementationReference, GenericLIRStructID,
     GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
     GenericLIRTargetOperationDeclarationID, GenericLIRTerminatorKind, GenericLIRType,
-    GenericLIRValueID, LIRCallableEffects, LIRForeignSymbolContract, MonomorphizationPlanningError,
+    GenericLIRValueID, LIRCallableEffects, LIRForeignSymbolContract, LIRParameterPassingMode,
+    MonomorphizationPlanningError,
 };
 
 static NEXT_MONOMORPHIZATION_PLAN_ID: AtomicU64 = AtomicU64::new(1);
@@ -479,6 +487,7 @@ impl PlannedFunctionInstance {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PlannedFunctionClosure {
     pub(crate) parameter_types: Vec<CanonicalSpecializationTermID>,
+    pub(crate) logical_result_type: CanonicalSpecializationTermID,
     pub(crate) return_type: CanonicalSpecializationTermID,
     pub(crate) blocks: Vec<PlannedBlockClosure>,
 }
@@ -918,6 +927,7 @@ impl CanonicalProtocolProposition {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CanonicalFunctionTypeParameter {
     external_label: Option<String>,
+    passing_mode: LIRParameterPassingMode,
     type_: CanonicalSpecializationTermID,
 }
 
@@ -926,6 +936,12 @@ impl CanonicalFunctionTypeParameter {
     ///
     pub fn external_label(&self) -> Option<&str> {
         self.external_label.as_deref()
+    }
+
+    /// Returns the closed slot's identity-bearing transfer contract.
+    ///
+    pub const fn passing_mode(&self) -> LIRParameterPassingMode {
+        self.passing_mode
     }
 
     /// Returns the closed term denoting this parameter's type.
@@ -3170,6 +3186,11 @@ impl<'program> Planner<'program> {
                 self.close_runtime_type(parameter.type_().term(), &context, declaration_span)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let logical_result_type = self.close_runtime_type(
+            function.logical_result_type().term(),
+            &context,
+            declaration_span,
+        )?;
         let return_type =
             self.close_runtime_type(function.return_type().term(), &context, declaration_span)?;
         let mut reachable_terminators =
@@ -3322,6 +3343,7 @@ impl<'program> Planner<'program> {
         }
         self.instances[instance_id.index].closure = Some(PlannedFunctionClosure {
             parameter_types,
+            logical_result_type,
             return_type,
             blocks: closed_blocks,
         });
@@ -3817,6 +3839,7 @@ impl<'program> Planner<'program> {
                         .map(|parameter| {
                             Ok(CanonicalFunctionTypeParameter {
                                 external_label: parameter.external_label().map(str::to_owned),
+                                passing_mode: parameter.passing_mode(),
                                 type_: self.close_term(parameter.type_().term(), context, span)?,
                             })
                         })

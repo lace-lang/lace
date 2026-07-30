@@ -160,7 +160,8 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
             .iter()
             .map(|parameter| {
                 format!(
-                    "%{} {}: {}",
+                    "{}%{} {}: {}",
+                    parameter.passing_mode().source_prefix(),
                     parameter.value().index(),
                     parameter.name(),
                     format_type(program, parameter.type_())
@@ -168,9 +169,17 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let logical_result = if function.logical_result_type() != function.return_type() {
+            format!(
+                " [logical result: {}]",
+                format_type(program, function.logical_result_type())
+            )
+        } else {
+            String::new()
+        };
         writeln!(
             output,
-            "{}function {} [linkage: {}]({parameters}) -> {}",
+            "{}function {} [linkage: {}]({parameters}) -> {}{logical_result}",
             if function.effects().requires_unsafe_authorization() {
                 "unsafe "
             } else {

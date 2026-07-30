@@ -92,7 +92,10 @@ fn target_literals_materialize_across_contexts_radices_bounds_and_aliases() {
     assert_returned_literal(&checked, "ssize_zero", "0", 0, posix_ssize);
 
     let size_call = returned_call(function_named(&checked, "size_argument"));
-    let [HIRExpression::IntegerLiteral(size_maximum)] = size_call.arguments() else {
+    let [argument] = size_call.arguments() else {
+        panic!("the selected C.Size parameter should materialize its literal directly");
+    };
+    let HIRExpression::IntegerLiteral(size_maximum) = argument.value() else {
         panic!("the selected C.Size parameter should materialize its literal directly");
     };
     assert_literal(
@@ -307,7 +310,10 @@ fn concrete_generic_substitution_materializes_a_runtime_literal_as_c_int() {
          func selected() -> C.Int { return pass<C.Int>(0x2A) }\n",
     );
     let call = returned_call(function_named(&checked, "selected"));
-    let [HIRExpression::IntegerLiteral(literal)] = call.arguments() else {
+    let [argument] = call.arguments() else {
+        panic!("the specialized runtime parameter should materialize its literal directly");
+    };
+    let HIRExpression::IntegerLiteral(literal) = argument.value() else {
         panic!("the specialized runtime parameter should materialize its literal directly");
     };
 

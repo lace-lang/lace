@@ -46,6 +46,75 @@ fn a_body_defined_backedge_value_is_available_at_its_edge_site() {
     program.assert_structural_invariants();
 }
 
+// Sealing retains both halves of a source function's result contract: its
+// logical Lace result and its internal value-result outcome. These mutations
+// keep each return instruction locally well typed, leaving the outcome
+// publication check responsible for detecting the broken relationship.
+
+#[test]
+#[should_panic(expected = "a sealed value-only function returns its logical result directly")]
+fn value_only_functions_reject_a_distinct_logical_result_type() {
+    let mut program = monomorphize_source(
+        "func value() -> Int32 { return 0 }\n\
+         func unit() -> Unit {}\n",
+    );
+    let unit = program
+        .functions
+        .iter()
+        .find(|function| function.display_name == "unit")
+        .expect("unit should survive as a monomorphic root")
+        .logical_result_type;
+    program
+        .functions
+        .iter_mut()
+        .find(|function| function.display_name == "value")
+        .expect("value should survive as a monomorphic root")
+        .logical_result_type = unit;
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(
+    expected = "a sealed inout outcome retains logical result and writebacks in source order"
+)]
+fn inout_functions_reject_reordered_hidden_writebacks() {
+    let mut program = monomorphize_source(
+        "func forward(first: inout Int32, second: inout Bool) -> Unit {}\n\
+         func reverse(first: inout Bool, second: inout Int32) -> Unit {}\n",
+    );
+    let reversed_outcome = program
+        .functions
+        .iter()
+        .find(|function| function.display_name == "reverse")
+        .expect("reverse should survive as a monomorphic root")
+        .return_type;
+    let forward = program
+        .functions
+        .iter_mut()
+        .find(|function| function.display_name == "forward")
+        .expect("forward should survive as a monomorphic root");
+    let outcome = forward
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+        .find(|instruction| {
+            matches!(
+                instruction.kind,
+                MonomorphicLIRInstructionKind::ConstructTuple { .. }
+            )
+        })
+        .expect("an inout function should construct its hidden outcome");
+    let MonomorphicLIRInstructionKind::ConstructTuple { elements } = &mut outcome.kind else {
+        unreachable!("the search selected a tuple construction")
+    };
+    elements.swap(1, 2);
+    outcome.result_type = reversed_outcome;
+    forward.return_type = reversed_outcome;
+
+    program.assert_structural_invariants();
+}
+
 // Block inventories and targets must be exact before a graph algorithm can use
 // them. These failures deliberately precede edge typing and dominance.
 

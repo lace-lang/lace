@@ -120,8 +120,9 @@ fn fixture() -> MonomorphicLIRProgram {
 
 /// Rehomes one internally consistent integer definition into a target type.
 ///
-/// The function result, defining instruction, and returned SSA value continue
-/// to agree, leaving only target-layout validation as the contract under test.
+/// The logical result, internal outcome, defining instruction, and returned SSA
+/// value continue to agree, leaving only target-layout validation as the
+/// contract under test.
 fn replace_integer_contract(
     program: &mut MonomorphicLIRProgram,
     name: &str,
@@ -134,6 +135,7 @@ fn replace_integer_contract(
         .iter_mut()
         .find(|function| function.display_name == name)
         .unwrap_or_else(|| panic!("the fixture should contain `{name}`"));
+    function.logical_result_type = target_type;
     function.return_type = target_type;
     let [instruction] = &mut function.blocks[0].instructions[..] else {
         panic!("`{name}` should contain one integer constant")

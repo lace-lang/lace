@@ -77,7 +77,10 @@ fn integer_literals_materialize_as_the_expected_int32_in_returns_and_arguments()
     };
     assert_eq!(call.callee(), accept.declaration());
     assert_eq!(call.checked_type(), checked.types().int32());
-    let [HIRExpression::IntegerLiteral(argument_literal)] = call.arguments() else {
+    let [argument] = call.arguments() else {
+        panic!("accept should receive one materialized integer literal");
+    };
+    let HIRExpression::IntegerLiteral(argument_literal) = argument.value() else {
         panic!("accept should receive one materialized integer literal");
     };
     assert_eq!(argument_literal.text(), "8");

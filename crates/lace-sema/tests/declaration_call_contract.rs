@@ -112,7 +112,7 @@ fn a_checked_call_preserves_its_checked_literal_argument() {
 
     assert_eq!(call.checked_type(), checked.types().int32());
     assert_eq!(call.arguments().len(), 1);
-    let HIRExpression::IntegerLiteral(argument) = &call.arguments()[0] else {
+    let HIRExpression::IntegerLiteral(argument) = call.arguments()[0].value() else {
         panic!("the call argument should remain a checked integer literal");
     };
     assert_eq!(argument.text(), "41");
@@ -142,7 +142,8 @@ fn a_runtime_parameter_reference_can_flow_into_a_call_argument() {
     let [argument] = call.arguments() else {
         panic!("the call should retain a checked parameter-reference argument");
     };
-    let HIRExpression::ParameterReference(argument) = identity_coercion_operand(argument) else {
+    let HIRExpression::ParameterReference(argument) = identity_coercion_operand(argument.value())
+    else {
         panic!("the checked argument should preserve its parameter reference");
     };
 
@@ -170,7 +171,8 @@ fn nested_calls_preserve_each_selected_declaration() {
     let checked = check_module(module.kernel_input(), module.module())
         .expect("both nested calls should check");
     let outer_call = returned_call(function_named(&checked, "caller"));
-    let HIRExpression::Call(inner_call) = identity_coercion_operand(&outer_call.arguments()[0])
+    let HIRExpression::Call(inner_call) =
+        identity_coercion_operand(outer_call.arguments()[0].value())
     else {
         panic!("the outer call should retain its checked inner call argument");
     };

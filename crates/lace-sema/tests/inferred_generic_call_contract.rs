@@ -80,7 +80,7 @@ fn expected_result_alone_can_infer_a_generic_type_argument() {
     assert_eq!(call.checked_type(), checked.types().int32());
     assert!(matches!(
         call.arguments(),
-        [HIRExpression::IntegerLiteral(_)]
+        [argument] if matches!(argument.value(), HIRExpression::IntegerLiteral(_))
     ));
 }
 
@@ -324,7 +324,10 @@ fn selected_frame<'program>(
 }
 
 fn assert_identity_argument(call: &HIRCallExpression, expected_type: lace_sema::CheckedTypeTerm) {
-    let [HIRExpression::Coercion(argument)] = call.arguments() else {
+    let [call_argument] = call.arguments() else {
+        panic!("the one argument should retain its conversion witness");
+    };
+    let HIRExpression::Coercion(argument) = call_argument.value() else {
         panic!("the one argument should retain its conversion witness");
     };
     let TypeConvertibilityWitness::Identity(identity) = argument.witness() else {

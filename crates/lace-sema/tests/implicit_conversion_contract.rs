@@ -74,7 +74,7 @@ fn the_standard_widening_edge_applies_to_a_direct_call_argument() {
         call.callee(),
         user_function_named(&checked, "consume").declaration()
     );
-    assert_standard_widening(&checked, argument);
+    assert_standard_widening(&checked, argument.value());
 }
 
 #[test]

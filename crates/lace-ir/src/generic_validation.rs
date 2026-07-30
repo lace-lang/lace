@@ -36,7 +36,7 @@ use crate::{
     GenericLIRInstructionKind, GenericLIRProgram, GenericLIRStructFieldInitializer,
     GenericLIRStructID, GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
     GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID, LIRCallAuthorization,
-    LIRCallableEffects, LIRKernelCallContract,
+    LIRCallableEffects, LIRKernelCallContract, LIRParameterPassingMode,
 };
 
 mod enum_definitions;
@@ -92,6 +92,7 @@ impl<'program> FunctionValidator<'program> {
         self.validate_reachability();
         self.calculate_dominators();
         self.validate_operations_and_uses();
+        self.validate_outcome_contract();
     }
 
     fn validate_declaration(&self) {
@@ -104,7 +105,43 @@ impl<'program> FunctionValidator<'program> {
             GenericLIRDeclarationKind::Function(self.function.id()),
             "function declaration content resolves back to its function"
         );
+        self.type_shape(self.function.logical_result_type());
         self.type_shape(self.function.return_type());
+    }
+
+    /// Checks the hidden state-threading shape after ordinary body contracts.
+    ///
+    /// Body validation comes first so a malformed return or instruction still
+    /// reports its immediate broken contract even when a mutation-oriented
+    /// validator test has also changed the function's stored result type.
+    fn validate_outcome_contract(&self) {
+        let logical_result = self.type_shape(self.function.logical_result_type()).0;
+        let outcome = self.type_shape(self.function.return_type()).0;
+        let threaded_parameters = self
+            .function
+            .parameters()
+            .iter()
+            .filter(|parameter| parameter.passing_mode() == LIRParameterPassingMode::Inout)
+            .map(|parameter| self.type_shape(parameter.type_()).0)
+            .collect::<Vec<_>>();
+
+        if threaded_parameters.is_empty() {
+            assert_eq!(
+                outcome, logical_result,
+                "a value-only function's internal outcome is its logical result"
+            );
+        } else {
+            let mut expected_elements = Vec::with_capacity(threaded_parameters.len() + 1);
+            expected_elements.push(logical_result);
+            expected_elements.extend(threaded_parameters);
+            assert_eq!(
+                outcome,
+                TermShape::TupleType {
+                    elements: expected_elements
+                },
+                "an inout function returns its logical result followed by final inout values"
+            );
+        }
     }
 
     /// Inventories identities and types before any graph relationship uses them.
@@ -1837,6 +1874,7 @@ fn signed_integer_term_value(term: &TermShape) -> Option<i128> {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct FunctionTypeParameterShape {
     external_label: Option<String>,
+    passing_mode: LIRParameterPassingMode,
     type_: TermShape,
 }
 
@@ -2203,6 +2241,7 @@ fn substitute_term_shape(
                     .iter()
                     .map(|parameter| FunctionTypeParameterShape {
                         external_label: parameter.external_label.clone(),
+                        passing_mode: parameter.passing_mode,
                         type_: substitute(&parameter.type_, substitutions, resolving),
                     })
                     .collect(),
@@ -2369,6 +2408,7 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
                     .iter()
                     .map(|parameter| FunctionTypeParameterShape {
                         external_label: parameter.external_label().map(str::to_owned),
+                        passing_mode: parameter.passing_mode(),
                         type_: self.instantiate(parameter.type_().term()),
                     })
                     .collect(),
@@ -2487,6 +2527,57 @@ mod tests {
     use super::*;
     use crate::generic_cfg_test_support::executable_binary_int32_kernel_program;
     use crate::GenericLIRKernelIntrinsic;
+
+    // The source-facing result and the internal value-result outcome are
+    // deliberately distinct contracts. These mutations preserve otherwise
+    // well-typed bodies so the publication boundary itself must reject a
+    // drifted logical result or reordered `inout` writeback.
+
+    #[test]
+    #[should_panic(expected = "a value-only function's internal outcome is its logical result")]
+    fn value_only_functions_reject_a_distinct_logical_result_type() {
+        let mut program = lower(
+            "func value() -> Int32 { return 0 }\n\
+             func unit() -> Unit {}\n",
+        );
+        let unit = function_named(&program, "unit").logical_result_type();
+        let mut value = function_named(&program, "value").clone();
+        value.logical_result_type = unit;
+
+        program.replace_test_function(value);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "an inout function returns its logical result followed by final inout values"
+    )]
+    fn inout_functions_reject_reordered_hidden_writebacks() {
+        let mut program = lower(
+            "func forward(first: inout Int32, second: inout Bool) -> Unit {}\n\
+             func reverse(first: inout Bool, second: inout Int32) -> Unit {}\n",
+        );
+        let reversed_outcome = function_named(&program, "reverse").return_type();
+        let mut forward = function_named(&program, "forward").clone();
+        let outcome = forward
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.instructions)
+            .find(|instruction| {
+                matches!(
+                    instruction.kind,
+                    GenericLIRInstructionKind::ConstructTuple { .. }
+                )
+            })
+            .expect("an inout function should construct its hidden outcome");
+        let GenericLIRInstructionKind::ConstructTuple { elements } = &mut outcome.kind else {
+            unreachable!("the search selected a tuple construction")
+        };
+        elements.swap(1, 2);
+        outcome.result_type = reversed_outcome;
+        forward.return_type = reversed_outcome;
+
+        program.replace_test_function(forward);
+    }
 
     #[test]
     #[should_panic(

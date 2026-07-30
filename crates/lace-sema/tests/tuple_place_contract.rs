@@ -1,11 +1,12 @@
 //! Public semantic contracts for structural tuple-element places.
 //!
-//! Positional projection preserves a local-rooted place rather than reading
-//! the tuple when an assignment consumer needs storage. Each structural edge
-//! retains its exact ordinal, base type, selected element type, and source
-//! evidence alongside any surrounding nominal-field edges. Tuple edges do not
-//! introduce their own mutability: writability flows from the root and is
-//! restricted only by an immutable nominal field on the path.
+//! These fixtures exercise positional projection through local-rooted places.
+//! Projection preserves the place rather than reading the tuple when an
+//! assignment consumer needs storage. Each structural edge retains its exact
+//! ordinal, base type, selected element type, and source evidence alongside any
+//! surrounding nominal-field edges. Tuple edges do not introduce their own
+//! mutability: writability flows from the root and is restricted only by an
+//! immutable nominal field on the path.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;

@@ -872,6 +872,7 @@ impl<'a> CompileTimeNormalizer<'a> {
                         .map(|checked_type| {
                             crate::CallableParameterSignature::new(
                                 parameter.external_label().map(str::to_owned),
+                                parameter.passing_mode(),
                                 checked_type,
                             )
                         })

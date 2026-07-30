@@ -353,7 +353,7 @@ fn assert_identity_arguments(call: &HIRCallExpression, expected: lace_sema::Chec
         panic!("an infix call should retain two operands");
     };
     for argument in [left, right] {
-        let HIRExpression::Coercion(coercion) = argument else {
+        let HIRExpression::Coercion(coercion) = argument.value() else {
             panic!("each operator operand should retain conversion evidence");
         };
         let TypeConvertibilityWitness::Identity(identity) = coercion.witness() else {

@@ -24,13 +24,15 @@
 //! This progressive allocation prevents a diverging expression from leaving
 //! dead synthetic blocks behind. Every arm starts from the same forked
 //! current-value environment. Continuing predecessors remain pending until all
-//! paths have lowered, when differing outer-local versions become typed join
-//! parameters in stable local-identity order. Equal versions continue directly,
+//! paths have lowered, when differing outer-place versions become typed join
+//! parameters in stable root order. Equal versions continue directly,
 //! terminating paths contribute nothing, and branch-local versions escape to
-//! neither siblings nor the continuation. Straight-line assignment captures
-//! the old root aggregate, lets its right-hand side read the unchanged
-//! environment, and rebuilds any nominal-field or structural-tuple path from
-//! the leaf upward before replacing only that root entry.
+//! neither siblings nor the continuation. A condition or scrutinee may itself
+//! complete an `inout` call, so every successor begins from the post-expression
+//! environment. Straight-line assignment captures the old root aggregate, lets
+//! its right-hand side read the unchanged environment, and rebuilds any
+//! nominal-field or structural-tuple path from the leaf upward before replacing
+//! only that root entry.
 //!
 //! A binding lowers its initializer once before applying the checked receiver
 //! shape. Named leaves publish the value presented to them, tuple nodes emit
@@ -39,13 +41,13 @@
 //! identity without introducing storage or repeating initializer evaluation.
 //!
 //! A loop allocates its typed header before evaluating the condition, then
-//! allocates body and exit only if that expression continues. Assignments in
-//! its complete checked body identify which outer locals need header
-//! parameters. The preheader supplies their old versions, the condition reads
-//! the parameterized header environment, and a continuing body supplies its
-//! final versions on the backedge. The false exit republishes the header
-//! environment, preserving the zero-iteration path without lowering source
-//! locals through memory.
+//! allocates body and exit only if that expression continues. Assignments and
+//! nested direct-`inout` calls in its condition and complete checked body
+//! identify which outer places need header parameters. The preheader supplies
+//! their old versions, the condition reads the parameterized header environment,
+//! and a continuing body supplies its final versions on the backedge. Body and
+//! false exit both observe writebacks performed by the condition, preserving
+//! the zero-iteration path without lowering source places through memory.
 //!
 //! A checked enum match evaluates its scrutinee exactly once, expands the sparse
 //! best-match decision against the exact scrutinee application's possible case
@@ -56,7 +58,7 @@
 //! fallback edges remain payload-free. Each arm publishes its parameter values
 //! under the checked function-local identities before lowering the body.
 //! Statement and expression forms share the same join construction, with outer
-//! mutable locals followed by the optional expression result. An empty enum
+//! mutable outer places followed by the optional expression result. An empty enum
 //! terminates with the scrutinee as uninhabited evidence and creates no arm,
 //! join, or fabricated result.
 //!
@@ -67,6 +69,10 @@
 //! declarations, types, conversions, callable targets, substitution frames,
 //! and evidence; expression lowering preserves those decisions in source
 //! evaluation order and never repeats lookup, inference, or conformance search.
+//! Direct `inout` call arguments prepare place values and aggregate rebuild
+//! bases from left to right. The call produces one hidden tuple; only after
+//! normal return does lowering project its logical result and publish all
+//! writebacks as one grouped phase.
 //! The parent [`Lowerer`] remains responsible for converting semantic identities
 //! and normalized terms into program-owned generic-LIR identities. Keeping that
 //! boundary explicit lets CFG construction decide *where* work executes without
@@ -78,13 +84,13 @@ use lace_sema::{
     CheckedTypeTerm, DeclContentKind, DeclRef, HIRArrayBoundsEvidence, HIRArrayCountBase,
     HIRArrayCountExpression, HIRArrayExpression, HIRArrayIndexBase, HIRArrayIndexExpression,
     HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRBlock,
-    HIRBooleanLiteralExpression, HIRCallAuthorization, HIRCoercionExpression,
+    HIRBooleanLiteralExpression, HIRCallArgument, HIRCallAuthorization, HIRCoercionExpression,
     HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression, HIRFunctionCompletion,
     HIRIntegerLiteralExpression, HIRLocalBinding, HIRMatchDecisionPlan, HIRMatchExpression,
     HIRMatchPattern, HIRMatchStatement, HIRParameterReferenceExpression, HIRPlace,
-    HIRPlaceProjection, HIRPlaceReadExpression, HIRStatement, HIRTupleElementProjectionExpression,
-    HIRTupleExpression, HIRUnitExpression, LocalBindingID, NormalizationEnvironment,
-    TypeConvertibilityWitness,
+    HIRPlaceProjection, HIRPlaceReadExpression, HIRPlaceRootIdentity, HIRStatement,
+    HIRTupleElementProjectionExpression, HIRTupleExpression, HIRUnitExpression, LocalBindingID,
+    NormalizationEnvironment, TypeConvertibilityWitness,
 };
 use lace_source::Span;
 
@@ -103,16 +109,16 @@ mod loops;
 
 use loops::ActiveLoopLoweringFrames;
 
-/// One local's current function-local SSA realization.
+/// One storage root's current function-local SSA realization.
 ///
-/// Checked HIR preserves a local as a place, while generic lowering represents
-/// its currently visible contents directly as an SSA value. A `var`
-/// introduction begins with its initializer value just like `let`; later
-/// assignment replaces this map entry with a new version rather than forcing
-/// every mutable binding into stack storage. The canonical stored type remains
-/// beside the value so every read validates the checked place contract.
+/// Checked HIR preserves local and direct-`inout` roots as places, while generic
+/// lowering represents their currently visible contents directly as SSA
+/// values. Assignment and completed calls replace map entries rather than
+/// forcing either category into address-backed storage. The canonical stored
+/// type remains beside the value so every read validates the checked place
+/// contract.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LoweredLocalValue {
+struct LoweredPlaceValue {
     value: GenericLIRValueID,
     stored_type: CheckedTypeTerm,
 }
@@ -126,11 +132,11 @@ struct LoweredLocalValue {
 /// supplies the body's final versions, and the false exit restores the header
 /// view so body-local identities cannot escape.
 #[derive(Clone, Debug, Default)]
-struct CurrentLocalValues {
-    by_binding: HashMap<LocalBindingID, LoweredLocalValue>,
+struct CurrentPlaceValues {
+    by_root: HashMap<HIRPlaceRootIdentity, LoweredPlaceValue>,
 }
 
-impl CurrentLocalValues {
+impl CurrentPlaceValues {
     /// Forks one independent alternative from this exact control-flow point.
     fn fork(&self) -> Self {
         self.clone()
@@ -141,38 +147,45 @@ impl CurrentLocalValues {
         self.clone_from(snapshot);
     }
 
-    /// Returns the current version for one exact semantic local identity.
-    fn get(&self, binding: LocalBindingID) -> Option<LoweredLocalValue> {
-        self.by_binding.get(&binding).copied()
+    /// Returns the current version for one exact semantic storage root.
+    fn get(&self, root: HIRPlaceRootIdentity) -> Option<LoweredPlaceValue> {
+        self.by_root.get(&root).copied()
     }
 
     /// Publishes a first version or replaces an already-visible version.
     fn insert(
         &mut self,
-        binding: LocalBindingID,
-        value: LoweredLocalValue,
-    ) -> Option<LoweredLocalValue> {
-        self.by_binding.insert(binding, value)
+        root: HIRPlaceRootIdentity,
+        value: LoweredPlaceValue,
+    ) -> Option<LoweredPlaceValue> {
+        self.by_root.insert(root, value)
     }
 
-    /// Lists visible identities in their function-wide source order.
-    fn bindings_in_source_order(&self) -> Vec<LocalBindingID> {
-        let mut bindings: Vec<_> = self.by_binding.keys().copied().collect();
-        bindings.sort_by_key(|binding| binding.ordinal());
-        bindings
+    /// Lists visible roots in deterministic declaration order.
+    ///
+    /// Incoming places precede locals because their values exist at function
+    /// entry. Each category then uses its declaration-owned source ordinal.
+    ///
+    fn roots_in_stable_order(&self) -> Vec<HIRPlaceRootIdentity> {
+        let mut roots: Vec<_> = self.by_root.keys().copied().collect();
+        roots.sort_by_key(|root| match root {
+            HIRPlaceRootIdentity::InoutParameter(declaration) => (0, declaration.content().index()),
+            HIRPlaceRootIdentity::Local(binding) => (1, binding.ordinal()),
+        });
+        roots
     }
 }
 
 /// One normally continuing path withheld until its join signature is known.
 ///
-/// A pending predecessor owns its final block, its exact post-body local
+/// A pending predecessor owns its final block, its exact post-body place
 /// versions, and the terminator that will eventually target the join. Deferral
 /// preserves the CFG builder's one-shot terminator contract while allowing a
 /// no-else false edge to receive arguments discovered only after arm lowering.
 struct PendingJoinPredecessor {
     block: GenericLIRBlockID,
     source_span: Span,
-    local_values: CurrentLocalValues,
+    place_values: CurrentPlaceValues,
     result: Option<GenericLIRValueID>,
     terminator: PendingJoinTerminator,
 }
@@ -212,10 +225,20 @@ enum LoweredExpression {
     DoesNotContinue,
 }
 
+/// One caller place prepared before a direct `inout` invocation.
+///
+/// Aggregate bases are captured while arguments are evaluated left-to-right.
+/// They remain ordinary SSA values until the call returns, when the matching
+/// hidden outcome element rebuilds and republishes the exact root.
+struct PreparedInoutWriteback<'hir> {
+    place: &'hir HIRPlace,
+    captured_aggregates: Vec<GenericLIRValueID>,
+}
+
 /// Lowers one checked function body into an explicit generic-LIR CFG.
 ///
 /// Runtime parameters and local places reuse exact SSA values by stable
-/// semantic identity. The visible `local_values` environment is forked across
+/// semantic identity. The visible `place_values` environment is forked across
 /// alternatives, while `published_local_ids` is never forked and proves that a
 /// semantic local identity is introduced only once anywhere in the function.
 /// Statement-scrap bodies recurse through the same state because they expand
@@ -228,7 +251,9 @@ pub(super) struct CheckedFunctionCFGLowerer {
     semantic_exit_target: HIRControlTransferTargetID,
     normalization: NormalizationEnvironment,
     parameter_values: HashMap<DeclRef, GenericLIRValueID>,
-    local_values: CurrentLocalValues,
+    place_values: CurrentPlaceValues,
+    inout_parameter_roots: Vec<HIRPlaceRootIdentity>,
+    hidden_outcome_type: Option<GenericLIRType>,
     published_local_ids: HashSet<LocalBindingID>,
     next_conditional_ordinal: usize,
     next_match_ordinal: usize,
@@ -250,7 +275,26 @@ impl CheckedFunctionCFGLowerer {
         semantic_exit_target: HIRControlTransferTargetID,
         normalization: NormalizationEnvironment,
         parameter_values: HashMap<DeclRef, GenericLIRValueID>,
+        inout_parameter_values: Vec<(DeclRef, CheckedTypeTerm, GenericLIRValueID)>,
+        hidden_outcome_type: Option<GenericLIRType>,
     ) -> Self {
+        let mut place_values = CurrentPlaceValues::default();
+        let mut inout_parameter_roots = Vec::with_capacity(inout_parameter_values.len());
+        for (declaration, stored_type, value) in inout_parameter_values {
+            let root = HIRPlaceRootIdentity::InoutParameter(declaration);
+            assert!(
+                place_values
+                    .insert(root, LoweredPlaceValue { value, stored_type })
+                    .is_none(),
+                "each direct inout parameter seeds one distinct storage root"
+            );
+            inout_parameter_roots.push(root);
+        }
+        assert_eq!(
+            hidden_outcome_type.is_some(),
+            !inout_parameter_roots.is_empty(),
+            "hidden outcome presence exactly follows direct inout parameters"
+        );
         Self {
             function,
             function_builder,
@@ -259,7 +303,9 @@ impl CheckedFunctionCFGLowerer {
             semantic_exit_target,
             normalization,
             parameter_values,
-            local_values: CurrentLocalValues::default(),
+            place_values,
+            inout_parameter_roots,
+            hidden_outcome_type,
             published_local_ids: HashSet::new(),
             next_conditional_ordinal: 0,
             next_match_ordinal: 0,
@@ -375,7 +421,7 @@ impl CheckedFunctionCFGLowerer {
         );
         let ordinal = self.next_conditional_ordinal;
         self.next_conditional_ordinal += 1;
-        let outer_local_values = self.local_values.fork();
+        let outer_place_values = self.place_values.fork();
         let mut pending_predecessors = Vec::new();
         let mut condition_path_reaches_next_arm = true;
 
@@ -383,13 +429,13 @@ impl CheckedFunctionCFGLowerer {
             if !condition_path_reaches_next_arm {
                 break;
             }
-            self.local_values.reset_to(&outer_local_values);
             let LoweredExpression::Continues(condition) =
                 self.lower_expression(arm.condition(), lowerer)
             else {
                 condition_path_reaches_next_arm = false;
                 continue;
             };
+            let condition_place_values = self.place_values.fork();
             let true_target = self.function_builder.create_block(
                 Some(format!("conditional.{ordinal}.arm.{arm_index}")),
                 Some(arm.body().span()),
@@ -412,7 +458,7 @@ impl CheckedFunctionCFGLowerer {
                 pending_predecessors.push(PendingJoinPredecessor {
                     block: self.suspend_active_block(),
                     source_span: arm.condition().span(),
-                    local_values: outer_local_values.fork(),
+                    place_values: condition_place_values.fork(),
                     result: None,
                     terminator: PendingJoinTerminator::NoElseCondition {
                         condition,
@@ -434,13 +480,13 @@ impl CheckedFunctionCFGLowerer {
             }
 
             self.activate_block(true_target);
-            self.local_values.reset_to(&outer_local_values);
+            self.place_values.reset_to(&condition_place_values);
             self.lower_block(arm.body(), lowerer);
             if arm.body().control_flow_summary().has_normal_continuation() {
                 pending_predecessors.push(PendingJoinPredecessor {
                     block: self.suspend_active_block(),
                     source_span: arm.body().span(),
-                    local_values: self.local_values.fork(),
+                    place_values: self.place_values.fork(),
                     result: None,
                     terminator: PendingJoinTerminator::Branch,
                 });
@@ -450,6 +496,7 @@ impl CheckedFunctionCFGLowerer {
                 "an arm either terminates itself or branches to the conditional join"
             );
 
+            self.place_values = condition_place_values;
             if let Some(next_condition) = next_condition {
                 self.activate_block(next_condition);
             } else if let Some(else_target) = else_target {
@@ -464,13 +511,12 @@ impl CheckedFunctionCFGLowerer {
             .else_block()
             .filter(|_| self.active_block.is_some())
         {
-            self.local_values.reset_to(&outer_local_values);
             self.lower_block(else_body, lowerer);
             if else_body.control_flow_summary().has_normal_continuation() {
                 pending_predecessors.push(PendingJoinPredecessor {
                     block: self.suspend_active_block(),
                     source_span: else_body.span(),
-                    local_values: self.local_values.fork(),
+                    place_values: self.place_values.fork(),
                     result: None,
                     terminator: PendingJoinTerminator::Branch,
                 });
@@ -489,7 +535,7 @@ impl CheckedFunctionCFGLowerer {
             let joined_result = self.finish_join(
                 join,
                 conditional.span(),
-                outer_local_values,
+                outer_place_values,
                 pending_predecessors,
                 None,
                 lowerer,
@@ -504,7 +550,7 @@ impl CheckedFunctionCFGLowerer {
                 pending_predecessors.is_empty(),
                 "a conditional without normal continuation has no pending join predecessors"
             );
-            self.local_values = outer_local_values;
+            self.place_values = outer_place_values;
         }
     }
 
@@ -516,7 +562,7 @@ impl CheckedFunctionCFGLowerer {
     /// every case not disproved at runtime in canonical source order, grouping
     /// every case selected by one fallback arm under its single destination.
     fn lower_match_statement(&mut self, matched: &HIRMatchStatement, lowerer: &mut Lowerer<'_>) {
-        let outer_local_values = self.local_values.fork();
+        let pre_scrutinee_values = self.place_values.fork();
         let LoweredExpression::Continues(scrutinee) =
             self.lower_expression(matched.scrutinee(), lowerer)
         else {
@@ -527,9 +573,10 @@ impl CheckedFunctionCFGLowerer {
             return;
         };
         if matched.arms().is_empty() {
-            self.terminate_statically_empty_match(scrutinee, matched.span(), outer_local_values);
+            self.terminate_statically_empty_match(scrutinee, matched.span(), pre_scrutinee_values);
             return;
         }
+        let dispatch_place_values = self.place_values.fork();
 
         let ordinal = self.next_match_ordinal;
         self.next_match_ordinal += 1;
@@ -558,7 +605,7 @@ impl CheckedFunctionCFGLowerer {
         let mut pending_predecessors = Vec::new();
         for arm in matched.arms() {
             let prepared = &prepared_arms[arm.index().index()];
-            self.local_values.reset_to(&outer_local_values);
+            self.place_values.reset_to(&dispatch_place_values);
             self.activate_block(prepared.block);
             self.publish_match_arm_payload_bindings(prepared);
             self.lower_block(arm.body(), lowerer);
@@ -566,7 +613,7 @@ impl CheckedFunctionCFGLowerer {
                 pending_predecessors.push(PendingJoinPredecessor {
                     block: self.suspend_active_block(),
                     source_span: arm.body().span(),
-                    local_values: self.local_values.fork(),
+                    place_values: self.place_values.fork(),
                     result: None,
                     terminator: PendingJoinTerminator::Branch,
                 });
@@ -584,7 +631,7 @@ impl CheckedFunctionCFGLowerer {
             let joined_result = self.finish_join(
                 join,
                 matched.span(),
-                outer_local_values,
+                dispatch_place_values,
                 pending_predecessors,
                 None,
                 lowerer,
@@ -599,7 +646,7 @@ impl CheckedFunctionCFGLowerer {
                 pending_predecessors.is_empty(),
                 "a noncontinuing match has no pending arm predecessor"
             );
-            self.local_values = outer_local_values;
+            self.place_values = dispatch_place_values;
         }
     }
 
@@ -614,16 +661,17 @@ impl CheckedFunctionCFGLowerer {
         matched: &HIRMatchExpression,
         lowerer: &mut Lowerer<'_>,
     ) -> LoweredExpression {
-        let outer_local_values = self.local_values.fork();
+        let pre_scrutinee_values = self.place_values.fork();
         let LoweredExpression::Continues(scrutinee) =
             self.lower_expression(matched.scrutinee(), lowerer)
         else {
             return LoweredExpression::DoesNotContinue;
         };
         if matched.arms().is_empty() {
-            self.terminate_statically_empty_match(scrutinee, matched.span(), outer_local_values);
+            self.terminate_statically_empty_match(scrutinee, matched.span(), pre_scrutinee_values);
             return LoweredExpression::DoesNotContinue;
         }
+        let dispatch_place_values = self.place_values.fork();
 
         let ordinal = self.next_match_ordinal;
         self.next_match_ordinal += 1;
@@ -652,7 +700,7 @@ impl CheckedFunctionCFGLowerer {
         let mut pending_predecessors = Vec::new();
         for arm in matched.arms() {
             let prepared = &prepared_arms[arm.index().index()];
-            self.local_values.reset_to(&outer_local_values);
+            self.place_values.reset_to(&dispatch_place_values);
             self.activate_block(prepared.block);
             self.publish_match_arm_payload_bindings(prepared);
             if let LoweredExpression::Continues(result) =
@@ -661,7 +709,7 @@ impl CheckedFunctionCFGLowerer {
                 pending_predecessors.push(PendingJoinPredecessor {
                     block: self.suspend_active_block(),
                     source_span: arm.span(),
-                    local_values: self.local_values.fork(),
+                    place_values: self.place_values.fork(),
                     result: Some(result),
                     terminator: PendingJoinTerminator::Branch,
                 });
@@ -673,7 +721,7 @@ impl CheckedFunctionCFGLowerer {
         }
 
         if pending_predecessors.is_empty() {
-            self.local_values = outer_local_values;
+            self.place_values = dispatch_place_values;
             return LoweredExpression::DoesNotContinue;
         }
 
@@ -684,7 +732,7 @@ impl CheckedFunctionCFGLowerer {
             .finish_join(
                 join,
                 matched.span(),
-                outer_local_values,
+                dispatch_place_values,
                 pending_predecessors,
                 Some(matched.checked_type()),
                 lowerer,
@@ -706,13 +754,13 @@ impl CheckedFunctionCFGLowerer {
         &mut self,
         scrutinee: GenericLIRValueID,
         span: Span,
-        outer_local_values: CurrentLocalValues,
+        outer_place_values: CurrentPlaceValues,
     ) {
         self.terminate_active(
             Some(span),
             GenericLIRTerminatorKind::Unreachable { source: scrutinee },
         );
-        self.local_values = outer_local_values;
+        self.place_values = outer_place_values;
     }
 
     /// Predeclares one arm's edge-produced values and checked local bindings.
@@ -839,12 +887,12 @@ impl CheckedFunctionCFGLowerer {
         groups
     }
 
-    /// Completes pending edges and publishes the exact post-join local view.
+    /// Completes pending edges and publishes the exact post-join place view.
     ///
     /// Only identities visible before the joined construct participate. A
     /// version shared by every continuing predecessor already dominates the
     /// join and is reused. A differing version receives one block parameter,
-    /// allocated in stable [`LocalBindingID`] order; every predecessor supplies
+    /// allocated in stable root order; every predecessor supplies
     /// arguments in that same order. With one continuing predecessor all
     /// versions are necessarily direct, so lowering does not manufacture
     /// redundant phis.
@@ -852,7 +900,7 @@ impl CheckedFunctionCFGLowerer {
         &mut self,
         join: GenericLIRBlockID,
         join_span: Span,
-        outer_local_values: CurrentLocalValues,
+        outer_place_values: CurrentPlaceValues,
         pending_predecessors: Vec<PendingJoinPredecessor>,
         result_type: Option<CheckedTypeTerm>,
         lowerer: &mut Lowerer<'_>,
@@ -862,39 +910,35 @@ impl CheckedFunctionCFGLowerer {
             "a checked structured join has at least one continuing predecessor"
         );
 
-        let mut continuation_values = outer_local_values.fork();
-        let mut merged_bindings = Vec::new();
-        for binding in outer_local_values.bindings_in_source_order() {
-            assert_eq!(
-                binding.owner(),
-                self.semantic_function,
-                "every joined local belongs to the lowered function"
-            );
-            let outer = outer_local_values
-                .get(binding)
+        let mut continuation_values = outer_place_values.fork();
+        let mut merged_roots = Vec::new();
+        for root in outer_place_values.roots_in_stable_order() {
+            self.assert_root_belongs_to_function(root);
+            let outer = outer_place_values
+                .get(root)
                 .expect("a listed outer identity retains its pre-join version");
             let first = pending_predecessors[0]
-                .local_values
-                .get(binding)
-                .expect("a continuing path retains every outer local identity");
+                .place_values
+                .get(root)
+                .expect("a continuing path retains every outer place root");
             assert_eq!(
                 first.stored_type, outer.stored_type,
-                "an outer local preserves its canonical stored type across a structured join"
+                "an outer place preserves its canonical stored type across a structured join"
             );
             for predecessor in &pending_predecessors[1..] {
                 let candidate = predecessor
-                    .local_values
-                    .get(binding)
-                    .expect("a continuing path retains every outer local identity");
+                    .place_values
+                    .get(root)
+                    .expect("a continuing path retains every outer place root");
                 assert_eq!(
                     candidate.stored_type, first.stored_type,
-                    "all versions of one local preserve its canonical stored type"
+                    "all versions of one place preserve its canonical stored type"
                 );
             }
 
             let all_equal = pending_predecessors
                 .iter()
-                .all(|predecessor| predecessor.local_values.get(binding) == Some(first));
+                .all(|predecessor| predecessor.place_values.get(root) == Some(first));
             let joined = if all_equal {
                 first
             } else {
@@ -903,16 +947,16 @@ impl CheckedFunctionCFGLowerer {
                     .function_builder
                     .append_block_parameter(join, type_, Some(join_span))
                     .expect("join parameters precede every continuation instruction");
-                merged_bindings.push(binding);
-                LoweredLocalValue {
+                merged_roots.push(root);
+                LoweredPlaceValue {
                     value,
                     stored_type: first.stored_type,
                 }
             };
-            let previous = continuation_values.insert(binding, joined);
+            let previous = continuation_values.insert(root, joined);
             assert!(
                 previous.is_some(),
-                "joining replaces one value for each pre-join local"
+                "joining replaces one value for each pre-join place root"
             );
         }
 
@@ -930,13 +974,13 @@ impl CheckedFunctionCFGLowerer {
         });
 
         for predecessor in pending_predecessors {
-            let mut arguments = merged_bindings
+            let mut arguments = merged_roots
                 .iter()
-                .map(|binding| {
+                .map(|root| {
                     predecessor
-                        .local_values
-                        .get(*binding)
-                        .expect("every merged outer local reaches each continuing predecessor")
+                        .place_values
+                        .get(*root)
+                        .expect("every merged outer place reaches each continuing predecessor")
                         .value
                 })
                 .collect::<Vec<_>>();
@@ -969,7 +1013,7 @@ impl CheckedFunctionCFGLowerer {
                 .expect("each pending join predecessor receives one terminator");
         }
 
-        self.local_values = continuation_values;
+        self.place_values = continuation_values;
         joined_result
     }
 
@@ -1028,7 +1072,7 @@ impl CheckedFunctionCFGLowerer {
         }
     }
 
-    /// Evaluates a replacement against the old local map and then publishes it.
+    /// Evaluates a replacement against the old place map and then publishes it.
     ///
     /// This ordering is the observable meaning of `current = next(current)`:
     /// every local read in the right-hand side resolves before the root entry
@@ -1039,12 +1083,8 @@ impl CheckedFunctionCFGLowerer {
     /// member lookup or turns source mutation into address-backed storage.
     fn lower_assignment(&mut self, statement: &HIRAssignmentStatement, lowerer: &mut Lowerer<'_>) {
         let destination = statement.destination();
-        let root = destination.root_local();
-        assert_eq!(
-            root.binding().owner(),
-            self.semantic_function,
-            "a checked assignment destination belongs to its enclosing function"
-        );
+        let root = destination.root_identity();
+        self.assert_root_belongs_to_function(root);
         assert!(
             destination.capabilities().is_writable(),
             "generic lowering accepts only checked writable assignment places"
@@ -1055,22 +1095,22 @@ impl CheckedFunctionCFGLowerer {
             "a checked assignment value has its destination's stored type"
         );
         let previous = self
-            .local_values
-            .get(root.binding())
-            .expect("a checked assignment follows its local introduction on this CFG path");
+            .place_values
+            .get(root)
+            .expect("a checked assignment follows its place introduction on this CFG path");
         assert_eq!(
             previous.stored_type,
-            root.stored_type(),
+            destination.root().stored_type(),
             "an assignment root preserves its introduced storage type"
         );
 
-        // A local-rooted aggregate path has no effectful address computation. Its
+        // An SSA-modeled aggregate path has no effectful address computation. Its
         // only runtime preparation is retaining each old containing aggregate
         // needed by reverse rebuilding. Emit those pure projections before the
         // RHS so later updates use one destination snapshot even if the RHS
         // reads the same local again.
         let captured_aggregates = match destination {
-            HIRPlace::Local(_) => Vec::new(),
+            HIRPlace::Local(_) | HIRPlace::InoutParameter(_) => Vec::new(),
             HIRPlace::Projected(place) => {
                 self.capture_projected_aggregates(previous.value, place.projections(), lowerer)
             }
@@ -1089,8 +1129,34 @@ impl CheckedFunctionCFGLowerer {
             "an assignment terminal value is owned by its lowered function"
         );
 
+        self.publish_place_replacement(destination, captured_aggregates, value, lowerer);
+    }
+
+    /// Rebuilds one prepared place and publishes its root's next SSA version.
+    ///
+    /// Assignment and direct-call writeback share this operation so both obey
+    /// exactly the same aggregate reconstruction and root-identity contracts.
+    ///
+    fn publish_place_replacement(
+        &mut self,
+        destination: &HIRPlace,
+        captured_aggregates: Vec<GenericLIRValueID>,
+        value: GenericLIRValueID,
+        lowerer: &mut Lowerer<'_>,
+    ) {
+        let root = destination.root_identity();
+        let previous = self
+            .place_values
+            .get(root)
+            .expect("a checked writable place has one current root value");
         let replacement = match destination {
-            HIRPlace::Local(_) => value,
+            HIRPlace::Local(_) | HIRPlace::InoutParameter(_) => {
+                assert!(
+                    captured_aggregates.is_empty(),
+                    "an unprojected root needs no containing aggregate"
+                );
+                value
+            }
             HIRPlace::Projected(place) => self.rebuild_projected_aggregates(
                 captured_aggregates,
                 place.projections(),
@@ -1101,19 +1167,19 @@ impl CheckedFunctionCFGLowerer {
         assert_eq!(
             replacement.function(),
             self.function,
-            "an assignment root replacement is owned by its lowered function"
+            "a place-root replacement belongs to its lowered function"
         );
-        let replaced = self.local_values.insert(
-            root.binding(),
-            LoweredLocalValue {
+        let replaced = self.place_values.insert(
+            root,
+            LoweredPlaceValue {
                 value: replacement,
-                stored_type: root.stored_type(),
+                stored_type: destination.root().stored_type(),
             },
         );
         assert_eq!(
             replaced,
             Some(previous),
-            "assignment replaces exactly the previously validated local version"
+            "place writeback replaces exactly the previously validated root version"
         );
     }
 
@@ -1199,9 +1265,9 @@ impl CheckedFunctionCFGLowerer {
             "one semantic local identity is published once across the complete function CFG"
         );
 
-        let previous = self.local_values.insert(
-            binding.id(),
-            LoweredLocalValue {
+        let previous = self.place_values.insert(
+            HIRPlaceRootIdentity::Local(binding.id()),
+            LoweredPlaceValue {
                 value,
                 stored_type: binding.stored_type(),
             },
@@ -1227,7 +1293,24 @@ impl CheckedFunctionCFGLowerer {
         let LoweredExpression::Continues(value) = self.lower_expression(expression, lowerer) else {
             return;
         };
-        self.terminate_active(Some(span), GenericLIRTerminatorKind::Return(value));
+        let returned = if let Some(outcome_type) = self.hidden_outcome_type {
+            let mut elements = Vec::with_capacity(self.inout_parameter_roots.len() + 1);
+            elements.push(value);
+            elements.extend(self.inout_parameter_roots.iter().map(|root| {
+                self.place_values
+                    .get(*root)
+                    .expect("every inout parameter retains a final value on a return path")
+                    .value
+            }));
+            self.emit_instruction(
+                outcome_type,
+                Some(span),
+                GenericLIRInstructionKind::ConstructTuple { elements },
+            )
+        } else {
+            value
+        };
+        self.terminate_active(Some(span), GenericLIRTerminatorKind::Return(returned));
     }
 
     /// Translates one already-checked expression at the current insertion point.
@@ -1272,22 +1355,80 @@ impl CheckedFunctionCFGLowerer {
                     "HIR call evidence equals its selected substitution-frame evidence"
                 );
                 let mut arguments = Vec::with_capacity(call.arguments().len());
+                let mut writebacks = Vec::new();
                 for argument in call.arguments() {
-                    let LoweredExpression::Continues(argument) =
-                        self.lower_expression(argument, lowerer)
-                    else {
-                        return LoweredExpression::DoesNotContinue;
-                    };
-                    arguments.push(argument);
+                    match argument {
+                        HIRCallArgument::Value(expression) => {
+                            let LoweredExpression::Continues(value) =
+                                self.lower_expression(expression, lowerer)
+                            else {
+                                return LoweredExpression::DoesNotContinue;
+                            };
+                            arguments.push(value);
+                        }
+                        HIRCallArgument::Inout(argument) => {
+                            let place = argument.place();
+                            let root = place.root_identity();
+                            self.assert_root_belongs_to_function(root);
+                            let current = self
+                                .place_values
+                                .get(root)
+                                .expect("a checked inout argument has one current root value");
+                            let (captured_aggregates, value) = match place {
+                                HIRPlace::Local(_) | HIRPlace::InoutParameter(_) => {
+                                    (Vec::new(), current.value)
+                                }
+                                HIRPlace::Projected(projected) => {
+                                    let captured = self.capture_projected_aggregates(
+                                        current.value,
+                                        projected.projections(),
+                                        lowerer,
+                                    );
+                                    let terminal_base = *captured
+                                        .last()
+                                        .expect("a projected place captures its terminal base");
+                                    let terminal_projection = *projected
+                                        .projections()
+                                        .last()
+                                        .expect("a projected place has one terminal edge");
+                                    let value = self.emit_place_projection(
+                                        terminal_base,
+                                        terminal_projection,
+                                        lowerer,
+                                    );
+                                    (captured, value)
+                                }
+                            };
+                            arguments.push(value);
+                            writebacks.push(PreparedInoutWriteback {
+                                place,
+                                captured_aggregates,
+                            });
+                        }
+                    }
                 }
-                LoweredExpression::Continues(self.emit_call(
-                    lowerer.lower_callable(call.callee()),
-                    arguments,
-                    lower_call_authorization(call.authorization()),
-                    call.checked_type(),
-                    call.span(),
-                    lowerer,
-                ))
+                let callable = lowerer.lower_callable(call.callee());
+                let authorization = lower_call_authorization(call.authorization());
+                if writebacks.is_empty() {
+                    LoweredExpression::Continues(self.emit_call(
+                        callable,
+                        arguments,
+                        authorization,
+                        call.checked_type(),
+                        call.span(),
+                        lowerer,
+                    ))
+                } else {
+                    LoweredExpression::Continues(self.emit_inout_call_and_writeback(
+                        callable,
+                        arguments,
+                        authorization,
+                        call.checked_type(),
+                        call.span(),
+                        writebacks,
+                        lowerer,
+                    ))
+                }
             }
             HIRExpression::StructConstruction(construction) => {
                 let mut initializers = Vec::with_capacity(construction.initializers().len());
@@ -1587,10 +1728,10 @@ impl CheckedFunctionCFGLowerer {
         self.lower_current_place_value(read.place(), lowerer)
     }
 
-    /// Reads one local-rooted place through its checked aggregate projections.
+    /// Reads one local- or `inout`-rooted place through checked projections.
     ///
     /// Every value-producing consumer of a place shares this path. Keeping the
-    /// current-local lookup and projection walk here prevents Array selection,
+    /// current-root lookup and projection walk here prevents Array selection,
     /// ordinary reads, and later place consumers from acquiring subtly
     /// different accounts of the same storage designation.
     ///
@@ -1599,25 +1740,21 @@ impl CheckedFunctionCFGLowerer {
         place: &HIRPlace,
         lowerer: &mut Lowerer<'_>,
     ) -> GenericLIRValueID {
-        let root = place.root_local();
-        assert_eq!(
-            root.binding().owner(),
-            self.semantic_function,
-            "a checked local place belongs to the function body that contains it"
-        );
+        let root = place.root_identity();
+        self.assert_root_belongs_to_function(root);
         let lowered = self
-            .local_values
-            .get(root.binding())
-            .expect("a checked local place use follows its binding on the same lexical CFG path");
+            .place_values
+            .get(root)
+            .expect("a checked place use follows its root on the same lexical CFG path");
         assert_eq!(
             lowered.stored_type,
-            root.stored_type(),
-            "a checked local place use preserves its binding's canonical stored type"
+            place.root().stored_type(),
+            "a checked place use preserves its root's canonical stored type"
         );
         assert_eq!(
             lowered.value.function(),
             self.function,
-            "a current local value belongs to its lowered function"
+            "a current place value belongs to its lowered function"
         );
         let mut value = lowered.value;
         if let HIRPlace::Projected(projected) = place {
@@ -1626,6 +1763,26 @@ impl CheckedFunctionCFGLowerer {
             }
         }
         value
+    }
+
+    /// Proves that one checked root belongs to this lowering activation.
+    ///
+    /// Local identity carries its owner directly. Incoming-place identity is an
+    /// exact parameter declaration and must occur in the ordered root inventory
+    /// seeded when the function signature was lowered.
+    ///
+    fn assert_root_belongs_to_function(&self, root: HIRPlaceRootIdentity) {
+        match root {
+            HIRPlaceRootIdentity::Local(binding) => assert_eq!(
+                binding.owner(),
+                self.semantic_function,
+                "a checked local place belongs to the function body that contains it"
+            ),
+            HIRPlaceRootIdentity::InoutParameter(_) => assert!(
+                self.inout_parameter_roots.contains(&root),
+                "a checked inout place denotes one parameter of the lowered function"
+            ),
+        }
     }
 
     /// Emits one exact value projection selected by checked place evidence.
@@ -1848,6 +2005,67 @@ impl CheckedFunctionCFGLowerer {
                 ))
             }
         }
+    }
+
+    /// Invokes one state-threaded function and republishes every caller place.
+    ///
+    /// The physical call returns a tuple whose zeroth element is the logical
+    /// result and whose remaining elements correspond one-for-one with
+    /// `writebacks`. All call operands were prepared before this operation;
+    /// all roots are replaced only after normal return. A trapping or
+    /// nonreturning call therefore cannot expose a partial writeback.
+    ///
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the helper states the complete checked call and writeback contract explicitly"
+    )]
+    fn emit_inout_call_and_writeback(
+        &mut self,
+        callable: GenericLIRCallableReference,
+        arguments: Vec<GenericLIRValueID>,
+        authorization: LIRCallAuthorization,
+        logical_result_type: CheckedTypeTerm,
+        span: Span,
+        writebacks: Vec<PreparedInoutWriteback<'_>>,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        assert!(
+            matches!(callable, GenericLIRCallableReference::Function(_)),
+            "checked direct inout calls target ordinary Lace functions"
+        );
+        let mut outcome_elements = Vec::with_capacity(writebacks.len() + 1);
+        outcome_elements.push(lowerer.lower_checked_type(logical_result_type, &self.normalization));
+        outcome_elements.extend(writebacks.iter().map(|writeback| {
+            lowerer.lower_checked_type(writeback.place.stored_type(), &self.normalization)
+        }));
+        let outcome_type = lowerer.intern_structural_tuple_type(outcome_elements);
+        let outcome = self.emit_instruction(
+            outcome_type,
+            Some(span),
+            GenericLIRInstructionKind::Call {
+                callable,
+                arguments,
+                authorization,
+            },
+        );
+        let logical_result =
+            self.emit_tuple_element_projection(outcome, 0, logical_result_type, span, lowerer);
+        for (ordinal, writeback) in writebacks.into_iter().enumerate() {
+            let final_value = self.emit_tuple_element_projection(
+                outcome,
+                ordinal + 1,
+                writeback.place.stored_type(),
+                writeback.place.span(),
+                lowerer,
+            );
+            self.publish_place_replacement(
+                writeback.place,
+                writeback.captured_aggregates,
+                final_value,
+                lowerer,
+            );
+        }
+        logical_result
     }
 
     /// Emits a call after the parent lowerer has rehomed its checked target.

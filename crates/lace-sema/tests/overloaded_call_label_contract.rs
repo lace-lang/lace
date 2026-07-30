@@ -519,7 +519,7 @@ fn a_unique_operator_contextualizes_a_deferred_labeled_operand() {
     let outer = returned_call(caller);
     let selected_operator =
         ordinary_function_with_labels(&checked, "<+>", &[Some("left"), Some("right")]);
-    let HIRExpression::Call(inner) = strip_identity_coercions(&outer.arguments()[0]) else {
+    let HIRExpression::Call(inner) = strip_identity_coercions(outer.arguments()[0].value()) else {
         panic!("the operator's left operand should retain the selected inner call");
     };
     let selected_inner =
@@ -755,7 +755,8 @@ fn returned_call(function: &HIRFunction) -> &HIRCallExpression {
 fn assert_parameter_arguments(call: &HIRCallExpression, caller: &HIRFunction) {
     assert_eq!(call.arguments().len(), caller.parameters().len());
     for (argument, parameter) in call.arguments().iter().zip(caller.parameters()) {
-        let HIRExpression::ParameterReference(reference) = strip_identity_coercions(argument)
+        let HIRExpression::ParameterReference(reference) =
+            strip_identity_coercions(argument.value())
         else {
             panic!("each fixture operand should retain its caller parameter reference");
         };

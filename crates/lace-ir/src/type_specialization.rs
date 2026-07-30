@@ -44,6 +44,12 @@
 //! specialization-complete bounds decision. Its private vocabulary has no
 //! deferred state: every selection either carries a concrete in-range index or
 //! explicitly requires a runtime guard.
+//!
+//! Direct-`inout` state threading is equally mechanical here. Each specialized
+//! parameter retains its transfer mode, while a function carries both its
+//! source-visible logical result and its closed internal outcome. Because the
+//! generic CFG already packages callee state and projects caller writebacks,
+//! materialization only rehomes those ordinary tuple operations and values.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,13 +69,14 @@ use crate::{
     GenericLIRStoredFieldMutability, GenericLIRStructID, GenericLIRTargetOperationDeclarationID,
     GenericLIRTargetOperationKind, GenericLIRTerminatorKind, GenericLIRValueID,
     LIRCallAuthorization, LIRCallableEffects, LIRForeignABILoweringSignature,
-    LIRForeignSymbolContract, MonomorphizationPlan, PlannedAggregateOperation,
-    PlannedArrayBoundsEvidence, PlannedBlockClosure, PlannedCallable, PlannedEnumInstanceID,
-    PlannedEnumSwitchCaseGroup, PlannedExternalCallable, PlannedExternalCallableOrigin,
-    PlannedForeignFunctionID, PlannedForeignSymbolContractID, PlannedFunctionClosure,
-    PlannedFunctionInstance, PlannedFunctionInstanceID, PlannedFunctionOrigin,
-    PlannedIncomingOperand, PlannedInstructionClosure, PlannedRuntimeMaterialization,
-    PlannedStructInstanceID, PlannedTargetOperationID, PlannedTerminatorClosure,
+    LIRForeignSymbolContract, LIRParameterPassingMode, MonomorphizationPlan,
+    PlannedAggregateOperation, PlannedArrayBoundsEvidence, PlannedBlockClosure, PlannedCallable,
+    PlannedEnumInstanceID, PlannedEnumSwitchCaseGroup, PlannedExternalCallable,
+    PlannedExternalCallableOrigin, PlannedForeignFunctionID, PlannedForeignSymbolContractID,
+    PlannedFunctionClosure, PlannedFunctionInstance, PlannedFunctionInstanceID,
+    PlannedFunctionOrigin, PlannedIncomingOperand, PlannedInstructionClosure,
+    PlannedRuntimeMaterialization, PlannedStructInstanceID, PlannedTargetOperationID,
+    PlannedTerminatorClosure,
 };
 
 #[cfg(test)]
@@ -644,6 +651,7 @@ pub(crate) struct TypeSpecializedFunction {
     /// Closed conformance tables with every target rehomed in this draft.
     pub(crate) evidence: Vec<TypeSpecializedConformance>,
     pub(crate) parameters: Vec<TypeSpecializedParameter>,
+    pub(crate) logical_result_type: TypeSpecializedType,
     pub(crate) return_type: TypeSpecializedType,
     pub(crate) entry_block_id: TypeSpecializedBlockID,
     pub(crate) blocks: Vec<TypeSpecializedBlock>,
@@ -667,6 +675,7 @@ impl TypeSpecializedFunction {
 pub(crate) struct TypeSpecializedParameter {
     pub(crate) value: TypeSpecializedValueID,
     pub(crate) source_declaration: GenericLIRDeclarationID,
+    pub(crate) passing_mode: LIRParameterPassingMode,
     pub(crate) type_: TypeSpecializedType,
 }
 
@@ -1371,6 +1380,7 @@ fn materialize_function_instance(
         .map(|(parameter, type_)| TypeSpecializedParameter {
             value: identities.get_value(parameter.value()),
             source_declaration: parameter.declaration(),
+            passing_mode: parameter.passing_mode(),
             type_: TypeSpecializedType(*type_),
         })
         .collect();
@@ -1423,6 +1433,7 @@ fn materialize_function_instance(
             })
             .collect(),
         parameters,
+        logical_result_type: TypeSpecializedType(closure.logical_result_type),
         return_type: TypeSpecializedType(closure.return_type),
         entry_block_id: identities.get_block(function.entry_block_id()),
         blocks,
@@ -2612,8 +2623,16 @@ impl TypeSpecializationDraft<'_> {
                 }
             }
             self.plan
+                .term(function.logical_result_type.term())
+                .expect("a draft logical result type belongs to its specialization plan");
+            self.plan
                 .term(function.return_type.term())
-                .expect("a draft return type belongs to its specialization plan");
+                .expect("a draft internal outcome type belongs to its specialization plan");
+            assert_eq!(
+                function.logical_result_type.term(),
+                closure.logical_result_type
+            );
+            assert_eq!(function.return_type.term(), closure.return_type);
             assert_eq!(
                 function.parameters.len(),
                 source_function.parameters().len()
@@ -2630,6 +2649,7 @@ impl TypeSpecializationDraft<'_> {
                 );
                 assert_eq!(parameter.value.function(), function.id);
                 assert_eq!(parameter.source_declaration, source_parameter.declaration());
+                assert_eq!(parameter.passing_mode, source_parameter.passing_mode());
                 assert_eq!(parameter.type_.term(), *closed_type);
                 self.plan
                     .term(parameter.type_.term())
@@ -3416,7 +3436,14 @@ impl LinkageEncoder<'_> {
                         || "unlabeled".to_owned(),
                         |label| fields("labeled", [identifier_bytes(label)]),
                     );
-                    fields("parameter", [label, self.term(parameter.type_())])
+                    let mode = match parameter.passing_mode() {
+                        LIRParameterPassingMode::Value => "value",
+                        LIRParameterPassingMode::Inout => "inout",
+                    };
+                    fields(
+                        "parameter",
+                        [label, mode.to_owned(), self.term(parameter.type_())],
+                    )
                 }));
                 let effects = if effects.requires_unsafe_authorization() {
                     "unsafe"

@@ -306,10 +306,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         let signature = self.check_callable_signature_syntax(
             &root,
             signature_syntax,
-            indexed.declaration_scope,
-            &[],
-            None,
-            &[],
+            CallableSignatureCheckingContext {
+                inout_surface: CallableInoutSurface::ForeignFunction,
+                signature_scope: indexed.declaration_scope,
+                generic_parameters: &[],
+                contextual_this_type: None,
+                opaque_parameter_types: &[],
+            },
         );
         let signature =
             self.finish_declaration_inference(root, Some(signature_syntax.span()), signature);

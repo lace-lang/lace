@@ -53,10 +53,10 @@ fn keyword_labels_and_positional_slots_match_one_unique_direct_call() {
         panic!("the checked call should retain four positional HIR operands");
     };
 
-    assert_integer_literal(first, 10);
-    assert_integer_literal(second, 20);
-    assert_boolean_literal(condition, true);
-    assert_boolean_literal(negated, false);
+    assert_integer_literal(first.value(), 10);
+    assert_integer_literal(second.value(), 20);
+    assert_boolean_literal(condition.value(), true);
+    assert_boolean_literal(negated.value(), false);
     assert_eq!(
         call.callee().content(),
         function_named(&checked, "arrange").declaration_content(),
@@ -75,8 +75,8 @@ fn existing_unlabeled_direct_calls_keep_their_positional_meaning() {
         panic!("the unlabeled call should retain both positional operands");
     };
 
-    assert_integer_literal(first, 31);
-    assert_integer_literal(second, 47);
+    assert_integer_literal(first.value(), 31);
+    assert_integer_literal(second.value(), 47);
 }
 
 // ## Label-Shape Diagnostics

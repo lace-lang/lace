@@ -1,10 +1,10 @@
 //! Public semantic contracts for assignment through nominal stored-field places.
 //!
-//! A stored-field assignment first resolves one local-rooted place path. Every
-//! edge retains exact nominal identity, type, mutability, and source evidence;
-//! the terminal stored type then supplies the sole context for the replacement
-//! expression. Invalid roots, missing fields, and read-only path components
-//! stop that process before the right-hand side is checked.
+//! These fixtures exercise stored-field assignment through local-rooted place
+//! paths. Every edge retains exact nominal identity, type, mutability, and
+//! source evidence; the terminal stored type then supplies the sole context for
+//! the replacement expression. Invalid roots, missing fields, and read-only
+//! path components stop that process before the right-hand side is checked.
 //!
 
 #[path = "support/kernel_environment.rs"]
@@ -141,7 +141,7 @@ fn a_rhs_read_preserves_the_old_destination_path() {
     let [argument] = call.arguments() else {
         panic!("next should receive the old projected value");
     };
-    let HIRExpression::PlaceRead(read) = strip_identity_coercions(argument) else {
+    let HIRExpression::PlaceRead(read) = strip_identity_coercions(argument.value()) else {
         panic!("the call argument should read the projected place");
     };
 

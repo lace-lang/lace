@@ -241,8 +241,11 @@ fn qualified_calls_retain_operation_identity_labels_safe_authorization_and_c_int
     let [value, zero] = target_call.arguments() else {
         panic!("C.equal should receive two operands in parameter order");
     };
-    assert_eq!(identity_coercion_operand(value).checked_type(), c_int);
-    let HIRExpression::IntegerLiteral(zero) = zero else {
+    assert_eq!(
+        identity_coercion_operand(value.value()).checked_type(),
+        c_int
+    );
+    let HIRExpression::IntegerLiteral(zero) = zero.value() else {
         panic!("the right sentinel should materialize directly as C.Int");
     };
     assert_eq!(zero.text(), "0");
@@ -253,7 +256,7 @@ fn qualified_calls_retain_operation_identity_labels_safe_authorization_and_c_int
     for (argument, (expected_text, expected_value)) in
         pair_call.arguments().iter().zip([("0x2A", 42), ("42", 42)])
     {
-        let HIRExpression::IntegerLiteral(literal) = argument else {
+        let HIRExpression::IntegerLiteral(literal) = argument.value() else {
             panic!("both C.equal literal operands should materialize directly as C.Int");
         };
         assert_eq!(literal.text(), expected_text);

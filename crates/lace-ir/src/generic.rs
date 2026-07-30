@@ -14,10 +14,18 @@
 //! enum-switch edges may produce logical payload slots. Later phases therefore
 //! preserve value merging and pattern bindings without selecting memory layout.
 //!
+//! Direct `inout` parameters retain their transfer mode alongside the ordinary
+//! entry SSA value. Their current place versions participate in joins and loop
+//! carriers exactly like mutable locals. A function with any such parameter
+//! returns one hidden structural tuple containing its logical result followed
+//! by final `inout` values in source-parameter order; callers project that
+//! outcome and rebuild prepared places only after normal return. This internal
+//! state-threading convention promises neither an address nor a pointer ABI.
+//!
 //! Function types remain structural compile-time terms at this boundary. That
-//! preserves their ordered, label-sensitive identity through specialization
-//! without claiming that executable function values, indirect calls, or a
-//! native function-value ABI are available.
+//! preserves their ordered, label- and passing-mode-sensitive identity through
+//! specialization without claiming that executable function values, indirect
+//! calls, or a native function-value ABI are available.
 //! Structural product types use the same recursive term model without
 //! acquiring declaration identities. Tuples retain their ordered logical
 //! elements, while fixed Arrays retain one count term and one element type
@@ -89,6 +97,33 @@ use crate::{
 };
 
 static NEXT_GENERIC_LIR_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The logical transfer contract of one Lace-defined function parameter.
+///
+/// Generic, type-specialized, and monomorphic LIR retain this distinction even
+/// though both cases cross each phase boundary as ordinary SSA values. `Inout`
+/// identifies a caller value whose final callee version must be returned through
+/// the hidden function outcome and written back to the prepared caller place.
+/// It does not imply an address, pointer ABI, or aliasing permission.
+///
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum LIRParameterPassingMode {
+    /// Transfers one ordinary value with no caller writeback.
+    Value,
+    /// Threads one synchronous exclusive place value through the call.
+    Inout,
+}
+
+impl LIRParameterPassingMode {
+    /// Returns the source-facing prefix that distinguishes this transfer mode.
+    ///
+    pub const fn source_prefix(self) -> &'static str {
+        match self {
+            Self::Value => "",
+            Self::Inout => "inout ",
+        }
+    }
+}
 
 /// Compile-time effects that constrain how a callable may be invoked.
 ///
@@ -2605,6 +2640,7 @@ impl GenericLIRCompileTimeTerm {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct GenericLIRFunctionTypeParameter {
     pub(crate) external_label: Option<String>,
+    pub(crate) passing_mode: LIRParameterPassingMode,
     pub(crate) type_: GenericLIRType,
 }
 
@@ -2613,6 +2649,12 @@ impl GenericLIRFunctionTypeParameter {
     ///
     pub fn external_label(&self) -> Option<&str> {
         self.external_label.as_deref()
+    }
+
+    /// Returns this slot's identity-bearing transfer contract.
+    ///
+    pub const fn passing_mode(&self) -> LIRParameterPassingMode {
+        self.passing_mode
     }
 
     /// Returns the structural compile-time term denoting the parameter type.
@@ -3700,6 +3742,7 @@ pub struct GenericLIRFunction {
     pub(crate) linkage_stem: String,
     pub(crate) effects: LIRCallableEffects,
     pub(crate) parameters: Vec<GenericLIRParameter>,
+    pub(crate) logical_result_type: GenericLIRType,
     pub(crate) return_type: GenericLIRType,
     pub(crate) entry_block_id: GenericLIRBlockID,
     pub(crate) blocks: Vec<GenericLIRBlock>,
@@ -3731,6 +3774,20 @@ impl GenericLIRFunction {
     pub fn parameters(&self) -> &[GenericLIRParameter] {
         &self.parameters
     }
+    /// Returns the result type observed by Lace source.
+    ///
+    /// For a function with `inout` parameters, [`Self::return_type`] instead
+    /// describes the hidden tuple returned between LIR functions.
+    ///
+    pub fn logical_result_type(&self) -> GenericLIRType {
+        self.logical_result_type
+    }
+    /// Returns the internal outcome type transferred to a direct caller.
+    ///
+    /// This equals [`Self::logical_result_type`] when every parameter is
+    /// value-passed. Otherwise it is the structural tuple containing the
+    /// logical result followed by final `inout` parameter values.
+    ///
     pub fn return_type(&self) -> GenericLIRType {
         self.return_type
     }
@@ -3752,6 +3809,7 @@ impl GenericLIRFunction {
 pub struct GenericLIRParameter {
     pub(crate) value: GenericLIRValueID,
     pub(crate) declaration: GenericLIRDeclarationID,
+    pub(crate) passing_mode: LIRParameterPassingMode,
     pub(crate) type_: GenericLIRType,
 }
 
@@ -3761,6 +3819,11 @@ impl GenericLIRParameter {
     }
     pub fn declaration(&self) -> GenericLIRDeclarationID {
         self.declaration
+    }
+    /// Returns whether this entry value is copied in or threaded back out.
+    ///
+    pub fn passing_mode(&self) -> LIRParameterPassingMode {
+        self.passing_mode
     }
     pub fn type_(&self) -> GenericLIRType {
         self.type_

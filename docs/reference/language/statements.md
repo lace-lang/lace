@@ -252,12 +252,11 @@ An assignment statement uses `=` to update an existing writable place:
 x = 42
 ```
 
-The assignment behavior defined here applies when the left-hand side is either
-a local identifier or a chain of stored-field and tuple-element projections
-rooted at a local.
-The complete expression must designate a writable place. A local introduced by
-`let` is a place, but it is not writable. A literal, call result, or other value
-is not a place and cannot be an assignment destination:
+The assignment behavior defined here applies when the left-hand side is either a local identifier, a direct `inout` parameter, or a chain of stored-field and tuple-element projections rooted at either kind of place.
+The complete expression must designate a writable place.
+A local introduced by `let` is a place, but it is not writable.
+A value parameter is a value rather than a place, while an `inout` parameter is writable for the duration of its direct synchronous invocation.
+A literal, call result, or other value is not a place and cannot be an assignment destination:
 
 ```
 let fixed = 0
@@ -385,9 +384,8 @@ instead requires an existing writable place. The ownership operation used to
 dispose of, copy, move, or otherwise replace the overwritten value is governed
 by the ownership model rather than by assignment evaluation order.
 
-Property and subscript destinations; parameter places; borrowing and general
-lvalue formation; and uninitialized storage require their own rules and are
-not established by the local-and-aggregate assignment contract above.
+Direct `inout` parameter places follow the same read, right-hand-side evaluation, conversion, and write ordering described above.
+Property and subscript destinations; other parameter modes; general borrowing and lvalue formation; and uninitialized storage require their own rules and are not established by the local-and-aggregate assignment contract above.
 
 > Note:
 >

@@ -3,9 +3,11 @@
 //! Source names answer a lexical question only while semantic checking is in
 //! progress.  Once a binding has been selected, later compiler phases need a
 //! link that cannot be confused by shadowing or by the same spelling in a
-//! different function.  A [`LocalBindingID`] therefore combines the exact
-//! checked function declaration with a source-order ordinal, and every local
-//! place carries that identity forward.
+//! different function. A [`LocalBindingID`] therefore combines the exact
+//! checked function declaration with a source-order ordinal. Direct `inout`
+//! parameters instead retain their exact declaration reference. These two
+//! identities form the closed [`HIRPlaceRootIdentity`] vocabulary used by
+//! exclusivity analysis and later state-threaded lowering.
 //!
 //! A place is not itself a value.  It designates typed storage with explicit
 //! access capabilities; a value context records a [`HIRPlaceReadExpression`]
@@ -21,15 +23,16 @@
 //! source extent. Later phases can therefore traverse checked pattern meaning
 //! without reconstructing it from source syntax or repeating type analysis.
 //!
-//! Aggregate places retain a flattened, local-rooted path rather than
-//! collapsing member access into a value. Every root-to-leaf edge carries its
-//! exact nominal field or tuple ordinal, input and output types, and source
-//! evidence. Nominal edges additionally retain declared mutability. Applying
-//! access capabilities along that sequence makes a path writable only when its
-//! root and every traversed field are writable; tuple edges preserve the
-//! capabilities they receive. Projections from parameters, calls, and other
-//! value bases remain expression nodes, because a data value does not acquire
-//! storage identity merely by containing an aggregate component.
+//! Aggregate places retain one flattened path rooted in either a local binding
+//! or a direct mutable-borrow parameter rather than collapsing member access
+//! into a value. Every root-to-leaf edge carries its exact nominal field or
+//! tuple ordinal, input and output types, and source evidence. Nominal edges
+//! additionally retain declared mutability. Applying access capabilities along
+//! that sequence makes a path writable only when its root and every traversed
+//! field are writable; tuple edges preserve the capabilities they receive.
+//! Projections from by-value parameters, calls, and other value bases remain
+//! expression nodes, because a data value does not acquire storage identity
+//! merely by containing an aggregate component.
 
 use lace_source::Span;
 
@@ -65,6 +68,23 @@ impl LocalBindingID {
     pub fn ordinal(self) -> usize {
         self.ordinal
     }
+}
+
+/// Stable identity of one root storage place within a checked function.
+///
+/// Identity deliberately excludes the use-site span, stored type, and access
+/// capabilities carried by a particular [`HIRPlaceRoot`]. Those facts describe
+/// one occurrence; this compact key answers whether two paths originate from
+/// the same logical storage. Keeping the alternatives sum-typed prevents an
+/// `inout` parameter from being assigned a fabricated local ordinal while
+/// allowing exclusivity and SSA-state maps to use ordinary equality and
+/// hashing.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum HIRPlaceRootIdentity {
+    /// Storage introduced by one function-local binding.
+    Local(LocalBindingID),
+    /// Storage borrowed through one exact direct `inout` parameter.
+    InoutParameter(DeclRef),
 }
 
 /// Access operations semantic checking has authorized for one place.
@@ -368,13 +388,14 @@ impl HIRBindingStatement {
     }
 }
 
-/// A checked write of one converted value into an existing local place.
+/// A checked write of one converted value into an existing writable place.
 ///
 /// The destination is retained as place meaning rather than turned into a
 /// read expression. The value has already been checked against that place's
 /// stored type, including any selected conversion evidence. Lowering can
-/// therefore evaluate it while the old local version remains visible and
-/// publish the replacement only after evaluation continues normally.
+/// therefore evaluate it while the old root version remains visible and
+/// publish the replacement only after evaluation continues normally, whether
+/// the root is local storage or a direct `inout` parameter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRAssignmentStatement {
     span: Span,
@@ -433,6 +454,8 @@ impl HIRAssignmentStatement {
 pub enum HIRPlace {
     /// Storage introduced by one function-local binding.
     Local(HIRLocalPlace),
+    /// Storage borrowed through one direct `inout` parameter.
+    InoutParameter(HIRInoutParameterPlace),
     /// A nonempty root-to-leaf path through exact aggregate components.
     Projected(Box<HIRProjectedPlace>),
 }
@@ -442,6 +465,7 @@ impl HIRPlace {
     pub fn span(&self) -> Span {
         match self {
             Self::Local(place) => place.span(),
+            Self::InoutParameter(place) => place.span(),
             Self::Projected(place) => place.span(),
         }
     }
@@ -450,6 +474,7 @@ impl HIRPlace {
     pub fn stored_type(&self) -> CheckedTypeTerm {
         match self {
             Self::Local(place) => place.stored_type(),
+            Self::InoutParameter(place) => place.stored_type(),
             Self::Projected(place) => place.stored_type(),
         }
     }
@@ -458,27 +483,61 @@ impl HIRPlace {
     pub fn capabilities(&self) -> HIRPlaceCapabilities {
         match self {
             Self::Local(place) => place.capabilities(),
+            Self::InoutParameter(place) => place.capabilities(),
             Self::Projected(place) => place.capabilities(),
         }
     }
 
-    /// Returns the function-local root underlying this place path.
+    /// Returns the stable storage identity underlying this place path.
     ///
-    /// The current place vocabulary has local roots only. Projected paths
-    /// expose the root directly so lowering can read its current SSA aggregate
-    /// and publish a rebuilt aggregate as the root's next version.
-    pub fn root_local(&self) -> &HIRLocalPlace {
+    /// This key deliberately carries no occurrence-specific source or type
+    /// information. Use [`Self::root`] when a consumer also needs those facts.
+    pub fn root_identity(&self) -> HIRPlaceRootIdentity {
+        self.root().identity()
+    }
+
+    /// Returns a borrowed view of the complete root occurrence.
+    pub fn root(&self) -> HIRPlaceRootRef<'_> {
         match self {
-            Self::Local(place) => place,
-            Self::Projected(place) => place.root_local(),
+            Self::Local(place) => HIRPlaceRootRef::Local(place),
+            Self::InoutParameter(place) => HIRPlaceRootRef::InoutParameter(place),
+            Self::Projected(place) => place.root().into(),
         }
     }
 
-    /// Returns this place as an unprojected local, when it has no aggregate path.
+    /// Returns the local root when this place is local-rooted.
+    pub fn try_root_local(&self) -> Option<&HIRLocalPlace> {
+        self.root().as_local()
+    }
+
+    /// Returns the local root expected by a local-only consumer.
+    ///
+    /// Generic lowering historically consumed only local-rooted places. That
+    /// contract remains convenient for those paths while newer consumers use
+    /// [`Self::try_root_local`] or inspect [`Self::root`] explicitly.
+    pub fn root_local(&self) -> &HIRLocalPlace {
+        self.try_root_local()
+            .expect("this consumer requires a local-rooted place")
+    }
+
+    /// Returns the `inout`-parameter root, or `None` for a local root.
+    pub fn root_inout_parameter(&self) -> Option<&HIRInoutParameterPlace> {
+        self.root().as_inout_parameter()
+    }
+
+    /// Returns this place as an unprojected local root.
     pub fn as_local(&self) -> Option<&HIRLocalPlace> {
         match self {
             Self::Local(place) => Some(place),
-            Self::Projected(_) => None,
+            Self::InoutParameter(_) | Self::Projected(_) => None,
+        }
+    }
+
+    /// Returns this place as an unprojected `inout`-parameter root.
+    pub fn as_inout_parameter(&self) -> Option<&HIRInoutParameterPlace> {
+        match self {
+            Self::InoutParameter(place) => Some(place),
+            Self::Local(_) | Self::Projected(_) => None,
         }
     }
 
@@ -501,7 +560,8 @@ impl HIRPlace {
         );
         let capabilities = projection.project_capabilities(self.capabilities());
         let (root, mut projections) = match self {
-            Self::Local(root) => (root, Vec::new()),
+            Self::Local(root) => (HIRPlaceRoot::Local(root), Vec::new()),
+            Self::InoutParameter(root) => (HIRPlaceRoot::InoutParameter(root), Vec::new()),
             Self::Projected(place) => {
                 let place = *place;
                 (place.root, place.projections.into_vec())
@@ -516,7 +576,7 @@ impl HIRPlace {
     }
 }
 
-/// One exact edge in a local-rooted aggregate place path.
+/// One exact edge in an aggregate place path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HIRPlaceProjection {
     /// An owner-qualified field of one nominal struct.
@@ -575,7 +635,7 @@ impl HIRPlaceProjection {
     }
 }
 
-/// One exact edge in a local-rooted stored-field place path.
+/// One exact edge in a stored-field place path.
 ///
 /// The base type is retained as redundant checked evidence. Together with the
 /// result type and owner-qualified field identity, it lets path construction
@@ -646,7 +706,7 @@ impl HIRStoredFieldPlaceProjection {
     }
 }
 
-/// One exact structural tuple edge in a local-rooted place path.
+/// One exact structural tuple edge in a place path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HIRTupleElementPlaceProjection {
     span: Span,
@@ -717,15 +777,15 @@ impl HIRTupleElementPlaceProjection {
     }
 }
 
-/// A nonempty aggregate-projection path rooted at one function-local place.
+/// A nonempty aggregate-projection path rooted in checked storage.
 ///
 /// Nominal-field and structural-tuple edges coexist in one flattened
 /// root-to-leaf sequence. Generic lowering consumes them forward to emit reads
 /// and in reverse to rebuild updated aggregates; both operations start from or
-/// publish only the root local's current SSA version.
+/// publish only the selected local or `inout` parameter's current SSA version.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRProjectedPlace {
-    root: HIRLocalPlace,
+    root: HIRPlaceRoot,
     projections: Box<[HIRPlaceProjection]>,
     capabilities: HIRPlaceCapabilities,
 }
@@ -739,9 +799,25 @@ impl HIRProjectedPlace {
             .span()
     }
 
-    /// Returns the local place whose current SSA value contains this path.
-    pub fn root_local(&self) -> &HIRLocalPlace {
+    /// Returns the root place whose current SSA value contains this path.
+    pub fn root(&self) -> &HIRPlaceRoot {
         &self.root
+    }
+
+    /// Returns the local root when this path is local-rooted.
+    pub fn try_root_local(&self) -> Option<&HIRLocalPlace> {
+        self.root.as_local()
+    }
+
+    /// Returns the local root expected by a local-only consumer.
+    pub fn root_local(&self) -> &HIRLocalPlace {
+        self.try_root_local()
+            .expect("this consumer requires a local-rooted projection")
+    }
+
+    /// Returns the `inout`-parameter root, or `None` for a local root.
+    pub fn root_inout_parameter(&self) -> Option<&HIRInoutParameterPlace> {
+        self.root.as_inout_parameter()
     }
 
     /// Returns exact projection edges in root-to-leaf order.
@@ -806,6 +882,186 @@ impl HIRLocalPlace {
     }
 }
 
+/// A use-site designation of storage borrowed by one `inout` parameter.
+///
+/// The declaration reference is the root's durable identity under enclosing
+/// substitutions. The span belongs to this use, while the stored type is copied
+/// from the checked parameter contract so consumers never reopen syntax or
+/// declaration lookup. Direct `inout` always grants read-write access for its
+/// synchronous nonescaping interval; future borrow modes need distinct root
+/// variants rather than weakening this invariant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRInoutParameterPlace {
+    span: Span,
+    declaration: DeclRef,
+    stored_type: CheckedTypeTerm,
+}
+
+impl HIRInoutParameterPlace {
+    /// Forms one use after callable checking has authenticated the parameter mode.
+    pub(super) fn at_use(declaration: DeclRef, span: Span, stored_type: CheckedTypeTerm) -> Self {
+        Self {
+            span,
+            declaration,
+            stored_type,
+        }
+    }
+
+    /// Returns the source extent of this parameter use.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the exact parameter declaration under enclosing substitutions.
+    pub fn declaration(&self) -> DeclRef {
+        self.declaration
+    }
+
+    /// Returns the data type stored in the borrowed place.
+    pub fn stored_type(&self) -> CheckedTypeTerm {
+        self.stored_type
+    }
+
+    /// Returns direct `inout`'s invariant read-write capability.
+    pub fn capabilities(&self) -> HIRPlaceCapabilities {
+        HIRPlaceCapabilities::READ_WRITE
+    }
+}
+
+/// One owned root occurrence underlying an aggregate place path.
+///
+/// Projected places store this sum so flattening never loses whether the root
+/// came from caller-owned `inout` storage or a function-local binding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HIRPlaceRoot {
+    /// One occurrence of a function-local root.
+    Local(HIRLocalPlace),
+    /// One occurrence of a direct `inout` parameter root.
+    InoutParameter(HIRInoutParameterPlace),
+}
+
+impl HIRPlaceRoot {
+    /// Returns the identity used by exclusivity and current-value maps.
+    pub fn identity(&self) -> HIRPlaceRootIdentity {
+        match self {
+            Self::Local(place) => HIRPlaceRootIdentity::Local(place.binding()),
+            Self::InoutParameter(place) => {
+                HIRPlaceRootIdentity::InoutParameter(place.declaration())
+            }
+        }
+    }
+
+    /// Returns the source extent of this root occurrence.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Local(place) => place.span(),
+            Self::InoutParameter(place) => place.span(),
+        }
+    }
+
+    /// Returns the data type stored at the root.
+    pub fn stored_type(&self) -> CheckedTypeTerm {
+        match self {
+            Self::Local(place) => place.stored_type(),
+            Self::InoutParameter(place) => place.stored_type(),
+        }
+    }
+
+    /// Returns operations authorized on the unprojected root.
+    pub fn capabilities(&self) -> HIRPlaceCapabilities {
+        match self {
+            Self::Local(place) => place.capabilities(),
+            Self::InoutParameter(place) => place.capabilities(),
+        }
+    }
+
+    /// Returns the local occurrence when this root has local identity.
+    pub fn as_local(&self) -> Option<&HIRLocalPlace> {
+        match self {
+            Self::Local(place) => Some(place),
+            Self::InoutParameter(_) => None,
+        }
+    }
+
+    /// Returns the parameter occurrence when this root has `inout` identity.
+    pub fn as_inout_parameter(&self) -> Option<&HIRInoutParameterPlace> {
+        match self {
+            Self::InoutParameter(place) => Some(place),
+            Self::Local(_) => None,
+        }
+    }
+}
+
+/// Borrowed root view returned uniformly by projected and unprojected places.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HIRPlaceRootRef<'place> {
+    /// A borrowed function-local root occurrence.
+    Local(&'place HIRLocalPlace),
+    /// A borrowed direct `inout` parameter root occurrence.
+    InoutParameter(&'place HIRInoutParameterPlace),
+}
+
+impl<'place> From<&'place HIRPlaceRoot> for HIRPlaceRootRef<'place> {
+    fn from(root: &'place HIRPlaceRoot) -> Self {
+        match root {
+            HIRPlaceRoot::Local(place) => Self::Local(place),
+            HIRPlaceRoot::InoutParameter(place) => Self::InoutParameter(place),
+        }
+    }
+}
+
+impl<'place> HIRPlaceRootRef<'place> {
+    /// Returns the identity used by exclusivity and current-value maps.
+    pub fn identity(self) -> HIRPlaceRootIdentity {
+        match self {
+            Self::Local(place) => HIRPlaceRootIdentity::Local(place.binding()),
+            Self::InoutParameter(place) => {
+                HIRPlaceRootIdentity::InoutParameter(place.declaration())
+            }
+        }
+    }
+
+    /// Returns the source extent of this root occurrence.
+    pub fn span(self) -> Span {
+        match self {
+            Self::Local(place) => place.span(),
+            Self::InoutParameter(place) => place.span(),
+        }
+    }
+
+    /// Returns the data type stored at the root.
+    pub fn stored_type(self) -> CheckedTypeTerm {
+        match self {
+            Self::Local(place) => place.stored_type(),
+            Self::InoutParameter(place) => place.stored_type(),
+        }
+    }
+
+    /// Returns operations authorized on the unprojected root.
+    pub fn capabilities(self) -> HIRPlaceCapabilities {
+        match self {
+            Self::Local(place) => place.capabilities(),
+            Self::InoutParameter(place) => place.capabilities(),
+        }
+    }
+
+    /// Returns the local occurrence when this root has local identity.
+    pub fn as_local(self) -> Option<&'place HIRLocalPlace> {
+        match self {
+            Self::Local(place) => Some(place),
+            Self::InoutParameter(_) => None,
+        }
+    }
+
+    /// Returns the parameter occurrence when this root has `inout` identity.
+    pub fn as_inout_parameter(self) -> Option<&'place HIRInoutParameterPlace> {
+        match self {
+            Self::InoutParameter(place) => Some(place),
+            Self::Local(_) => None,
+        }
+    }
+}
+
 /// A value-producing load from a checked place.
 ///
 /// This node is introduced only when expression elaboration encounters a
@@ -838,5 +1094,153 @@ impl HIRPlaceReadExpression {
     /// Returns the type of the value loaded from the place.
     pub fn checked_type(&self) -> CheckedTypeTerm {
         self.place.stored_type()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use lace_source::{BytePosition, SourceManager, Span};
+
+    use super::{
+        HIRInoutParameterPlace, HIRLocalPlace, HIRPlace, HIRPlaceCapabilities, HIRPlaceProjection,
+        HIRPlaceRootIdentity, HIRTupleElementPlaceProjection, LocalBindingID,
+    };
+    use crate::{DeclContentID, DeclRef, SemanticProgramID, SubstitutionEnvironmentID, TypeStore};
+
+    /// Supplies same-program semantic identities and source extents without
+    /// involving declaration lookup, which is intentionally outside the place
+    /// representation's responsibility.
+    struct TestContext {
+        program: SemanticProgramID,
+        types: TypeStore,
+        use_span: Span,
+        projection_span: Span,
+        member_span: Span,
+    }
+
+    impl TestContext {
+        fn new() -> Self {
+            let program = SemanticProgramID::fresh();
+            let types = TypeStore::new(program);
+            let mut sources = SourceManager::new();
+            let source = sources.add_source("places.lace", "value.0");
+            let use_span = sources
+                .span(source, BytePosition::new(0), BytePosition::new(5))
+                .expect("test use span lies within its source");
+            let projection_span = sources
+                .span(source, BytePosition::new(0), BytePosition::new(7))
+                .expect("test projection span lies within its source");
+            let member_span = sources
+                .span(source, BytePosition::new(6), BytePosition::new(7))
+                .expect("test member span lies within its source");
+            Self {
+                program,
+                types,
+                use_span,
+                projection_span,
+                member_span,
+            }
+        }
+
+        fn parameter(&self, ordinal: usize) -> DeclRef {
+            DeclRef::new(
+                DeclContentID::new(self.program, ordinal),
+                SubstitutionEnvironmentID::new(self.program, 0),
+            )
+        }
+    }
+
+    #[test]
+    fn root_identity_distinguishes_locals_and_inout_parameters() {
+        let context = TestContext::new();
+        let type_ = context.types.int32();
+        let declaration = context.parameter(0);
+        let local = HIRPlace::Local(HIRLocalPlace {
+            span: context.use_span,
+            binding: LocalBindingID::new(declaration, 0),
+            stored_type: type_,
+            capabilities: HIRPlaceCapabilities::READ_WRITE,
+        });
+        let parameter = HIRPlace::InoutParameter(HIRInoutParameterPlace::at_use(
+            declaration,
+            context.use_span,
+            type_,
+        ));
+
+        let roots = HashSet::from([local.root_identity(), parameter.root_identity()]);
+        assert_eq!(roots.len(), 2);
+        assert!(matches!(
+            local.root_identity(),
+            HIRPlaceRootIdentity::Local(_)
+        ));
+        assert_eq!(
+            parameter.root_identity(),
+            HIRPlaceRootIdentity::InoutParameter(declaration)
+        );
+        assert!(local.try_root_local().is_some());
+        assert!(local.root_inout_parameter().is_none());
+        assert!(parameter.try_root_local().is_none());
+        assert!(parameter.root_inout_parameter().is_some());
+    }
+
+    #[test]
+    fn projection_flattens_an_inout_parameter_without_losing_root_meaning() {
+        let context = TestContext::new();
+        let element = context.types.int32();
+        let inner_tuple = context
+            .types
+            .intern_tuple_type([element, element])
+            .expect("two data types form a tuple");
+        let outer_tuple = context
+            .types
+            .intern_tuple_type([inner_tuple, element])
+            .expect("two data types form a tuple");
+        let declaration = context.parameter(0);
+        let place = HIRPlace::InoutParameter(HIRInoutParameterPlace::at_use(
+            declaration,
+            context.use_span,
+            outer_tuple,
+        ))
+        .project_tuple_element(HIRTupleElementPlaceProjection::new(
+            &context.types,
+            context.projection_span,
+            context.member_span,
+            0,
+            outer_tuple,
+            inner_tuple,
+        ))
+        .project_tuple_element(HIRTupleElementPlaceProjection::new(
+            &context.types,
+            context.projection_span,
+            context.member_span,
+            1,
+            inner_tuple,
+            element,
+        ));
+
+        assert_eq!(
+            place.root_identity(),
+            HIRPlaceRootIdentity::InoutParameter(declaration)
+        );
+        assert_eq!(place.root().span(), context.use_span);
+        assert_eq!(place.root().stored_type(), outer_tuple);
+        assert!(place.root().capabilities().is_readable());
+        assert!(place.root().capabilities().is_writable());
+        assert_eq!(place.stored_type(), element);
+        assert!(place.capabilities().is_writable());
+        let HIRPlace::Projected(projected) = place else {
+            panic!("one projection produces a projected place");
+        };
+        assert!(projected.try_root_local().is_none());
+        assert!(projected.root_inout_parameter().is_some());
+        assert!(matches!(
+            projected.projections(),
+            [
+                HIRPlaceProjection::TupleElement(_),
+                HIRPlaceProjection::TupleElement(_)
+            ]
+        ));
     }
 }

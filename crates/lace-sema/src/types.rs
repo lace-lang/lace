@@ -315,24 +315,47 @@ pub enum ForeignObjectTypeClassification {
     NotRepresentable,
 }
 
+/// The source-visible transfer contract of one callable parameter.
+///
+/// Passing mode is part of callable identity rather than a property inferred
+/// from an argument expression. `Value` is source-implicit, while `Inout`
+/// requires exact markers at both the declaration and every direct call. The
+/// enum deliberately contains only the executable subset; later ownership
+/// modes must extend this canonical contract instead of being represented as
+/// ad-hoc syntax flags.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ParameterPassingMode {
+    /// Transfers one ordinary value into the callee.
+    Value,
+    /// Grants one synchronous, exclusive read-write access to a caller place.
+    Inout,
+}
+
 /// One canonical parameter slot shared by callable and function-type identity.
 ///
-/// External labels participate in identity; internal names and source spans do
-/// not. Declaration specialization and function-type normalization therefore
-/// copy `external_label` exactly and substitute only `checked_type`.
+/// External labels, passing modes, and checked types participate in identity;
+/// internal names and source spans do not. Declaration specialization and
+/// function-type normalization therefore preserve `external_label` and
+/// `passing_mode` exactly while substituting only `checked_type`.
 ///
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CallableParameterSignature {
     external_label: Option<String>,
+    passing_mode: ParameterPassingMode,
     checked_type: CheckedTypeTerm,
 }
 
 impl CallableParameterSignature {
     /// Builds one canonical parameter from its identity-bearing components.
     ///
-    pub(crate) fn new(external_label: Option<String>, checked_type: CheckedTypeTerm) -> Self {
+    pub(crate) fn new(
+        external_label: Option<String>,
+        passing_mode: ParameterPassingMode,
+        checked_type: CheckedTypeTerm,
+    ) -> Self {
         Self {
             external_label,
+            passing_mode,
             checked_type,
         }
     }
@@ -340,13 +363,19 @@ impl CallableParameterSignature {
     /// Builds an unlabeled parameter for a compiler-provided callable.
     ///
     pub(crate) fn unlabeled(checked_type: CheckedTypeTerm) -> Self {
-        Self::new(None, checked_type)
+        Self::new(None, ParameterPassingMode::Value, checked_type)
     }
 
     /// Returns the external label spelling that a call must match.
     ///
     pub fn external_label(&self) -> Option<&str> {
         self.external_label.as_deref()
+    }
+
+    /// Returns the identity-bearing transfer contract of this parameter.
+    ///
+    pub fn passing_mode(&self) -> ParameterPassingMode {
+        self.passing_mode
     }
 
     /// Returns the canonical checked parameter type.
@@ -2003,6 +2032,9 @@ impl TypeDisplay<'_> {
             if let Some(label) = parameter.external_label() {
                 formatter.write_fmt(format_args!("{label}: "))?;
             }
+            if parameter.passing_mode() == ParameterPassingMode::Inout {
+                formatter.write_str("inout ")?;
+            }
             self.store
                 .display(parameter.checked_type())
                 .fmt_diagnostic(formatter)?;
@@ -2031,6 +2063,9 @@ impl TypeDisplay<'_> {
             }
             if let Some(label) = parameter.external_label() {
                 write!(formatter, "{label}: ")?;
+            }
+            if parameter.passing_mode() == ParameterPassingMode::Inout {
+                formatter.write_str("inout ")?;
             }
             write!(
                 formatter,
@@ -2209,8 +2244,9 @@ mod tests {
     use crate::identity::{DeclContentID, SemanticProgramID, StructID, SubstitutionEnvironmentID};
 
     use super::{
-        BuiltinType, CallableEffects, CallableParameterSignature, CompileTimeTerm, StructTypeData,
-        TypeData, TypeProjectionError, TypeStore, TypeStoreError,
+        BuiltinType, CallableEffects, CallableParameterSignature, CompileTimeTerm,
+        ParameterPassingMode, StructTypeData, TypeData, TypeProjectionError, TypeStore,
+        TypeStoreError,
     };
 
     #[test]
@@ -2357,6 +2393,7 @@ mod tests {
             .intern_function_type(
                 [CallableParameterSignature::new(
                     Some("in".to_owned()),
+                    ParameterPassingMode::Value,
                     store.int32(),
                 )],
                 CallableEffects::SAFE,

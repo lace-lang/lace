@@ -521,6 +521,15 @@ impl<'syntax> SemanticChecker<'syntax> {
                 focused_argument_label_mismatch_diagnostic(&failure),
                 blocking_parameter_ordinal.map(|ordinal| signature.parameters()[ordinal].field()),
             ),
+            ArgumentMatchFailure::MissingInoutMarker {
+                parameter_ordinal, ..
+            }
+            | ArgumentMatchFailure::UnexpectedInoutMarker {
+                parameter_ordinal, ..
+            } => (
+                focused_argument_label_mismatch_diagnostic(&failure),
+                Some(signature.parameters()[*parameter_ordinal].field()),
+            ),
         };
         if let Some(field) = evidence_field {
             let field = self

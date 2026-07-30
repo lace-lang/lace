@@ -21,6 +21,8 @@ use std::collections::HashMap;
 
 use lace_source::Span;
 
+use crate::ParameterPassingMode;
+
 /// Owned source evidence attached to one written external label.
 ///
 /// Deferred calls outlive their borrowed syntax traversal, so the spelling is
@@ -65,15 +67,34 @@ impl WrittenExternalLabel {
 pub(super) struct WrittenArgument {
     span: Span,
     external_label: Option<WrittenExternalLabel>,
+    passing_mode: ParameterPassingMode,
+    passing_mode_span: Option<Span>,
 }
 
 impl WrittenArgument {
-    /// Captures one argument before any candidate supplies a parameter type.
+    /// Captures one ordinary value argument before candidate selection.
     ///
     pub(super) const fn new(span: Span, external_label: Option<WrittenExternalLabel>) -> Self {
         Self {
             span,
             external_label,
+            passing_mode: ParameterPassingMode::Value,
+            passing_mode_span: None,
+        }
+    }
+
+    /// Captures one explicitly marked `inout` argument before candidate selection.
+    ///
+    pub(super) const fn inout(
+        span: Span,
+        external_label: Option<WrittenExternalLabel>,
+        marker_span: Span,
+    ) -> Self {
+        Self {
+            span,
+            external_label,
+            passing_mode: ParameterPassingMode::Inout,
+            passing_mode_span: Some(marker_span),
         }
     }
 
@@ -87,6 +108,16 @@ impl WrittenArgument {
     ///
     pub(super) fn external_label(&self) -> Option<&WrittenExternalLabel> {
         self.external_label.as_ref()
+    }
+
+    /// Returns the source-selected transfer mode.
+    pub(super) const fn passing_mode(&self) -> ParameterPassingMode {
+        self.passing_mode
+    }
+
+    /// Returns the exact explicit marker span, when the mode is non-default.
+    pub(super) const fn passing_mode_span(&self) -> Option<Span> {
+        self.passing_mode_span
     }
 }
 
@@ -196,6 +227,7 @@ pub(super) enum ParameterProvision {
 pub(super) struct MatchableParameter<'signature> {
     ordinal: usize,
     external_label: Option<&'signature str>,
+    passing_mode: ParameterPassingMode,
     provision: ParameterProvision,
 }
 
@@ -210,12 +242,32 @@ impl<'signature> MatchableParameter<'signature> {
         Self {
             ordinal,
             external_label,
+            passing_mode: ParameterPassingMode::Value,
+            provision,
+        }
+    }
+
+    /// Describes one parameter with an explicit canonical passing mode.
+    pub(super) const fn with_passing_mode(
+        ordinal: usize,
+        external_label: Option<&'signature str>,
+        passing_mode: ParameterPassingMode,
+        provision: ParameterProvision,
+    ) -> Self {
+        Self {
+            ordinal,
+            external_label,
+            passing_mode,
             provision,
         }
     }
 
     fn external_label(self) -> Option<&'signature str> {
         self.external_label
+    }
+
+    fn passing_mode(self) -> ParameterPassingMode {
+        self.passing_mode
     }
 }
 
@@ -308,6 +360,18 @@ pub(super) enum ArgumentMatchFailure {
         ///
         blocking_parameter_ordinal: Option<usize>,
     },
+    /// The candidate expects an explicit `inout` marker that was not written.
+    MissingInoutMarker {
+        argument_ordinal: usize,
+        argument_span: Span,
+        parameter_ordinal: usize,
+    },
+    /// An explicit `inout` marker was supplied to a value parameter.
+    UnexpectedInoutMarker {
+        argument_ordinal: usize,
+        marker_span: Span,
+        parameter_ordinal: usize,
+    },
 }
 
 /// The exact parameter-side fact that makes one written label unexpected.
@@ -357,7 +421,9 @@ pub(super) fn match_arguments(
         }
 
         let argument = &arguments.arguments()[argument_cursor];
-        if labels_are_compatible(argument, parameter, notation) {
+        if labels_are_compatible(argument, parameter, notation)
+            && passing_modes_are_compatible(argument, parameter)
+        {
             parameter_ordinals.push(parameter.ordinal);
             parameter_cursor += 1;
             argument_cursor += 1;
@@ -369,12 +435,11 @@ pub(super) fn match_arguments(
             continue;
         }
 
-        return Err(classify_label_mismatch(
-            parameters,
-            argument,
-            argument_cursor,
-            parameter,
-        ));
+        return Err(if !labels_are_compatible(argument, parameter, notation) {
+            classify_label_mismatch(parameters, argument, argument_cursor, parameter)
+        } else {
+            classify_passing_mode_mismatch(argument, argument_cursor, parameter)
+        });
     }
 
     for parameter in &parameters[parameter_cursor..] {
@@ -394,6 +459,42 @@ pub(super) fn match_arguments(
         parameter_ordinals: parameter_ordinals.into_boxed_slice(),
         omitted_parameter_ordinals: omitted_parameter_ordinals.into_boxed_slice(),
     })
+}
+
+fn passing_modes_are_compatible(
+    argument: &WrittenArgument,
+    parameter: MatchableParameter<'_>,
+) -> bool {
+    argument.passing_mode() == parameter.passing_mode()
+}
+
+fn classify_passing_mode_mismatch(
+    argument: &WrittenArgument,
+    argument_ordinal: usize,
+    parameter: MatchableParameter<'_>,
+) -> ArgumentMatchFailure {
+    match (argument.passing_mode(), parameter.passing_mode()) {
+        (ParameterPassingMode::Value, ParameterPassingMode::Inout) => {
+            ArgumentMatchFailure::MissingInoutMarker {
+                argument_ordinal,
+                argument_span: argument.span(),
+                parameter_ordinal: parameter.ordinal,
+            }
+        }
+        (ParameterPassingMode::Inout, ParameterPassingMode::Value) => {
+            ArgumentMatchFailure::UnexpectedInoutMarker {
+                argument_ordinal,
+                marker_span: argument
+                    .passing_mode_span()
+                    .expect("the explicit inout mode retains its marker span"),
+                parameter_ordinal: parameter.ordinal,
+            }
+        }
+        (ParameterPassingMode::Value, ParameterPassingMode::Value)
+        | (ParameterPassingMode::Inout, ParameterPassingMode::Inout) => {
+            unreachable!("classification follows a passing-mode mismatch")
+        }
+    }
 }
 
 fn labels_are_compatible(
@@ -508,7 +609,7 @@ mod tests {
         ParameterProvision, UnexpectedLabelContext, ValidatedWrittenArguments, WrittenArgument,
         WrittenExternalLabel,
     };
-    use crate::{CallableParameterSignature, SemanticProgramID, TypeStore};
+    use crate::{CallableParameterSignature, ParameterPassingMode, SemanticProgramID, TypeStore};
 
     #[test]
     fn duplicate_validation_retains_the_first_and_repeated_token_spans() {
@@ -654,6 +755,68 @@ mod tests {
 
         assert_eq!(matched.parameter_ordinals(), [0, 1]);
         assert!(matched.omitted_parameter_ordinals().is_empty());
+    }
+
+    #[test]
+    fn explicit_inout_markers_match_only_inout_parameter_slots() {
+        let [argument_span, marker_span] = spans::<2>();
+        let arguments = validated([WrittenArgument::inout(argument_span, None, marker_span)]);
+        let inout = [MatchableParameter::with_passing_mode(
+            0,
+            None,
+            ParameterPassingMode::Inout,
+            ParameterProvision::Required,
+        )];
+
+        let matched = match_arguments(&inout, &arguments, ArgumentNotation::ExplicitLabels)
+            .expect("matching preserves the explicitly selected inout mode");
+
+        assert_eq!(matched.parameter_ordinals(), [0]);
+    }
+
+    #[test]
+    fn passing_mode_mismatches_retain_the_argument_and_marker_evidence() {
+        let [value_span, inout_span, marker_span] = spans::<3>();
+        let inout_parameter = [MatchableParameter::with_passing_mode(
+            0,
+            None,
+            ParameterPassingMode::Inout,
+            ParameterProvision::Required,
+        )];
+        let missing = match_arguments(
+            &inout_parameter,
+            &validated([WrittenArgument::new(value_span, None)]),
+            ArgumentNotation::ExplicitLabels,
+        )
+        .expect_err("an inout parameter requires an explicit marker");
+        assert_eq!(
+            missing,
+            ArgumentMatchFailure::MissingInoutMarker {
+                argument_ordinal: 0,
+                argument_span: value_span,
+                parameter_ordinal: 0,
+            }
+        );
+
+        let value_parameter = [MatchableParameter::new(
+            0,
+            None,
+            ParameterProvision::Required,
+        )];
+        let unexpected = match_arguments(
+            &value_parameter,
+            &validated([WrittenArgument::inout(inout_span, None, marker_span)]),
+            ArgumentNotation::ExplicitLabels,
+        )
+        .expect_err("a value parameter rejects an explicit inout marker");
+        assert_eq!(
+            unexpected,
+            ArgumentMatchFailure::UnexpectedInoutMarker {
+                argument_ordinal: 0,
+                marker_span,
+                parameter_ordinal: 0,
+            }
+        );
     }
 
     #[test]
@@ -820,7 +983,11 @@ mod tests {
     /// Builds one canonical parameter around the shared test type.
     ///
     fn parameter(types: &TypeStore, external_label: Option<&str>) -> CallableParameterSignature {
-        CallableParameterSignature::new(external_label.map(str::to_owned), types.int32())
+        CallableParameterSignature::new(
+            external_label.map(str::to_owned),
+            crate::ParameterPassingMode::Value,
+            types.int32(),
+        )
     }
 
     /// Builds a labeled argument whose whole span equals its token span.

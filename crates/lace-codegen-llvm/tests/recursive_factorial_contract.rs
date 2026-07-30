@@ -143,13 +143,16 @@ fn assert_exact_factorial_hir(checked: &CheckedProgram) {
     let [_, recursive_operand] = product.arguments() else {
         panic!("standard multiplication should retain two operands")
     };
-    let recursive_call = expression_call(recursive_operand);
+    let recursive_call = expression_call(recursive_operand.value());
     assert_eq!(recursive_call.callee(), factorial.declaration());
     assert_eq!(recursive_call.call_site().operator_declaration(), None);
     let [decrement_operand] = recursive_call.arguments() else {
         panic!("the recursive call should retain its decremented argument")
     };
-    assert_operator_call(expression_call(decrement_operand), roles.subtraction());
+    assert_operator_call(
+        expression_call(decrement_operand.value()),
+        roles.subtraction(),
+    );
 
     let [HIRStatement::Return(main_return)] = main.body().statements() else {
         panic!("main should directly return factorial(5)")

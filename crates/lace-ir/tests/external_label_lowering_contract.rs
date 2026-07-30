@@ -20,8 +20,8 @@ use lace_ir::{
     MonomorphicLIRValueID,
 };
 use lace_sema::{
-    check_module, CheckedProgram, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
-    HIRStatement, TypeConvertibilityWitness,
+    check_module, CheckedProgram, HIRCallArgument, HIRCallExpression, HIRDeclaration,
+    HIRExpression, HIRFunction, HIRStatement, TypeConvertibilityWitness,
 };
 use lace_source::Span;
 
@@ -48,7 +48,7 @@ fn label_selected_declaration_and_positional_operands_survive_runtime_lowering()
     let [first_hir_argument, second_hir_argument] = selected_call.arguments() else {
         panic!("the selected HIR call should retain two positional operands");
     };
-    assert_integer_literal(first_hir_argument, 19);
+    assert_integer_literal(value_argument(first_hir_argument), 19);
     let [HIRStatement::Binding(identity_binding), HIRStatement::Return(_)] =
         main_hir.body().statements()
     else {
@@ -58,7 +58,8 @@ fn label_selected_declaration_and_positional_operands_survive_runtime_lowering()
         .pattern()
         .introduced_local()
         .expect("the identity result should have one named local binding");
-    let HIRExpression::PlaceRead(second_read) = strip_identity_coercions(second_hir_argument)
+    let HIRExpression::PlaceRead(second_read) =
+        strip_identity_coercions(value_argument(second_hir_argument))
     else {
         panic!("the second HIR operand should read the identity-result local");
     };
@@ -203,6 +204,19 @@ fn returned_call(function: &HIRFunction) -> &HIRCallExpression {
         panic!("the fixture return should contain a selected direct call");
     };
     call
+}
+
+/// Extracts the expression from one checked value-mode call operand.
+///
+/// This label-erasure fixture deliberately contains no `inout` arguments.
+/// Requiring the value case here keeps that premise explicit after HIR begins
+/// retaining parameter-passing mode at each call site.
+///
+fn value_argument(argument: &HIRCallArgument) -> &HIRExpression {
+    let HIRCallArgument::Value(expression) = argument else {
+        panic!("the label-selected fixture should contain only value arguments")
+    };
+    expression
 }
 
 /// Removes only representation-preserving identity coercions from checked HIR.

@@ -55,7 +55,7 @@ fn successive_assignments_retain_one_place_and_read_it_on_each_right_hand_side()
         let [argument] = call.arguments() else {
             panic!("next should receive the current local value");
         };
-        assert_place_read(argument, local.id());
+        assert_place_read(argument.value(), local.id());
     }
     assert_place_read(returned.expression(), local.id());
 
@@ -200,15 +200,15 @@ fn assignment_rejects_read_only_and_non_place_destinations_by_category() {
     );
     assert_diagnostic(
         "func invalid(value: Int32) -> Int32 { value = 1\nreturn value }\n",
-        "cannot assign to parameter `value` yet",
-        "the current assignment subset accepts only places rooted at a local `var` binding",
+        "cannot assign to value parameter `value`",
+        "only an `inout` parameter designates writable caller storage",
         "value = 1",
         "value".len(),
     );
     assert_diagnostic(
         "func invalid() -> Int32 { 1 = 2\nreturn 0 }\n",
         "assignment destination must be a writable place",
-        "this expression does not designate a local place",
+        "this expression does not designate a writable storage place",
         "1 = 2",
         1,
     );

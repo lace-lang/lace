@@ -417,7 +417,10 @@ fn overload_applicability_uses_literal_cardinality_and_contextual_elements() {
     else {
         panic!("the cardinality-compatible overload should be selected");
     };
-    let [HIRExpression::Array(argument)] = call.arguments() else {
+    let [call_argument] = call.arguments() else {
+        panic!("the selected call should materialize its contextual Array argument");
+    };
+    let HIRExpression::Array(argument) = call_argument.value() else {
         panic!("the selected call should materialize its contextual Array argument");
     };
 

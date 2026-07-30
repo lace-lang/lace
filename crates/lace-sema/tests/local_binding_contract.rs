@@ -160,7 +160,7 @@ fn sequential_local_reads_feed_discard_call_argument_and_return_contexts() {
         panic!("keep should receive one checked argument");
     };
     assert_local_place_read(
-        argument,
+        argument.value(),
         introduced_local(first).id(),
         checked.types().int(),
         text,

@@ -746,6 +746,19 @@ Func (a: inout Int, b: inout Int) -> Unit
 Func (in: Int32, true: Bool, and: Bool) -> Unit
 ```
 
+The direct `inout` subset gives `inout` precise meaning in a function-type parameter and keeps value passing implicit:
+
+```
+Func (Int32) -> Unit
+Func (inout Int32) -> Unit
+Func (value: inout Int32) -> Unit
+```
+
+The first two types are distinct.
+Passing mode is part of each parameter slot's canonical identity, alongside its optional external label and data type.
+The third type adds the external label `value`; it does not introduce an internal parameter name.
+The default value mode has no explicit source keyword.
+
 Function types contain external labels but never internal parameter names. This
 makes the declaration-to-type correspondence intentionally asymmetric:
 
@@ -1475,10 +1488,9 @@ Lace distinguishes two borrow types:
 | `inout T` | A mutable borrow: the callee may read from and write to the location. The borrow is *exclusive*---no other access to the location is permitted for the duration of the borrow. |
 
 Within a function body, a parameter declared as `borrow T` or `inout T` carries
-the corresponding borrow information when used as an expression. The exact
-unification of parameter access with places---including how an `inout`
-parameter becomes an assignment destination---is part of the borrowing model
-and is not established by the local-and-stored-field assignment rules.
+the corresponding borrow information when used as an expression.
+For the [direct `inout` subset](./declarations.md#direct-inout-functions), an `inout T` parameter is a writable place with stored type `T`, and its borrow cannot escape the synchronous call.
+The exact unification of other borrow forms with places remains part of the broader borrowing model and is not established by that direct contract.
 
 ### Memory Reference Types
 
@@ -1545,5 +1557,5 @@ swap(a: inout x, b: inout y)
 
 > **TODO:**
 >
-> The precise rules for how borrow and reference types interact with expression typing, overload resolution, and diagnostics are still being worked out.
-> The descriptions above capture the intended design direction; the details will be refined during implementation.
+> The direct `inout` subset fixes exact place, type-identity, exclusivity, and call-lifetime rules.
+> The precise rules for how the remaining borrow and reference types interact with expression typing, overload resolution, and diagnostics are still being worked out.

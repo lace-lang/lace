@@ -220,8 +220,9 @@ pub use kernel::{
     EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME,
 };
 pub use locals::{
-    HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRLocalBinding, HIRLocalPlace,
-    HIRPlace, HIRPlaceCapabilities, HIRPlaceProjection, HIRPlaceReadExpression, HIRProjectedPlace,
+    HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRInoutParameterPlace,
+    HIRLocalBinding, HIRLocalPlace, HIRPlace, HIRPlaceCapabilities, HIRPlaceProjection,
+    HIRPlaceReadExpression, HIRPlaceRoot, HIRPlaceRootIdentity, HIRPlaceRootRef, HIRProjectedPlace,
     HIRStoredFieldPlaceProjection, HIRTupleBindingPattern, HIRTupleElementPlaceProjection,
     LocalBindingID, LocalBindingMutability,
 };
@@ -281,9 +282,9 @@ pub use tuples::{HIRTupleElementProjectionExpression, HIRTupleExpression};
 pub use types::{
     ArrayTypeData, BuiltinType, CallableEffects, CallableParameterSignature, EnumTypeData,
     ForeignObjectRepresentation, ForeignObjectTypeClassification, ForeignObjectTypeWitness,
-    ForeignTypeID, FunctionTypeData, StructTypeData, TargetPointerTypeData, TrueSubtypeRelation,
-    TrueSubtypeWitness, TupleTypeData, TypeData, TypeIdentityWitness, TypeProjectionError,
-    TypeStore, TypeStoreError, UniverseLevel, UniverseLevelOverflow,
+    ForeignTypeID, FunctionTypeData, ParameterPassingMode, StructTypeData, TargetPointerTypeData,
+    TrueSubtypeRelation, TrueSubtypeWitness, TupleTypeData, TypeData, TypeIdentityWitness,
+    TypeProjectionError, TypeStore, TypeStoreError, UniverseLevel, UniverseLevelOverflow,
 };
 
 use argument_matching::{
@@ -335,13 +336,68 @@ use lace_syntax::{
     InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
     KernelDeclarationSyntax, MemberAccessExpressionSyntax, ModuleSyntax, ParameterSyntax,
     ParsedDeclarationScrapReference, ParsedEnumBodyScrapReference, ParsedStatementScrapReference,
-    ParsedStructBodyScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
-    ScrapReferenceSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
-    StoredFieldDeclarationSyntax, StoredFieldIntroducerSyntax, StructBodyElementSyntax,
-    StructDeclarationSyntax, TargetFacilityDeclarationSyntax, WhereClauseSyntax,
-    WhereConstraintSyntax,
+    ParsedStructBodyScrapReference, PassingModeSyntax, ReturnStatementSyntax,
+    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, SomeExpressionSyntax,
+    StatementSequenceSyntax, StatementSyntax, StoredFieldDeclarationSyntax,
+    StoredFieldIntroducerSyntax, StructBodyElementSyntax, StructDeclarationSyntax,
+    TargetFacilityDeclarationSyntax, WhereClauseSyntax, WhereConstraintSyntax,
 };
 use lace_target::{resolve_target, Target, TargetDescription};
+
+/// Canonicalizes the source-optional parameter mode at the syntax boundary.
+///
+/// Value passing is intentionally represented by absence in source syntax but
+/// must become explicit semantic identity before signatures are compared,
+/// substituted, or lowered. Keeping this conversion in one operation prevents
+/// individual declaration kinds from silently treating `inout` as part of the
+/// parameter's data type.
+fn canonical_parameter_passing_mode(written: Option<&PassingModeSyntax>) -> ParameterPassingMode {
+    match written {
+        None => ParameterPassingMode::Value,
+        Some(PassingModeSyntax::Inout(_)) => ParameterPassingMode::Inout,
+    }
+}
+
+/// Declaration surface that controls the prototype's direct-`inout` boundary.
+///
+/// Function types retain the mode as type identity independently. Source
+/// callable declarations, however, admit executable `inout` only for ordinary
+/// named functions; every other surface receives a focused diagnostic before
+/// its signature can become callable evidence.
+#[derive(Clone, Copy)]
+pub(crate) enum CallableInoutSurface {
+    DirectFunction,
+    ImplementationMember,
+    InterfaceRequirement,
+    ForeignFunction,
+}
+
+impl CallableInoutSurface {
+    fn description(self) -> &'static str {
+        match self {
+            Self::DirectFunction => "direct function",
+            Self::ImplementationMember => "implementation member",
+            Self::InterfaceRequirement => "interface requirement",
+            Self::ForeignFunction => "foreign function",
+        }
+    }
+}
+
+/// Context shared while one callable signature is checked.
+///
+/// The syntax and active inference root remain the operation's direct inputs.
+/// These fields describe the declaration environment around that syntax:
+/// admissible passing modes, lexical type scope, generic binders, a possible
+/// contextual receiver type, and any opaque parameter types synthesized by an
+/// enclosing generic-signature pass. Grouping them keeps the checking boundary
+/// explicit without an error-prone positional argument list.
+struct CallableSignatureCheckingContext<'context> {
+    inout_surface: CallableInoutSurface,
+    signature_scope: ScopeID,
+    generic_parameters: &'context [GenericParameterSignature],
+    contextual_this_type: Option<CheckedTypeTerm>,
+    opaque_parameter_types: &'context [Option<CheckedTypeTerm>],
+}
 
 /// Checks one parsed module against the compiler kernel only.
 ///
@@ -1798,8 +1854,11 @@ impl HIRExternalParameterLabel {
 /// HIR for one checked function parameter.
 ///
 /// The external label belongs to the callable contract, while the internal
-/// name introduces the binding used by the body. Keeping both concepts
-/// explicit prevents declaration identity from depending on a local name.
+/// name introduces the binding used by the body. The passing mode determines
+/// whether that binding is an ordinary value or caller-owned storage. Keeping
+/// all three concepts explicit prevents declaration identity from depending on
+/// a local name and prevents later phases from reconstructing storage meaning
+/// from syntax.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HIRParameter {
@@ -1808,6 +1867,7 @@ pub struct HIRParameter {
     external_label: Option<HIRExternalParameterLabel>,
     internal_name: String,
     internal_name_span: Span,
+    passing_mode: ParameterPassingMode,
     checked_type: CheckedTypeTerm,
 }
 
@@ -1840,6 +1900,12 @@ impl HIRParameter {
     ///
     pub fn internal_name_span(&self) -> Span {
         self.internal_name_span
+    }
+
+    /// Returns the canonical transfer contract selected by this declaration.
+    ///
+    pub fn passing_mode(&self) -> ParameterPassingMode {
+        self.passing_mode
     }
 
     /// Returns the checked parameter type.
@@ -1884,7 +1950,7 @@ pub enum HIRStatement {
     Expression(HIRExpressionStatement),
     /// An irrefutable binding pattern applied after checking its initializer.
     Binding(HIRBindingStatement),
-    /// A checked write to an existing writable local place.
+    /// A checked write to an existing writable place.
     Assignment(HIRAssignmentStatement),
     /// An ordered statement-position conditional chain with structurally joined flow.
     Conditional(HIRConditionalStatement),
@@ -2268,7 +2334,10 @@ impl HIRExpression {
             Self::Coercion(expression) => expression.operand.contains_error(),
             Self::StoredFieldProjection(expression) => expression.base().contains_error(),
             Self::TupleElementProjection(expression) => expression.base().contains_error(),
-            Self::Call(expression) => expression.arguments.iter().any(Self::contains_error),
+            Self::Call(expression) => expression
+                .arguments
+                .iter()
+                .any(HIRCallArgument::contains_error),
             Self::StructConstruction(expression) => expression
                 .initializers
                 .iter()
@@ -2295,6 +2364,88 @@ impl HIRExpression {
             | Self::IntegerLiteral(_)
             | Self::ParameterReference(_)
             | Self::PlaceRead(_) => false,
+        }
+    }
+
+    /// Collects every storage-root access performed while evaluating this tree.
+    ///
+    /// Direct-call argument checking uses this structural walk only for the
+    /// narrow synchronous exclusivity interval established by later implementation: once an
+    /// earlier `inout` argument has prepared a root, a later argument may not
+    /// read or mutate that same root. General borrow liveness remains a later
+    /// analysis rather than being inferred from this local inventory.
+    fn collect_accessed_place_roots(&self, accesses: &mut Vec<(HIRPlaceRootIdentity, Span)>) {
+        fn collect_place(accesses: &mut Vec<(HIRPlaceRootIdentity, Span)>, place: &HIRPlace) {
+            accesses.push((place.root_identity(), place.span()));
+        }
+
+        match self {
+            Self::Error(_)
+            | Self::Unit(_)
+            | Self::BooleanLiteral(_)
+            | Self::IntegerLiteral(_)
+            | Self::ParameterReference(_) => {}
+            Self::Coercion(expression) => {
+                expression.operand().collect_accessed_place_roots(accesses)
+            }
+            Self::PlaceRead(expression) => collect_place(accesses, expression.place()),
+            Self::StoredFieldProjection(expression) => {
+                expression.base().collect_accessed_place_roots(accesses)
+            }
+            Self::TupleElementProjection(expression) => {
+                expression.base().collect_accessed_place_roots(accesses)
+            }
+            Self::Call(expression) => {
+                for argument in expression.arguments() {
+                    match argument {
+                        HIRCallArgument::Value(expression) => {
+                            expression.collect_accessed_place_roots(accesses)
+                        }
+                        HIRCallArgument::Inout(argument) => {
+                            collect_place(accesses, argument.place())
+                        }
+                    }
+                }
+            }
+            Self::StructConstruction(expression) => {
+                for initializer in expression.initializers() {
+                    initializer.value().collect_accessed_place_roots(accesses);
+                }
+            }
+            Self::EnumCaseConstruction(expression) => {
+                for initializer in expression.initializers() {
+                    initializer.value().collect_accessed_place_roots(accesses);
+                }
+            }
+            Self::Tuple(expression) => {
+                for element in expression.elements() {
+                    element.collect_accessed_place_roots(accesses);
+                }
+            }
+            Self::Array(expression) => {
+                for element in expression.elements() {
+                    element.collect_accessed_place_roots(accesses);
+                }
+            }
+            Self::ArrayCount(expression) => match expression.base() {
+                HIRArrayCountBase::Value(base) => base.collect_accessed_place_roots(accesses),
+                HIRArrayCountBase::Place(place) => collect_place(accesses, place),
+            },
+            Self::ArrayIndex(expression) => {
+                match expression.base() {
+                    HIRArrayIndexBase::Value(base) => base.collect_accessed_place_roots(accesses),
+                    HIRArrayIndexBase::Place(place) => collect_place(accesses, place),
+                }
+                expression.index().collect_accessed_place_roots(accesses);
+            }
+            Self::Match(expression) => {
+                expression
+                    .scrutinee()
+                    .collect_accessed_place_roots(accesses);
+                for arm in expression.arms() {
+                    arm.expression().collect_accessed_place_roots(accesses);
+                }
+            }
         }
     }
 }
@@ -2340,14 +2491,18 @@ fn summarize_hir_expression_control_flow(
             .arguments()
             .iter()
             .fold(HIRControlFlowSummary::normal(), |summary, argument| {
-                summary.then(&summarize_hir_expression_control_flow(
-                    types,
-                    enums,
-                    structs,
-                    declarations,
-                    semantic_database,
-                    argument,
-                ))
+                let argument_flow = match argument {
+                    HIRCallArgument::Value(argument) => summarize_hir_expression_control_flow(
+                        types,
+                        enums,
+                        structs,
+                        declarations,
+                        semantic_database,
+                        argument,
+                    ),
+                    HIRCallArgument::Inout(_) => HIRControlFlowSummary::normal(),
+                };
+                summary.then(&argument_flow)
             })
             .then(&result_flow(expression.checked_type())),
         HIRExpression::StoredFieldProjection(expression) => summarize_hir_expression_control_flow(
@@ -2879,6 +3034,129 @@ impl HIRCallSite {
     }
 }
 
+/// Checked evidence that one direct `inout` argument is spatially independent.
+///
+/// The initial executable subset admits only roots whose language contract
+/// makes them unique within the function activation. Keeping that proof
+/// sum-typed gives fixed-array indexing a place to add unequal-index evidence
+/// without replacing call HIR or reducing exclusivity to an unchecked Boolean.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HIRInoutDisjointnessEvidence {
+    /// A local or incoming `inout` root distinct from every earlier borrow root.
+    DistinctUniqueRoot { root: HIRPlaceRootIdentity },
+}
+
+/// One checked direct-call argument that preserves its transfer category.
+///
+/// Value arguments have completed ordinary contextual conversion. An `inout`
+/// argument instead retains the exact writable place and source marker; it
+/// never passes through place-to-value coercion merely to recover place meaning
+/// later.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HIRCallArgument {
+    /// One ordinary, already-converted value operand.
+    Value(HIRExpression),
+    /// One synchronous exclusive place operand.
+    Inout(HIRInoutCallArgument),
+}
+
+impl HIRCallArgument {
+    /// Returns the source extent of this complete operand.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Value(expression) => expression.span(),
+            Self::Inout(argument) => argument.span(),
+        }
+    }
+
+    /// Returns the exact data type transferred through this slot.
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        match self {
+            Self::Value(expression) => expression.checked_type(),
+            Self::Inout(argument) => argument.place().stored_type(),
+        }
+    }
+
+    /// Returns the ordinary value expression, when this slot is value-passed.
+    pub fn as_value(&self) -> Option<&HIRExpression> {
+        match self {
+            Self::Value(expression) => Some(expression),
+            Self::Inout(_) => None,
+        }
+    }
+
+    /// Returns the value operand required by a value-only consumer.
+    ///
+    /// Consumers that can encounter direct `inout` calls must branch through
+    /// [`Self::as_value`] instead. This assertion-oriented accessor keeps
+    /// established value-only contracts concise without erasing the operand
+    /// mode from HIR.
+    pub fn value(&self) -> &HIRExpression {
+        self.as_value()
+            .expect("this consumer requires a value-passed call argument")
+    }
+
+    /// Reports whether ordinary value checking retained an error.
+    pub fn contains_error(&self) -> bool {
+        self.as_value().is_some_and(HIRExpression::contains_error)
+    }
+}
+
+/// Durable source and place evidence for one direct `inout` argument.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRInoutCallArgument {
+    span: Span,
+    marker_span: Span,
+    place: HIRPlace,
+    disjointness: HIRInoutDisjointnessEvidence,
+}
+
+impl HIRInoutCallArgument {
+    fn new(
+        span: Span,
+        marker_span: Span,
+        place: HIRPlace,
+        disjointness: HIRInoutDisjointnessEvidence,
+    ) -> Self {
+        assert!(
+            place.capabilities().is_writable(),
+            "checked inout call HIR retains a writable place"
+        );
+        let HIRInoutDisjointnessEvidence::DistinctUniqueRoot { root } = disjointness;
+        assert_eq!(
+            root,
+            place.root_identity(),
+            "inout disjointness evidence names the retained place root"
+        );
+        Self {
+            span,
+            marker_span,
+            place,
+            disjointness,
+        }
+    }
+
+    /// Returns the complete source extent of the marked argument.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the exact `inout` marker extent.
+    pub fn marker_span(&self) -> Span {
+        self.marker_span
+    }
+
+    /// Returns the checked writable place, without an intervening value coercion.
+    pub fn place(&self) -> &HIRPlace {
+        &self.place
+    }
+
+    /// Returns the proof selected by call-local exclusivity checking.
+    pub fn disjointness(&self) -> HIRInoutDisjointnessEvidence {
+        self.disjointness
+    }
+}
+
 /// HIR for a direct call after one function declaration has been selected.
 ///
 /// `call_site` preserves reader-facing source notation for dumps and
@@ -2892,7 +3170,7 @@ pub struct HIRCallExpression {
     call_site: HIRCallSite,
     authorization: HIRCallAuthorization,
     callee: DeclRef,
-    arguments: Vec<HIRExpression>,
+    arguments: Vec<HIRCallArgument>,
     evidence_arguments: Vec<ConformanceEvidence>,
     checked_type: CheckedTypeTerm,
 }
@@ -2938,7 +3216,7 @@ impl HIRCallExpression {
     /// implicit receiver notation may make source and parameter ordinals differ,
     /// while lowering always consumes this canonical positional order.
     ///
-    pub fn arguments(&self) -> &[HIRExpression] {
+    pub fn arguments(&self) -> &[HIRCallArgument] {
         &self.arguments
     }
 
@@ -4058,7 +4336,10 @@ fn generic_callable_signatures_are_alpha_equivalent(
             .parameters
             .iter()
             .zip(&right_callable.parameters)
-            .all(|(left, right)| left.external_label() == right.external_label())
+            .all(|(left, right)| {
+                left.external_label() == right.external_label()
+                    && left.passing_mode() == right.passing_mode()
+            })
     {
         return false;
     }
@@ -4438,6 +4719,19 @@ fn focused_argument_label_mismatch_diagnostic(failure: &ArgumentMatchFailure) ->
                     },
                 ),
             ),
+        ),
+        ArgumentMatchFailure::MissingInoutMarker { argument_span, .. } => Diagnostic::new(
+            Severity::Error,
+            "missing `inout` argument marker",
+            Label::new(
+                *argument_span,
+                "this argument must be written with an explicit `inout` marker",
+            ),
+        ),
+        ArgumentMatchFailure::UnexpectedInoutMarker { marker_span, .. } => Diagnostic::new(
+            Severity::Error,
+            "unexpected `inout` argument marker",
+            Label::new(*marker_span, "the selected parameter uses value passing"),
         ),
         ArgumentMatchFailure::TooFewArguments { .. }
         | ArgumentMatchFailure::TooManyArguments { .. } => {
@@ -5024,6 +5318,19 @@ impl<'syntax> SemanticChecker<'syntax> {
         written: &ParameterSyntax,
         expected: KernelIntrinsicParameterContract,
     ) -> CheckedKernelIntrinsicParameter {
+        if let Some(PassingModeSyntax::Inout(marker)) = written.passing_mode() {
+            self.emit_inference_diagnostic(
+                root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "compiler-kernel functions cannot use `inout` parameters",
+                    Label::new(
+                        marker.span(),
+                        "kernel callable contracts currently require value parameters",
+                    ),
+                ),
+            );
+        }
         let type_expression = written
             .type_expression()
             .expect("structural kernel validation requires every parameter annotation");
@@ -5970,6 +6277,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     parameter
                         .external_label()
                         .map(|label| label.text().to_owned()),
+                    canonical_parameter_passing_mode(parameter.passing_mode()),
                     self.resolve_rigid_type_expression(
                         &root,
                         type_expression,
@@ -6013,6 +6321,16 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .zip(signature.parameters())
         {
+            if let Some(PassingModeSyntax::Inout(marker)) = parameter.passing_mode() {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    "target operations cannot use `inout` parameters",
+                    Label::new(
+                        marker.span(),
+                        "target ABI operations currently require value parameters",
+                    ),
+                ));
+            }
             if checked.checked_type() != expected_parameter_type {
                 self.emit_diagnostic(Diagnostic::new(
                     Severity::Error,
@@ -9003,10 +9321,20 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.check_callable_signature_syntax(
             inference_root,
             function.signature(),
-            indexed.signature_scope,
-            parameters,
-            contextual_this_type,
-            &opaque_parameter_types,
+            CallableSignatureCheckingContext {
+                inout_surface: match indexed.placement {
+                    IndexedFunctionPlacement::Prelude | IndexedFunctionPlacement::Module(_) => {
+                        CallableInoutSurface::DirectFunction
+                    }
+                    IndexedFunctionPlacement::Implementation(_) => {
+                        CallableInoutSurface::ImplementationMember
+                    }
+                },
+                signature_scope: indexed.signature_scope,
+                generic_parameters: parameters,
+                contextual_this_type,
+                opaque_parameter_types: &opaque_parameter_types,
+            },
         )
     }
 
@@ -9096,6 +9424,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         if let Some(label) = parameter.external_label() {
                             CallableParameterSignature::new(
                                 Some(label.to_owned()),
+                                ParameterPassingMode::Value,
                                 parameter.checked_type(),
                             )
                         } else {
@@ -9134,10 +9463,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.check_callable_signature_syntax(
                         inference_root,
                         indexed.syntax.signature(),
-                        indexed.signature_scope,
-                        implementation.parameters(),
-                        Some(implementation.target_type()),
-                        &[],
+                        CallableSignatureCheckingContext {
+                            inout_surface: CallableInoutSurface::ImplementationMember,
+                            signature_scope: indexed.signature_scope,
+                            generic_parameters: implementation.parameters(),
+                            contextual_this_type: Some(implementation.target_type()),
+                            opaque_parameter_types: &[],
+                        },
                     )
                 }
             };
@@ -9266,6 +9598,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .map(|parameter| {
                 CallableParameterSignature::new(
                     parameter.external_label().map(str::to_owned),
+                    parameter.passing_mode(),
                     instantiate(parameter.checked_type()),
                 )
             })
@@ -9287,10 +9620,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.check_callable_signature_syntax(
             inference_root,
             function.signature(),
-            self.declarations.module_scope(),
-            &[],
-            None,
-            &[],
+            CallableSignatureCheckingContext {
+                inout_surface: CallableInoutSurface::DirectFunction,
+                signature_scope: self.declarations.module_scope(),
+                generic_parameters: &[],
+                contextual_this_type: None,
+                opaque_parameter_types: &[],
+            },
         )
     }
 
@@ -9299,14 +9635,48 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         inference_root: &ActiveInferenceRoot,
         signature: &FunctionSignatureSyntax,
-        signature_scope: ScopeID,
-        generic_parameters: &[GenericParameterSignature],
-        contextual_this_type: Option<CheckedTypeTerm>,
-        opaque_parameter_types: &[Option<CheckedTypeTerm>],
+        context: CallableSignatureCheckingContext<'_>,
     ) -> CallableSignature {
+        let CallableSignatureCheckingContext {
+            inout_surface,
+            signature_scope,
+            generic_parameters,
+            contextual_this_type,
+            opaque_parameter_types,
+        } = context;
         let source_parameters = signature.parameters().parameters();
         let parameters_are_unique =
             self.validate_callable_parameter_names(inference_root, source_parameters);
+        for parameter in source_parameters {
+            let Some(PassingModeSyntax::Inout(marker)) = parameter.passing_mode() else {
+                continue;
+            };
+            let restriction = if !matches!(inout_surface, CallableInoutSurface::DirectFunction) {
+                Some(format!(
+                    "{} declarations do not support `inout` parameters yet",
+                    inout_surface.description(),
+                ))
+            } else if parameter.internal_name().text() == "this" {
+                Some("a `this` parameter cannot use the `inout` mode".to_owned())
+            } else if signature.fixity_modifier().is_some() {
+                Some("operator functions do not support `inout` parameters yet".to_owned())
+            } else {
+                None
+            };
+            if let Some(message) = restriction {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        message,
+                        Label::new(
+                            marker.span(),
+                            "direct `inout` is currently limited to ordinary named functions",
+                        ),
+                    ),
+                );
+            }
+        }
         let parameters = source_parameters
             .iter()
             .enumerate()
@@ -9380,6 +9750,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     parameter
                         .external_label()
                         .map(|label| label.text().to_owned()),
+                    canonical_parameter_passing_mode(parameter.passing_mode()),
                     checked_type,
                 )
             })
@@ -10872,6 +11243,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     parameter
                         .external_label()
                         .map(|label| label.text().to_owned()),
+                    canonical_parameter_passing_mode(parameter.passing_mode()),
                     self.resolve_type_expression(
                         inference_root,
                         parameter.type_expression(),
@@ -11635,6 +12007,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     }),
                     internal_name: parameter.internal_name().text().to_owned(),
                     internal_name_span: parameter.internal_name().span(),
+                    passing_mode: checked_parameter.passing_mode(),
                     checked_type: checked_parameter.checked_type(),
                 }
             })
@@ -13224,6 +13597,27 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.types.error(),
             )));
         }
+
+        // Value parameters remain ordinary body values. A direct `inout`
+        // parameter instead denotes caller-owned storage for this activation,
+        // so preserve its place category before the general value-declaration
+        // path can manufacture a parameter-reference expression.
+        if let Some(parameter) = environment
+            .function_parameters
+            .iter()
+            .find(|parameter| parameter.declaration.content() == declaration.content())
+        {
+            if parameter.passing_mode() == ParameterPassingMode::Inout {
+                return PrecheckedExpression::Place(HIRPlace::InoutParameter(
+                    HIRInoutParameterPlace::at_use(
+                        parameter.declaration(),
+                        expression.span(),
+                        parameter.checked_type(),
+                    ),
+                ));
+            }
+        }
+
         let selected = self.body_value_declaration(declaration, environment);
         let Some((declaration, checked_type)) = selected else {
             self.diagnose_unknown_name(inference_root, expression);
@@ -13429,12 +13823,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             .arguments()
             .iter()
             .map(|argument| {
-                WrittenArgument::new(
-                    argument.span(),
-                    argument
-                        .external_label()
-                        .map(|label| WrittenExternalLabel::new(label.text(), label.span())),
-                )
+                let label = argument
+                    .external_label()
+                    .map(|label| WrittenExternalLabel::new(label.text(), label.span()));
+                match argument.passing_mode() {
+                    None => WrittenArgument::new(argument.span(), label),
+                    Some(PassingModeSyntax::Inout(marker)) => {
+                        WrittenArgument::inout(argument.span(), label, marker.span())
+                    }
+                }
             })
             .collect::<Vec<_>>();
         let written_arguments = match ValidatedWrittenArguments::try_new(written_arguments) {
@@ -14236,9 +14633,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .enumerate()
             .map(|(ordinal, parameter)| {
-                MatchableParameter::new(
+                MatchableParameter::with_passing_mode(
                     ordinal,
                     parameter.external_label(),
+                    parameter.passing_mode(),
                     ParameterProvision::Required,
                 )
             })
@@ -14299,21 +14697,25 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         let mut positional_arguments = (0..signature.parameters().len())
             .map(|_| None)
-            .collect::<Vec<Option<HIRExpression>>>();
+            .collect::<Vec<Option<HIRCallArgument>>>();
+        let mut active_inout_roots = Vec::<(HIRPlaceRootIdentity, Span)>::new();
         for (argument, parameter_ordinal) in expression
             .arguments()
             .iter()
             .zip(argument_match.parameter_ordinals())
         {
             let parameter = &signature.parameters()[*parameter_ordinal];
-            let checked_argument = self
-                .fully_check_expression(
-                    inference_root,
-                    argument.expression(),
-                    parameter.checked_type(),
-                    environment,
-                )
-                .into_subexpression(self, inference_root);
+            let Some(checked_argument) = self.check_unique_direct_call_argument(
+                inference_root,
+                argument,
+                parameter,
+                &mut active_inout_roots,
+                environment,
+            ) else {
+                return PrecheckedExpression::Checked(HIRExpression::Error(
+                    HIRErrorExpression::new(expression.span(), signature.return_type()),
+                ));
+            };
             assert!(
                 positional_arguments[*parameter_ordinal]
                     .replace(checked_argument)
@@ -14340,6 +14742,205 @@ impl<'syntax> SemanticChecker<'syntax> {
             evidence_arguments: Vec::new(),
             checked_type: signature.return_type(),
         })))
+    }
+
+    /// Checks one source argument against an already-selected direct parameter.
+    ///
+    /// Value slots retain the existing contextual-conversion path. `inout`
+    /// slots instead require a checked writable place of the exact canonical
+    /// type. The active-root inventory models only this call's left-to-right
+    /// synchronous access interval: every later value or place access is
+    /// compared with roots whose exclusive borrow has already begun.
+    fn check_unique_direct_call_argument(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        argument: &lace_syntax::CallArgumentSyntax,
+        parameter: &CallableParameterSignature,
+        active_inout_roots: &mut Vec<(HIRPlaceRootIdentity, Span)>,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Option<HIRCallArgument> {
+        match parameter.passing_mode() {
+            ParameterPassingMode::Value => {
+                let checked = self
+                    .fully_check_expression(
+                        inference_root,
+                        argument.expression(),
+                        parameter.checked_type(),
+                        environment,
+                    )
+                    .into_subexpression(self, inference_root);
+                self.accept_value_call_argument(inference_root, checked, active_inout_roots)
+            }
+            ParameterPassingMode::Inout => {
+                let marker_span = argument
+                    .passing_mode()
+                    .map(PassingModeSyntax::span)
+                    .expect("argument matching requires an explicit inout marker");
+                let prepared =
+                    self.precheck_expression(inference_root, argument.expression(), environment);
+                if prepared.contains_error() {
+                    self.recover_deferred_expression_questions(inference_root, &prepared);
+                    return None;
+                }
+                let place = match prepared {
+                    PrecheckedExpression::Place(place) => place,
+                    prepared => {
+                        self.recover_deferred_expression_questions(inference_root, &prepared);
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                "`inout` argument must designate a writable place",
+                                Label::new(
+                                    argument.expression().span(),
+                                    "this expression produces a value rather than designating storage",
+                                ),
+                            )
+                            .with_secondary_label(Label::new(
+                                marker_span,
+                                "this marker requires an existing writable place",
+                            )),
+                        );
+                        return None;
+                    }
+                };
+                self.accept_inout_call_argument(
+                    inference_root,
+                    argument.span(),
+                    marker_span,
+                    place,
+                    parameter.checked_type(),
+                    active_inout_roots,
+                )
+            }
+        }
+    }
+
+    /// Admits one checked value operand while earlier exclusive operands live.
+    ///
+    /// Argument expressions evaluate left-to-right. Consequently, a read or
+    /// nested call inside a later value operand overlaps every earlier
+    /// `inout` access in the same call. The root inventory intentionally ends
+    /// at the call boundary; a following statement may borrow the place again.
+    pub(crate) fn accept_value_call_argument(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        checked: HIRExpression,
+        active_inout_roots: &[(HIRPlaceRootIdentity, Span)],
+    ) -> Option<HIRCallArgument> {
+        let mut accesses = Vec::new();
+        checked.collect_accessed_place_roots(&mut accesses);
+        if let Some((access_span, earlier_span)) =
+            accesses.iter().find_map(|(root, access_span)| {
+                active_inout_roots
+                    .iter()
+                    .find(|(active, _)| active == root)
+                    .map(|(_, earlier_span)| (*access_span, *earlier_span))
+            })
+        {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "later argument conflicts with an active `inout` argument",
+                    Label::new(
+                        access_span,
+                        "this access overlaps an earlier exclusive argument",
+                    ),
+                )
+                .with_secondary_label(Label::new(
+                    earlier_span,
+                    "exclusive access began while preparing this argument",
+                )),
+            );
+            return None;
+        }
+        Some(HIRCallArgument::Value(checked))
+    }
+
+    /// Admits one exact writable place and extends the call-local borrow set.
+    ///
+    /// The prototype proves spatial disjointness only from unique roots. This
+    /// deliberately rejects projections with a shared root even when a future
+    /// field- or constant-index analysis could prove them disjoint.
+    pub(crate) fn accept_inout_call_argument(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        span: Span,
+        marker_span: Span,
+        place: HIRPlace,
+        expected_type: CheckedTypeTerm,
+        active_inout_roots: &mut Vec<(HIRPlaceRootIdentity, Span)>,
+    ) -> Option<HIRCallArgument> {
+        if !place.capabilities().is_writable() {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "`inout` argument must be writable",
+                    Label::new(place.span(), "this place is read-only"),
+                )
+                .with_secondary_label(Label::new(
+                    marker_span,
+                    "exclusive read-write access was requested here",
+                )),
+            );
+            return None;
+        }
+        if place.stored_type() != expected_type {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "`inout` argument type must exactly match its parameter",
+                    Label::new(
+                        place.span(),
+                        format!(
+                            "this place stores `{}`",
+                            format_diagnostic_display(&self.types.display(place.stored_type())),
+                        ),
+                    ),
+                )
+                .with_secondary_label(Label::new(
+                    marker_span,
+                    format!(
+                        "the parameter requires `{}` without conversion",
+                        format_diagnostic_display(&self.types.display(expected_type)),
+                    ),
+                )),
+            );
+            return None;
+        }
+
+        let root = place.root_identity();
+        if let Some((_, earlier_span)) = active_inout_roots
+            .iter()
+            .find(|(active, _)| *active == root)
+        {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "simultaneous `inout` arguments may not share a storage root",
+                    Label::new(
+                        place.span(),
+                        "this place has the same root as an earlier argument",
+                    ),
+                )
+                .with_secondary_label(Label::new(
+                    *earlier_span,
+                    "the first exclusive access began here",
+                )),
+            );
+            return None;
+        }
+        active_inout_roots.push((root, span));
+        Some(HIRCallArgument::Inout(HIRInoutCallArgument::new(
+            span,
+            marker_span,
+            place,
+            HIRInoutDisjointnessEvidence::DistinctUniqueRoot { root },
+        )))
     }
 
     /// Emits the one call-boundary diagnostic for a repeated written label.
@@ -14419,7 +15020,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 );
             }
             ArgumentMatchFailure::UnexpectedLabel { .. }
-            | ArgumentMatchFailure::OutOfOrderLabel { .. } => {}
+            | ArgumentMatchFailure::OutOfOrderLabel { .. }
+            | ArgumentMatchFailure::MissingInoutMarker { .. }
+            | ArgumentMatchFailure::UnexpectedInoutMarker { .. } => {}
         }
         let diagnostic = focused_argument_label_mismatch_diagnostic(&failure);
         self.emit_inference_diagnostic(inference_root, diagnostic);
@@ -15022,6 +15625,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 let [left, right] = call.arguments() else {
                     unreachable!("the validated standard addition role has exactly two operands")
+                };
+                let (Some(left), Some(right)) = (left.as_value(), right.as_value()) else {
+                    return Some(SpecializationArgument::RuntimeOnly {
+                        checked_type: call.checked_type(),
+                    });
                 };
                 let left = self.reify_checked_compile_time_operand(left, environment)?;
                 let right = self.reify_checked_compile_time_operand(right, environment)?;
@@ -15670,8 +16278,12 @@ impl<'program> HIRTreeDumper<'program> {
                         || parameter.internal_name().to_owned(),
                         |label| format!("{} {}", label.spelling(), parameter.internal_name()),
                     );
+                    let mode = match parameter.passing_mode() {
+                        ParameterPassingMode::Value => "",
+                        ParameterPassingMode::Inout => "inout ",
+                    };
                     format!(
-                        "{}: {}",
+                        "{}: {mode}{}",
                         source_names,
                         format_diagnostic_display(&self.types.display(parameter.checked_type()))
                     )
@@ -15906,7 +16518,15 @@ impl<'program> HIRTreeDumper<'program> {
                 ));
                 self.indented(|dumper| {
                     for argument in expression.arguments() {
-                        dumper.dump_expression(argument);
+                        match argument {
+                            HIRCallArgument::Value(argument) => dumper.dump_expression(argument),
+                            HIRCallArgument::Inout(argument) => {
+                                dumper.line(format_args!(
+                                    "inout {}",
+                                    dumper.format_place(argument.place())
+                                ));
+                            }
+                        }
                     }
                 });
             }
@@ -16090,9 +16710,14 @@ impl<'program> HIRTreeDumper<'program> {
         }
     }
 
-    /// Formats one local-rooted place without discarding aggregate edges.
+    /// Formats one local- or parameter-rooted place without discarding edges.
     fn format_place(&self, place: &HIRPlace) -> String {
-        let mut rendered = format!("local#{}", place.root_local().binding().ordinal());
+        let mut rendered = match place.root_identity() {
+            HIRPlaceRootIdentity::Local(binding) => format!("local#{}", binding.ordinal()),
+            HIRPlaceRootIdentity::InoutParameter(declaration) => {
+                format!("inout-parameter#{}", declaration.content().index())
+            }
+        };
         if let HIRPlace::Projected(place) = place {
             for projection in place.projections() {
                 match projection {

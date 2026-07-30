@@ -74,13 +74,13 @@ use lace_sema::{
     DeclRef, EnumCaseID, EnumCasePayloadSlotID, EnumDefinition, EnumID, EnvironmentModuleRole,
     FieldID, ForeignABIResult, ForeignABIValueType, ForeignFunctionID,
     GenericConformanceRequirement, GenericParameterSignature, HIRArrayCountBase, HIRArrayIndexBase,
-    HIRBlock, HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace,
-    HIRStatement, ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm,
-    NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature,
-    SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition, StructID,
-    StructRuntimeReadiness, StructSignature, SubstitutionEnvironment, SubstitutionEnvironmentID,
-    SynthesizedDeclRole, TargetCarrier, TargetOperation, TargetOperationID,
-    TargetPointerConstructorID, TypeConvertibilityWitness, TypeData, TypeID,
+    HIRBlock, HIRCallArgument, HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion,
+    HIRPlace, HIRStatement, ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm,
+    NormalizationEnvironment, ParameterPassingMode, ProtocolConstructorID, ProtocolPropositionID,
+    ProtocolSignature, SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition,
+    StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
+    SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier, TargetOperation,
+    TargetOperationID, TargetPointerConstructorID, TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -97,6 +97,15 @@ fn lower_callable_effects(effects: CallableEffects) -> LIRCallableEffects {
         LIRCallableEffects::UNSAFE
     } else {
         LIRCallableEffects::SAFE
+    }
+}
+
+/// Rehomes the checked transfer category without inventing an address model.
+///
+fn lower_parameter_passing_mode(mode: ParameterPassingMode) -> LIRParameterPassingMode {
+    match mode {
+        ParameterPassingMode::Value => LIRParameterPassingMode::Value,
+        ParameterPassingMode::Inout => LIRParameterPassingMode::Inout,
     }
 }
 
@@ -1993,7 +2002,7 @@ impl<'program> Lowerer<'program> {
     ) -> GenericLIRFunction {
         self.ensure_reference(function.declaration());
         let normalization = self.normalization(function.declaration().substitutions());
-        let return_type = self.lower_checked_type(function.return_type(), &normalization);
+        let logical_result_type = self.lower_checked_type(function.return_type(), &normalization);
         let declaration = self.ensure_content(function.declaration_content());
         let mut function_builder = GenericLIRFunctionBuilder::new(
             id,
@@ -2001,19 +2010,41 @@ impl<'program> Lowerer<'program> {
             Some(function.span()),
             linkage_stem.to_owned(),
             lower_callable_effects(function.effects()),
-            return_type,
+            logical_result_type,
         );
         let mut parameter_values = HashMap::new();
+        let mut inout_parameter_values = Vec::new();
+        let mut outcome_elements = vec![logical_result_type];
         for parameter in function.parameters() {
             let declaration = self.ensure_reference(parameter.declaration());
             let type_ = self.lower_checked_type(parameter.checked_type(), &normalization);
+            let passing_mode = lower_parameter_passing_mode(parameter.passing_mode());
             let value = function_builder
-                .append_function_parameter(declaration, type_)
+                .append_function_parameter_with_mode(declaration, passing_mode, type_)
                 .expect("runtime parameters precede generic LIR block allocation");
-            assert!(parameter_values
-                .insert(parameter.declaration(), value)
-                .is_none());
+            match parameter.passing_mode() {
+                ParameterPassingMode::Value => {
+                    assert!(parameter_values
+                        .insert(parameter.declaration(), value)
+                        .is_none());
+                }
+                ParameterPassingMode::Inout => {
+                    outcome_elements.push(type_);
+                    inout_parameter_values.push((
+                        parameter.declaration(),
+                        parameter.checked_type(),
+                        value,
+                    ));
+                }
+            }
         }
+        let hidden_outcome_type = (!inout_parameter_values.is_empty()).then(|| {
+            let outcome_type = self.intern_structural_tuple_type(outcome_elements);
+            function_builder
+                .select_hidden_outcome_type(outcome_type)
+                .expect("the hidden outcome is selected before body block allocation");
+            outcome_type
+        });
         let entry_block =
             function_builder.create_block(Some("entry".to_owned()), Some(function.body().span()));
         function_builder
@@ -2027,6 +2058,8 @@ impl<'program> Lowerer<'program> {
             function.exit_target(),
             normalization,
             parameter_values,
+            inout_parameter_values,
+            hidden_outcome_type,
         )
         .lower_and_seal(function.body(), function.completion(), self)
     }
@@ -2213,6 +2246,7 @@ impl<'program> Lowerer<'program> {
                     .iter()
                     .map(|parameter| GenericLIRFunctionTypeParameter {
                         external_label: parameter.external_label().map(str::to_owned),
+                        passing_mode: lower_parameter_passing_mode(parameter.passing_mode()),
                         type_: self.lower_checked_type(parameter.checked_type(), environment),
                     })
                     .collect();
@@ -2353,6 +2387,26 @@ impl<'program> Lowerer<'program> {
                 )
             }
         }
+    }
+
+    /// Interns one nonempty structural tuple introduced solely by LIR lowering.
+    ///
+    /// Hidden `inout` outcomes do not belong to the source type graph. Building
+    /// them directly in generic LIR keeps the state-threading mechanism private
+    /// while reusing the ordinary tuple representation in every later phase.
+    ///
+    fn intern_structural_tuple_type(&mut self, elements: Vec<GenericLIRType>) -> GenericLIRType {
+        assert!(
+            !elements.is_empty(),
+            "a structural tuple type contains at least one logical element"
+        );
+        let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
+            self.builtin_term(GenericLIRBuiltinType::Type),
+        ));
+        GenericLIRType::new(self.intern_term(
+            descriptor,
+            GenericLIRCompileTimeTermKind::TupleType { elements },
+        ))
     }
 
     fn universe_term(&mut self, level: u32) -> GenericLIRCompileTimeTermID {
@@ -2981,7 +3035,10 @@ impl<'program> Lowerer<'program> {
             HIRExpression::Call(call) => {
                 self.lower_callable(call.callee());
                 for argument in call.arguments() {
-                    self.discover_expression(argument);
+                    match argument {
+                        HIRCallArgument::Value(expression) => self.discover_expression(expression),
+                        HIRCallArgument::Inout(argument) => self.discover_place(argument.place()),
+                    }
                 }
             }
             HIRExpression::StructConstruction(construction) => {
@@ -3044,7 +3101,7 @@ impl<'program> Lowerer<'program> {
         }
     }
 
-    /// Discovers nominal identities retained by a local-rooted aggregate path.
+    /// Discovers nominal identities retained by a checked, rooted place path.
     fn discover_place(&mut self, place: &HIRPlace) {
         if let HIRPlace::Projected(place) = place {
             for projection in place.projections() {

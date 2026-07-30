@@ -76,10 +76,11 @@ use super::{
     },
     CallableEffects, CallableParameterSignature, CallableSignature, CheckedTypeTerm,
     ConformanceEvidence, ConformanceResolutionError, DeclContent, DeclContentKind, DeclOrigin,
-    DeclRef, GenericConformanceRequirement, GenericSignature, HIRCallAuthorization,
-    HIRCallExpression, HIRCallSite, HIRErrorExpression, HIRExpression, OperatorCallableRole,
-    OperatorDeclarationID, ProtocolConstructorID, ProviderVisibilityContext, SemanticChecker,
-    SynthesizedDeclRole, TypeConvertibilityWitness,
+    DeclRef, GenericConformanceRequirement, GenericSignature, HIRCallArgument,
+    HIRCallAuthorization, HIRCallExpression, HIRCallSite, HIRErrorExpression, HIRExpression,
+    HIRPlaceRootIdentity, OperatorCallableRole, OperatorDeclarationID, ParameterPassingMode,
+    ProtocolConstructorID, ProviderVisibilityContext, SemanticChecker, SynthesizedDeclRole,
+    TypeConvertibilityWitness,
 };
 
 /// A reader-facing callable inventory preserved until contextual selection.
@@ -270,10 +271,10 @@ impl PrecheckedCallArguments {
         &self.written
     }
 
-    /// Consumes the boundary record after candidate selection.
+    /// Consumes both aligned sequences after candidate selection.
     ///
-    fn into_expressions(self) -> Box<[PrecheckedExpression]> {
-        self.expressions
+    fn into_parts(self) -> (ValidatedWrittenArguments, Box<[PrecheckedExpression]>) {
+        (self.written, self.expressions)
     }
 }
 
@@ -744,10 +745,21 @@ struct PreparedCandidate {
     callee: PreparedCallee,
     signature: PreparedCallableSignature,
     argument_match: ArgumentMatch,
-    argument_plans: Box<[PreparedCoercion]>,
+    argument_plans: Box<[PreparedCallArgument]>,
     result_plan: Option<PreparedCoercion>,
     evidence: CandidateEvidence,
     transaction: Box<CandidateInferenceTransaction>,
+}
+
+/// The selected treatment of one source-order call argument.
+///
+/// Value arguments retain the exact coercion evidence prepared in the
+/// candidate world. An `inout` argument deliberately has no coercion plan:
+/// applicability already proved exact type identity, and materialization must
+/// preserve the original writable place.
+enum PreparedCallArgument {
+    Value(Box<PreparedCoercion>),
+    Inout,
 }
 
 enum PreparedCallee {
@@ -816,7 +828,7 @@ enum InferredGenericPreparation {
 
 enum GenericConformancePreparation {
     Ready(Box<[PreparedConformanceArgument]>),
-    Refuted(CandidateRejectionReason),
+    Refuted(Box<CandidateRejectionReason>),
     Indeterminate,
     Poisoned,
 }
@@ -855,6 +867,17 @@ enum CandidateRejectionReason {
         ordinal: usize,
         expected: super::CheckedTypeTerm,
         source: String,
+    },
+    InoutRequiresWritablePlace {
+        ordinal: usize,
+        argument_span: Span,
+        read_only: bool,
+    },
+    InoutTypeMismatch {
+        ordinal: usize,
+        argument_span: Span,
+        actual: super::CheckedTypeTerm,
+        expected: super::CheckedTypeTerm,
     },
     Result {
         actual: super::CheckedTypeTerm,
@@ -955,9 +978,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .iter()
                     .enumerate()
                     .map(|(ordinal, parameter)| {
-                        MatchableParameter::new(
+                        MatchableParameter::with_passing_mode(
                             ordinal,
                             parameter.external_label(),
+                            parameter.passing_mode(),
                             ParameterProvision::Required,
                         )
                     })
@@ -1017,7 +1041,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         },
                         authorization: HIRCallAuthorization::Unmarked,
                         callee: declaration,
-                        arguments,
+                        arguments: arguments.into_iter().map(HIRCallArgument::Value).collect(),
                         evidence_arguments: Vec::new(),
                         checked_type: signature.return_type(),
                     },
@@ -1404,7 +1428,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 call_site,
                 authorization,
             },
-            arguments.into_expressions(),
+            arguments,
             selected,
         )
     }
@@ -1510,9 +1534,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             .iter()
             .enumerate()
             .map(|(ordinal, parameter)| {
-                MatchableParameter::new(
+                MatchableParameter::with_passing_mode(
                     ordinal,
                     parameter.external_label(),
+                    parameter.passing_mode(),
                     ParameterProvision::Required,
                 )
             })
@@ -1683,7 +1708,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             self.close_unselected_candidate(candidate);
                             return CandidateDisposition::Refuted(Box::new(CandidateRejection {
                                 declaration,
-                                reason,
+                                reason: *reason,
                             }));
                         }
                         GenericConformancePreparation::Indeterminate => {
@@ -1774,7 +1799,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                                     return CandidateDisposition::Refuted(Box::new(
                                         CandidateRejection {
                                             declaration,
-                                            reason,
+                                            reason: *reason,
                                         },
                                     ));
                                 }
@@ -1835,6 +1860,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             .zip(argument_match.parameter_ordinals())
             .enumerate()
         {
+            if argument.contains_error() {
+                self.close_unselected_ground_candidate(candidate);
+                return CandidateDisposition::Poisoned;
+            }
             let Some(parameter_type) = signature.parameters()[*parameter_ordinal]
                 .checked_type()
                 .find_existing(&self.types)
@@ -1842,6 +1871,52 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.close_unselected_ground_candidate(candidate);
                 return CandidateDisposition::Indeterminate;
             };
+            let parameter = &signature.parameters()[*parameter_ordinal];
+            if parameter.passing_mode() == ParameterPassingMode::Inout {
+                let place = match argument {
+                    PrecheckedExpression::Place(place) => place,
+                    _ => {
+                        self.close_unselected_ground_candidate(candidate);
+                        return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                            declaration,
+                            reason: CandidateRejectionReason::InoutRequiresWritablePlace {
+                                ordinal: argument_ordinal,
+                                argument_span: argument.span(),
+                                read_only: false,
+                            },
+                        }));
+                    }
+                };
+                if !place.capabilities().is_writable() {
+                    self.close_unselected_ground_candidate(candidate);
+                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                        declaration,
+                        reason: CandidateRejectionReason::InoutRequiresWritablePlace {
+                            ordinal: argument_ordinal,
+                            argument_span: argument.span(),
+                            read_only: true,
+                        },
+                    }));
+                }
+                if place.stored_type() != parameter_type {
+                    self.close_unselected_ground_candidate(candidate);
+                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                        declaration,
+                        reason: CandidateRejectionReason::InoutTypeMismatch {
+                            ordinal: argument_ordinal,
+                            argument_span: argument.span(),
+                            actual: place.stored_type(),
+                            expected: parameter_type,
+                        },
+                    }));
+                }
+                criteria.push(ConversionCriterion::new(
+                    ConversionSite::Argument(argument_ordinal),
+                    ConversionQuality::Identity,
+                ));
+                plans.push(PreparedCallArgument::Inout);
+                continue;
+            }
             let preparation = self
                 .prepare_candidate_coercion(
                     inference_root,
@@ -1857,7 +1932,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         ConversionSite::Argument(argument_ordinal),
                         ConversionQuality::from_prepared_coercion(&plan),
                     ));
-                    plans.push(plan);
+                    plans.push(PreparedCallArgument::Value(Box::new(plan)));
                 }
                 CoercionPreparation::AmbiguousUserConversion { implementations } => {
                     let source = argument
@@ -2122,14 +2197,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                     evidence.push(PreparedConformanceArgument::Concrete(witness));
                 }
                 Ok(PreparedGroundConformanceResolution::Unsatisfied) => {
-                    return GenericConformancePreparation::Refuted(
+                    return GenericConformancePreparation::Refuted(Box::new(
                         CandidateRejectionReason::MissingConformance { constructor },
-                    );
+                    ));
                 }
                 Ok(PreparedGroundConformanceResolution::Ambiguous { .. }) => {
-                    return GenericConformancePreparation::Refuted(
+                    return GenericConformancePreparation::Refuted(Box::new(
                         CandidateRejectionReason::AmbiguousConformance { constructor },
-                    );
+                    ));
                 }
                 Err(ConformanceResolutionError::PoisonedPrerequisite) => {
                     return GenericConformancePreparation::Poisoned;
@@ -2343,9 +2418,41 @@ impl<'syntax> SemanticChecker<'syntax> {
             return_type,
         };
 
-        for (argument, parameter_ordinal) in
-            arguments.iter().zip(argument_match.parameter_ordinals())
+        for (argument_ordinal, (argument, parameter_ordinal)) in arguments
+            .iter()
+            .zip(argument_match.parameter_ordinals())
+            .enumerate()
         {
+            if argument.contains_error() {
+                self.close_unselected_candidate(candidate);
+                return InferredGenericPreparation::Poisoned;
+            }
+            let parameter = &callable_signature.parameters()[*parameter_ordinal];
+            if parameter.passing_mode() == ParameterPassingMode::Inout {
+                let place = match argument {
+                    PrecheckedExpression::Place(place) => place,
+                    _ => {
+                        self.close_unselected_candidate(candidate);
+                        return InferredGenericPreparation::Refuted(
+                            CandidateRejectionReason::InoutRequiresWritablePlace {
+                                ordinal: argument_ordinal,
+                                argument_span: argument.span(),
+                                read_only: false,
+                            },
+                        );
+                    }
+                };
+                if !place.capabilities().is_writable() {
+                    self.close_unselected_candidate(candidate);
+                    return InferredGenericPreparation::Refuted(
+                        CandidateRejectionReason::InoutRequiresWritablePlace {
+                            ordinal: argument_ordinal,
+                            argument_span: argument.span(),
+                            read_only: true,
+                        },
+                    );
+                }
+            }
             let Some(parameter_type) = &pattern.parameter_types[*parameter_ordinal] else {
                 // Compound nominal patterns do not decompose to infer their
                 // arguments. Another direct site may still solve the generic;
@@ -2362,22 +2469,29 @@ impl<'syntax> SemanticChecker<'syntax> {
                 //
                 continue;
             };
-            if argument.contains_error() || argument_type.contains_error() {
+            if argument_type.contains_error() {
                 self.close_unselected_candidate(candidate);
                 return InferredGenericPreparation::Poisoned;
             }
             let source = candidate
                 .import_type_value(&self.types, argument_type)
                 .expect("a checked argument type belongs to this semantic program");
-            match candidate
-                .enforce_type_convertibility(
+            let outcome = if parameter.passing_mode() == ParameterPassingMode::Inout {
+                candidate.enforce_term_identity(
                     &self.types,
                     source,
                     parameter_type.term,
                     InferenceOrigin::candidate(Some(argument.span())),
                 )
-                .expect("candidate argument constraints preserve solver ownership")
-            {
+            } else {
+                candidate.enforce_type_convertibility(
+                    &self.types,
+                    source,
+                    parameter_type.term,
+                    InferenceOrigin::candidate(Some(argument.span())),
+                )
+            };
+            match outcome.expect("candidate argument constraints preserve solver ownership") {
                 CandidateConstraintOutcome::Accepted => {}
                 CandidateConstraintOutcome::Refuted => {
                     self.close_unselected_candidate(candidate);
@@ -2550,7 +2664,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         inference_root: &ActiveInferenceRoot,
         source: SelectedCallSource,
-        arguments: Box<[PrecheckedExpression]>,
+        arguments: PrecheckedCallArguments,
         mut selected: PreparedCandidate,
     ) -> HIRExpression {
         let SelectedCallSource {
@@ -2641,19 +2755,60 @@ impl<'syntax> SemanticChecker<'syntax> {
                 (declaration, durable_signature, evidence_arguments)
             }
         };
+        let (written_arguments, arguments) = arguments.into_parts();
+        let parameter_ordinals = selected.argument_match.parameter_ordinals().to_vec();
         let mut positional_arguments = (0..selected_signature.parameters().len())
             .map(|_| None)
-            .collect::<Vec<Option<HIRExpression>>>();
-        for ((argument, plan), parameter_ordinal) in arguments
-            .into_vec()
-            .into_iter()
+            .collect::<Vec<Option<HIRCallArgument>>>();
+        let mut active_inout_roots = Vec::<(HIRPlaceRootIdentity, Span)>::new();
+        for (((written, argument), plan), parameter_ordinal) in written_arguments
+            .arguments()
+            .iter()
+            .zip(arguments.into_vec())
             .zip(selected.argument_plans.into_vec())
-            .zip(selected.argument_match.parameter_ordinals())
+            .zip(parameter_ordinals)
         {
-            let draft = self.apply_prepared_coercion(inference_root, argument, plan);
-            let checked = draft.into_subexpression(self, inference_root);
+            let checked = match plan {
+                PreparedCallArgument::Value(plan) => {
+                    let draft = self.apply_prepared_coercion(inference_root, argument, *plan);
+                    let checked = draft.into_subexpression(self, inference_root);
+                    let Some(argument) = self.accept_value_call_argument(
+                        inference_root,
+                        checked,
+                        &active_inout_roots,
+                    ) else {
+                        return HIRExpression::Error(HIRErrorExpression::new(
+                            span,
+                            selected_signature.return_type(),
+                        ));
+                    };
+                    argument
+                }
+                PreparedCallArgument::Inout => {
+                    let PrecheckedExpression::Place(place) = argument else {
+                        unreachable!("selected inout applicability retains an exact place")
+                    };
+                    let marker_span = written
+                        .passing_mode_span()
+                        .expect("selected inout applicability retains its marker");
+                    let Some(argument) = self.accept_inout_call_argument(
+                        inference_root,
+                        written.span(),
+                        marker_span,
+                        place,
+                        selected_signature.parameters()[parameter_ordinal].checked_type(),
+                        &mut active_inout_roots,
+                    ) else {
+                        return HIRExpression::Error(HIRErrorExpression::new(
+                            span,
+                            selected_signature.return_type(),
+                        ));
+                    };
+                    argument
+                }
+            };
             assert!(
-                positional_arguments[*parameter_ordinal]
+                positional_arguments[parameter_ordinal]
                     .replace(checked)
                     .is_none(),
                 "candidate matching assigns each parameter ordinal at most once",
@@ -3368,7 +3523,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 ArgumentMatchFailure::MissingLabel { .. }
                 | ArgumentMatchFailure::UnexpectedLabel { .. }
-                | ArgumentMatchFailure::OutOfOrderLabel { .. } => {
+                | ArgumentMatchFailure::OutOfOrderLabel { .. }
+                | ArgumentMatchFailure::MissingInoutMarker { .. }
+                | ArgumentMatchFailure::UnexpectedInoutMarker { .. } => {
                     self.diagnose_unique_deferred_argument_label_mismatch(
                         inference_root,
                         mismatch.failure.as_ref(),
@@ -3492,6 +3649,18 @@ impl<'syntax> SemanticChecker<'syntax> {
                     )
                 },
             ),
+            ArgumentMatchFailure::MissingInoutMarker {
+                argument_ordinal, ..
+            } => format!(
+                "candidate argument {} requires an explicit `inout` marker",
+                argument_ordinal + 1,
+            ),
+            ArgumentMatchFailure::UnexpectedInoutMarker {
+                argument_ordinal, ..
+            } => format!(
+                "candidate argument {} is passed by value, but `inout` was written",
+                argument_ordinal + 1,
+            ),
         }
     }
 
@@ -3523,6 +3692,30 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "argument {} `{source}` is not convertible to `{}`",
                 ordinal + 1,
                 format_diagnostic_display(&self.types.display(*expected))
+            ),
+            CandidateRejectionReason::InoutRequiresWritablePlace {
+                ordinal, read_only, ..
+            } => {
+                let requirement = if *read_only {
+                    "designates read-only storage"
+                } else {
+                    "does not designate storage"
+                };
+                format!(
+                    "argument {} {requirement}, but `inout` requires a writable place",
+                    ordinal + 1,
+                )
+            }
+            CandidateRejectionReason::InoutTypeMismatch {
+                ordinal,
+                actual,
+                expected,
+                ..
+            } => format!(
+                "argument {} stores `{}`, but `inout` requires exact type `{}`",
+                ordinal + 1,
+                format_diagnostic_display(&self.types.display(*actual)),
+                format_diagnostic_display(&self.types.display(*expected)),
             ),
             CandidateRejectionReason::Result { actual, expected } => format!(
                 "candidate result `{}` is not convertible to expected `{}`",
@@ -3593,6 +3786,32 @@ impl<'syntax> SemanticChecker<'syntax> {
         reason: &CandidateRejectionReason,
     ) -> Option<(Span, String)> {
         match reason {
+            CandidateRejectionReason::InoutRequiresWritablePlace {
+                argument_span,
+                read_only,
+                ..
+            } => Some((
+                *argument_span,
+                if *read_only {
+                    "this `inout` argument designates read-only storage".to_owned()
+                } else {
+                    "this marked expression produces a value rather than designating storage"
+                        .to_owned()
+                },
+            )),
+            CandidateRejectionReason::InoutTypeMismatch {
+                argument_span,
+                actual,
+                expected,
+                ..
+            } => Some((
+                *argument_span,
+                format!(
+                    "this place stores `{}`, not exact `{}`",
+                    format_diagnostic_display(&self.types.display(*actual)),
+                    format_diagnostic_display(&self.types.display(*expected)),
+                ),
+            )),
             CandidateRejectionReason::ExplicitGenericArgumentsOnNonGeneric { application_span } => {
                 Some((
                     *application_span,

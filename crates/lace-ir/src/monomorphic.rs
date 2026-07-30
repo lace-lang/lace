@@ -55,6 +55,13 @@
 //! forward edges, backedges, and reordered block vectors all use the same exact
 //! mapping.
 //!
+//! A direct-`inout` parameter still crosses this boundary as an ordinary entry
+//! SSA value. Its retained mode explains why the function's internal result may
+//! be a tuple distinct from its source-visible logical result: the remaining
+//! tuple elements carry final parameter values back to the caller in source
+//! order. Calls and writebacks are therefore completely explicit value
+//! operations before native lowering, without a promised address or pointer.
+//!
 //! Target-owned values retain their logical C or POSIX identity in this graph.
 //! The program owns the exact target description selected before semantic
 //! checking, and validation consults that one authority for integer ranges and
@@ -91,7 +98,7 @@ use crate::{
     CanonicalSpecializationTermKind, CanonicalSpecializationValue, GenericLIRBuiltinType,
     GenericLIRProgram, GenericLIRStoredFieldMutability, LIRCallAuthorization, LIRCallableEffects,
     LIRForeignABICompatibilitySignature, LIRForeignABILoweringSignature, LIRForeignSymbolName,
-    MonomorphizationError, PlannedFunctionOrigin,
+    LIRParameterPassingMode, MonomorphizationError, PlannedFunctionOrigin,
 };
 
 mod kernel_runtime_readiness;
@@ -1383,6 +1390,7 @@ pub struct MonomorphicLIRFunction {
     effects: LIRCallableEffects,
     evidence: Vec<MonomorphicLIRConformance>,
     parameters: Vec<MonomorphicLIRParameter>,
+    logical_result_type: MonomorphicLIRType,
     return_type: MonomorphicLIRType,
     entry_block_id: MonomorphicLIRBlockID,
     blocks: Vec<MonomorphicLIRBlock>,
@@ -1421,7 +1429,16 @@ impl MonomorphicLIRFunction {
     pub fn parameters(&self) -> &[MonomorphicLIRParameter] {
         &self.parameters
     }
-    /// Returns the concrete runtime result type.
+    /// Returns the result type observed by Lace source.
+    ///
+    pub const fn logical_result_type(&self) -> MonomorphicLIRType {
+        self.logical_result_type
+    }
+    /// Returns the concrete internal outcome type transferred to callers.
+    ///
+    /// This differs from [`Self::logical_result_type`] only for state-threaded
+    /// functions with one or more `inout` parameters.
+    ///
     pub const fn return_type(&self) -> MonomorphicLIRType {
         self.return_type
     }
@@ -1465,6 +1482,7 @@ impl MonomorphicLIRConformance {
 pub struct MonomorphicLIRParameter {
     name: String,
     value: MonomorphicLIRValueID,
+    passing_mode: LIRParameterPassingMode,
     type_: MonomorphicLIRType,
 }
 
@@ -1476,6 +1494,11 @@ impl MonomorphicLIRParameter {
     /// Returns the SSA value seeded from the matching native argument.
     pub const fn value(&self) -> MonomorphicLIRValueID {
         self.value
+    }
+    /// Returns whether this value is copied in or also threaded back out.
+    ///
+    pub const fn passing_mode(&self) -> LIRParameterPassingMode {
+        self.passing_mode
     }
     /// Returns the concrete runtime parameter type.
     pub const fn type_(&self) -> MonomorphicLIRType {
@@ -2601,10 +2624,17 @@ fn seal_function(
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("argument{ordinal}")),
                 value: identities.get_value(parameter.value),
+                passing_mode: parameter.passing_mode,
                 type_: seal_type(draft, type_identities, parameter.type_, function_span)?,
             })
         })
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
+    let logical_result_type = seal_type(
+        draft,
+        type_identities,
+        function.logical_result_type,
+        function_span,
+    )?;
     let return_type = seal_type(draft, type_identities, function.return_type, function_span)?;
     let evidence = function
         .evidence
@@ -2636,6 +2666,7 @@ fn seal_function(
         effects: function.effects,
         evidence,
         parameters,
+        logical_result_type,
         return_type,
         entry_block_id: identities.get_block(function.entry_block_id),
         blocks,

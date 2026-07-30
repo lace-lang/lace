@@ -118,7 +118,10 @@ fn contextual_integer_literals_materialize_without_coercion_wrappers() {
         panic!("the return coercion should preserve the checked call");
     };
     assert_eq!(call.callee(), accept.declaration());
-    let [HIRExpression::IntegerLiteral(argument_literal)] = call.arguments() else {
+    let [argument] = call.arguments() else {
+        panic!("a contextual integer argument should materialize directly as literal HIR");
+    };
+    let HIRExpression::IntegerLiteral(argument_literal) = argument.value() else {
         panic!("a contextual integer argument should materialize directly as literal HIR");
     };
     assert_eq!(argument_literal.text(), "8");

@@ -596,7 +596,7 @@ fn candidate_coercion_context_reaches_every_match_arm() {
     let [argument] = call.arguments() else {
         panic!("accept should retain one argument");
     };
-    let HIRExpression::Match(expression) = argument else {
+    let HIRExpression::Match(expression) = argument.value() else {
         panic!("candidate application should materialize the deferred match");
     };
     assert_eq!(expression.checked_type(), checked.types().int32());
@@ -981,7 +981,7 @@ fn count_expression_calls(expression: &HIRExpression) -> usize {
             1 + call
                 .arguments()
                 .iter()
-                .map(count_expression_calls)
+                .map(|argument| count_expression_calls(argument.value()))
                 .sum::<usize>()
         }
         HIRExpression::Coercion(coercion) => count_expression_calls(coercion.operand()),

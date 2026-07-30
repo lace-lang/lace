@@ -32,7 +32,8 @@ use crate::{
     CompileTimeNormalForm, CompileTimeNormalizationError, CompileTimeTerm, CompileTimeTermStore,
     ConcreteValue, ConformanceEvidence, DeclContentID, DeclContentKind, DeclRef, DeclarationIndex,
     DeclarationSelectionError, EnumID, NeutralCompileTimeTerm, NormalizationEnvironment,
-    SemanticFact, SemanticQuery, StructID, TypeData, TypeStore, TypeStoreError,
+    ParameterPassingMode, SemanticFact, SemanticQuery, StructID, TypeData, TypeStore,
+    TypeStoreError,
 };
 
 /// One checked type instantiated without publishing canonical type identity.
@@ -66,13 +67,19 @@ pub(crate) enum PreparedCheckedType {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PreparedCallableParameter {
     external_label: Option<String>,
+    passing_mode: ParameterPassingMode,
     checked_type: PreparedCheckedType,
 }
 
 impl PreparedCallableParameter {
-    fn new(external_label: Option<String>, checked_type: PreparedCheckedType) -> Self {
+    fn new(
+        external_label: Option<String>,
+        passing_mode: ParameterPassingMode,
+        checked_type: PreparedCheckedType,
+    ) -> Self {
         Self {
             external_label,
+            passing_mode,
             checked_type,
         }
     }
@@ -80,6 +87,11 @@ impl PreparedCallableParameter {
     /// Returns the external label used by argument matching.
     pub(crate) fn external_label(&self) -> Option<&str> {
         self.external_label.as_deref()
+    }
+
+    /// Returns the canonical transfer contract of this parameter slot.
+    pub(crate) fn passing_mode(&self) -> ParameterPassingMode {
+        self.passing_mode
     }
 
     /// Returns the prepared checked type of this parameter slot.
@@ -107,6 +119,7 @@ impl PreparedCallableSignature {
                 .map(|parameter| {
                     PreparedCallableParameter::new(
                         parameter.external_label().map(str::to_owned),
+                        parameter.passing_mode(),
                         PreparedCheckedType::Existing {
                             checked_type: parameter.checked_type(),
                             normal: None,
@@ -149,6 +162,7 @@ impl PreparedCallableSignature {
             .map(|parameter| {
                 Ok(CallableParameterSignature::new(
                     parameter.external_label,
+                    parameter.passing_mode,
                     parameter
                         .checked_type
                         .materialize(presentation, types, declarations, terms)?,
@@ -247,6 +261,7 @@ impl PreparedCallableSpecialization {
                 .map(|parameter| {
                     Ok(PreparedCallableParameter::new(
                         parameter.external_label().map(str::to_owned),
+                        parameter.passing_mode(),
                         instantiate(parameter.checked_type())?,
                     ))
                 })
@@ -464,6 +479,7 @@ impl PreparedCheckedType {
                     .map(|parameter| {
                         Some(CallableParameterSignature::new(
                             parameter.external_label().map(str::to_owned),
+                            parameter.passing_mode(),
                             parameter.checked_type().find_existing(types)?,
                         ))
                     })
@@ -535,6 +551,7 @@ impl PreparedCheckedType {
                     .map(|parameter| {
                         Ok(CallableParameterSignature::new(
                             parameter.external_label,
+                            parameter.passing_mode,
                             parameter.checked_type.materialize(
                                 presentation,
                                 types,
@@ -823,6 +840,7 @@ fn prepare_checked_type(
             .map(|parameter| {
                 Ok(PreparedCallableParameter::new(
                     parameter.external_label().map(str::to_owned),
+                    parameter.passing_mode(),
                     prepare_checked_type(context, parameter.checked_type(), environment)?,
                 ))
             })

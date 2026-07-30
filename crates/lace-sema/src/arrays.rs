@@ -201,10 +201,10 @@ pub enum HIRArrayBoundsEvidence {
 /// The Array selected before its index expression is evaluated.
 ///
 /// A value base executes exactly once and remains an ordinary expression. A
-/// local-rooted place remains a designation rather than acquiring an eager
-/// aggregate read. Retaining that distinction gives later mutable-place
-/// elaboration one owned projection seam while ordinary indexing still
-/// produces a value.
+/// place-rooted base remains a designation rather than acquiring an eager
+/// aggregate read, whether its root is local storage or a direct `inout`
+/// parameter. Retaining that distinction gives later mutable-place elaboration
+/// one owned projection seam while ordinary indexing still produces a value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HIRArrayIndexBase {
     /// One value-producing expression evaluated before the index.
@@ -579,7 +579,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     /// Checks one structural fixed-Array value selection.
     ///
     /// Base checking and materialization precede index checking, matching the
-    /// source evaluation contract. A local-rooted base remains a place in the
+    /// source evaluation contract. A place-rooted base remains a place in the
     /// resulting HIR, but this operation still produces the selected element
     /// value. Later place elaboration owns mutation through the retained seam.
     pub(super) fn precheck_array_index_access(

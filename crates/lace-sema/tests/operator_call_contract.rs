@@ -204,7 +204,7 @@ fn parentheses_form_nested_ordinary_operator_calls_without_hir_grouping_nodes() 
             checked.types().int32(),
         );
         let outer = returned_call(function_named(&checked, function_name));
-        let nested = expression_as_call(&outer.arguments()[nested_argument]);
+        let nested = expression_as_call(outer.arguments()[nested_argument].value());
         let operator = operator_declaration(&checked, "+");
 
         assert_eq!(outer.callee(), selected.declaration());
@@ -358,7 +358,7 @@ fn assert_identity_arguments(call: &HIRCallExpression, expected_type: CheckedTyp
         panic!("an infix operator call should retain exactly two operands");
     };
     for argument in [left, right] {
-        let HIRExpression::Coercion(coercion) = argument else {
+        let HIRExpression::Coercion(coercion) = argument.value() else {
             panic!("each checked operand should retain explicit conversion evidence");
         };
         let TypeConvertibilityWitness::Identity(identity) = coercion.witness() else {

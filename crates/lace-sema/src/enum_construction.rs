@@ -338,6 +338,15 @@ impl SemanticChecker<'_> {
                 focused_argument_label_mismatch_diagnostic(&failure),
                 *blocking_parameter_ordinal,
             ),
+            ArgumentMatchFailure::MissingInoutMarker {
+                parameter_ordinal, ..
+            }
+            | ArgumentMatchFailure::UnexpectedInoutMarker {
+                parameter_ordinal, ..
+            } => (
+                focused_argument_label_mismatch_diagnostic(&failure),
+                Some(*parameter_ordinal),
+            ),
         };
         diagnostic = if let Some(slot) = evidence_slot {
             diagnostic.with_secondary_label(Label::new(
