@@ -142,7 +142,10 @@ mod type_presentation;
 mod types;
 mod while_checking;
 
-pub use arrays::{HIRArrayCountBase, HIRArrayCountExpression, HIRArrayExpression};
+pub use arrays::{
+    HIRArrayBoundsEvidence, HIRArrayCountBase, HIRArrayCountExpression, HIRArrayElementSelection,
+    HIRArrayExpression, HIRArrayIndexBase, HIRArrayIndexExpression,
+};
 pub use compile_time::{
     CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm, CompileTimeNormalizationError,
     CompileTimeNormalizer, CompileTimeTerm, CompileTimeTermStore, CompileTimeTermStoreError,
@@ -2201,6 +2204,8 @@ pub enum HIRExpression {
     Array(Box<HIRArrayExpression>),
     /// An Array count projection that retains evaluation of its base.
     ArrayCount(Box<HIRArrayCountExpression>),
+    /// A bounds-checked fixed-Array value selection with retained provenance.
+    ArrayIndex(Box<HIRArrayIndexExpression>),
     /// An exhaustive source-order-independent value choice over one nominal enum.
     Match(Box<HIRMatchExpression>),
 }
@@ -2224,6 +2229,7 @@ impl HIRExpression {
             HIRExpression::Tuple(expression) => expression.span(),
             HIRExpression::Array(expression) => expression.span(),
             HIRExpression::ArrayCount(expression) => expression.span(),
+            HIRExpression::ArrayIndex(expression) => expression.span(),
             HIRExpression::Match(expression) => expression.span(),
         }
     }
@@ -2246,6 +2252,7 @@ impl HIRExpression {
             HIRExpression::Tuple(expression) => expression.checked_type(),
             HIRExpression::Array(expression) => expression.checked_type(),
             HIRExpression::ArrayCount(expression) => expression.checked_type(),
+            HIRExpression::ArrayIndex(expression) => expression.checked_type(),
             HIRExpression::Match(expression) => expression.checked_type(),
         }
     }
@@ -2273,6 +2280,9 @@ impl HIRExpression {
             Self::Tuple(expression) => expression.elements().iter().any(Self::contains_error),
             Self::Array(expression) => expression.elements().iter().any(Self::contains_error),
             Self::ArrayCount(expression) => expression.base().contains_error(),
+            Self::ArrayIndex(expression) => {
+                expression.base().contains_error() || expression.index().contains_error()
+            }
             Self::Match(expression) => {
                 expression.scrutinee().contains_error()
                     || expression
@@ -2427,6 +2437,29 @@ fn summarize_hir_expression_control_flow(
                 HIRArrayCountBase::Place(_) => HIRControlFlowSummary::normal(),
             };
             base_flow.then(&result_flow(expression.checked_type()))
+        }
+        HIRExpression::ArrayIndex(expression) => {
+            let base_flow = match expression.base() {
+                HIRArrayIndexBase::Value(base) => summarize_hir_expression_control_flow(
+                    types,
+                    enums,
+                    structs,
+                    declarations,
+                    semantic_database,
+                    base,
+                ),
+                HIRArrayIndexBase::Place(_) => HIRControlFlowSummary::normal(),
+            };
+            base_flow
+                .then(&summarize_hir_expression_control_flow(
+                    types,
+                    enums,
+                    structs,
+                    declarations,
+                    semantic_database,
+                    expression.index(),
+                ))
+                .then(&result_flow(expression.checked_type()))
         }
         HIRExpression::Match(expression) => {
             let arm_flows = expression
@@ -11939,7 +11972,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "expected a type, found a string literal",
                 "this concrete value does not denote a type",
             ),
-            ExpressionSyntax::Call(_) | ExpressionSyntax::UnsafeCall(_) => (
+            ExpressionSyntax::Call(_)
+            | ExpressionSyntax::SubscriptAccess(_)
+            | ExpressionSyntax::UnsafeCall(_) => (
                 "compile-time calls in type annotations are not implemented yet",
                 "the syntax is valid, but the prototype cannot evaluate this type expression",
             ),
@@ -14737,6 +14772,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | ExpressionSyntax::Tuple(_)
             | ExpressionSyntax::ArrayLiteral(_)
             | ExpressionSyntax::Call(_)
+            | ExpressionSyntax::SubscriptAccess(_)
             | ExpressionSyntax::UnsafeCall(_)
             | ExpressionSyntax::Match(_)
             | ExpressionSyntax::Some(_)
@@ -15018,6 +15054,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | HIRExpression::Tuple(_)
             | HIRExpression::Array(_)
             | HIRExpression::ArrayCount(_)
+            | HIRExpression::ArrayIndex(_)
             | HIRExpression::Match(_)
             | HIRExpression::PlaceRead(_) => Some(SpecializationArgument::RuntimeOnly {
                 checked_type: expression.checked_type(),
@@ -15945,6 +15982,24 @@ impl<'program> HIRTreeDumper<'program> {
                     HIRArrayCountBase::Place(place) => {
                         dumper.line(format_args!("designate {}", dumper.format_place(place)));
                     }
+                });
+            }
+            HIRExpression::ArrayIndex(expression) => {
+                self.line(format_args!(
+                    "array index count {} known {:?} bounds {:?} : {}",
+                    self.format_compile_time_normal_form(expression.count()),
+                    expression.normalized_known_index(),
+                    expression.bounds_evidence(),
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ));
+                self.indented(|dumper| {
+                    match expression.base() {
+                        HIRArrayIndexBase::Value(base) => dumper.dump_expression(base),
+                        HIRArrayIndexBase::Place(place) => {
+                            dumper.line(format_args!("designate {}", dumper.format_place(place)));
+                        }
+                    }
+                    dumper.dump_expression(expression.index());
                 });
             }
             HIRExpression::Match(expression) => {

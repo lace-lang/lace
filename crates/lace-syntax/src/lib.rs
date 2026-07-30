@@ -45,7 +45,9 @@
 //! clients share the exact lexical classification vocabulary without depending
 //! directly on the lexer. Co-locating CST definitions and their sole constructor
 //! protects the private representation; the file's size alone does not justify
-//! a crate split.
+//! a crate split. Postfix subscript access retains a general argument list in
+//! this syntax layer. Semantic checking, rather than parsing, imposes the
+//! one-index contract of the first fixed `Array` subset.
 //!
 //! # Reading order
 //!
@@ -3676,6 +3678,8 @@ pub enum ExpressionSyntax {
     Identifier(IdentifierExpressionSyntax),
     /// A function-call expression.
     Call(Box<CallExpressionSyntax>),
+    /// A postfix subscript access with source-ordered arguments.
+    SubscriptAccess(Box<SubscriptAccessExpressionSyntax>),
     /// An exact call authorized by a trivia-separated contextual `unsafe` prefix.
     UnsafeCall(Box<UnsafeCallExpressionSyntax>),
     /// An exhaustive value-producing structural choice.
@@ -3712,6 +3716,7 @@ impl ExpressionSyntax {
             ExpressionSyntax::PrefixOperator(expression) => expression.span(),
             ExpressionSyntax::Identifier(expression) => expression.span(),
             ExpressionSyntax::Call(expression) => expression.span(),
+            ExpressionSyntax::SubscriptAccess(expression) => expression.span(),
             ExpressionSyntax::UnsafeCall(expression) => expression.span(),
             ExpressionSyntax::Match(expression) => expression.span(),
             ExpressionSyntax::FunctionType(expression) => expression.span(),
@@ -4390,6 +4395,58 @@ impl GenericApplicationExpressionSyntax {
     /// Returns the closing angle token.
     pub fn right_angle(&self) -> &SyntaxToken {
         &self.right_angle
+    }
+}
+
+/// Concrete syntax for applying subscript arguments to an expression.
+///
+/// A **subscript access** retains its complete bracketed argument list without
+/// deciding what operation the base provides. Each [`CallArgumentSyntax`] keeps
+/// an optional external label together with its value expression, matching the
+/// common call-site argument grammar. Empty, multi-argument, labeled, and
+/// trailing-comma forms are therefore structurally valid CST; semantic checking
+/// applies the arity, label, and type rules of the selected subscript operation.
+/// This separation lets diagnostics refer to the exact written list instead of
+/// forcing the parser to encode the current fixed-`Array` subset.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptAccessExpressionSyntax {
+    span: Span,
+    base: ExpressionSyntax,
+    left_bracket: SyntaxToken,
+    arguments: Vec<CallArgumentSyntax>,
+    comma_tokens: Vec<SyntaxToken>,
+    right_bracket: SyntaxToken,
+}
+
+impl SubscriptAccessExpressionSyntax {
+    /// Returns the source span covered by this subscript access.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the expression whose subscript operation is selected.
+    pub fn base(&self) -> &ExpressionSyntax {
+        &self.base
+    }
+
+    /// Returns the opening bracket.
+    pub fn left_bracket(&self) -> &SyntaxToken {
+        &self.left_bracket
+    }
+
+    /// Returns subscript arguments in source order.
+    pub fn arguments(&self) -> &[CallArgumentSyntax] {
+        &self.arguments
+    }
+
+    /// Returns comma separators, including a trailing comma when present.
+    pub fn comma_tokens(&self) -> &[SyntaxToken] {
+        &self.comma_tokens
+    }
+
+    /// Returns the closing bracket.
+    pub fn right_bracket(&self) -> &SyntaxToken {
+        &self.right_bracket
     }
 }
 
@@ -7893,6 +7950,13 @@ impl<'code> Parser<'code> {
                 continue;
             }
 
+            if self.current_token_kind() == Some(&TokenKind::LeftBracket) {
+                expression = ExpressionSyntax::SubscriptAccess(Box::new(
+                    self.parse_subscript_access_expression(expression)?,
+                ));
+                continue;
+            }
+
             if self.current_token_starts_with_opening_angle() {
                 if self.expression_parse_purpose == ExpressionParsePurpose::GenericApplicationProbe
                     && self.take_generic_probe_decision(GenericProbeDecisionKind::NestedApplication)
@@ -8870,6 +8934,59 @@ impl<'code> Parser<'code> {
             arguments,
             comma_tokens,
             right_parenthesis,
+        })
+    }
+
+    /// Parses one postfix bracket list without imposing an operation's arity.
+    ///
+    /// Brackets and commas are syntactic boundaries, so each argument uses the
+    /// common call-site grammar and retains its optional external label around
+    /// one complete ordinary expression. A comma followed by `]` records a
+    /// trailing comma; no synthetic argument is introduced.
+    fn parse_subscript_access_expression(
+        &mut self,
+        base: ExpressionSyntax,
+    ) -> Result<SubscriptAccessExpressionSyntax, ParseError> {
+        let left_bracket =
+            self.expect_token_kind(TokenKind::LeftBracket, "opening subscript bracket")?;
+        let mut arguments = Vec::new();
+        let mut comma_tokens = Vec::new();
+
+        while self.current_token_kind() != Some(&TokenKind::RightBracket) {
+            if self.is_at_end() {
+                return Err(self.error_at_current(
+                    "expected `]` to close subscript access",
+                    "this subscript argument list has no closing delimiter",
+                ));
+            }
+
+            arguments.push(self.parse_call_argument()?);
+            if self.current_token_kind() != Some(&TokenKind::Comma) {
+                break;
+            }
+
+            comma_tokens.push(self.consume_current_token()?);
+            if self.current_token_kind() == Some(&TokenKind::RightBracket) {
+                break;
+            }
+        }
+
+        if self.current_token_kind() != Some(&TokenKind::RightBracket) {
+            return Err(self.error_at_current(
+                "expected `]` to close subscript access",
+                "this subscript argument list has no closing delimiter",
+            ));
+        }
+        let right_bracket = self.consume_current_token()?;
+        let span = span_between(base.span(), right_bracket.span());
+
+        Ok(SubscriptAccessExpressionSyntax {
+            span,
+            base,
+            left_bracket,
+            arguments,
+            comma_tokens,
+            right_bracket,
         })
     }
 

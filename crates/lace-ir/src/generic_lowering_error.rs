@@ -1,11 +1,12 @@
 //! Failure to publish a complete generic-LIR program from checked semantics.
 //!
 //! Semantic checking accepts Lace programs independently of the runtime
-//! representations implemented by later compiler stages. The checked-to-LIR
-//! boundary must therefore reject checked field types whose runtime
-//! representation is not yet available without weakening the language.
-//! Runtime-ready nominal definitions are preserved; unsupported terminal field
-//! types remain source-anchored so the driver can report a prototype capability
+//! representations and operations implemented by later compiler stages. The
+//! checked-to-LIR boundary must therefore reject checked field types whose
+//! runtime representation is unavailable and checked operations such as Array
+//! indexing whose LIR vocabulary has not landed, without weakening the
+//! language. Runtime-ready nominal definitions are preserved; unsupported
+//! source facts remain anchored so the driver can report a prototype capability
 //! boundary instead of mistaking valid Lace for an internal compiler defect.
 //!
 //! Lowering stays atomic. [`GenericLIRLoweringError`] owns every diagnostic
@@ -20,9 +21,9 @@ use lace_diagnostics::Diagnostic;
 
 /// Failure to preserve one checked program as a complete generic-LIR program.
 ///
-/// Diagnostics describe valid checked constructs outside the current LIR
-/// vocabulary. Malformed checked semantic state remains an invariant failure
-/// and is never converted into this user-facing capability error.
+/// Diagnostics describe valid checked types or operations outside the current
+/// LIR vocabulary. Malformed checked semantic state remains an invariant
+/// failure and is never converted into this user-facing capability error.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GenericLIRLoweringError {

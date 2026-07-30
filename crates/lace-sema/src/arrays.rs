@@ -1,4 +1,4 @@
-//! Checked meaning for fixed-array values and their structural count.
+//! Checked meaning for fixed-array values and structural operations.
 //!
 //! Array syntax has two elaboration modes. An expected `Array<N, T>` fixes both
 //! cardinality and element contract: the written initializer count must equal
@@ -14,10 +14,16 @@
 //! Likewise, `.count` retains its evaluated base together with the normalized
 //! compile-time count; later lowering can produce the `Int` result without
 //! erasing side effects in an expression such as `make_array().count`.
+//! Indexing retains a value-versus-place base, one fully checked target-`Int`
+//! expression, and the exact compile-time evidence still needed to discharge
+//! bounds. The same selection recipe can later become a mutable place edge
+//! without reconstructing type or normalization decisions from source syntax.
 
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
-use lace_syntax::{ArrayLiteralExpressionSyntax, MemberAccessExpressionSyntax};
+use lace_syntax::{
+    ArrayLiteralExpressionSyntax, MemberAccessExpressionSyntax, SubscriptAccessExpressionSyntax,
+};
 
 use super::{
     elaboration::{
@@ -28,8 +34,9 @@ use super::{
         ActiveInferenceRoot, GroundCandidateInferenceWorld, InferenceConstraintOutcome,
         InferenceOrigin, InferenceTerm,
     },
-    CheckedTypeTerm, CompileTimeNormalForm, FunctionBodyEnvironment, HIRErrorExpression,
-    HIRExpression, HIRPlace, ProviderVisibilityContext, SemanticChecker, TypeStore,
+    CheckedTypeTerm, CompileTimeNormalForm, DeclContentKind, FunctionBodyEnvironment,
+    HIRErrorExpression, HIRExpression, HIRPlace, NeutralCompileTimeTerm, ProviderVisibilityContext,
+    SemanticChecker, TypeStore,
 };
 
 /// One checked fixed-array value.
@@ -171,6 +178,250 @@ pub struct HIRArrayCountExpression {
     base: HIRArrayCountBase,
     count: CompileTimeNormalForm,
     checked_type: CheckedTypeTerm,
+}
+
+/// Whether checked Array indexing has discharged its bounds obligation.
+///
+/// This evidence is deliberately separate from the optional normalized source
+/// index. A known nonnegative index can still require specialization before a
+/// rigid Array count proves it in range, while a runtime expression against a
+/// concrete count requires a dynamic guard. The obligation applies only along
+/// a normal continuation that reaches the selection; when base or index
+/// evaluation diverges, the retained classification is vacuous.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HIRArrayBoundsEvidence {
+    /// Semantic checking proved `0 <= index < count`.
+    KnownInBounds,
+    /// The concrete count is known, but the runtime index must be guarded.
+    RuntimeGuardRequired,
+    /// A rigid count or normalized rigid index defers the final decision.
+    DeferredToSpecialization,
+}
+
+/// The Array selected before its index expression is evaluated.
+///
+/// A value base executes exactly once and remains an ordinary expression. A
+/// local-rooted place remains a designation rather than acquiring an eager
+/// aggregate read. Retaining that distinction gives later mutable-place
+/// elaboration one owned projection seam while ordinary indexing still
+/// produces a value.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HIRArrayIndexBase {
+    /// One value-producing expression evaluated before the index.
+    Value(Box<HIRExpression>),
+    /// One storage designation retained without an eager aggregate read.
+    Place(HIRPlace),
+}
+
+impl HIRArrayIndexBase {
+    /// Returns the source extent that produces or designates the Array.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Value(expression) => expression.span(),
+            Self::Place(place) => place.span(),
+        }
+    }
+
+    /// Returns the exact authenticated fixed-Array type.
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        match self {
+            Self::Value(expression) => expression.checked_type(),
+            Self::Place(place) => place.stored_type(),
+        }
+    }
+
+    /// Returns the retained value expression, when the base produces a value.
+    pub fn as_value(&self) -> Option<&HIRExpression> {
+        match self {
+            Self::Value(expression) => Some(expression),
+            Self::Place(_) => None,
+        }
+    }
+
+    /// Returns the retained place, when the base designates storage.
+    pub fn as_place(&self) -> Option<&HIRPlace> {
+        match self {
+            Self::Value(_) => None,
+            Self::Place(place) => Some(place),
+        }
+    }
+
+    /// Reports recovery beneath the selected base.
+    pub(super) fn contains_error(&self) -> bool {
+        match self {
+            Self::Value(expression) => expression.contains_error(),
+            Self::Place(place) => place.stored_type().contains_error(),
+        }
+    }
+}
+
+/// Reusable checked meaning for selecting one fixed-Array element.
+///
+/// This recipe owns every fact shared by a value read and future place
+/// projection: exact Array type, normalized count term, canonical element type,
+/// full target-`Int` index expression, an optional normalized compile-time
+/// index, and the current bounds proof. Mutable-place elaboration can move this
+/// same object into a writable projection path without reconstructing any
+/// decision from syntax.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRArrayElementSelection {
+    array_type: CheckedTypeTerm,
+    index: Box<HIRExpression>,
+    count: CompileTimeNormalForm,
+    element_type: CheckedTypeTerm,
+    normalized_known_index: Option<CompileTimeNormalForm>,
+    bounds_evidence: HIRArrayBoundsEvidence,
+}
+
+impl HIRArrayElementSelection {
+    /// Forms one selection recipe from already validated source components.
+    fn new(
+        types: &TypeStore,
+        array_type: CheckedTypeTerm,
+        index: HIRExpression,
+        normalized_known_index: Option<CompileTimeNormalForm>,
+        bounds_evidence: HIRArrayBoundsEvidence,
+    ) -> Self {
+        let array = types
+            .array_type_data(array_type)
+            .expect("a checked Array index base has authenticated Array type");
+        assert_eq!(
+            index.checked_type(),
+            types.int(),
+            "a checked Array index uses target-selected Int",
+        );
+
+        Self {
+            array_type,
+            index: Box::new(index),
+            count: array.count().clone(),
+            element_type: array.element(),
+            normalized_known_index,
+            bounds_evidence,
+        }
+    }
+
+    /// Returns the exact authenticated Array type consumed by this selection.
+    pub fn array_type(&self) -> CheckedTypeTerm {
+        self.array_type
+    }
+
+    /// Returns the full target-`Int` expression evaluated as the index.
+    pub fn index(&self) -> &HIRExpression {
+        &self.index
+    }
+
+    /// Returns the normalized count term from the exact Array type.
+    pub fn count(&self) -> &CompileTimeNormalForm {
+        &self.count
+    }
+
+    /// Returns the one logical element type selected by every valid index.
+    pub fn element_type(&self) -> CheckedTypeTerm {
+        self.element_type
+    }
+
+    /// Returns a normalized source index when compile-time evaluation found one.
+    pub fn normalized_known_index(&self) -> Option<&CompileTimeNormalForm> {
+        self.normalized_known_index.as_ref()
+    }
+
+    /// Returns the current semantic or specialization-time bounds obligation.
+    pub fn bounds_evidence(&self) -> HIRArrayBoundsEvidence {
+        self.bounds_evidence
+    }
+
+    /// Returns the value type produced by an ordinary Array read.
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.element_type
+    }
+}
+
+/// One checked value selection from an authenticated fixed Array.
+///
+/// The base retains value-versus-place provenance and the owned selection
+/// recipe retains all index meaning. This node produces a value; it is not
+/// itself a writable place or a promise about physical addressing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRArrayIndexExpression {
+    span: Span,
+    base: HIRArrayIndexBase,
+    selection: HIRArrayElementSelection,
+}
+
+impl HIRArrayIndexExpression {
+    /// Forms a checked value selection from base and reusable index meaning.
+    fn new(span: Span, base: HIRArrayIndexBase, selection: HIRArrayElementSelection) -> Self {
+        assert_eq!(
+            base.checked_type(),
+            selection.array_type(),
+            "an Array value selection consumes its retained base's exact type",
+        );
+        assert_eq!(
+            span.source_id(),
+            base.span().source_id(),
+            "an Array selection and its base belong to one source",
+        );
+        assert_eq!(
+            span.source_id(),
+            selection.index().span().source_id(),
+            "an Array selection and its index belong to one source",
+        );
+        assert!(
+            span.start() <= base.span().start() && span.end() >= selection.index().span().end(),
+            "an Array selection span covers base then index",
+        );
+        Self {
+            span,
+            base,
+            selection,
+        }
+    }
+
+    /// Returns the complete source extent of `base[index]`.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the value or place selected before index evaluation.
+    pub fn base(&self) -> &HIRArrayIndexBase {
+        &self.base
+    }
+
+    /// Returns the reusable owned element-selection recipe.
+    pub fn selection(&self) -> &HIRArrayElementSelection {
+        &self.selection
+    }
+
+    /// Returns the full target-`Int` expression evaluated as the index.
+    pub fn index(&self) -> &HIRExpression {
+        self.selection.index()
+    }
+
+    /// Returns the normalized count term from the exact Array type.
+    pub fn count(&self) -> &CompileTimeNormalForm {
+        self.selection.count()
+    }
+
+    /// Returns the one logical element type selected by every valid index.
+    pub fn element_type(&self) -> CheckedTypeTerm {
+        self.selection.element_type()
+    }
+
+    /// Returns a normalized index when compile-time evaluation found one.
+    pub fn normalized_known_index(&self) -> Option<&CompileTimeNormalForm> {
+        self.selection.normalized_known_index()
+    }
+
+    /// Returns the current semantic or specialization-time bounds obligation.
+    pub fn bounds_evidence(&self) -> HIRArrayBoundsEvidence {
+        self.selection.bounds_evidence()
+    }
+
+    /// Returns the value type produced by this ordinary Array read.
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.selection.checked_type()
+    }
 }
 
 impl HIRArrayCountExpression {
@@ -323,6 +574,256 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ))
             }
         }
+    }
+
+    /// Checks one structural fixed-Array value selection.
+    ///
+    /// Base checking and materialization precede index checking, matching the
+    /// source evaluation contract. A local-rooted base remains a place in the
+    /// resulting HIR, but this operation still produces the selected element
+    /// value. Later place elaboration owns mutation through the retained seam.
+    pub(super) fn precheck_array_index_access(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &SubscriptAccessExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> PrecheckedExpression {
+        let [index_argument] = expression.arguments() else {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "fixed Array indexing requires exactly one index",
+                    Label::new(
+                        expression.span(),
+                        format!(
+                            "this subscript supplies {} indices",
+                            expression.arguments().len()
+                        ),
+                    ),
+                ),
+            );
+            return self.error_array_index(expression.span());
+        };
+
+        let base = self.precheck_expression(inference_root, expression.base(), environment);
+        if base.contains_error() {
+            return self.error_array_index(expression.span());
+        }
+        let (base, base_type) = match base {
+            PrecheckedExpression::Place(place) => {
+                let base_type = place.stored_type();
+                (HIRArrayIndexBase::Place(place), base_type)
+            }
+            value => {
+                let value = self.synthesize_expression(inference_root, value);
+                let Some(base_type) = value
+                    .known_expression()
+                    .filter(|base| !base.contains_error())
+                    .map(HIRExpression::checked_type)
+                else {
+                    return self.error_array_index(expression.span());
+                };
+                (
+                    HIRArrayIndexBase::Value(Box::new(
+                        value.into_subexpression(self, inference_root),
+                    )),
+                    base_type,
+                )
+            }
+        };
+
+        let Some(array) = self.types.array_type_data(base_type) else {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "fixed Array indexing requires an Array value",
+                    Label::new(
+                        expression.base().span(),
+                        format!(
+                            "this base has non-Array type `{}`",
+                            format_diagnostic_display(&self.types.display(base_type))
+                        ),
+                    ),
+                )
+                .with_note(
+                    "general user-declared subscript operations are outside the current executable subset",
+                ),
+            );
+            return self.error_array_index(expression.span());
+        };
+
+        if let Some(label) = index_argument.external_label() {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "fixed Array indexing does not accept argument labels",
+                    Label::new(label.span(), "remove this label"),
+                ),
+            );
+            return self.error_array_index(expression.span());
+        }
+
+        let index = self.fully_check_expression(
+            inference_root,
+            index_argument.expression(),
+            self.types.int(),
+            environment,
+        );
+        let Some(index_expression) = index
+            .known_expression()
+            .filter(|index| !index.contains_error())
+        else {
+            return self.error_array_index(expression.span());
+        };
+        let normalized_known_index = self.normalize_array_index(index_expression);
+        let base_continues = match &base {
+            HIRArrayIndexBase::Value(base) => self
+                .summarize_expression_control_flow(base)
+                .has_normal_continuation(),
+            HIRArrayIndexBase::Place(_) => true,
+        };
+        let index_continues = self
+            .summarize_expression_control_flow(index_expression)
+            .has_normal_continuation();
+        let index = index.into_subexpression(self, inference_root);
+
+        let Some(bounds_evidence) = self.classify_array_bounds(
+            inference_root,
+            index.span(),
+            array.count(),
+            normalized_known_index.as_ref(),
+            base_continues && index_continues,
+        ) else {
+            return self.error_array_index(expression.span());
+        };
+        let selection = HIRArrayElementSelection::new(
+            &self.types,
+            base_type,
+            index,
+            normalized_known_index,
+            bounds_evidence,
+        );
+        PrecheckedExpression::Checked(HIRExpression::ArrayIndex(Box::new(
+            HIRArrayIndexExpression::new(expression.span(), base, selection),
+        )))
+    }
+
+    /// Normalizes a compile-time index without reclassifying runtime values.
+    ///
+    /// Literal `Int` values and rigid `I: Int` parameters can be refined during
+    /// specialization. Ordinary runtime parameters intentionally return
+    /// `None`, even though both categories share parameter-reference HIR.
+    fn normalize_array_index(&self, expression: &HIRExpression) -> Option<CompileTimeNormalForm> {
+        match expression {
+            HIRExpression::IntegerLiteral(literal) => {
+                let layout = self.target_description.lace_data_layout()?.int();
+                self.types
+                    .int_value(literal.value(), layout)
+                    .map(CompileTimeNormalForm::Concrete)
+            }
+            HIRExpression::ParameterReference(reference)
+                if matches!(
+                    self.declarations
+                        .content(reference.declaration().content())
+                        .expect("a checked parameter reference resolves")
+                        .kind(),
+                    DeclContentKind::GenericParameter(_)
+                ) =>
+            {
+                Some(CompileTimeNormalForm::Neutral(
+                    NeutralCompileTimeTerm::RigidParameter(reference.declaration()),
+                ))
+            }
+            HIRExpression::Coercion(coercion)
+                if matches!(
+                    coercion.witness(),
+                    super::TypeConvertibilityWitness::Identity(_)
+                ) =>
+            {
+                self.normalize_array_index(coercion.operand())
+            }
+            _ => None,
+        }
+    }
+
+    /// Classifies a checked index without pretending either rigid term is concrete.
+    fn classify_array_bounds(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        index_span: Span,
+        count: &CompileTimeNormalForm,
+        normalized_index: Option<&CompileTimeNormalForm>,
+        selection_is_reachable: bool,
+    ) -> Option<HIRArrayBoundsEvidence> {
+        let concrete_count = concrete_array_count_value(&self.types, count);
+        let known_index = normalized_index.and_then(concrete_int_value);
+        if !selection_is_reachable {
+            return Some(if concrete_count.is_some() {
+                HIRArrayBoundsEvidence::RuntimeGuardRequired
+            } else {
+                HIRArrayBoundsEvidence::DeferredToSpecialization
+            });
+        }
+        if concrete_count == Some(0) {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "cannot index an empty Array",
+                    Label::new(index_span, "this Array has no elements"),
+                ),
+            );
+            return None;
+        }
+
+        if let Some(index) = known_index {
+            if let Some(count) = concrete_count {
+                if index < 0 || index >= count {
+                    let upper_bound = count - 1;
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            format!("array index {index} is out of range for {count} elements"),
+                            Label::new(
+                                index_span,
+                                format!("valid indices are 0 through {upper_bound}"),
+                            ),
+                        ),
+                    );
+                    return None;
+                }
+                return Some(HIRArrayBoundsEvidence::KnownInBounds);
+            }
+            if index < 0 {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("array index {index} is necessarily out of range"),
+                        Label::new(index_span, "an Array index cannot be negative"),
+                    ),
+                );
+                return None;
+            }
+        }
+
+        if concrete_count.is_some() && normalized_index.is_none() {
+            Some(HIRArrayBoundsEvidence::RuntimeGuardRequired)
+        } else {
+            Some(HIRArrayBoundsEvidence::DeferredToSpecialization)
+        }
+    }
+
+    /// Produces typed recovery after the owning Array-index diagnostic.
+    fn error_array_index(&self, span: Span) -> PrecheckedExpression {
+        PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+            span,
+            self.types.error(),
+        )))
     }
 
     /// Prechecks every literal child without prematurely selecting its type.
@@ -883,12 +1384,23 @@ impl<'syntax> SemanticChecker<'syntax> {
 ///
 /// This is a checked semantic projection, not a choice of runtime layout.
 fn concrete_array_count(types: &TypeStore, count: &CompileTimeNormalForm) -> Option<usize> {
+    let value = concrete_array_count_value(types, count)?;
+    usize::try_from(value).ok()
+}
+
+/// Projects one concrete, nonnegative Array count without host-width loss.
+fn concrete_array_count_value(types: &TypeStore, count: &CompileTimeNormalForm) -> Option<i128> {
     let CompileTimeNormalForm::Concrete(count) = count else {
         return None;
     };
     let (type_id, _, value) = count.as_signed_integer()?;
-    if type_id != types.int().type_id() || value < 0 {
+    (type_id == types.int().type_id() && value >= 0).then_some(value)
+}
+
+/// Extracts a concrete signed integer from one normalized compile-time term.
+fn concrete_int_value(normal: &CompileTimeNormalForm) -> Option<i128> {
+    let CompileTimeNormalForm::Concrete(value) = normal else {
         return None;
-    }
-    usize::try_from(value).ok()
+    };
+    value.as_signed_integer().map(|(_, _, value)| value)
 }

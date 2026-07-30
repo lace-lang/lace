@@ -1003,6 +1003,14 @@ fn count_expression_calls(expression: &HIRExpression) -> usize {
             .as_value()
             .map(count_expression_calls)
             .unwrap_or(0),
+        HIRExpression::ArrayIndex(selection) => {
+            selection
+                .base()
+                .as_value()
+                .map(count_expression_calls)
+                .unwrap_or(0)
+                + count_expression_calls(selection.index())
+        }
         HIRExpression::Match(expression) => {
             count_expression_calls(expression.scrutinee())
                 + expression

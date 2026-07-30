@@ -618,6 +618,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ),
                 environment,
             ),
+            ExpressionSyntax::SubscriptAccess(expression) => {
+                self.precheck_array_index_access(inference_root, expression, environment)
+            }
             ExpressionSyntax::UnsafeCall(expression) => self.precheck_call_expression(
                 inference_root,
                 DirectCallSyntax::new(

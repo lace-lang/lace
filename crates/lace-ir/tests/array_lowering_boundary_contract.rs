@@ -174,6 +174,36 @@ fn arrays_cross_nested_and_nominal_generic_type_inventories() {
     }
 }
 
+#[test]
+fn checked_array_indexing_stops_at_an_explicit_generic_lir_boundary() {
+    let checked = check(
+        "func select(values: Array<2, Int32>, index: Int) -> Int32 {\n\
+             return values[index]\n\
+         }\n",
+    );
+    let error = lower_checked_program(&checked)
+        .expect_err("the semantic Array-selection contract must not reach unsupported lowering");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one checked Array selection should produce one capability diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic LIR cannot yet represent fixed Array indexing"
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this checked Array selection has no generic-LIR operation yet"
+    );
+    let [note] = diagnostic.notes() else {
+        panic!("the capability boundary should explain the semantic/runtime split");
+    };
+    assert_eq!(
+        note.message(),
+        "semantic checking accepted this operation; this is a compiler capability limitation"
+    );
+}
+
 fn only_array_count(function: &lace_ir::GenericLIRFunction) -> &lace_ir::GenericLIRInstruction {
     let matching = function
         .blocks()
@@ -210,6 +240,16 @@ fn function_named<'program>(
 }
 
 fn lower(source: &str) -> lace_ir::GenericLIRProgram {
+    let checked = check(source);
+    lower_checked_program(&checked).unwrap_or_else(|error| {
+        panic!(
+            "fixed arrays should lower to compact generic LIR: {:?}",
+            error.diagnostics()
+        )
+    })
+}
+
+fn check(source: &str) -> lace_sema::CheckedProgram {
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
     let prelude = parse_plain_module(
@@ -233,7 +273,7 @@ fn lower(source: &str) -> lace_ir::GenericLIRProgram {
         "Core",
     )];
     let roles = [EnvironmentModuleRole::Core];
-    let checked = check_semantic_program(
+    check_semantic_program(
         lace_sema::KernelSyntaxInput::new(kernel.module()),
         SemanticProgramInput::new(
             Some(PreludeSyntaxInput::new(prelude.module())),
@@ -245,11 +285,5 @@ fn lower(source: &str) -> lace_ir::GenericLIRProgram {
         .with_available_environment_modules(&roles)
         .with_automatic_environment_imports(&roles),
     )
-    .expect("the fixed-array source should pass semantic analysis");
-    lower_checked_program(&checked).unwrap_or_else(|error| {
-        panic!(
-            "fixed arrays should lower to compact generic LIR: {:?}",
-            error.diagnostics()
-        )
-    })
+    .expect("the fixed-array source should pass semantic analysis")
 }

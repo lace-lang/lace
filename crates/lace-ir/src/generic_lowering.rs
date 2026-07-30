@@ -21,8 +21,9 @@
 //! # Approach
 //!
 //! [`lower_checked_program`] first consults semantic runtime readiness for
-//! concrete non-generic structs. Nominal definitions then cross as one source
-//! inventory each.
+//! concrete non-generic structs and rejects checked Array selections until
+//! generic LIR owns a corresponding operation. Nominal definitions then cross
+//! as one source inventory each.
 //! Direct definitions retain a closed canonical type; generic structs and enums
 //! retain one binder-bearing template whose eventual runtime shape depends on
 //! the exact application selected by a reachable use.
@@ -73,14 +74,14 @@ use lace_sema::{
     ConformanceWitnessID, DeclBindingID, DeclContentID, DeclContentKind, DeclName, DeclOrigin,
     DeclRef, EnumCaseID, EnumCasePayloadSlotID, EnumDefinition, EnumID, EnvironmentModuleRole,
     FieldID, ForeignABIResult, ForeignABIValueType, ForeignFunctionID,
-    GenericConformanceRequirement, GenericParameterSignature, HIRArrayCountBase, HIRBlock,
-    HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace, HIRStatement,
-    ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment,
-    ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature, SemanticFact, SemanticQuery,
-    StoredFieldMutability, StructDefinition, StructID, StructRuntimeReadiness, StructSignature,
-    SubstitutionEnvironment, SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier,
-    TargetOperation, TargetOperationID, TargetPointerConstructorID, TypeConvertibilityWitness,
-    TypeData, TypeID,
+    GenericConformanceRequirement, GenericParameterSignature, HIRArrayCountBase, HIRArrayIndexBase,
+    HIRBlock, HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace,
+    HIRStatement, ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm,
+    NormalizationEnvironment, ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature,
+    SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition, StructID,
+    StructRuntimeReadiness, StructSignature, SubstitutionEnvironment, SubstitutionEnvironmentID,
+    SynthesizedDeclRole, TargetCarrier, TargetOperation, TargetOperationID,
+    TargetPointerConstructorID, TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -128,6 +129,11 @@ pub fn lower_checked_program(
 /// [`lace_sema::FieldID`] is still the source fact that needs a remedy;
 /// deduplicating that identity produces one diagnostic without discarding its
 /// exact annotation or unsupported leaf.
+///
+/// Executable HIR readiness is checked separately over every healthy function
+/// body. That inventory catches checked Array selections before lowering starts
+/// so a valid source construct outside the current LIR operation set becomes a
+/// source-anchored capability diagnostic, never a partial program or panic.
 ///
 fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
     let mut diagnosed_terminal_fields = HashSet::new();
@@ -211,7 +217,159 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
         }
     }
 
+    for (_, function) in program.function_definitions() {
+        diagnose_unsupported_array_indices_in_block(function.body(), &mut diagnostics);
+    }
+
     diagnostics
+}
+
+/// Finds semantically valid Array selections outside the current LIR vocabulary.
+///
+/// Readiness walks every checked function rather than only the executable
+/// closure: generic LIR publishes all healthy source definitions atomically,
+/// including implementation members and literate definition bodies. The walk
+/// mirrors HIR's source-owned tree and diagnoses each selection at its exact
+/// expression span. It deliberately remains a temporary capability boundary;
+/// semantic HIR already owns every fact needed by the next lowering increment.
+fn diagnose_unsupported_array_indices_in_block(
+    block: &HIRBlock,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for statement in block.statements() {
+        match statement {
+            HIRStatement::Expression(statement) => {
+                diagnose_unsupported_array_indices_in_expression(
+                    statement.expression(),
+                    diagnostics,
+                );
+            }
+            HIRStatement::Binding(statement) => {
+                diagnose_unsupported_array_indices_in_expression(
+                    statement.initializer(),
+                    diagnostics,
+                );
+            }
+            HIRStatement::Assignment(statement) => {
+                diagnose_unsupported_array_indices_in_expression(statement.value(), diagnostics);
+            }
+            HIRStatement::Conditional(statement) => {
+                for arm in statement.arms() {
+                    diagnose_unsupported_array_indices_in_expression(arm.condition(), diagnostics);
+                    diagnose_unsupported_array_indices_in_block(arm.body(), diagnostics);
+                }
+                if let Some(else_block) = statement.else_block() {
+                    diagnose_unsupported_array_indices_in_block(else_block, diagnostics);
+                }
+            }
+            HIRStatement::Match(statement) => {
+                diagnose_unsupported_array_indices_in_expression(
+                    statement.scrutinee(),
+                    diagnostics,
+                );
+                for arm in statement.arms() {
+                    diagnose_unsupported_array_indices_in_block(arm.body(), diagnostics);
+                }
+            }
+            HIRStatement::While(statement) => {
+                diagnose_unsupported_array_indices_in_expression(
+                    statement.condition(),
+                    diagnostics,
+                );
+                diagnose_unsupported_array_indices_in_block(statement.body(), diagnostics);
+            }
+            HIRStatement::Return(statement) => {
+                diagnose_unsupported_array_indices_in_expression(
+                    statement.expression(),
+                    diagnostics,
+                );
+            }
+            HIRStatement::ScrapReference(statement) => {
+                for body in statement.definition_bodies() {
+                    diagnose_unsupported_array_indices_in_block(body, diagnostics);
+                }
+            }
+        }
+    }
+}
+
+/// Recurses through one checked value while preserving every nested diagnostic.
+fn diagnose_unsupported_array_indices_in_expression(
+    expression: &HIRExpression,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match expression {
+        HIRExpression::Error(_)
+        | HIRExpression::Unit(_)
+        | HIRExpression::BooleanLiteral(_)
+        | HIRExpression::IntegerLiteral(_)
+        | HIRExpression::ParameterReference(_)
+        | HIRExpression::PlaceRead(_) => {}
+        HIRExpression::Coercion(coercion) => {
+            diagnose_unsupported_array_indices_in_expression(coercion.operand(), diagnostics);
+        }
+        HIRExpression::StoredFieldProjection(projection) => {
+            diagnose_unsupported_array_indices_in_expression(projection.base(), diagnostics);
+        }
+        HIRExpression::TupleElementProjection(projection) => {
+            diagnose_unsupported_array_indices_in_expression(projection.base(), diagnostics);
+        }
+        HIRExpression::Call(call) => {
+            for argument in call.arguments() {
+                diagnose_unsupported_array_indices_in_expression(argument, diagnostics);
+            }
+        }
+        HIRExpression::StructConstruction(construction) => {
+            for initializer in construction.initializers() {
+                diagnose_unsupported_array_indices_in_expression(initializer.value(), diagnostics);
+            }
+        }
+        HIRExpression::EnumCaseConstruction(construction) => {
+            for initializer in construction.initializers() {
+                diagnose_unsupported_array_indices_in_expression(initializer.value(), diagnostics);
+            }
+        }
+        HIRExpression::Tuple(tuple) => {
+            for element in tuple.elements() {
+                diagnose_unsupported_array_indices_in_expression(element, diagnostics);
+            }
+        }
+        HIRExpression::Array(array) => {
+            for element in array.elements() {
+                diagnose_unsupported_array_indices_in_expression(element, diagnostics);
+            }
+        }
+        HIRExpression::ArrayCount(count) => {
+            if let HIRArrayCountBase::Value(base) = count.base() {
+                diagnose_unsupported_array_indices_in_expression(base, diagnostics);
+            }
+        }
+        HIRExpression::ArrayIndex(index) => {
+            diagnostics.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    "generic LIR cannot yet represent fixed Array indexing",
+                    Label::new(
+                        index.span(),
+                        "this checked Array selection has no generic-LIR operation yet",
+                    ),
+                )
+                .with_note(
+                    "semantic checking accepted this operation; this is a compiler capability limitation",
+                ),
+            );
+            if let HIRArrayIndexBase::Value(base) = index.base() {
+                diagnose_unsupported_array_indices_in_expression(base, diagnostics);
+            }
+            diagnose_unsupported_array_indices_in_expression(index.index(), diagnostics);
+        }
+        HIRExpression::Match(matched) => {
+            diagnose_unsupported_array_indices_in_expression(matched.scrutinee(), diagnostics);
+            for arm in matched.arms() {
+                diagnose_unsupported_array_indices_in_expression(arm.expression(), diagnostics);
+            }
+        }
+    }
 }
 
 type RequirementKey = (DeclContentID, usize);
@@ -3025,6 +3183,9 @@ impl<'program> Lowerer<'program> {
                 HIRArrayCountBase::Value(base) => self.discover_expression(base),
                 HIRArrayCountBase::Place(place) => self.discover_place(place),
             },
+            HIRExpression::ArrayIndex(_) => {
+                unreachable!("Array indexing is rejected by generic-LIR readiness preflight")
+            }
             HIRExpression::Coercion(coercion) => {
                 self.discover_expression(coercion.operand());
                 if let TypeConvertibilityWitness::UserDefined(witness) = coercion.witness() {

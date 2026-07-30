@@ -1356,6 +1356,9 @@ impl CheckedFunctionCFGLowerer {
             HIRExpression::Tuple(tuple) => self.lower_tuple(tuple, lowerer),
             HIRExpression::Array(array) => self.lower_array(array, lowerer),
             HIRExpression::ArrayCount(count) => self.lower_array_count(count, lowerer),
+            HIRExpression::ArrayIndex(_) => {
+                unreachable!("Array indexing is rejected by generic-LIR readiness preflight")
+            }
         };
 
         let semantic_flow = lowerer.program.expression_control_flow_summary(expression);
