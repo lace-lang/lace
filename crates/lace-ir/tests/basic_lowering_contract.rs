@@ -213,7 +213,9 @@ fn returned_value(block: &lace_ir::GenericLIRBlock) -> lace_ir::GenericLIRValueI
     match block.terminator().kind() {
         GenericLIRTerminatorKind::Return(value) => *value,
         GenericLIRTerminatorKind::Branch(_)
-        | GenericLIRTerminatorKind::ConditionalBranch { .. } => {
+        | GenericLIRTerminatorKind::ConditionalBranch { .. }
+        | GenericLIRTerminatorKind::SwitchEnum { .. }
+        | GenericLIRTerminatorKind::Unreachable { .. } => {
             panic!("the straight-line source fixture should end by returning")
         }
     }

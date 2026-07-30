@@ -1,10 +1,11 @@
 //! Public contracts for payload-free enums through monomorphic LIR.
 //!
-//! Nominal enum identity and flattened case order survive each backend-neutral
-//! phase without becoming a physical tag. Generic LIR retains the complete
-//! checked definition inventory; planning and later LIRs retain only reachable
-//! closed enum instances. Direct construction has no payload operands and
-//! produces exactly its case owner's nominal type.
+//! Nominal enum identity, flattened case order, construction, and checked
+//! best-match selection survive each backend-neutral phase without becoming a
+//! physical tag. Generic lowering expands sparse HIR decisions against its
+//! compiler-private complete case inventory. Planning and later LIRs retain
+//! only reachable closed enum instances and mechanically re-home that complete
+//! logical switch.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -14,8 +15,9 @@ use lace_ir::{
     dump_lir_program, dump_monomorphic_lir, dump_monomorphization_plan, dump_type_specialized_lir,
     lower_checked_program, monomorphize_lir, plan_monomorphic_specializations,
     GenericLIRDeclarationID, GenericLIREnumDefinition, GenericLIRInstructionKind,
-    GenericLIRProgram, MonomorphicLIREnumDefinition, MonomorphicLIRInstructionKind,
-    MonomorphicLIRProgram, MonomorphicLIRType,
+    GenericLIRProgram, GenericLIRTerminatorKind, MonomorphicLIREnumDefinition,
+    MonomorphicLIRInstructionKind, MonomorphicLIRProgram, MonomorphicLIRTerminatorKind,
+    MonomorphicLIRType,
 };
 use lace_literate::DocumentCodeBlock;
 use lace_sema::{
@@ -261,29 +263,295 @@ fn planning_and_monomorphization_keep_only_reachable_enum_instances() {
 }
 
 #[test]
-fn match_readiness_is_specific_and_recursive() {
-    let checked = checked_program(
-        "enum Direction { case North; case South }\n\
-         func choose(value: Direction) -> Int32 {\n\
+fn checked_best_match_switches_group_fallback_and_join_values_and_mutable_locals() {
+    let lir = lower(
+        "enum Direction { case North; case South; case East }\n\
+         func relay(value: Int32) -> Int32 { return value }\n\
+         func assign(value: Direction, initial: Int32) -> Int32 {\n\
+             var result = initial\n\
+             match value {\n\
+             default: result = 20\n\
+             case .South: result = 10\n\
+             }\n\
+             return result\n\
+         }\n\
+         func classify(value: Direction) -> Int32 {\n\
+             return relay(match value {\n\
+             default: 2\n\
+             case .North: 1\n\
+             })\n\
+         }\n",
+    );
+    let direction = generic_enum_named(&lir, "Direction");
+
+    let assign = generic_function_named(&lir, "assign");
+    let GenericLIRTerminatorKind::SwitchEnum {
+        scrutinee,
+        case_groups,
+    } = generic_entry_block(assign).terminator().kind()
+    else {
+        panic!("the statement match should end its entry block with a logical enum switch")
+    };
+    assert_eq!(*scrutinee, assign.parameters()[0].value());
+    assert_eq!(
+        case_groups
+            .iter()
+            .map(|group| group.cases()[0].ordinal())
+            .collect::<Vec<_>>(),
+        [0, 1],
+        "switch groups are ordered by the ordinal of their first case",
+    );
+    assert_eq!(
+        case_groups
+            .iter()
+            .find(|group| group.cases().iter().any(|case| case.ordinal() == 1))
+            .expect("South has one switch group")
+            .destination()
+            .target(),
+        block_named(assign, "match.0.arm.1").id(),
+        "the later exact case remains better than the earlier fallback",
+    );
+    assert_eq!(
+        case_groups
+            .iter()
+            .find(|group| group.cases().iter().any(|case| case.ordinal() == 0))
+            .expect("fallback cases have one switch group")
+            .destination()
+            .target(),
+        block_named(assign, "match.0.arm.0").id(),
+    );
+    assert_eq!(
+        case_groups
+            .iter()
+            .find(|group| group.cases().iter().any(|case| case.ordinal() == 0))
+            .expect("fallback cases have one switch group")
+            .cases()
+            .iter()
+            .map(|case| case.ordinal())
+            .collect::<Vec<_>>(),
+        [0, 2],
+        "interleaved fallback cases share one canonical group and source arm body",
+    );
+    let statement_join = block_named(assign, "match.0.join");
+    assert_eq!(
+        statement_join.parameters().len(),
+        1,
+        "different outer mutable-local versions receive one typed join parameter",
+    );
+    assert_eq!(
+        assign
+            .blocks()
+            .iter()
+            .filter(|block| {
+                matches!(
+                    block.terminator().kind(),
+                    GenericLIRTerminatorKind::Branch(destination)
+                        if destination.target() == statement_join.id()
+                )
+            })
+            .count(),
+        2,
+        "the join has one predecessor per continuing body, not per enum case",
+    );
+
+    let classify = generic_function_named(&lir, "classify");
+    let expression_switch = classify
+        .blocks()
+        .iter()
+        .find_map(|block| match block.terminator().kind() {
+            GenericLIRTerminatorKind::SwitchEnum { case_groups, .. } => Some(case_groups),
+            _ => None,
+        })
+        .expect("the nested match expression should lower to one switch");
+    assert_eq!(
+        expression_switch
+            .iter()
+            .find(|group| group.cases().len() == 2)
+            .expect("the expression fallback groups two cases")
+            .destination()
+            .target(),
+        block_named(classify, "match.0.arm.0").id(),
+        "the expression fallback is lowered once",
+    );
+    let expression_join = block_named(classify, "match.0.join");
+    assert_eq!(
+        expression_join.parameters().len(),
+        1,
+        "a continuing match expression joins its one result value",
+    );
+    assert!(
+        expression_join
+            .instructions()
+            .iter()
+            .any(|instruction| matches!(
+                instruction.kind(),
+                GenericLIRInstructionKind::Call { .. }
+            )),
+        "the enclosing call continues from the match-expression result join",
+    );
+
+    let dump = dump_lir_program(&lir);
+    assert!(dump.contains("switch_enum %0"));
+    assert!(dump.contains("case Direction.North ->"));
+    assert!(dump.contains("case Direction.South | Direction.East ->"));
+    assert!(!dump.contains("default ->"));
+    assert_eq!(direction.cases().len(), 3);
+}
+
+#[test]
+fn logical_switches_are_rehomed_by_planning_and_both_specialized_lirs() {
+    let first_lir = lower(
+        "enum Direction { case North; case South; case East }\n\
+         func classify(value: Direction) -> Int32 {\n\
              return match value {\n\
-                 case .North: 1\n\
-                 case .South: 2\n\
+             default: 2\n\
+             case .North: 1\n\
              }\n\
          }\n",
     );
-    let error =
-        lower_checked_program(&checked).expect_err("match control flow remains beyond generic LIR");
+    let second_lir = lower(
+        "enum Direction { case North; case South; case East }\n\
+         func classify(value: Direction) -> Int32 {\n\
+             return match value {\n\
+             default: 2\n\
+             case .North: 1\n\
+             }\n\
+         }\n",
+    );
+    let first_plan = plan_monomorphic_specializations(&first_lir)
+        .expect("logical enum switches should close during planning");
+    let second_plan = plan_monomorphic_specializations(&second_lir)
+        .expect("repeated logical enum switches should also close");
 
-    assert_eq!(error.diagnostics().len(), 1);
+    let first_plan_dump = dump_monomorphization_plan(&first_lir, &first_plan);
+    assert!(first_plan_dump.contains("switch %0 -> Direction@enum<0>"));
+    assert!(first_plan_dump.contains("case North"));
+    assert!(first_plan_dump.contains("case South | East"));
     assert_eq!(
-        error.diagnostics()[0].message(),
-        "generic LIR does not lower enum matches yet",
+        first_plan_dump,
+        dump_monomorphization_plan(&second_lir, &second_plan),
+    );
+
+    let specialized_dump = dump_type_specialized_lir(&first_lir, &first_plan);
+    assert!(specialized_dump.contains("switch_enum %0"));
+    assert!(specialized_dump.contains("case Direction@enum<0>.North ->"));
+    assert!(specialized_dump.contains("case Direction@enum<0>.South | Direction@enum<0>.East ->"));
+
+    let monomorphic = monomorphize_lir(&first_lir)
+        .expect("logical enum switches should reach sealed monomorphic LIR");
+    let direction = monomorphic_enum_named(&monomorphic, "Direction");
+    let classify = monomorphic_function_named(&monomorphic, "classify");
+    let switch = classify
+        .blocks()
+        .iter()
+        .find_map(|block| match block.terminator().kind() {
+            MonomorphicLIRTerminatorKind::SwitchEnum { case_groups, .. } => Some(case_groups),
+            _ => None,
+        })
+        .expect("the sealed function should retain one logical enum switch");
+    assert_eq!(
+        switch
+            .iter()
+            .flat_map(|group| group.cases())
+            .copied()
+            .collect::<Vec<_>>(),
+        direction
+            .cases()
+            .iter()
+            .map(|case| case.id())
+            .collect::<Vec<_>>(),
+        "sealing re-homes the complete case inventory under the monomorphic enum owner",
+    );
+    assert_eq!(
+        dump_monomorphic_lir(&monomorphic),
+        dump_monomorphic_lir(
+            &monomorphize_lir(&second_lir)
+                .expect("repeated switch monomorphization should remain deterministic")
+        ),
     );
 }
 
 #[test]
-fn match_readiness_includes_implementation_member_bodies() {
-    let checked = checked_program(
+fn empty_enum_matches_end_without_fabricating_an_arm_or_result_value() {
+    let lir = lower(
+        "enum Empty {}\n\
+         func absent() -> Empty { return absent() }\n\
+         func impossible() -> Int32 { return match absent() {} }\n\
+         func conditional() -> Int32 {\n\
+             if match absent() {} { return 1 }\n\
+         }\n\
+         func looping() -> Int32 {\n\
+             while match absent() {} {}\n\
+         }\n\
+         func take(value: Int32) -> Int32 { return value }\n\
+         func argument() -> Int32 { return take(match absent() {}) }\n",
+    );
+    let impossible = generic_function_named(&lir, "impossible");
+    assert_eq!(impossible.blocks().len(), 1);
+    assert_eq!(
+        generic_entry_block(impossible).instructions().len(),
+        1,
+        "the scrutinee call is evaluated exactly once",
+    );
+    assert!(matches!(
+        generic_entry_block(impossible).instructions()[0].kind(),
+        GenericLIRInstructionKind::Call { .. }
+    ));
+    assert!(matches!(
+        generic_entry_block(impossible).terminator().kind(),
+        GenericLIRTerminatorKind::Unreachable { .. }
+    ));
+    assert!(
+        !dump_lir_program(&lir).contains("match.0.arm"),
+        "an empty exhaustive match creates no arm or join block",
+    );
+    let conditional = generic_function_named(&lir, "conditional");
+    assert_eq!(
+        conditional.blocks().len(),
+        1,
+        "a diverging condition allocates no arm, fallback, or join",
+    );
+    assert!(matches!(
+        generic_entry_block(conditional).terminator().kind(),
+        GenericLIRTerminatorKind::Unreachable { .. }
+    ));
+    let looping = generic_function_named(&lir, "looping");
+    assert_eq!(
+        looping.blocks().len(),
+        2,
+        "a diverging loop condition keeps its header but allocates no body or exit",
+    );
+    assert!(looping.blocks().iter().all(|block| {
+        !matches!(
+            block.display_name(),
+            Some(name) if name.ends_with(".body") || name.ends_with(".exit")
+        )
+    }));
+    let argument = generic_function_named(&lir, "argument");
+    assert_eq!(
+        generic_entry_block(argument).instructions().len(),
+        1,
+        "a diverging argument suppresses its enclosing call",
+    );
+    assert!(matches!(
+        generic_entry_block(argument).terminator().kind(),
+        GenericLIRTerminatorKind::Unreachable { .. }
+    ));
+
+    let monomorphic =
+        monomorphize_lir(&lir).expect("logical noncontinuation should survive monomorphization");
+    let impossible = monomorphic_function_named(&monomorphic, "impossible");
+    assert_eq!(impossible.blocks().len(), 1);
+    assert!(matches!(
+        monomorphic_entry_block(impossible).terminator().kind(),
+        MonomorphicLIRTerminatorKind::Unreachable { .. }
+    ));
+    assert!(dump_monomorphic_lir(&monomorphic).contains("    unreachable"));
+}
+
+#[test]
+fn implementation_member_matches_lower_through_the_same_logical_switch() {
+    let lir = lower(
         "enum Direction { case North; case South }\n\
          implement Direction {\n\
              func classify(this) -> Int32 {\n\
@@ -294,14 +562,11 @@ fn match_readiness_includes_implementation_member_bodies() {
              }\n\
          }\n",
     );
-    let error = lower_checked_program(&checked)
-        .expect_err("an implementation member match must not escape generic-LIR readiness");
-
-    assert_eq!(error.diagnostics().len(), 1);
-    assert_eq!(
-        error.diagnostics()[0].message(),
-        "generic LIR does not lower enum matches yet",
-    );
+    let classify = generic_function_named(&lir, "classify");
+    assert!(classify.blocks().iter().any(|block| matches!(
+        block.terminator().kind(),
+        GenericLIRTerminatorKind::SwitchEnum { case_groups, .. } if case_groups.len() == 2
+    )));
 }
 
 fn generic_enum_named<'program>(
@@ -322,6 +587,35 @@ fn generic_function_named<'program>(
         .iter()
         .find(|function| declaration_name(lir, function.declaration()) == name)
         .unwrap_or_else(|| panic!("generic LIR should contain function `{name}`"))
+}
+
+fn block_named<'function>(
+    function: &'function lace_ir::GenericLIRFunction,
+    display_name: &str,
+) -> &'function lace_ir::GenericLIRBlock {
+    function
+        .blocks()
+        .iter()
+        .find(|block| block.display_name() == Some(display_name))
+        .unwrap_or_else(|| panic!("expected one generic-LIR block displayed as `{display_name}`"))
+}
+
+fn generic_entry_block(function: &lace_ir::GenericLIRFunction) -> &lace_ir::GenericLIRBlock {
+    function
+        .blocks()
+        .iter()
+        .find(|block| block.id() == function.entry_block_id())
+        .expect("a published generic-LIR function resolves its entry block")
+}
+
+fn monomorphic_entry_block(
+    function: &lace_ir::MonomorphicLIRFunction,
+) -> &lace_ir::MonomorphicLIRBlock {
+    function
+        .blocks()
+        .iter()
+        .find(|block| block.id() == function.entry_block_id())
+        .expect("a sealed monomorphic function resolves its entry block")
 }
 
 fn declaration_name(lir: &GenericLIRProgram, declaration: GenericLIRDeclarationID) -> &str {

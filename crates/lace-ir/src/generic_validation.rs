@@ -26,7 +26,7 @@ use crate::{
     GenericLIRBinderID, GenericLIRBlock, GenericLIRBlockID, GenericLIRBranchDestination,
     GenericLIRBuiltinType, GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic,
     GenericLIRCompileTimeTermID, GenericLIRCompileTimeTermKind, GenericLIRCompileTimeTermType,
-    GenericLIRConcreteValue, GenericLIRDeclarationID, GenericLIRDeclarationKind,
+    GenericLIRConcreteValue, GenericLIRDeclarationID, GenericLIRDeclarationKind, GenericLIREnumID,
     GenericLIRFunction, GenericLIRFunctionReference, GenericLIRGenericID, GenericLIRInstruction,
     GenericLIRInstructionKind, GenericLIRProgram, GenericLIRStructFieldInitializer,
     GenericLIRStructID, GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
@@ -182,7 +182,7 @@ impl<'program> FunctionValidator<'program> {
         );
 
         for block in self.function.blocks() {
-            for destination in get_branch_destinations(block.terminator().kind()) {
+            visit_branch_destinations(block.terminator().kind(), |destination| {
                 let target = destination.target();
                 assert_eq!(
                     target.function(),
@@ -193,8 +193,10 @@ impl<'program> FunctionValidator<'program> {
                     .predecessors
                     .get_mut(&target)
                     .expect("a generic LIR branch target resolves in its enclosing function");
-                predecessors.push(block.id());
-            }
+                if !predecessors.contains(&block.id()) {
+                    predecessors.push(block.id());
+                }
+            });
         }
     }
 
@@ -229,6 +231,14 @@ impl<'program> FunctionValidator<'program> {
                     "a conditional branch has distinct true and false destinations"
                 );
             }
+            if let GenericLIRTerminatorKind::SwitchEnum { case_groups, .. } =
+                block.terminator().kind()
+            {
+                assert!(
+                    !case_groups.is_empty(),
+                    "a logical enum switch contains at least one case group"
+                );
+            }
         }
     }
 
@@ -253,6 +263,80 @@ impl<'program> FunctionValidator<'program> {
                     );
                     self.validate_branch_destination(true_destination);
                     self.validate_branch_destination(false_destination);
+                }
+                GenericLIRTerminatorKind::SwitchEnum {
+                    scrutinee,
+                    case_groups,
+                } => {
+                    let scrutinee_type = self.get_definition(*scrutinee).type_;
+                    let enumeration = self.enum_for_runtime_type(scrutinee_type);
+                    let definition = self
+                        .program
+                        .enum_definition(enumeration)
+                        .expect("a switch scrutinee names one local enum definition");
+                    let mut seen_cases = HashSet::new();
+                    let mut seen_targets = HashSet::new();
+                    let mut previous_group_ordinal = None;
+                    for group in case_groups {
+                        assert!(
+                            !group.cases().is_empty(),
+                            "an enum switch case group is nonempty"
+                        );
+                        let first_ordinal = group.cases()[0].ordinal();
+                        assert!(
+                            previous_group_ordinal.is_none_or(|ordinal| ordinal < first_ordinal),
+                            "enum switch groups retain canonical first-case order"
+                        );
+                        previous_group_ordinal = Some(first_ordinal);
+                        assert!(
+                            seen_targets.insert(group.destination().target()),
+                            "each enum switch group selects a distinct CFG edge"
+                        );
+                        let mut previous_ordinal = None;
+                        for case in group.cases() {
+                            assert_eq!(
+                                case.enumeration(),
+                                enumeration,
+                                "every switch case belongs to the scrutinee's exact enum"
+                            );
+                            self.program
+                                .enum_case(*case)
+                                .expect("every switch case resolves in its enum definition");
+                            assert!(
+                                previous_ordinal.is_none_or(|ordinal| ordinal < case.ordinal()),
+                                "cases inside one switch group retain canonical ordinal order"
+                            );
+                            assert!(
+                                seen_cases.insert(*case),
+                                "enum switch case groups are pairwise disjoint"
+                            );
+                            previous_ordinal = Some(case.ordinal());
+                        }
+                        self.validate_branch_destination(group.destination());
+                    }
+                    assert_eq!(
+                        seen_cases.len(),
+                        definition.cases().len(),
+                        "an enum switch covers every case exactly once"
+                    );
+                    for case in definition.cases() {
+                        assert!(
+                            seen_cases.contains(&case.id()),
+                            "an enum switch exhausts the complete private case inventory"
+                        );
+                    }
+                }
+                GenericLIRTerminatorKind::Unreachable { source } => {
+                    let source_type = self.get_definition(*source).type_;
+                    let enumeration = self.enum_for_runtime_type(source_type);
+                    let definition = self
+                        .program
+                        .enum_definition(enumeration)
+                        .expect("an unreachable source names one local enum definition");
+                    assert!(
+                        definition.cases().is_empty(),
+                        "an unreachable terminator consumes a statically uninhabited enum value"
+                    );
                 }
             }
         }
@@ -290,10 +374,9 @@ impl<'program> FunctionValidator<'program> {
                 .blocks
                 .get(&block_id)
                 .expect("reachable block IDs were resolved before traversal");
-            pending.extend(
-                get_branch_destinations(block.terminator().kind())
-                    .map(GenericLIRBranchDestination::target),
-            );
+            visit_branch_destinations(block.terminator().kind(), |destination| {
+                pending.push(destination.target())
+            });
         }
         assert_eq!(
             reachable.len(),
@@ -1006,6 +1089,18 @@ impl<'program> FunctionValidator<'program> {
                 self.validate_branch_argument_uses(true_destination, use_location);
                 self.validate_branch_argument_uses(false_destination, use_location);
             }
+            GenericLIRTerminatorKind::SwitchEnum {
+                scrutinee,
+                case_groups,
+            } => {
+                self.require_available_value(*scrutinee, use_location);
+                for group in case_groups {
+                    self.validate_branch_argument_uses(group.destination(), use_location);
+                }
+            }
+            GenericLIRTerminatorKind::Unreachable { source } => {
+                self.require_available_value(*source, use_location);
+            }
         }
     }
 
@@ -1104,6 +1199,16 @@ impl<'program> FunctionValidator<'program> {
         self.type_shape_under(type_, &SubstitutionMap::default())
     }
 
+    /// Resolves the exact nominal enum denoted by one instantiated runtime type.
+    fn enum_for_runtime_type(&self, type_: GenericLIRType) -> GenericLIREnumID {
+        let RuntimeType(TermShape::Concrete(ConcreteShape::NominalEnumType(enumeration))) =
+            self.type_shape(type_)
+        else {
+            panic!("a logical enum control-flow operand has a nominal enum type")
+        };
+        enumeration
+    }
+
     fn type_shape_under(
         &self,
         type_: GenericLIRType,
@@ -1159,19 +1264,27 @@ impl ValueUseLocation {
 }
 
 /// Iterates over every outgoing edge without allocating a temporary vector.
-fn get_branch_destinations(
+fn visit_branch_destinations(
     terminator: &GenericLIRTerminatorKind,
-) -> impl Iterator<Item = &GenericLIRBranchDestination> {
-    let destinations = match terminator {
-        GenericLIRTerminatorKind::Return(_) => [None, None],
-        GenericLIRTerminatorKind::Branch(destination) => [Some(destination), None],
+    mut visit: impl FnMut(&GenericLIRBranchDestination),
+) {
+    match terminator {
+        GenericLIRTerminatorKind::Return(_) | GenericLIRTerminatorKind::Unreachable { .. } => {}
+        GenericLIRTerminatorKind::Branch(destination) => visit(destination),
         GenericLIRTerminatorKind::ConditionalBranch {
             true_destination,
             false_destination,
             ..
-        } => [Some(true_destination), Some(false_destination)],
-    };
-    destinations.into_iter().flatten()
+        } => {
+            visit(true_destination);
+            visit(false_destination);
+        }
+        GenericLIRTerminatorKind::SwitchEnum { case_groups, .. } => {
+            for group in case_groups {
+                visit(group.destination());
+            }
+        }
+    }
 }
 
 /// The complete runtime signature of one already-selected callable occurrence.
@@ -1512,6 +1625,8 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
 
 #[cfg(test)]
 mod cfg_contract;
+#[cfg(test)]
+mod enum_switch_contract;
 
 #[cfg(test)]
 mod external_call_contract;

@@ -9,7 +9,10 @@
 //! template/environment pairs, normalizes the compile-time facts that make up
 //! their keys, and records exact call edges. Closing runtime types also reserves
 //! exact nominal instances. Payload-free enum instances retain their complete
-//! case set without choosing a tag representation. A separate worklist closes
+//! case set without choosing a tag representation. A reachable logical switch
+//! closes its scrutinee type, exact nominal instance, and source case groups so
+//! later materialization can rehome every case without repeating type
+//! interpretation. A separate worklist closes
 //! struct instances' ordered stored fields and transitively discovers every
 //! contained nominal type, without copying unused generic-LIR definitions.
 //! Generic nominal applications reconstruct their source telescope from the
@@ -55,13 +58,13 @@ use crate::{
     GenericLIRCompileTimeTermType, GenericLIRConcreteValue, GenericLIRConformanceRequirementID,
     GenericLIRConformanceWitnessID, GenericLIRDeclarationID, GenericLIRDeclarationKind,
     GenericLIREnumCaseID, GenericLIREnumID, GenericLIREvidence, GenericLIRFieldID,
-    GenericLIRForeignFunctionDeclarationID, GenericLIRFunctionID, GenericLIRGenericID,
-    GenericLIRImplementationID, GenericLIRInstructionKind, GenericLIRKernelIntrinsic,
-    GenericLIRProgram, GenericLIRProtocolConstructorID,
+    GenericLIRForeignFunctionDeclarationID, GenericLIRFunction, GenericLIRFunctionID,
+    GenericLIRGenericID, GenericLIRImplementationID, GenericLIRInstructionKind,
+    GenericLIRKernelIntrinsic, GenericLIRProgram, GenericLIRProtocolConstructorID,
     GenericLIRRequirementImplementationReference, GenericLIRStructID,
     GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
-    GenericLIRTargetOperationDeclarationID, GenericLIRType, GenericLIRValueID, LIRCallableEffects,
-    LIRForeignSymbolContract, MonomorphizationPlanningError,
+    GenericLIRTargetOperationDeclarationID, GenericLIRTerminatorKind, GenericLIRType,
+    GenericLIRValueID, LIRCallableEffects, LIRForeignSymbolContract, MonomorphizationPlanningError,
 };
 
 static NEXT_MONOMORPHIZATION_PLAN_ID: AtomicU64 = AtomicU64::new(1);
@@ -456,6 +459,7 @@ pub(crate) struct PlannedBlockClosure {
     pub(crate) source_block: GenericLIRBlockID,
     pub(crate) parameters: Vec<PlannedBlockParameterClosure>,
     pub(crate) instructions: Vec<PlannedInstructionClosure>,
+    pub(crate) terminator: PlannedTerminatorClosure,
 }
 
 /// The closed type of one source block parameter.
@@ -479,11 +483,74 @@ pub(crate) struct PlannedInstructionClosure {
     pub(crate) enum_case_construction: Option<PlannedEnumCaseConstruction>,
 }
 
+/// Resolves the planned closed type aligned with one exact source SSA value.
+fn planned_value_type(
+    function: &GenericLIRFunction,
+    closure: &PlannedFunctionClosure,
+    value: GenericLIRValueID,
+) -> CanonicalSpecializationTermID {
+    assert_eq!(
+        value.function(),
+        function.id(),
+        "a planned value lookup stays within its source function"
+    );
+    if let Some((_, type_)) = function
+        .parameters()
+        .iter()
+        .zip(&closure.parameter_types)
+        .find(|(parameter, _)| parameter.value() == value)
+    {
+        return *type_;
+    }
+    for (block, closed_block) in function.blocks().iter().zip(&closure.blocks) {
+        if let Some((_, closed)) = block
+            .parameters()
+            .iter()
+            .zip(&closed_block.parameters)
+            .find(|(parameter, _)| parameter.value() == value)
+        {
+            return closed.type_;
+        }
+        if let Some((_, closed)) = block
+            .instructions()
+            .iter()
+            .zip(&closed_block.instructions)
+            .find(|(instruction, _)| instruction.result() == value)
+        {
+            return closed.result_type;
+        }
+    }
+    panic!("every planned switch value has one aligned closed definition")
+}
+
 /// Exact nominal meaning retained for one payload-free case construction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PlannedEnumCaseConstruction {
     pub(crate) enumeration: PlannedEnumInstanceID,
     pub(crate) case: GenericLIREnumCaseID,
+}
+
+/// Planner-closed meaning aligned with one exact generic-LIR terminator.
+///
+/// Ordinary transfers need no type-level evidence after their function values
+/// are closed. A logical enum switch additionally retains the planned nominal
+/// instance and its complete source cases so specialization cannot re-home
+/// case ordinals under an unrelated equal-shaped enum.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PlannedTerminatorClosure {
+    Return,
+    Branch,
+    ConditionalBranch,
+    SwitchEnum(PlannedEnumSwitchClosure),
+    Unreachable,
+}
+
+/// Exact nominal meaning retained for one complete logical enum switch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PlannedEnumSwitchClosure {
+    pub(crate) source_scrutinee: GenericLIRValueID,
+    pub(crate) enumeration: PlannedEnumInstanceID,
+    pub(crate) case_groups: Vec<Vec<GenericLIREnumCaseID>>,
 }
 
 /// Exact nominal meaning retained for one reachable aggregate instruction.
@@ -2040,10 +2107,50 @@ impl<'program> Planner<'program> {
                     enum_case_construction,
                 });
             }
+            let terminator = match block.terminator().kind() {
+                GenericLIRTerminatorKind::Return(_) => PlannedTerminatorClosure::Return,
+                GenericLIRTerminatorKind::Branch(_) => PlannedTerminatorClosure::Branch,
+                GenericLIRTerminatorKind::ConditionalBranch { .. } => {
+                    PlannedTerminatorClosure::ConditionalBranch
+                }
+                GenericLIRTerminatorKind::SwitchEnum {
+                    scrutinee,
+                    case_groups,
+                } => {
+                    let scrutinee_type = self.close_runtime_type(
+                        Self::source_value_type(function, *scrutinee).term(),
+                        &context,
+                        block.terminator().source_span().or(declaration_span),
+                    )?;
+                    let source = case_groups
+                        .first()
+                        .and_then(|group| group.cases().first())
+                        .expect("a validated enum switch retains one logical case")
+                        .enumeration();
+                    let enumeration = self.reserve_enum_instance(source, scrutinee_type);
+                    PlannedTerminatorClosure::SwitchEnum(PlannedEnumSwitchClosure {
+                        source_scrutinee: *scrutinee,
+                        enumeration,
+                        case_groups: case_groups
+                            .iter()
+                            .map(|group| group.cases().to_vec())
+                            .collect(),
+                    })
+                }
+                GenericLIRTerminatorKind::Unreachable { source } => {
+                    self.close_runtime_type(
+                        Self::source_value_type(function, *source).term(),
+                        &context,
+                        block.terminator().source_span().or(declaration_span),
+                    )?;
+                    PlannedTerminatorClosure::Unreachable
+                }
+            };
             closed_blocks.push(PlannedBlockClosure {
                 source_block: block.id(),
                 parameters: closed_parameters,
                 instructions: closed_instructions,
+                terminator,
             });
         }
         self.instances[instance_id.index].closure = Some(PlannedFunctionClosure {
@@ -3023,6 +3130,52 @@ impl MonomorphizationPlan {
                         self.term(source_term)
                             .expect("a planned runtime value retains a plan-owned source term");
                     }
+                }
+                match (source.terminator().kind(), &closed.terminator) {
+                    (GenericLIRTerminatorKind::Return(_), PlannedTerminatorClosure::Return)
+                    | (GenericLIRTerminatorKind::Branch(_), PlannedTerminatorClosure::Branch)
+                    | (
+                        GenericLIRTerminatorKind::ConditionalBranch { .. },
+                        PlannedTerminatorClosure::ConditionalBranch,
+                    )
+                    | (
+                        GenericLIRTerminatorKind::Unreachable { .. },
+                        PlannedTerminatorClosure::Unreachable,
+                    ) => {}
+                    (
+                        GenericLIRTerminatorKind::SwitchEnum {
+                            scrutinee,
+                            case_groups,
+                        },
+                        PlannedTerminatorClosure::SwitchEnum(planned),
+                    ) => {
+                        assert_eq!(planned.source_scrutinee, *scrutinee);
+                        assert_eq!(
+                            planned.case_groups,
+                            case_groups
+                                .iter()
+                                .map(|group| group.cases().to_vec())
+                                .collect::<Vec<_>>(),
+                            "a planned enum switch retains its exact complete case partition",
+                        );
+                        let enumeration = self
+                            .enum_instance(planned.enumeration)
+                            .expect("a planned switch names one enum instance");
+                        let source_enum = case_groups
+                            .first()
+                            .and_then(|group| group.cases().first())
+                            .expect("a source switch retains one case")
+                            .enumeration();
+                        assert_eq!(enumeration.key().source(), source_enum);
+                        assert_eq!(
+                            enumeration.key().type_(),
+                            planned_value_type(function, closure, *scrutinee),
+                            "a planned switch enum closes its exact scrutinee type",
+                        );
+                    }
+                    _ => panic!(
+                        "each planned terminator closure matches its exact generic-LIR source kind"
+                    ),
                 }
             }
         }

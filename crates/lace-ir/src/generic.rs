@@ -48,6 +48,10 @@
 //! Nominal payload-free enums likewise retain complete ordered cases under an
 //! owner-qualified identity. Case construction names that exact logical
 //! identity without selecting a tag value, width, or storage representation.
+//! Exhaustive selection is an explicit logical switch whose case groups form a
+//! complete disjoint partition of that definition. Empty nominal enums instead
+//! support an evidence-bearing unreachable terminator, so lowering never
+//! fabricates a value or destination for an impossible path.
 //!
 //! Program assembly is crate-private. Consumers receive immutable handles and
 //! resolve them through [`GenericLIRProgram`], which makes ownership checks a
@@ -3813,6 +3817,55 @@ pub enum GenericLIRTerminatorKind {
         true_destination: GenericLIRBranchDestination,
         false_destination: GenericLIRBranchDestination,
     },
+    /// Selects one destination from a complete closed enum case inventory.
+    ///
+    /// Every group is nonempty, targets a distinct edge, and retains cases in
+    /// canonical definition order. Groups are ordered by the ascending ordinal
+    /// of their first case; their flattened cases need not be globally ordered.
+    /// The groups together cover each case once, so one wildcard/default body
+    /// appears as one group and one edge.
+    SwitchEnum {
+        /// The already-evaluated nominal enum value being selected.
+        scrutinee: GenericLIRValueID,
+        /// A complete disjoint partition of cases by selected destination.
+        case_groups: Vec<GenericLIREnumSwitchCaseGroup>,
+    },
+    /// Ends an untargeted path after producing an uninhabited logical value.
+    ///
+    /// `source` is available at this terminator and has a statically
+    /// uninhabited type. The terminator consumes no physical representation,
+    /// produces no replacement value, and has no successor.
+    Unreachable { source: GenericLIRValueID },
+}
+
+/// One nonempty set of logical enum cases selecting the same control-flow edge.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenericLIREnumSwitchCaseGroup {
+    pub(crate) cases: Vec<GenericLIREnumCaseID>,
+    pub(crate) destination: GenericLIRBranchDestination,
+}
+
+impl GenericLIREnumSwitchCaseGroup {
+    pub(crate) fn new(
+        cases: Vec<GenericLIREnumCaseID>,
+        destination: GenericLIRBranchDestination,
+    ) -> Self {
+        assert!(
+            !cases.is_empty(),
+            "an enum-switch case group selects at least one logical case"
+        );
+        Self { cases, destination }
+    }
+
+    /// Returns owner-qualified cases in canonical enum-definition order.
+    pub fn cases(&self) -> &[GenericLIREnumCaseID] {
+        &self.cases
+    }
+
+    /// Returns the edge selected when the scrutinee contains this case.
+    pub fn destination(&self) -> &GenericLIRBranchDestination {
+        &self.destination
+    }
 }
 
 /// One control-flow edge and the ordered SSA arguments it supplies.

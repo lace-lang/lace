@@ -424,7 +424,9 @@ fn returned_value(terminator: &GenericLIRTerminatorKind) -> GenericLIRValueID {
     match terminator {
         GenericLIRTerminatorKind::Return(value) => *value,
         GenericLIRTerminatorKind::Branch(_)
-        | GenericLIRTerminatorKind::ConditionalBranch { .. } => {
+        | GenericLIRTerminatorKind::ConditionalBranch { .. }
+        | GenericLIRTerminatorKind::SwitchEnum { .. }
+        | GenericLIRTerminatorKind::Unreachable { .. } => {
             panic!("the straight-line call fixture should end by returning")
         }
     }

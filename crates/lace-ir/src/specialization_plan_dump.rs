@@ -13,7 +13,7 @@ use crate::{
     CanonicalSpecializationTermKind, CanonicalSpecializationValue,
     CanonicalSpecializationWitnessID, GenericLIRBindingName, GenericLIRDeclarationID,
     GenericLIRFunctionID, GenericLIRGenericID, GenericLIRProgram, MonomorphizationPlan,
-    PlannedCallable, PlannedExternalCallable,
+    PlannedCallable, PlannedExternalCallable, PlannedTerminatorClosure,
 };
 
 /// Renders a stable, human-readable view of one specialization plan.
@@ -148,6 +148,36 @@ pub fn dump_monomorphization_plan(
                     case.name(),
                 )
                 .expect("writing to a string cannot fail");
+            }
+            let PlannedTerminatorClosure::SwitchEnum(switch) = &block.terminator else {
+                continue;
+            };
+            let enumeration = plan
+                .enum_instance(switch.enumeration)
+                .expect("a rendered enum switch belongs to the plan");
+            let source = program
+                .enum_definition(enumeration.key().source())
+                .expect("a rendered planned switch enum belongs to the source program");
+            writeln!(
+                output,
+                "  switch %{} -> {}@enum<{}>",
+                switch.source_scrutinee.index(),
+                declaration_name(program, source.declaration()),
+                enumeration.id().index(),
+            )
+            .expect("writing to a string cannot fail");
+            for cases in &switch.case_groups {
+                let cases = cases
+                    .iter()
+                    .map(|case| {
+                        source
+                            .case(*case)
+                            .expect("a rendered switch retains exact source case identity")
+                            .name()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                writeln!(output, "    case {cases}").expect("writing to a string cannot fail");
             }
         }
     }

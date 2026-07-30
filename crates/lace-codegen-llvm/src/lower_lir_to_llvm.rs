@@ -1231,6 +1231,15 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 state.record_edge(predecessor, true_destination);
                 state.record_edge(predecessor, false_destination);
             }
+            MonomorphicLIRTerminatorKind::SwitchEnum { .. } => {
+                unreachable!("LLVM enum readiness rejects logical enum switches")
+            }
+            MonomorphicLIRTerminatorKind::Unreachable { .. } => {
+                expect_llvm_builder_result(
+                    "unreachable terminator",
+                    self.builder.build_unreachable(),
+                );
+            }
         }
     }
 
@@ -1318,6 +1327,7 @@ fn terminator_successor_at(
 ) -> Option<MonomorphicLIRBlockID> {
     match (terminator, position) {
         (MonomorphicLIRTerminatorKind::Return(_), _) => None,
+        (MonomorphicLIRTerminatorKind::Unreachable { .. }, _) => None,
         (MonomorphicLIRTerminatorKind::Branch(destination), 0) => Some(destination.target()),
         (MonomorphicLIRTerminatorKind::Branch(_), _) => None,
         (
@@ -1333,6 +1343,9 @@ fn terminator_successor_at(
             1,
         ) => Some(false_destination.target()),
         (MonomorphicLIRTerminatorKind::ConditionalBranch { .. }, _) => None,
+        (MonomorphicLIRTerminatorKind::SwitchEnum { case_groups, .. }, position) => case_groups
+            .get(position)
+            .map(|group| group.destination().target()),
     }
 }
 

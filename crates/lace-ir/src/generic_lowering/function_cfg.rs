@@ -18,20 +18,19 @@
 //! unterminated block or writing a second terminator an immediate invariant
 //! failure before the builder's sealing backstop.
 //!
-//! A conditional first allocates its complete outer skeleton in deterministic
-//! source-role order: the first arm body, each later condition and arm body, an
-//! optional else body, and finally a join only when checked HIR says a normal
-//! continuation exists. The leading condition remains in the incoming block.
-//! Preallocation gives every forward edge a stable target before nested arm CFGs
-//! allocate their own blocks. Every arm starts from the same forked current-value
-//! environment. Continuing predecessors remain pending until all paths have
-//! lowered, when differing outer-local versions become typed join parameters in
-//! stable local-identity order. Equal versions continue directly, terminating
-//! paths contribute nothing, and branch-local versions escape to neither
-//! siblings nor the continuation. Straight-line assignment captures the old
-//! root aggregate, lets its right-hand side read the unchanged environment,
-//! and rebuilds any nominal-field or structural-tuple path from the leaf upward
-//! before replacing only that root entry.
+//! A conditional evaluates each condition before allocating the successors it
+//! can reach. Only a continuing condition receives arm and fallback blocks, and
+//! a join exists only when checked HIR says normal continuation is possible.
+//! This progressive allocation prevents a diverging expression from leaving
+//! dead synthetic blocks behind. Every arm starts from the same forked
+//! current-value environment. Continuing predecessors remain pending until all
+//! paths have lowered, when differing outer-local versions become typed join
+//! parameters in stable local-identity order. Equal versions continue directly,
+//! terminating paths contribute nothing, and branch-local versions escape to
+//! neither siblings nor the continuation. Straight-line assignment captures
+//! the old root aggregate, lets its right-hand side read the unchanged
+//! environment, and rebuilds any nominal-field or structural-tuple path from
+//! the leaf upward before replacing only that root entry.
 //!
 //! A binding lowers its initializer once before applying the checked receiver
 //! shape. Named leaves publish the value presented to them, tuple nodes emit
@@ -39,13 +38,22 @@
 //! leaves emit nothing. This recursive walk preserves source-order local
 //! identity without introducing storage or repeating initializer evaluation.
 //!
-//! A loop allocates a distinct header, body, and exit before lowering nested
-//! content. Assignments in its complete checked body identify which outer
-//! locals need header parameters. The preheader supplies their old versions,
-//! the condition reads the parameterized header environment, and a continuing
-//! body supplies its final versions on the backedge. The false exit republishes
-//! the header environment, preserving the zero-iteration path without lowering
-//! source locals through memory.
+//! A loop allocates its typed header before evaluating the condition, then
+//! allocates body and exit only if that expression continues. Assignments in
+//! its complete checked body identify which outer locals need header
+//! parameters. The preheader supplies their old versions, the condition reads
+//! the parameterized header environment, and a continuing body supplies its
+//! final versions on the backedge. The false exit republishes the header
+//! environment, preserving the zero-iteration path without lowering source
+//! locals through memory.
+//!
+//! A checked enum match evaluates its scrutinee exactly once, expands the sparse
+//! best-match decision against the semantic definition's complete private case
+//! inventory, and emits one logical switch group per selected source arm.
+//! Statement and expression forms share the same join construction, with outer
+//! mutable locals followed by the optional expression result. An empty enum
+//! terminates with the scrutinee as uninhabited evidence and creates no arm,
+//! join, or fabricated result.
 //!
 //! # Expression translation
 //!
@@ -65,19 +73,20 @@ use lace_sema::{
     CheckedTypeTerm, DeclContentKind, DeclRef, HIRAssignmentStatement, HIRBindingPattern,
     HIRBindingStatement, HIRBlock, HIRBooleanLiteralExpression, HIRCallAuthorization,
     HIRCoercionExpression, HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression,
-    HIRFunctionCompletion, HIRIntegerLiteralExpression, HIRLocalBinding,
-    HIRParameterReferenceExpression, HIRPlace, HIRPlaceProjection, HIRPlaceReadExpression,
-    HIRStatement, HIRTupleElementProjectionExpression, HIRTupleExpression, HIRUnitExpression,
-    LocalBindingID, NormalizationEnvironment, TypeConvertibilityWitness,
+    HIRFunctionCompletion, HIRIntegerLiteralExpression, HIRLocalBinding, HIRMatchDecisionPlan,
+    HIRMatchExpression, HIRMatchStatement, HIRParameterReferenceExpression, HIRPlace,
+    HIRPlaceProjection, HIRPlaceReadExpression, HIRStatement, HIRTupleElementProjectionExpression,
+    HIRTupleExpression, HIRUnitExpression, LocalBindingID, NormalizationEnvironment,
+    TypeConvertibilityWitness,
 };
 use lace_source::Span;
 
 use crate::generic_cfg_builder::{GenericLIRCFGConstructionError, GenericLIRFunctionBuilder};
 use crate::{
     GenericLIRBlockID, GenericLIRBranchDestination, GenericLIRCallableReference,
-    GenericLIRFunction, GenericLIRFunctionID, GenericLIRInstructionKind,
-    GenericLIRStructFieldInitializer, GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
-    LIRCallAuthorization,
+    GenericLIREnumSwitchCaseGroup, GenericLIRFunction, GenericLIRFunctionID,
+    GenericLIRInstructionKind, GenericLIRStructFieldInitializer, GenericLIRTerminatorKind,
+    GenericLIRType, GenericLIRValueID, LIRCallAuthorization,
 };
 
 use super::Lowerer;
@@ -146,28 +155,17 @@ impl CurrentLocalValues {
     }
 }
 
-/// Stable blocks allocated for one source conditional before its bodies lower.
-///
-/// The incoming active block is `condition_blocks[0]`; later entries are the
-/// false-path blocks for source `else if` conditions. Arm and condition vectors
-/// therefore have equal length and matching source indices.
-struct ConditionalSkeleton {
-    condition_blocks: Vec<GenericLIRBlockID>,
-    arm_blocks: Vec<GenericLIRBlockID>,
-    else_block: Option<GenericLIRBlockID>,
-    join_block: Option<GenericLIRBlockID>,
-}
-
 /// One normally continuing path withheld until its join signature is known.
 ///
 /// A pending predecessor owns its final block, its exact post-body local
 /// versions, and the terminator that will eventually target the join. Deferral
 /// preserves the CFG builder's one-shot terminator contract while allowing a
 /// no-else false edge to receive arguments discovered only after arm lowering.
-struct PendingConditionalPredecessor {
+struct PendingJoinPredecessor {
     block: GenericLIRBlockID,
     source_span: Span,
     local_values: CurrentLocalValues,
+    result: Option<GenericLIRValueID>,
     terminator: PendingJoinTerminator,
 }
 
@@ -180,6 +178,18 @@ enum PendingJoinTerminator {
         condition: GenericLIRValueID,
         true_target: GenericLIRBlockID,
     },
+}
+
+/// Result of translating one checked expression at the active program point.
+///
+/// `Continues` carries the one SSA value available to an enclosing operation.
+/// `DoesNotContinue` means lowering already consumed the insertion point with
+/// the expression's untargeted exit, so no caller may fabricate an operand or
+/// emit later source work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LoweredExpression {
+    Continues(GenericLIRValueID),
+    DoesNotContinue,
 }
 
 /// Lowers one checked function body into an explicit generic-LIR CFG.
@@ -201,6 +211,7 @@ pub(super) struct CheckedFunctionCFGLowerer {
     local_values: CurrentLocalValues,
     published_local_ids: HashSet<LocalBindingID>,
     next_conditional_ordinal: usize,
+    next_match_ordinal: usize,
     next_while_ordinal: usize,
     active_loop_frames: ActiveLoopLoweringFrames,
 }
@@ -231,6 +242,7 @@ impl CheckedFunctionCFGLowerer {
             local_values: CurrentLocalValues::default(),
             published_local_ids: HashSet::new(),
             next_conditional_ordinal: 0,
+            next_match_ordinal: 0,
             next_while_ordinal: 0,
             active_loop_frames: ActiveLoopLoweringFrames::default(),
         }
@@ -304,9 +316,7 @@ impl CheckedFunctionCFGLowerer {
             HIRStatement::Binding(binding) => self.lower_binding(binding, lowerer),
             HIRStatement::Assignment(assignment) => self.lower_assignment(assignment, lowerer),
             HIRStatement::Conditional(conditional) => self.lower_conditional(conditional, lowerer),
-            HIRStatement::Match(_) => {
-                unreachable!("enum matches stop at generic-LIR readiness preflight")
-            }
+            HIRStatement::Match(matched) => self.lower_match_statement(matched, lowerer),
             HIRStatement::While(loop_statement) => self.lower_while(loop_statement, lowerer),
             HIRStatement::Return(returned) => self.lower_return(
                 returned.target(),
@@ -339,46 +349,60 @@ impl CheckedFunctionCFGLowerer {
         conditional: &HIRConditionalStatement,
         lowerer: &mut Lowerer<'_>,
     ) {
+        assert!(
+            !conditional.arms().is_empty(),
+            "checked conditional HIR retains its leading condition-bearing arm"
+        );
+        let ordinal = self.next_conditional_ordinal;
+        self.next_conditional_ordinal += 1;
         let outer_local_values = self.local_values.fork();
-        let skeleton = self.allocate_conditional_skeleton(conditional);
         let mut pending_predecessors = Vec::new();
+        let mut condition_path_reaches_next_arm = true;
 
         for (arm_index, arm) in conditional.arms().iter().enumerate() {
-            if arm_index > 0 {
-                self.activate_block(skeleton.condition_blocks[arm_index]);
+            if !condition_path_reaches_next_arm {
+                break;
             }
             self.local_values.reset_to(&outer_local_values);
-            let condition = self.lower_expression(arm.condition(), lowerer);
-            let false_target = skeleton
-                .condition_blocks
-                .get(arm_index + 1)
-                .copied()
-                .or(skeleton.else_block)
-                .or(skeleton.join_block)
-                .expect("a final conditional false path reaches an else body or join");
-            let true_target = skeleton.arm_blocks[arm_index];
-            assert_ne!(
-                true_target, false_target,
-                "a source conditional has distinct true and false destinations"
+            let LoweredExpression::Continues(condition) =
+                self.lower_expression(arm.condition(), lowerer)
+            else {
+                condition_path_reaches_next_arm = false;
+                continue;
+            };
+            let true_target = self.function_builder.create_block(
+                Some(format!("conditional.{ordinal}.arm.{arm_index}")),
+                Some(arm.body().span()),
             );
-            let final_false_edge_joins =
-                skeleton.else_block.is_none() && arm_index + 1 == conditional.arms().len();
+            let next_condition = conditional.arms().get(arm_index + 1).map(|next| {
+                self.function_builder.create_block(
+                    Some(format!("conditional.{ordinal}.condition.{}", arm_index + 1)),
+                    Some(next.condition().span()),
+                )
+            });
+            let else_target = (next_condition.is_none() && conditional.else_block().is_some())
+                .then(|| {
+                    self.function_builder.create_block(
+                        Some(format!("conditional.{ordinal}.else")),
+                        conditional.else_block().map(HIRBlock::span),
+                    )
+                });
+            let final_false_edge_joins = next_condition.is_none() && else_target.is_none();
             if final_false_edge_joins {
-                assert_eq!(
-                    Some(false_target),
-                    skeleton.join_block,
-                    "the final false edge of a no-else conditional reaches its join"
-                );
-                pending_predecessors.push(PendingConditionalPredecessor {
+                pending_predecessors.push(PendingJoinPredecessor {
                     block: self.suspend_active_block(),
                     source_span: arm.condition().span(),
                     local_values: outer_local_values.fork(),
+                    result: None,
                     terminator: PendingJoinTerminator::NoElseCondition {
                         condition,
                         true_target,
                     },
                 });
             } else {
+                let false_target = next_condition
+                    .or(else_target)
+                    .expect("a non-final condition retains one false-path block");
                 self.terminate_active(
                     Some(arm.condition().span()),
                     GenericLIRTerminatorKind::ConditionalBranch {
@@ -393,10 +417,11 @@ impl CheckedFunctionCFGLowerer {
             self.local_values.reset_to(&outer_local_values);
             self.lower_block(arm.body(), lowerer);
             if arm.body().control_flow_summary().has_normal_continuation() {
-                pending_predecessors.push(PendingConditionalPredecessor {
+                pending_predecessors.push(PendingJoinPredecessor {
                     block: self.suspend_active_block(),
                     source_span: arm.body().span(),
                     local_values: self.local_values.fork(),
+                    result: None,
                     terminator: PendingJoinTerminator::Branch,
                 });
             }
@@ -404,18 +429,29 @@ impl CheckedFunctionCFGLowerer {
                 self.active_block.is_none(),
                 "an arm either terminates itself or branches to the conditional join"
             );
+
+            if let Some(next_condition) = next_condition {
+                self.activate_block(next_condition);
+            } else if let Some(else_target) = else_target {
+                self.activate_block(else_target);
+                condition_path_reaches_next_arm = false;
+            } else {
+                condition_path_reaches_next_arm = false;
+            }
         }
 
-        if let (Some(else_body), Some(else_block)) = (conditional.else_block(), skeleton.else_block)
+        if let Some(else_body) = conditional
+            .else_block()
+            .filter(|_| self.active_block.is_some())
         {
-            self.activate_block(else_block);
             self.local_values.reset_to(&outer_local_values);
             self.lower_block(else_body, lowerer);
             if else_body.control_flow_summary().has_normal_continuation() {
-                pending_predecessors.push(PendingConditionalPredecessor {
+                pending_predecessors.push(PendingJoinPredecessor {
                     block: self.suspend_active_block(),
                     source_span: else_body.span(),
                     local_values: self.local_values.fork(),
+                    result: None,
                     terminator: PendingJoinTerminator::Branch,
                 });
             }
@@ -425,13 +461,22 @@ impl CheckedFunctionCFGLowerer {
             );
         }
 
-        if let Some(join) = skeleton.join_block {
-            self.finish_conditional_join(
+        if conditional.control_flow_summary().has_normal_continuation() {
+            let join = self.function_builder.create_block(
+                Some(format!("conditional.{ordinal}.join")),
+                Some(conditional.span()),
+            );
+            let joined_result = self.finish_join(
                 join,
                 conditional.span(),
                 outer_local_values,
                 pending_predecessors,
+                None,
                 lowerer,
+            );
+            assert!(
+                joined_result.is_none(),
+                "a statement conditional join produces no expression result"
             );
             self.activate_block(join);
         } else {
@@ -443,25 +488,247 @@ impl CheckedFunctionCFGLowerer {
         }
     }
 
+    /// Lowers one checked statement match through its complete logical cases.
+    ///
+    /// The semantic plan selects source arms sparsely because hidden case
+    /// identities cannot cross a use-site visibility boundary. Generic
+    /// lowering may consult the compiler-private definition: it expands every
+    /// exact case in canonical order, grouping every case selected by one
+    /// fallback arm under its single body destination.
+    fn lower_match_statement(&mut self, matched: &HIRMatchStatement, lowerer: &mut Lowerer<'_>) {
+        let outer_local_values = self.local_values.fork();
+        let LoweredExpression::Continues(scrutinee) =
+            self.lower_expression(matched.scrutinee(), lowerer)
+        else {
+            assert!(
+                !matched.control_flow_summary().has_normal_continuation(),
+                "a noncontinuing match scrutinee leaves no statement successor"
+            );
+            return;
+        };
+        assert!(
+            !matched.arms().is_empty(),
+            "an inhabited exhaustive match selects at least one source arm"
+        );
+
+        let ordinal = self.next_match_ordinal;
+        self.next_match_ordinal += 1;
+        let arm_blocks = matched
+            .arms()
+            .iter()
+            .map(|arm| {
+                self.function_builder.create_block(
+                    Some(format!("match.{ordinal}.arm.{}", arm.index().index())),
+                    Some(arm.span()),
+                )
+            })
+            .collect::<Vec<_>>();
+        let case_groups = self.expand_match_decision(matched.decision(), &arm_blocks, lowerer);
+        self.terminate_active(
+            Some(matched.span()),
+            GenericLIRTerminatorKind::SwitchEnum {
+                scrutinee,
+                case_groups,
+            },
+        );
+
+        let mut pending_predecessors = Vec::new();
+        for arm in matched.arms() {
+            self.local_values.reset_to(&outer_local_values);
+            self.activate_block(arm_blocks[arm.index().index()]);
+            self.lower_block(arm.body(), lowerer);
+            if arm.body().control_flow_summary().has_normal_continuation() {
+                pending_predecessors.push(PendingJoinPredecessor {
+                    block: self.suspend_active_block(),
+                    source_span: arm.body().span(),
+                    local_values: self.local_values.fork(),
+                    result: None,
+                    terminator: PendingJoinTerminator::Branch,
+                });
+            }
+            assert!(
+                self.active_block.is_none(),
+                "a match arm either terminates itself or awaits the statement join"
+            );
+        }
+
+        if matched.control_flow_summary().has_normal_continuation() {
+            let join = self
+                .function_builder
+                .create_block(Some(format!("match.{ordinal}.join")), Some(matched.span()));
+            let joined_result = self.finish_join(
+                join,
+                matched.span(),
+                outer_local_values,
+                pending_predecessors,
+                None,
+                lowerer,
+            );
+            assert!(
+                joined_result.is_none(),
+                "a statement match join produces no expression result"
+            );
+            self.activate_block(join);
+        } else {
+            assert!(
+                pending_predecessors.is_empty(),
+                "a noncontinuing match has no pending arm predecessor"
+            );
+            self.local_values = outer_local_values;
+        }
+    }
+
+    /// Lowers one checked value match and joins only continuing arm results.
+    ///
+    /// A result block parameter forms the SSA dominance boundary between
+    /// mutually exclusive arms and the enclosing expression. Diverging arms
+    /// contribute no edge and no sentinel value; when every arm diverges the
+    /// expression returns `DoesNotContinue` without allocating a join.
+    fn lower_match_expression(
+        &mut self,
+        matched: &HIRMatchExpression,
+        lowerer: &mut Lowerer<'_>,
+    ) -> LoweredExpression {
+        let outer_local_values = self.local_values.fork();
+        let LoweredExpression::Continues(scrutinee) =
+            self.lower_expression(matched.scrutinee(), lowerer)
+        else {
+            return LoweredExpression::DoesNotContinue;
+        };
+        assert!(
+            !matched.arms().is_empty(),
+            "an inhabited exhaustive match expression selects at least one source arm"
+        );
+
+        let ordinal = self.next_match_ordinal;
+        self.next_match_ordinal += 1;
+        let arm_blocks = matched
+            .arms()
+            .iter()
+            .map(|arm| {
+                self.function_builder.create_block(
+                    Some(format!("match.{ordinal}.arm.{}", arm.index().index())),
+                    Some(arm.span()),
+                )
+            })
+            .collect::<Vec<_>>();
+        let case_groups = self.expand_match_decision(matched.decision(), &arm_blocks, lowerer);
+        self.terminate_active(
+            Some(matched.span()),
+            GenericLIRTerminatorKind::SwitchEnum {
+                scrutinee,
+                case_groups,
+            },
+        );
+
+        let mut pending_predecessors = Vec::new();
+        for arm in matched.arms() {
+            self.local_values.reset_to(&outer_local_values);
+            self.activate_block(arm_blocks[arm.index().index()]);
+            if let LoweredExpression::Continues(result) =
+                self.lower_expression(arm.expression(), lowerer)
+            {
+                pending_predecessors.push(PendingJoinPredecessor {
+                    block: self.suspend_active_block(),
+                    source_span: arm.span(),
+                    local_values: self.local_values.fork(),
+                    result: Some(result),
+                    terminator: PendingJoinTerminator::Branch,
+                });
+            }
+            assert!(
+                self.active_block.is_none(),
+                "a value arm either terminates itself or awaits the result join"
+            );
+        }
+
+        if pending_predecessors.is_empty() {
+            self.local_values = outer_local_values;
+            return LoweredExpression::DoesNotContinue;
+        }
+
+        let join = self
+            .function_builder
+            .create_block(Some(format!("match.{ordinal}.join")), Some(matched.span()));
+        let result = self
+            .finish_join(
+                join,
+                matched.span(),
+                outer_local_values,
+                pending_predecessors,
+                Some(matched.checked_type()),
+                lowerer,
+            )
+            .expect("a match-expression join publishes one result parameter");
+        self.activate_block(join);
+        LoweredExpression::Continues(result)
+    }
+
+    /// Expands one visibility-safe decision over the complete private enum.
+    fn expand_match_decision(
+        &self,
+        decision: &HIRMatchDecisionPlan,
+        arm_blocks: &[GenericLIRBlockID],
+        lowerer: &mut Lowerer<'_>,
+    ) -> Vec<GenericLIREnumSwitchCaseGroup> {
+        let definition = lowerer
+            .program
+            .enums()
+            .definition(decision.enum_id())
+            .expect("a checked match decision retains its complete local enum");
+        assert!(
+            !definition.cases().is_empty(),
+            "an empty enum scrutinee cannot continue to a logical switch"
+        );
+        let mut cases_by_arm = vec![Vec::new(); arm_blocks.len()];
+        for case in definition.cases() {
+            let selected = decision
+                .selected_arm(case.id())
+                .expect("an exhaustive checked plan selects every complete enum case");
+            cases_by_arm
+                .get_mut(selected.index())
+                .expect("a checked match decision selects one source arm block")
+                .push(lowerer.lower_enum_case(case.id()));
+        }
+
+        let mut groups = cases_by_arm
+            .into_iter()
+            .zip(arm_blocks)
+            .map(|(cases, target)| {
+                GenericLIREnumSwitchCaseGroup::new(cases, empty_destination(*target))
+            })
+            .collect::<Vec<_>>();
+        groups.sort_by_key(|group| {
+            group
+                .cases()
+                .first()
+                .expect("every checked source arm is selected by at least one case")
+                .ordinal()
+        });
+        groups
+    }
+
     /// Completes pending edges and publishes the exact post-join local view.
     ///
-    /// Only identities visible before the conditional participate. A version
-    /// shared by every continuing predecessor already dominates the join and
-    /// is reused. A differing version receives one block parameter, allocated
-    /// in stable [`LocalBindingID`] order; every predecessor supplies arguments
-    /// in that same order. With one continuing predecessor all versions are
-    /// necessarily direct, so lowering does not manufacture redundant phis.
-    fn finish_conditional_join(
+    /// Only identities visible before the joined construct participate. A
+    /// version shared by every continuing predecessor already dominates the
+    /// join and is reused. A differing version receives one block parameter,
+    /// allocated in stable [`LocalBindingID`] order; every predecessor supplies
+    /// arguments in that same order. With one continuing predecessor all
+    /// versions are necessarily direct, so lowering does not manufacture
+    /// redundant phis.
+    fn finish_join(
         &mut self,
         join: GenericLIRBlockID,
         join_span: Span,
         outer_local_values: CurrentLocalValues,
-        pending_predecessors: Vec<PendingConditionalPredecessor>,
+        pending_predecessors: Vec<PendingJoinPredecessor>,
+        result_type: Option<CheckedTypeTerm>,
         lowerer: &mut Lowerer<'_>,
-    ) {
+    ) -> Option<GenericLIRValueID> {
         assert!(
             !pending_predecessors.is_empty(),
-            "a checked conditional join has at least one continuing predecessor"
+            "a checked structured join has at least one continuing predecessor"
         );
 
         let mut continuation_values = outer_local_values.fork();
@@ -474,14 +741,14 @@ impl CheckedFunctionCFGLowerer {
             );
             let outer = outer_local_values
                 .get(binding)
-                .expect("a listed outer identity retains its pre-conditional version");
+                .expect("a listed outer identity retains its pre-join version");
             let first = pending_predecessors[0]
                 .local_values
                 .get(binding)
                 .expect("a continuing path retains every outer local identity");
             assert_eq!(
                 first.stored_type, outer.stored_type,
-                "an outer local preserves its canonical stored type across a conditional"
+                "an outer local preserves its canonical stored type across a structured join"
             );
             for predecessor in &pending_predecessors[1..] {
                 let candidate = predecessor
@@ -514,12 +781,25 @@ impl CheckedFunctionCFGLowerer {
             let previous = continuation_values.insert(binding, joined);
             assert!(
                 previous.is_some(),
-                "joining replaces one value for each pre-conditional local"
+                "joining replaces one value for each pre-join local"
             );
         }
 
+        let joined_result = result_type.map(|result_type| {
+            assert!(
+                pending_predecessors
+                    .iter()
+                    .all(|predecessor| predecessor.result.is_some()),
+                "every continuing value-producing path supplies its expression result"
+            );
+            let type_ = lowerer.lower_checked_type(result_type, &self.normalization);
+            self.function_builder
+                .append_block_parameter(join, type_, Some(join_span))
+                .expect("the joined expression result precedes continuation instructions")
+        });
+
         for predecessor in pending_predecessors {
-            let arguments = merged_bindings
+            let mut arguments = merged_bindings
                 .iter()
                 .map(|binding| {
                     predecessor
@@ -528,7 +808,19 @@ impl CheckedFunctionCFGLowerer {
                         .expect("every merged outer local reaches each continuing predecessor")
                         .value
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            if joined_result.is_some() {
+                arguments.push(
+                    predecessor
+                        .result
+                        .expect("a value-producing join predecessor retains its result"),
+                );
+            } else {
+                assert!(
+                    predecessor.result.is_none(),
+                    "a statement-only join predecessor carries no expression result"
+                );
+            }
             let destination = GenericLIRBranchDestination::new(join, arguments);
             let terminator = match predecessor.terminator {
                 PendingJoinTerminator::Branch => GenericLIRTerminatorKind::Branch(destination),
@@ -543,67 +835,11 @@ impl CheckedFunctionCFGLowerer {
             };
             self.function_builder
                 .terminate_block(predecessor.block, Some(predecessor.source_span), terminator)
-                .expect("each pending conditional predecessor receives one terminator");
+                .expect("each pending join predecessor receives one terminator");
         }
 
         self.local_values = continuation_values;
-    }
-
-    /// Allocates one conditional's outer blocks before lowering nested bodies.
-    fn allocate_conditional_skeleton(
-        &mut self,
-        conditional: &HIRConditionalStatement,
-    ) -> ConditionalSkeleton {
-        assert!(
-            !conditional.arms().is_empty(),
-            "checked conditional HIR retains its leading condition-bearing arm"
-        );
-        let ordinal = self.next_conditional_ordinal;
-        self.next_conditional_ordinal += 1;
-        let mut condition_blocks = vec![self.active_block()];
-        let mut arm_blocks = Vec::with_capacity(conditional.arms().len());
-
-        arm_blocks.push(self.function_builder.create_block(
-            Some(format!("conditional.{ordinal}.arm.0")),
-            Some(conditional.arms()[0].body().span()),
-        ));
-        for arm_index in 1..conditional.arms().len() {
-            let arm = &conditional.arms()[arm_index];
-            condition_blocks.push(self.function_builder.create_block(
-                Some(format!("conditional.{ordinal}.condition.{arm_index}")),
-                Some(arm.condition().span()),
-            ));
-            arm_blocks.push(self.function_builder.create_block(
-                Some(format!("conditional.{ordinal}.arm.{arm_index}")),
-                Some(arm.body().span()),
-            ));
-        }
-        let else_block = conditional.else_block().map(|body| {
-            self.function_builder.create_block(
-                Some(format!("conditional.{ordinal}.else")),
-                Some(body.span()),
-            )
-        });
-        let join_block = conditional
-            .control_flow_summary()
-            .has_normal_continuation()
-            .then(|| {
-                self.function_builder.create_block(
-                    Some(format!("conditional.{ordinal}.join")),
-                    Some(conditional.span()),
-                )
-            });
-        assert!(
-            else_block.is_some() || join_block.is_some(),
-            "a checked final false path has an else body or normal continuation"
-        );
-
-        ConditionalSkeleton {
-            condition_blocks,
-            arm_blocks,
-            else_block,
-            join_block,
-        }
+        joined_result
     }
 
     /// Evaluates one initializer and then applies its checked receiver shape.
@@ -613,7 +849,10 @@ impl CheckedFunctionCFGLowerer {
     /// nor runtime payload.
     fn lower_binding(&mut self, statement: &HIRBindingStatement, lowerer: &mut Lowerer<'_>) {
         let initializer = statement.initializer();
-        let value = self.lower_expression(initializer, lowerer);
+        let LoweredExpression::Continues(value) = self.lower_expression(initializer, lowerer)
+        else {
+            return;
+        };
         self.lower_binding_pattern(
             statement.pattern(),
             value,
@@ -705,7 +944,10 @@ impl CheckedFunctionCFGLowerer {
                 self.capture_projected_aggregates(previous.value, place.projections(), lowerer)
             }
         };
-        let value = self.lower_expression(statement.value(), lowerer);
+        let LoweredExpression::Continues(value) = self.lower_expression(statement.value(), lowerer)
+        else {
+            return;
+        };
         assert!(
             self.active_block.is_some(),
             "a value-producing assignment right-hand side retains a continuation"
@@ -851,7 +1093,9 @@ impl CheckedFunctionCFGLowerer {
             target, self.semantic_exit_target,
             "a checked return targets its enclosing function exit"
         );
-        let value = self.lower_expression(expression, lowerer);
+        let LoweredExpression::Continues(value) = self.lower_expression(expression, lowerer) else {
+            return;
+        };
         self.terminate_active(Some(span), GenericLIRTerminatorKind::Return(value));
     }
 
@@ -866,15 +1110,23 @@ impl CheckedFunctionCFGLowerer {
         &mut self,
         expression: &HIRExpression,
         lowerer: &mut Lowerer<'_>,
-    ) -> GenericLIRValueID {
-        match expression {
+    ) -> LoweredExpression {
+        let lowered = match expression {
             HIRExpression::Error(_) => panic!("error HIR cannot enter generic LIR"),
-            HIRExpression::Unit(unit) => self.lower_unit(unit, lowerer),
-            HIRExpression::BooleanLiteral(literal) => self.lower_boolean(literal, lowerer),
-            HIRExpression::IntegerLiteral(literal) => self.lower_integer(literal, lowerer),
-            HIRExpression::PlaceRead(read) => self.lower_place_read(read, lowerer),
+            HIRExpression::Unit(unit) => {
+                LoweredExpression::Continues(self.lower_unit(unit, lowerer))
+            }
+            HIRExpression::BooleanLiteral(literal) => {
+                LoweredExpression::Continues(self.lower_boolean(literal, lowerer))
+            }
+            HIRExpression::IntegerLiteral(literal) => {
+                LoweredExpression::Continues(self.lower_integer(literal, lowerer))
+            }
+            HIRExpression::PlaceRead(read) => {
+                LoweredExpression::Continues(self.lower_place_read(read, lowerer))
+            }
             HIRExpression::ParameterReference(reference) => {
-                self.lower_parameter(reference, lowerer)
+                LoweredExpression::Continues(self.lower_parameter(reference, lowerer))
             }
             HIRExpression::Coercion(coercion) => self.lower_coercion(coercion, lowerer),
             HIRExpression::Call(call) => {
@@ -888,68 +1140,94 @@ impl CheckedFunctionCFGLowerer {
                     call.evidence_arguments(),
                     "HIR call evidence equals its selected substitution-frame evidence"
                 );
-                let arguments = call
-                    .arguments()
-                    .iter()
-                    .map(|argument| self.lower_expression(argument, lowerer))
-                    .collect();
-                self.emit_call(
+                let mut arguments = Vec::with_capacity(call.arguments().len());
+                for argument in call.arguments() {
+                    let LoweredExpression::Continues(argument) =
+                        self.lower_expression(argument, lowerer)
+                    else {
+                        return LoweredExpression::DoesNotContinue;
+                    };
+                    arguments.push(argument);
+                }
+                LoweredExpression::Continues(self.emit_call(
                     lowerer.lower_callable(call.callee()),
                     arguments,
                     lower_call_authorization(call.authorization()),
                     call.checked_type(),
                     call.span(),
                     lowerer,
-                )
+                ))
             }
             HIRExpression::StructConstruction(construction) => {
-                let initializers = construction
-                    .initializers()
-                    .iter()
-                    .map(|initializer| GenericLIRStructFieldInitializer {
+                let mut initializers = Vec::with_capacity(construction.initializers().len());
+                for initializer in construction.initializers() {
+                    let LoweredExpression::Continues(value) =
+                        self.lower_expression(initializer.value(), lowerer)
+                    else {
+                        return LoweredExpression::DoesNotContinue;
+                    };
+                    initializers.push(GenericLIRStructFieldInitializer {
                         field: lowerer.lower_struct_field(initializer.field()),
-                        value: self.lower_expression(initializer.value(), lowerer),
-                    })
-                    .collect();
+                        value,
+                    });
+                }
                 let result_type =
                     lowerer.lower_checked_type(construction.checked_type(), &self.normalization);
                 let structure = lowerer.ensure_struct(construction.constructor().owner());
-                self.emit_instruction(
+                LoweredExpression::Continues(self.emit_instruction(
                     result_type,
                     Some(construction.span()),
                     GenericLIRInstructionKind::ConstructStruct {
                         structure,
                         initializers,
                     },
-                )
+                ))
             }
             HIRExpression::EnumCaseConstruction(construction) => {
                 let result_type =
                     lowerer.lower_checked_type(construction.checked_type(), &self.normalization);
                 let case = lowerer.lower_enum_case(construction.case());
-                self.emit_instruction(
+                LoweredExpression::Continues(self.emit_instruction(
                     result_type,
                     Some(construction.span()),
                     GenericLIRInstructionKind::ConstructEnumCase { case },
-                )
+                ))
             }
-            HIRExpression::Match(_) => {
-                unreachable!("enum matches stop at generic-LIR readiness preflight")
-            }
+            HIRExpression::Match(matched) => self.lower_match_expression(matched, lowerer),
             HIRExpression::StoredFieldProjection(projection) => {
-                let base = self.lower_expression(projection.base(), lowerer);
-                self.emit_stored_field_projection(
+                let LoweredExpression::Continues(base) =
+                    self.lower_expression(projection.base(), lowerer)
+                else {
+                    return LoweredExpression::DoesNotContinue;
+                };
+                LoweredExpression::Continues(self.emit_stored_field_projection(
                     base,
                     projection.field(),
                     projection.checked_type(),
                     projection.span(),
                     lowerer,
-                )
+                ))
             }
             HIRExpression::TupleElementProjection(projection) => {
                 self.lower_tuple_element_projection(projection, lowerer)
             }
             HIRExpression::Tuple(tuple) => self.lower_tuple(tuple, lowerer),
+        };
+
+        let semantic_flow = lowerer.program.expression_control_flow_summary(expression);
+        match (lowered, semantic_flow.has_normal_continuation()) {
+            (LoweredExpression::Continues(value), true) => LoweredExpression::Continues(value),
+            (LoweredExpression::Continues(source), false) => {
+                self.terminate_active(
+                    Some(expression.span()),
+                    GenericLIRTerminatorKind::Unreachable { source },
+                );
+                LoweredExpression::DoesNotContinue
+            }
+            (LoweredExpression::DoesNotContinue, false) => LoweredExpression::DoesNotContinue,
+            (LoweredExpression::DoesNotContinue, true) => {
+                panic!("generic expression lowering preserves checked normal continuation")
+            }
         }
     }
 
@@ -963,18 +1241,21 @@ impl CheckedFunctionCFGLowerer {
         &mut self,
         tuple: &HIRTupleExpression,
         lowerer: &mut Lowerer<'_>,
-    ) -> GenericLIRValueID {
-        let elements = tuple
-            .elements()
-            .iter()
-            .map(|element| self.lower_expression(element, lowerer))
-            .collect();
+    ) -> LoweredExpression {
+        let mut elements = Vec::with_capacity(tuple.elements().len());
+        for element in tuple.elements() {
+            let LoweredExpression::Continues(element) = self.lower_expression(element, lowerer)
+            else {
+                return LoweredExpression::DoesNotContinue;
+            };
+            elements.push(element);
+        }
         let result_type = lowerer.lower_checked_type(tuple.checked_type(), &self.normalization);
-        self.emit_instruction(
+        LoweredExpression::Continues(self.emit_instruction(
             result_type,
             Some(tuple.span()),
             GenericLIRInstructionKind::ConstructTuple { elements },
-        )
+        ))
     }
 
     /// Lowers an already-selected ordinal after evaluating its tuple base once.
@@ -982,15 +1263,18 @@ impl CheckedFunctionCFGLowerer {
         &mut self,
         projection: &HIRTupleElementProjectionExpression,
         lowerer: &mut Lowerer<'_>,
-    ) -> GenericLIRValueID {
-        let base = self.lower_expression(projection.base(), lowerer);
-        self.emit_tuple_element_projection(
+    ) -> LoweredExpression {
+        let LoweredExpression::Continues(base) = self.lower_expression(projection.base(), lowerer)
+        else {
+            return LoweredExpression::DoesNotContinue;
+        };
+        LoweredExpression::Continues(self.emit_tuple_element_projection(
             base,
             projection.ordinal(),
             projection.checked_type(),
             projection.span(),
             lowerer,
-        )
+        ))
     }
 
     /// Emits one pure ordinal read from an already-lowered tuple value.
@@ -1254,21 +1538,25 @@ impl CheckedFunctionCFGLowerer {
         &mut self,
         coercion: &HIRCoercionExpression,
         lowerer: &mut Lowerer<'_>,
-    ) -> GenericLIRValueID {
+    ) -> LoweredExpression {
         match coercion.witness() {
             TypeConvertibilityWitness::Identity(_) | TypeConvertibilityWitness::TrueSubtype(_) => {
                 self.lower_expression(coercion.operand(), lowerer)
             }
             TypeConvertibilityWitness::UserDefined(witness) => {
-                let operand = self.lower_expression(coercion.operand(), lowerer);
-                self.emit_call(
+                let LoweredExpression::Continues(operand) =
+                    self.lower_expression(coercion.operand(), lowerer)
+                else {
+                    return LoweredExpression::DoesNotContinue;
+                };
+                LoweredExpression::Continues(self.emit_call(
                     lowerer.lower_callable(witness.requirement_implementation().implementation()),
                     vec![operand],
                     LIRCallAuthorization::Unmarked,
                     witness.destination_type(),
                     coercion.span(),
                     lowerer,
-                )
+                ))
             }
         }
     }

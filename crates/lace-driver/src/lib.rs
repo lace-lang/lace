@@ -5574,21 +5574,26 @@ mod tests {
             assert!(hir.contains(expected), "missing `{expected}` in:\n{hir}");
         }
 
-        let lir_failure =
+        let lir_result =
             compile_source_files_for_hosted_test(vec![enum_path.clone()], EmitKind::LIR)
-                .expect_err("checked enum matches should stop at generic-LIR readiness");
+                .expect("checked enum matches should lower through generic LIR");
         fs::remove_file(&enum_path).unwrap();
-        let CompileError::LowerGenericLIR { source, .. } = lir_failure.error() else {
-            panic!("enum HIR should reach the explicit generic-LIR capability boundary");
-        };
+        let lir = lir_result
+            .lir_dump()
+            .expect("LIR emission retains its generic program dump");
         assert_eq!(
-            source.diagnostics().len(),
-            4,
-            "only the four enum matches should remain beyond generic LIR",
+            lir.matches("switch_enum %0").count(),
+            2,
+            "the inhabited statement and expression each lower one logical switch",
         );
-        assert!(source.diagnostics().iter().all(|diagnostic| {
-            diagnostic.message() == "generic LIR does not lower enum matches yet"
-        }));
+        assert_eq!(
+            lir.matches("unreachable %0").count(),
+            2,
+            "both empty-enum matches terminate without fabricating values",
+        );
+        assert!(lir.contains("case Direction.North"));
+        assert!(lir.contains("case Direction.South"));
+        assert!(lir.contains("case Direction.East"));
 
         let cases = [
             (

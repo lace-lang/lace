@@ -716,6 +716,42 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     format_destination(false_destination)
                 ));
             }
+            GenericLIRTerminatorKind::SwitchEnum {
+                scrutinee,
+                case_groups,
+            } => {
+                self.line(format_args!("switch_enum {}", value_name(*scrutinee)));
+                self.indented(|dumper| {
+                    for group in case_groups {
+                        let cases = group
+                            .cases()
+                            .iter()
+                            .map(|case| {
+                                let definition = dumper
+                                    .program
+                                    .enum_definition(case.enumeration())
+                                    .expect("a rendered switch case retains its enum definition");
+                                let case = definition
+                                    .case(*case)
+                                    .expect("a rendered switch case resolves exactly");
+                                format!(
+                                    "{}.{}",
+                                    dumper.declaration_name(definition.declaration()),
+                                    case.name()
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        dumper.line(format_args!(
+                            "case {cases} -> {}",
+                            format_destination(group.destination())
+                        ));
+                    }
+                });
+            }
+            GenericLIRTerminatorKind::Unreachable { source } => {
+                self.line(format_args!("unreachable {}", value_name(*source)));
+            }
         }
     }
 

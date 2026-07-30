@@ -26,9 +26,12 @@
 //!
 //! Reachable payload-free enums cross as complete nominal definitions with
 //! owner-qualified case identities. Case construction produces the owning
-//! enum type, but this logical boundary chooses no tag number, width, or
-//! storage. A native backend must make that later representation decision
-//! explicitly or refuse the program.
+//! enum type, and exhaustive switches retain complete disjoint case groups and
+//! typed destinations under the sealed owner. Empty-enum paths retain their
+//! dominating uninhabited source value in an explicit unreachable terminator.
+//! This logical boundary chooses no tag number, width, or storage. A native
+//! backend must make that later representation decision explicitly or refuse
+//! the program.
 //!
 //! A function's control flow is identified independently from how its blocks
 //! happen to be ordered for presentation. Each block identity combines the
@@ -1683,6 +1686,39 @@ pub enum MonomorphicLIRTerminatorKind {
         /// The destination selected when `condition` is false.
         false_destination: MonomorphicLIRBranchDestination,
     },
+    /// Selects one destination from a complete program-owned enum case set.
+    ///
+    /// Every group is nonempty, targets a distinct edge, and retains cases in
+    /// canonical definition order. Groups are ordered by the ascending ordinal
+    /// of their first case; their flattened cases need not be globally ordered.
+    /// Together the groups cover each case exactly once.
+    SwitchEnum {
+        /// The already-evaluated nominal enum value being selected.
+        scrutinee: MonomorphicLIRValueID,
+        /// A complete disjoint partition of cases by selected destination.
+        case_groups: Vec<MonomorphicLIREnumSwitchCaseGroup>,
+    },
+    /// Ends after one available value of a sealed uninhabited logical type.
+    Unreachable { source: MonomorphicLIRValueID },
+}
+
+/// One nonempty set of sealed enum cases selecting the same control-flow edge.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MonomorphicLIREnumSwitchCaseGroup {
+    cases: Vec<MonomorphicLIREnumCaseID>,
+    destination: MonomorphicLIRBranchDestination,
+}
+
+impl MonomorphicLIREnumSwitchCaseGroup {
+    /// Returns program-owned cases in canonical enum-definition order.
+    pub fn cases(&self) -> &[MonomorphicLIREnumCaseID] {
+        &self.cases
+    }
+
+    /// Returns the edge selected when the scrutinee contains this case.
+    pub const fn destination(&self) -> &MonomorphicLIRBranchDestination {
+        &self.destination
+    }
 }
 
 /// One control-flow edge and the ordered SSA arguments it supplies.
@@ -2295,7 +2331,7 @@ fn seal_block(
         source_span: block.source_span,
         parameters,
         instructions,
-        terminator: seal_terminator(&block.terminator, identities),
+        terminator: seal_terminator(body_sealing, &block.terminator, identities),
     })
 }
 
@@ -2449,6 +2485,7 @@ fn seal_specialized_callable(
 
 /// Seals one mandatory final control-flow operation.
 fn seal_terminator(
+    body_sealing: &MonomorphicBodySealingContext<'_, '_>,
     terminator: &TypeSpecializedTerminator,
     identities: &MonomorphicFunctionIdentityMap,
 ) -> MonomorphicLIRTerminator {
@@ -2468,6 +2505,32 @@ fn seal_terminator(
             true_destination: identities.seal_destination(true_destination),
             false_destination: identities.seal_destination(false_destination),
         },
+        TypeSpecializedTerminatorKind::SwitchEnum {
+            scrutinee,
+            case_groups,
+        } => MonomorphicLIRTerminatorKind::SwitchEnum {
+            scrutinee: identities.get_value(*scrutinee),
+            case_groups: case_groups
+                .iter()
+                .map(|group| MonomorphicLIREnumSwitchCaseGroup {
+                    cases: group
+                        .cases
+                        .iter()
+                        .map(|case| {
+                            body_sealing
+                                .type_identities
+                                .get_enum_case(body_sealing.draft, *case)
+                        })
+                        .collect(),
+                    destination: identities.seal_destination(&group.destination),
+                })
+                .collect(),
+        },
+        TypeSpecializedTerminatorKind::Unreachable { source } => {
+            MonomorphicLIRTerminatorKind::Unreachable {
+                source: identities.get_value(*source),
+            }
+        }
     };
 
     MonomorphicLIRTerminator {

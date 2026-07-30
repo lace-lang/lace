@@ -1,0 +1,37 @@
+// PROFILE: minimal-host-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
+
+enum Direction
+{
+    case North
+    case South
+    case East
+}
+
+enum Empty {}
+
+func classify(value: Direction) -> Int32
+{
+    return match value
+    {
+        default: 9
+        case .North: 1
+    }
+}
+
+func absurd(value: Empty) -> Int32
+{
+    return match value {}
+}
+
+// CHECK-LABEL: function classify(value: Direction) -> Int32
+// CHECK: switch_enum %0
+// CHECK-NEXT: case Direction.North -> block<2>()
+// CHECK-NEXT: case Direction.South | Direction.East -> block<1>()
+// CHECK: block block<3>(%3: Int32) [display: match.0.join]
+// CHECK-NEXT: return %3
+// CHECK-LABEL: function absurd(value: Empty) -> Int32
+// CHECK: block block<0>() [entry] [display: entry]
+// CHECK-NEXT: unreachable %0
+// CHECK-NOT: default
+// CHECK-NOT: tag

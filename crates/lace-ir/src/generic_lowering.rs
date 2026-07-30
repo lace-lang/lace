@@ -21,10 +21,10 @@
 //! # Approach
 //!
 //! [`lower_checked_program`] first consults semantic runtime readiness for
-//! concrete non-generic structs and rejects enum matches until generic LIR has
-//! sum-aware control flow. Enum definitions and construction cross this
-//! boundary through owner-qualified nominal identities. Generic structs cross
-//! boundary as binder-bearing templates: their eventual runtime shape depends
+//! concrete non-generic structs. Enum definitions, construction, and checked
+//! logical matching cross this boundary through owner-qualified nominal
+//! identities. Generic structs cross the boundary as binder-bearing templates:
+//! their eventual runtime shape depends
 //! on the closed application selected by a reachable use, so the specialization
 //! planner owns that later readiness judgment. Target carriers and pointers
 //! likewise enter generic LIR losslessly so planning can close them without
@@ -126,18 +126,6 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
     let mut diagnosed_terminal_fields = HashSet::new();
     let mut diagnostics = Vec::new();
 
-    // Definitions and payload-free construction are ordinary generic-LIR
-    // values. Match control flow remains outside this checkpoint, so inspect
-    // every completed function fact—including implementation members absent
-    // from module presentation—before the lowerer's internal match barriers
-    // can become reachable.
-    for (_, function) in program.function_definitions() {
-        collect_unsupported_matches(function.body(), &mut diagnostics);
-        if let HIRFunctionCompletion::ImplicitUnitReturn(completion) = function.completion() {
-            collect_unsupported_matches_in_expression(completion.expression(), &mut diagnostics);
-        }
-    }
-
     for definition in program.structs().definitions() {
         let signature = program
             .struct_signature(definition.id())
@@ -216,119 +204,6 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
     }
 
     diagnostics
-}
-
-/// Finds every match in one source-ordered HIR block and its scrap expansions.
-///
-/// Each match node emits exactly one diagnostic before its scrutinee and arms
-/// are searched for nested matches. Recursive statement bodies and every
-/// ordered scrap definition follow the same rule, giving readiness a complete,
-/// deterministic traversal without treating the containing function twice.
-fn collect_unsupported_matches(block: &HIRBlock, diagnostics: &mut Vec<Diagnostic>) {
-    for statement in block.statements() {
-        match statement {
-            HIRStatement::Expression(statement) => {
-                collect_unsupported_matches_in_expression(statement.expression(), diagnostics)
-            }
-            HIRStatement::Binding(binding) => {
-                collect_unsupported_matches_in_expression(binding.initializer(), diagnostics)
-            }
-            HIRStatement::Assignment(assignment) => {
-                collect_unsupported_matches_in_expression(assignment.value(), diagnostics)
-            }
-            HIRStatement::Conditional(conditional) => {
-                for arm in conditional.arms() {
-                    collect_unsupported_matches_in_expression(arm.condition(), diagnostics);
-                    collect_unsupported_matches(arm.body(), diagnostics);
-                }
-                if let Some(block) = conditional.else_block() {
-                    collect_unsupported_matches(block, diagnostics);
-                }
-            }
-            HIRStatement::Match(matched) => {
-                diagnostics.push(unsupported_match_diagnostic(matched.span()));
-                collect_unsupported_matches_in_expression(matched.scrutinee(), diagnostics);
-                for arm in matched.arms() {
-                    collect_unsupported_matches(arm.body(), diagnostics);
-                }
-            }
-            HIRStatement::While(loop_statement) => {
-                collect_unsupported_matches_in_expression(loop_statement.condition(), diagnostics);
-                collect_unsupported_matches(loop_statement.body(), diagnostics);
-            }
-            HIRStatement::Return(returned) => {
-                collect_unsupported_matches_in_expression(returned.expression(), diagnostics)
-            }
-            HIRStatement::ScrapReference(scrap) => {
-                for body in scrap.definition_bodies() {
-                    collect_unsupported_matches(body, diagnostics);
-                }
-            }
-        }
-    }
-}
-
-/// Finds matches nested anywhere inside one already-checked expression.
-///
-/// Match arms recurse after their owning match is diagnosed. All other
-/// expression forms visit their ordered child expressions exactly once; leaf
-/// values, case construction, parameter references, and place reads contain no
-/// nested expression-owned control flow.
-fn collect_unsupported_matches_in_expression(
-    expression: &HIRExpression,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    match expression {
-        HIRExpression::Error(_)
-        | HIRExpression::Unit(_)
-        | HIRExpression::BooleanLiteral(_)
-        | HIRExpression::IntegerLiteral(_)
-        | HIRExpression::ParameterReference(_)
-        | HIRExpression::EnumCaseConstruction(_) => {}
-        HIRExpression::Coercion(coercion) => {
-            collect_unsupported_matches_in_expression(coercion.operand(), diagnostics)
-        }
-        HIRExpression::PlaceRead(_) => {}
-        HIRExpression::StoredFieldProjection(projection) => {
-            collect_unsupported_matches_in_expression(projection.base(), diagnostics)
-        }
-        HIRExpression::TupleElementProjection(projection) => {
-            collect_unsupported_matches_in_expression(projection.base(), diagnostics)
-        }
-        HIRExpression::Call(call) => {
-            for argument in call.arguments() {
-                collect_unsupported_matches_in_expression(argument, diagnostics);
-            }
-        }
-        HIRExpression::StructConstruction(construction) => {
-            for initializer in construction.initializers() {
-                collect_unsupported_matches_in_expression(initializer.value(), diagnostics);
-            }
-        }
-        HIRExpression::Tuple(tuple) => {
-            for element in tuple.elements() {
-                collect_unsupported_matches_in_expression(element, diagnostics);
-            }
-        }
-        HIRExpression::Match(matched) => {
-            diagnostics.push(unsupported_match_diagnostic(matched.span()));
-            collect_unsupported_matches_in_expression(matched.scrutinee(), diagnostics);
-            for arm in matched.arms() {
-                collect_unsupported_matches_in_expression(arm.expression(), diagnostics);
-            }
-        }
-    }
-}
-
-fn unsupported_match_diagnostic(span: Span) -> Diagnostic {
-    Diagnostic::new(
-        Severity::Error,
-        "generic LIR does not lower enum matches yet",
-        Label::new(
-            span,
-            "this match is valid checked source but requires enum-aware LIR control flow",
-        ),
-    )
 }
 
 type RequirementKey = (DeclContentID, usize);
@@ -2897,8 +2772,11 @@ impl<'program> Lowerer<'program> {
                         self.discover_block(else_block);
                     }
                 }
-                HIRStatement::Match(_) => {
-                    unreachable!("enum matches stop at generic-LIR readiness preflight")
+                HIRStatement::Match(matched) => {
+                    self.discover_expression(matched.scrutinee());
+                    for arm in matched.arms() {
+                        self.discover_block(arm.body());
+                    }
                 }
                 HIRStatement::While(loop_statement) => {
                     self.discover_expression(loop_statement.condition());
@@ -2940,8 +2818,11 @@ impl<'program> Lowerer<'program> {
             HIRExpression::EnumCaseConstruction(construction) => {
                 self.lower_enum_case(construction.case());
             }
-            HIRExpression::Match(_) => {
-                unreachable!("enum matches stop at generic-LIR readiness preflight")
+            HIRExpression::Match(matched) => {
+                self.discover_expression(matched.scrutinee());
+                for arm in matched.arms() {
+                    self.discover_expression(arm.expression());
+                }
             }
             HIRExpression::StoredFieldProjection(projection) => {
                 self.lower_struct_field(projection.field());

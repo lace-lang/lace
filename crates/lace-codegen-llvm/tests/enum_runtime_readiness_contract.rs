@@ -24,15 +24,21 @@ fn a_reachable_payload_free_enum_is_a_structured_backend_refusal() {
         &mut sources,
         "enum-runtime-readiness-contract.lace",
         "enum Direction { case North; case South }\n\
-         func north() -> Direction { return Direction.North() }\n",
+         func north() -> Direction { return Direction.North() }\n\
+         func classify(value: Direction) -> Int32 {\n\
+             return match value {\n\
+                 default: 2\n\
+                 case .North: 1\n\
+             }\n\
+         }\n",
     )
     .expect("the enum backend-boundary contract should parse");
     let checked = check_module(KernelSyntaxInput::new(kernel.module()), module.module())
-        .expect("payload-free enum construction should pass semantic analysis");
+        .expect("payload-free enum construction and matching should pass semantic analysis");
     let generic = lower_checked_program(&checked)
-        .expect("payload-free enum construction should lower to generic LIR");
+        .expect("payload-free enum construction and matching should lower to generic LIR");
     let monomorphic = monomorphize_lir(&generic)
-        .expect("payload-free enum construction should seal without a physical tag");
+        .expect("logical enum operations should seal without a physical tag");
 
     let error =
         generate_target_artifact_with_llvm(&monomorphic, TargetArtifactFormat::TextualLLVMIR)

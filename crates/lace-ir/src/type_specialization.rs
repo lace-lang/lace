@@ -23,6 +23,9 @@
 //! predeclares the complete block and value identity map for each function
 //! before translating any body. Every subsequent operand and destination is an
 //! exact lookup, so presentation order never contributes semantic meaning.
+//! Logical enum switches additionally consume the planner's selected closed
+//! enum instance and rehome every owner-qualified source case under that one
+//! specialized identity while preserving case grouping and edge arguments.
 //!
 //! Structural tuples need no parallel definition arena in this private draft.
 //! Their closed canonical term already identifies the result or base type,
@@ -52,7 +55,7 @@ use crate::{
     PlannedExternalCallable, PlannedExternalCallableOrigin, PlannedForeignFunctionID,
     PlannedForeignSymbolContractID, PlannedFunctionInstance, PlannedFunctionInstanceID,
     PlannedFunctionOrigin, PlannedInstructionClosure, PlannedRuntimeMaterialization,
-    PlannedStructInstanceID, PlannedTargetOperationID,
+    PlannedStructInstanceID, PlannedTargetOperationID, PlannedTerminatorClosure,
 };
 
 #[cfg(test)]
@@ -731,6 +734,20 @@ pub(crate) enum TypeSpecializedTerminatorKind {
         true_destination: TypeSpecializedBranchDestination,
         false_destination: TypeSpecializedBranchDestination,
     },
+    /// Selects one destination from a complete specialized enum inventory.
+    SwitchEnum {
+        scrutinee: TypeSpecializedValueID,
+        case_groups: Vec<TypeSpecializedEnumSwitchCaseGroup>,
+    },
+    /// Ends after one available value of a closed uninhabited type.
+    Unreachable { source: TypeSpecializedValueID },
+}
+
+/// One nonempty set of specialized enum cases selecting the same edge.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct TypeSpecializedEnumSwitchCaseGroup {
+    pub(crate) cases: Vec<TypeSpecializedEnumCaseID>,
+    pub(crate) destination: TypeSpecializedBranchDestination,
 }
 
 /// One specialized control-flow edge and its ordered SSA arguments.
@@ -1297,7 +1314,12 @@ fn materialize_block(
         .collect();
     let terminator = TypeSpecializedTerminator {
         source_span: block.terminator().source_span(),
-        kind: materialize_terminator(block.terminator().kind(), identities),
+        kind: materialize_terminator(
+            block.terminator().kind(),
+            &closed_block.terminator,
+            identities,
+            materialization,
+        ),
     };
 
     TypeSpecializedBlock {
@@ -1516,29 +1538,99 @@ fn materialize_instruction(
     }
 }
 
-// Terminators contain no type-level work after planning. Translation preserves
-// their exact value operands and delegates each edge to destination translation.
-//
+// Ordinary terminators contain no type-level work after planning. Enum switches
+// additionally consume the planner's exact closed nominal instance so case
+// ordinals are rehomed under the right specialized owner.
 fn materialize_terminator(
     source: &GenericLIRTerminatorKind,
+    planned: &PlannedTerminatorClosure,
     identities: &InstanceIdentityMap,
+    materialization: &TypeSpecializationMaterializationContext<'_>,
 ) -> TypeSpecializedTerminatorKind {
-    match source {
-        GenericLIRTerminatorKind::Return(value) => {
+    match (source, planned) {
+        (GenericLIRTerminatorKind::Return(value), PlannedTerminatorClosure::Return) => {
             TypeSpecializedTerminatorKind::Return(identities.get_value(*value))
         }
-        GenericLIRTerminatorKind::Branch(destination) => TypeSpecializedTerminatorKind::Branch(
-            materialize_branch_destination(destination, identities),
-        ),
-        GenericLIRTerminatorKind::ConditionalBranch {
-            condition,
-            true_destination,
-            false_destination,
-        } => TypeSpecializedTerminatorKind::ConditionalBranch {
+        (GenericLIRTerminatorKind::Branch(destination), PlannedTerminatorClosure::Branch) => {
+            TypeSpecializedTerminatorKind::Branch(materialize_branch_destination(
+                destination,
+                identities,
+            ))
+        }
+        (
+            GenericLIRTerminatorKind::ConditionalBranch {
+                condition,
+                true_destination,
+                false_destination,
+            },
+            PlannedTerminatorClosure::ConditionalBranch,
+        ) => TypeSpecializedTerminatorKind::ConditionalBranch {
             condition: identities.get_value(*condition),
             true_destination: materialize_branch_destination(true_destination, identities),
             false_destination: materialize_branch_destination(false_destination, identities),
         },
+        (
+            GenericLIRTerminatorKind::SwitchEnum {
+                scrutinee,
+                case_groups,
+            },
+            PlannedTerminatorClosure::SwitchEnum(planned),
+        ) => {
+            assert_eq!(planned.source_scrutinee, *scrutinee);
+            assert_eq!(planned.case_groups.len(), case_groups.len());
+            let enumeration = materialization.enum_ids[planned.enumeration.index()];
+            let source_enumeration = planned
+                .case_groups
+                .iter()
+                .find_map(|cases| cases.first())
+                .expect("a planned enum switch retains one nonempty case group")
+                .enumeration();
+            assert_eq!(
+                materialization
+                    .plan
+                    .enum_instance(planned.enumeration)
+                    .expect("a planned switch enum belongs to its plan")
+                    .key()
+                    .source(),
+                source_enumeration,
+            );
+            let case_groups = case_groups
+                .iter()
+                .zip(&planned.case_groups)
+                .map(|(group, planned_cases)| {
+                    assert_eq!(group.cases(), planned_cases);
+                    let group_enumeration = planned_cases
+                        .first()
+                        .expect("a planned enum switch group remains nonempty")
+                        .enumeration();
+                    assert_eq!(group_enumeration, source_enumeration);
+                    TypeSpecializedEnumSwitchCaseGroup {
+                        cases: planned_cases
+                            .iter()
+                            .map(|case| {
+                                assert_eq!(case.enumeration(), group_enumeration);
+                                TypeSpecializedEnumCaseID::new(enumeration, case.ordinal())
+                            })
+                            .collect(),
+                        destination: materialize_branch_destination(
+                            group.destination(),
+                            identities,
+                        ),
+                    }
+                })
+                .collect();
+            TypeSpecializedTerminatorKind::SwitchEnum {
+                scrutinee: identities.get_value(*scrutinee),
+                case_groups,
+            }
+        }
+        (
+            GenericLIRTerminatorKind::Unreachable { source },
+            PlannedTerminatorClosure::Unreachable,
+        ) => TypeSpecializedTerminatorKind::Unreachable {
+            source: identities.get_value(*source),
+        },
+        _ => panic!("a planned terminator closure matches its generic-LIR source kind"),
     }
 }
 
@@ -2450,9 +2542,11 @@ impl TypeSpecializationDraft<'_> {
                     block.terminator.source_span,
                     source_block.terminator().source_span()
                 );
-                assert_eq!(
-                    block.terminator.kind,
-                    materialize_terminator(source_block.terminator().kind(), &identities)
+                self.assert_terminator_alignment(
+                    &block.terminator.kind,
+                    source_block.terminator().kind(),
+                    &closed_block.terminator,
+                    &identities,
                 );
             }
         }
@@ -2461,6 +2555,121 @@ impl TypeSpecializationDraft<'_> {
                 .expect("a draft root belongs to the same draft");
         }
     }
+
+    /// Audits the exact source/plan/draft relation for one control-flow exit.
+    ///
+    /// Enum cases cross two ownership boundaries here. The planner retains
+    /// source case identity and selects one closed nominal instance; the draft
+    /// must preserve each group while rehoming every case under that instance.
+    fn assert_terminator_alignment(
+        &self,
+        actual: &TypeSpecializedTerminatorKind,
+        source: &GenericLIRTerminatorKind,
+        planned: &PlannedTerminatorClosure,
+        identities: &InstanceIdentityMap,
+    ) {
+        match (actual, source, planned) {
+            (
+                TypeSpecializedTerminatorKind::Return(actual),
+                GenericLIRTerminatorKind::Return(source),
+                PlannedTerminatorClosure::Return,
+            ) => assert_eq!(*actual, identities.get_value(*source)),
+            (
+                TypeSpecializedTerminatorKind::Branch(actual),
+                GenericLIRTerminatorKind::Branch(source),
+                PlannedTerminatorClosure::Branch,
+            ) => assert_specialized_destination_alignment(actual, source, identities),
+            (
+                TypeSpecializedTerminatorKind::ConditionalBranch {
+                    condition: actual_condition,
+                    true_destination: actual_true,
+                    false_destination: actual_false,
+                },
+                GenericLIRTerminatorKind::ConditionalBranch {
+                    condition: source_condition,
+                    true_destination: source_true,
+                    false_destination: source_false,
+                },
+                PlannedTerminatorClosure::ConditionalBranch,
+            ) => {
+                assert_eq!(*actual_condition, identities.get_value(*source_condition));
+                assert_specialized_destination_alignment(actual_true, source_true, identities);
+                assert_specialized_destination_alignment(actual_false, source_false, identities);
+            }
+            (
+                TypeSpecializedTerminatorKind::SwitchEnum {
+                    scrutinee: actual_scrutinee,
+                    case_groups: actual_groups,
+                },
+                GenericLIRTerminatorKind::SwitchEnum {
+                    scrutinee: source_scrutinee,
+                    case_groups: source_groups,
+                },
+                PlannedTerminatorClosure::SwitchEnum(planned),
+            ) => {
+                assert_eq!(planned.source_scrutinee, *source_scrutinee);
+                assert_eq!(*actual_scrutinee, identities.get_value(*source_scrutinee));
+                let enumeration = &self.enums[planned.enumeration.index()];
+                let source_enumeration = planned
+                    .case_groups
+                    .iter()
+                    .find_map(|cases| cases.first())
+                    .expect("a planned enum switch retains one nonempty case group")
+                    .enumeration();
+                assert_eq!(enumeration.source, source_enumeration);
+                assert_eq!(actual_groups.len(), source_groups.len());
+                assert_eq!(actual_groups.len(), planned.case_groups.len());
+                for ((actual_group, source_group), planned_cases) in actual_groups
+                    .iter()
+                    .zip(source_groups)
+                    .zip(&planned.case_groups)
+                {
+                    assert_eq!(source_group.cases(), planned_cases);
+                    assert_eq!(actual_group.cases.len(), planned_cases.len());
+                    for (actual_case, source_case) in actual_group.cases.iter().zip(planned_cases) {
+                        assert_eq!(actual_case.enumeration(), enumeration.id);
+                        assert_eq!(actual_case.ordinal(), source_case.ordinal());
+                        assert_eq!(
+                            self.enum_case(*actual_case).map(|case| case.source),
+                            Some(*source_case),
+                        );
+                    }
+                    assert_specialized_destination_alignment(
+                        &actual_group.destination,
+                        source_group.destination(),
+                        identities,
+                    );
+                }
+            }
+            (
+                TypeSpecializedTerminatorKind::Unreachable {
+                    source: actual_source,
+                },
+                GenericLIRTerminatorKind::Unreachable {
+                    source: source_value,
+                },
+                PlannedTerminatorClosure::Unreachable,
+            ) => assert_eq!(*actual_source, identities.get_value(*source_value)),
+            _ => panic!("a type-specialized terminator retains its planned source kind"),
+        }
+    }
+}
+
+/// Checks one specialized edge against the exact generic function-local map.
+fn assert_specialized_destination_alignment(
+    actual: &TypeSpecializedBranchDestination,
+    source: &GenericLIRBranchDestination,
+    identities: &InstanceIdentityMap,
+) {
+    assert_eq!(actual.target, identities.get_block(source.target()));
+    assert_eq!(
+        actual.arguments,
+        source
+            .arguments()
+            .iter()
+            .map(|argument| identities.get_value(*argument))
+            .collect::<Vec<_>>(),
+    );
 }
 
 /// Returns the source binding spelling for declaration-backed debug metadata.

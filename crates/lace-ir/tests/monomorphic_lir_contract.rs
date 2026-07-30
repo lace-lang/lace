@@ -120,6 +120,27 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                             .all(|argument| argument.function() == function.id()));
                     }
                 }
+                MonomorphicLIRTerminatorKind::SwitchEnum {
+                    scrutinee,
+                    case_groups,
+                } => {
+                    assert_eq!(scrutinee.function(), function.id());
+                    for group in case_groups {
+                        assert!(group
+                            .cases()
+                            .iter()
+                            .all(|case| { program.enum_case(*case).is_some() }));
+                        assert_eq!(group.destination().target().function(), function.id());
+                        assert!(group
+                            .destination()
+                            .arguments()
+                            .iter()
+                            .all(|argument| argument.function() == function.id()));
+                    }
+                }
+                MonomorphicLIRTerminatorKind::Unreachable { source } => {
+                    assert_eq!(source.function(), function.id());
+                }
             }
         }
         assert!(function.find_block(function.entry_block_id()).is_some());

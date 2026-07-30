@@ -623,18 +623,21 @@ impl<'program> FunctionValidator<'program> {
         );
 
         for block in &self.function.blocks {
-            for destination in branch_destinations(&block.terminator.kind) {
+            visit_branch_destinations(&block.terminator.kind, |destination| {
                 let target = destination.target;
                 assert_eq!(
                     target.function(),
                     self.function.id,
                     "a sealed branch target belongs to its enclosing function"
                 );
-                self.predecessors
+                let predecessors = self
+                    .predecessors
                     .get_mut(&target)
-                    .expect("a sealed branch target resolves in its enclosing function")
-                    .push(block.id);
-            }
+                    .expect("a sealed branch target resolves in its enclosing function");
+                if !predecessors.contains(&block.id) {
+                    predecessors.push(block.id);
+                }
+            });
         }
     }
 
@@ -668,6 +671,14 @@ impl<'program> FunctionValidator<'program> {
                     "a sealed conditional branch has distinct true and false destinations"
                 );
             }
+            if let MonomorphicLIRTerminatorKind::SwitchEnum { case_groups, .. } =
+                &block.terminator.kind
+            {
+                assert!(
+                    !case_groups.is_empty(),
+                    "a sealed enum switch contains at least one case group"
+                );
+            }
         }
     }
 
@@ -691,6 +702,85 @@ impl<'program> FunctionValidator<'program> {
                     );
                     self.validate_branch_destination(true_destination);
                     self.validate_branch_destination(false_destination);
+                }
+                MonomorphicLIRTerminatorKind::SwitchEnum {
+                    scrutinee,
+                    case_groups,
+                } => {
+                    let MonomorphicLIRType::Enum(enumeration) =
+                        self.get_definition(*scrutinee).type_
+                    else {
+                        panic!("a sealed enum switch scrutinee has a nominal enum type")
+                    };
+                    let definition = self
+                        .program
+                        .enum_definition(enumeration)
+                        .expect("a sealed switch scrutinee names one local enum definition");
+                    let mut seen_cases = HashSet::new();
+                    let mut seen_targets = HashSet::new();
+                    let mut previous_group_ordinal = None;
+                    for group in case_groups {
+                        assert!(
+                            !group.cases.is_empty(),
+                            "a sealed enum switch case group is nonempty"
+                        );
+                        let first_ordinal = group.cases[0].ordinal();
+                        assert!(
+                            previous_group_ordinal.is_none_or(|ordinal| ordinal < first_ordinal),
+                            "sealed enum switch groups retain canonical first-case order"
+                        );
+                        previous_group_ordinal = Some(first_ordinal);
+                        assert!(
+                            seen_targets.insert(group.destination.target),
+                            "each sealed enum switch group selects a distinct CFG edge"
+                        );
+                        let mut previous_ordinal = None;
+                        for case in &group.cases {
+                            assert_eq!(
+                                case.enumeration(),
+                                enumeration,
+                                "every sealed switch case belongs to the scrutinee's exact enum"
+                            );
+                            self.program
+                                .enum_case(*case)
+                                .expect("every sealed switch case resolves exactly");
+                            assert!(
+                                previous_ordinal.is_none_or(|ordinal| ordinal < case.ordinal()),
+                                "cases inside one sealed switch group retain canonical order"
+                            );
+                            assert!(
+                                seen_cases.insert(*case),
+                                "sealed enum switch groups are pairwise disjoint"
+                            );
+                            previous_ordinal = Some(case.ordinal());
+                        }
+                        self.validate_branch_destination(&group.destination);
+                    }
+                    assert_eq!(
+                        seen_cases.len(),
+                        definition.cases().len(),
+                        "a sealed enum switch covers every case exactly once"
+                    );
+                    for case in definition.cases() {
+                        assert!(
+                            seen_cases.contains(&case.id()),
+                            "a sealed enum switch exhausts its complete case inventory"
+                        );
+                    }
+                }
+                MonomorphicLIRTerminatorKind::Unreachable { source } => {
+                    let MonomorphicLIRType::Enum(enumeration) = self.get_definition(*source).type_
+                    else {
+                        panic!("a sealed unreachable source has a nominal enum type")
+                    };
+                    let definition = self
+                        .program
+                        .enum_definition(enumeration)
+                        .expect("a sealed unreachable source names one local enum definition");
+                    assert!(
+                        definition.cases().is_empty(),
+                        "a sealed unreachable terminator consumes an uninhabited enum value"
+                    );
                 }
             }
         }
@@ -727,10 +817,9 @@ impl<'program> FunctionValidator<'program> {
                 .blocks
                 .get(&block_id)
                 .expect("reachable block IDs were resolved before traversal");
-            pending.extend(
-                branch_destinations(&block.terminator.kind)
-                    .map(MonomorphicLIRBranchDestination::target),
-            );
+            visit_branch_destinations(&block.terminator.kind, |destination| {
+                pending.push(destination.target())
+            });
         }
         assert_eq!(
             reachable.len(),
@@ -1123,6 +1212,18 @@ impl<'program> FunctionValidator<'program> {
                 self.validate_branch_argument_uses(true_destination, use_location);
                 self.validate_branch_argument_uses(false_destination, use_location);
             }
+            MonomorphicLIRTerminatorKind::SwitchEnum {
+                scrutinee,
+                case_groups,
+            } => {
+                self.require_available_value(*scrutinee, use_location);
+                for group in case_groups {
+                    self.validate_branch_argument_uses(&group.destination, use_location);
+                }
+            }
+            MonomorphicLIRTerminatorKind::Unreachable { source } => {
+                self.require_available_value(*source, use_location);
+            }
         }
     }
 
@@ -1253,20 +1354,29 @@ impl ValueUseLocation {
     }
 }
 
-/// Iterates over outgoing edges without allocating a temporary vector.
-fn branch_destinations(
+/// Visits every outgoing edge without allocating a temporary vector.
+fn visit_branch_destinations(
     terminator: &MonomorphicLIRTerminatorKind,
-) -> impl Iterator<Item = &MonomorphicLIRBranchDestination> {
-    let destinations = match terminator {
-        MonomorphicLIRTerminatorKind::Return(_) => [None, None],
-        MonomorphicLIRTerminatorKind::Branch(destination) => [Some(destination), None],
+    mut visit: impl FnMut(&MonomorphicLIRBranchDestination),
+) {
+    match terminator {
+        MonomorphicLIRTerminatorKind::Return(_)
+        | MonomorphicLIRTerminatorKind::Unreachable { .. } => {}
+        MonomorphicLIRTerminatorKind::Branch(destination) => visit(destination),
         MonomorphicLIRTerminatorKind::ConditionalBranch {
             true_destination,
             false_destination,
             ..
-        } => [Some(true_destination), Some(false_destination)],
-    };
-    destinations.into_iter().flatten()
+        } => {
+            visit(true_destination);
+            visit(false_destination);
+        }
+        MonomorphicLIRTerminatorKind::SwitchEnum { case_groups, .. } => {
+            for group in case_groups {
+                visit(&group.destination);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

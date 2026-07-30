@@ -692,6 +692,19 @@ impl CheckedProgram {
         &self.enums
     }
 
+    /// Returns the checked structural outcomes of evaluating one HIR expression.
+    ///
+    /// The expression must belong to this exact checked program. Later CFG
+    /// lowering uses this semantic fact to distinguish an SSA value from
+    /// untargeted noncontinuation; it must not infer inhabitation again from a
+    /// lowered runtime representation.
+    pub fn expression_control_flow_summary(
+        &self,
+        expression: &HIRExpression,
+    ) -> HIRControlFlowSummary {
+        summarize_hir_expression_control_flow(&self.types, &self.enums, expression)
+    }
+
     /// Returns an enum's exact checked declaration and canonical type.
     ///
     /// This operation observes an already completed semantic fact and never
@@ -2036,6 +2049,104 @@ impl HIRExpression {
             | Self::PlaceRead(_) => false,
         }
     }
+}
+
+/// Replays the checked expression-flow algebra from immutable semantic facts.
+///
+/// Semantic checking and later CFG lowering share this one implementation so
+/// an uninhabited source cannot regain a continuation merely because the two
+/// stages walk different representation code.
+fn summarize_hir_expression_control_flow(
+    types: &TypeStore,
+    enums: &EnumStore,
+    expression: &HIRExpression,
+) -> HIRControlFlowSummary {
+    let result_flow = |type_| summarize_hir_expression_result_control_flow(types, enums, type_);
+    match expression {
+        HIRExpression::Error(_) => HIRControlFlowSummary::normal(),
+        HIRExpression::Coercion(expression) => {
+            summarize_hir_expression_control_flow(types, enums, expression.operand())
+                .then(&result_flow(expression.checked_type()))
+        }
+        HIRExpression::Call(expression) => expression
+            .arguments()
+            .iter()
+            .fold(HIRControlFlowSummary::normal(), |summary, argument| {
+                summary.then(&summarize_hir_expression_control_flow(
+                    types, enums, argument,
+                ))
+            })
+            .then(&result_flow(expression.checked_type())),
+        HIRExpression::StoredFieldProjection(expression) => {
+            summarize_hir_expression_control_flow(types, enums, expression.base())
+                .then(&result_flow(expression.checked_type()))
+        }
+        HIRExpression::TupleElementProjection(expression) => {
+            summarize_hir_expression_control_flow(types, enums, expression.base())
+                .then(&result_flow(expression.checked_type()))
+        }
+        HIRExpression::StructConstruction(expression) => expression
+            .initializers()
+            .iter()
+            .fold(HIRControlFlowSummary::normal(), |summary, initializer| {
+                summary.then(&summarize_hir_expression_control_flow(
+                    types,
+                    enums,
+                    initializer.value(),
+                ))
+            })
+            .then(&result_flow(expression.checked_type())),
+        HIRExpression::Tuple(expression) => expression
+            .elements()
+            .iter()
+            .fold(HIRControlFlowSummary::normal(), |summary, element| {
+                summary.then(&summarize_hir_expression_control_flow(
+                    types, enums, element,
+                ))
+            })
+            .then(&result_flow(expression.checked_type())),
+        HIRExpression::Match(expression) => {
+            let arm_flows = expression
+                .arms()
+                .iter()
+                .map(|arm| summarize_hir_expression_control_flow(types, enums, arm.expression()))
+                .collect::<Vec<_>>();
+            summarize_hir_expression_control_flow(types, enums, expression.scrutinee())
+                .then_alternatives(&arm_flows)
+                .then(&result_flow(expression.checked_type()))
+        }
+        HIRExpression::Unit(_)
+        | HIRExpression::BooleanLiteral(_)
+        | HIRExpression::EnumCaseConstruction(_)
+        | HIRExpression::IntegerLiteral(_)
+        | HIRExpression::ParameterReference(_)
+        | HIRExpression::PlaceRead(_) => result_flow(expression.checked_type()),
+    }
+}
+
+fn summarize_hir_expression_result_control_flow(
+    types: &TypeStore,
+    enums: &EnumStore,
+    source_type: CheckedTypeTerm,
+) -> HIRControlFlowSummary {
+    if checked_type_is_statically_uninhabited(types, enums, source_type) {
+        HIRControlFlowSummary::untargeted_noncontinuation()
+    } else {
+        HIRControlFlowSummary::normal()
+    }
+}
+
+fn checked_type_is_statically_uninhabited(
+    types: &TypeStore,
+    enums: &EnumStore,
+    source_type: CheckedTypeTerm,
+) -> bool {
+    let Some(TypeData::Enum(data)) = types.data(source_type.type_id()) else {
+        return false;
+    };
+    enums
+        .definition(data.enum_id())
+        .is_ok_and(|definition| definition.cases().is_empty())
 }
 
 /// HIR for the unique value of Lace's `Unit` type.
@@ -11280,83 +11391,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         &self,
         expression: &HIRExpression,
     ) -> HIRControlFlowSummary {
-        match expression {
-            HIRExpression::Error(_) => HIRControlFlowSummary::normal(),
-            HIRExpression::Coercion(expression) => self
-                .summarize_expression_control_flow(expression.operand())
-                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
-            HIRExpression::Call(expression) => expression
-                .arguments()
-                .iter()
-                .fold(HIRControlFlowSummary::normal(), |summary, argument| {
-                    summary.then(&self.summarize_expression_control_flow(argument))
-                })
-                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
-            HIRExpression::StoredFieldProjection(expression) => self
-                .summarize_expression_control_flow(expression.base())
-                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
-            HIRExpression::TupleElementProjection(expression) => self
-                .summarize_expression_control_flow(expression.base())
-                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
-            HIRExpression::StructConstruction(expression) => expression
-                .initializers()
-                .iter()
-                .fold(HIRControlFlowSummary::normal(), |summary, initializer| {
-                    summary.then(&self.summarize_expression_control_flow(initializer.value()))
-                })
-                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
-            HIRExpression::Tuple(expression) => expression
-                .elements()
-                .iter()
-                .fold(HIRControlFlowSummary::normal(), |summary, element| {
-                    summary.then(&self.summarize_expression_control_flow(element))
-                })
-                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
-            HIRExpression::Match(expression) => self
-                .summarize_expression_control_flow(expression.scrutinee())
-                .then_alternatives(
-                    expression
-                        .arms()
-                        .iter()
-                        .map(|arm| self.summarize_expression_control_flow(arm.expression()))
-                        .collect::<Vec<_>>()
-                        .iter(),
-                )
-                .then(&self.summarize_expression_result_control_flow(expression.checked_type())),
-            HIRExpression::Unit(_)
-            | HIRExpression::BooleanLiteral(_)
-            | HIRExpression::EnumCaseConstruction(_)
-            | HIRExpression::IntegerLiteral(_)
-            | HIRExpression::ParameterReference(_)
-            | HIRExpression::PlaceRead(_) => {
-                self.summarize_expression_result_control_flow(expression.checked_type())
-            }
-        }
-    }
-
-    fn summarize_expression_result_control_flow(
-        &self,
-        source_type: CheckedTypeTerm,
-    ) -> HIRControlFlowSummary {
-        if self.source_type_is_statically_uninhabited(source_type) {
-            HIRControlFlowSummary::untargeted_noncontinuation()
-        } else {
-            HIRControlFlowSummary::normal()
-        }
-    }
-
-    /// Reports whether a checked source type is statically known to have no values.
-    ///
-    /// An empty closed enum has no constructible case and is therefore
-    /// uninhabited. later implementation extends this boundary when `Never` and broader
-    /// structural uninhabitedness acquire checked representations.
-    fn source_type_is_statically_uninhabited(&self, source_type: CheckedTypeTerm) -> bool {
-        let Some(TypeData::Enum(data)) = self.types.data(source_type.type_id()) else {
-            return false;
-        };
-        self.enums
-            .definition(data.enum_id())
-            .is_ok_and(|definition| definition.cases().is_empty())
+        summarize_hir_expression_control_flow(&self.types, &self.enums, expression)
     }
 
     /// Supplies the lexical view appropriate to one binding pattern.

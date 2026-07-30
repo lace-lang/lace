@@ -10,7 +10,13 @@ use super::super::*;
 const SOURCE: &str = "enum Left { case Same; case Other }\n\
      enum Right { case Same }\n\
      func make_left() -> Left { return Left.Same() }\n\
-     func make_right() -> Right { return Right.Same() }\n";
+     func make_right() -> Right { return Right.Same() }\n\
+     func classify(value: Left, number: Int32) -> Int32 {\n\
+         return match value {\n\
+             default: number\n\
+             case .Same: 1\n\
+         }\n\
+     }\n";
 
 #[test]
 #[should_panic(expected = "a sealed enum retains every indexed case")]
@@ -72,6 +78,83 @@ fn construction_rejects_the_wrong_result_type() {
     program.assert_structural_invariants();
 }
 
+#[test]
+#[should_panic(expected = "a sealed enum switch covers every case exactly once")]
+fn a_sealed_switch_missing_one_case_is_rejected() {
+    let mut program = fixture();
+    switch_groups_mut(&mut program).pop();
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "each sealed enum switch group selects a distinct CFG edge")]
+fn sealed_switch_groups_cannot_duplicate_a_destination() {
+    let mut program = fixture();
+    let destination = switch_groups_mut(&mut program)[0].destination.clone();
+    switch_groups_mut(&mut program)[1].destination = destination;
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "sealed enum switch groups retain canonical first-case order")]
+fn sealed_switch_groups_reject_source_arm_order() {
+    let mut program = fixture();
+    switch_groups_mut(&mut program).swap(0, 1);
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "every sealed switch case belongs to the scrutinee's exact enum")]
+fn a_sealed_switch_case_from_another_enum_is_rejected() {
+    let mut program = fixture();
+    let other_case = enum_named(&program, "Right").cases[0].id;
+    switch_groups_mut(&mut program)[0].cases[0] = other_case;
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a sealed enum switch scrutinee has a nominal enum type")]
+fn a_sealed_switch_rejects_a_non_enum_scrutinee() {
+    let mut program = fixture();
+    let number = function_named(&program, "classify").parameters[1].value;
+    let MonomorphicLIRTerminatorKind::SwitchEnum { scrutinee, .. } =
+        &mut switch_block_mut(&mut program).terminator.kind
+    else {
+        unreachable!("the helper selected an enum switch")
+    };
+    *scrutinee = number;
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a sealed branch supplies exactly one argument per target parameter")]
+fn a_sealed_switch_edge_rejects_extra_arguments() {
+    let mut program = fixture();
+    let value = function_named(&program, "classify").parameters[0].value;
+    switch_groups_mut(&mut program)[0]
+        .destination
+        .arguments
+        .push(value);
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(expected = "a sealed unreachable terminator consumes an uninhabited enum value")]
+fn sealed_unreachable_rejects_an_inhabited_enum_source() {
+    let mut program = fixture();
+    let value = function_named(&program, "classify").parameters[0].value;
+    switch_block_mut(&mut program).terminator.kind =
+        MonomorphicLIRTerminatorKind::Unreachable { source: value };
+
+    program.assert_structural_invariants();
+}
+
 fn enum_named<'program>(
     program: &'program MonomorphicLIRProgram,
     name: &str,
@@ -113,6 +196,45 @@ fn construction_instruction_mut<'program>(
             )
         })
         .unwrap_or_else(|| panic!("`{function_name}` should construct one enum case"))
+}
+
+fn function_named<'program>(
+    program: &'program MonomorphicLIRProgram,
+    name: &str,
+) -> &'program MonomorphicLIRFunction {
+    program
+        .functions
+        .iter()
+        .find(|function| function.display_name == name)
+        .unwrap_or_else(|| panic!("fixture should contain function `{name}`"))
+}
+
+fn switch_block_mut(program: &mut MonomorphicLIRProgram) -> &mut MonomorphicLIRBlock {
+    program
+        .functions
+        .iter_mut()
+        .find(|function| function.display_name == "classify")
+        .expect("the fixture contains classify")
+        .blocks
+        .iter_mut()
+        .find(|block| {
+            matches!(
+                block.terminator.kind,
+                MonomorphicLIRTerminatorKind::SwitchEnum { .. }
+            )
+        })
+        .expect("classify contains one enum switch")
+}
+
+fn switch_groups_mut(
+    program: &mut MonomorphicLIRProgram,
+) -> &mut Vec<MonomorphicLIREnumSwitchCaseGroup> {
+    let MonomorphicLIRTerminatorKind::SwitchEnum { case_groups, .. } =
+        &mut switch_block_mut(program).terminator.kind
+    else {
+        unreachable!("the helper selected an enum switch")
+    };
+    case_groups
 }
 
 fn fixture() -> MonomorphicLIRProgram {

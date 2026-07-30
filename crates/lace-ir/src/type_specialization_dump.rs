@@ -378,6 +378,44 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                     )
                     .expect("writing to a string cannot fail");
                 }
+                TypeSpecializedTerminatorKind::SwitchEnum {
+                    scrutinee,
+                    case_groups,
+                } => {
+                    writeln!(output, "    switch_enum %{}", scrutinee.index())
+                        .expect("writing to a string cannot fail");
+                    for group in case_groups {
+                        let cases = group
+                            .cases
+                            .iter()
+                            .map(|case| {
+                                let definition = draft
+                                    .enum_definition(case.enumeration())
+                                    .expect("a rendered switch case belongs to its draft");
+                                let case = draft
+                                    .enum_case(*case)
+                                    .expect("a rendered switch retains exact case identity");
+                                format!(
+                                    "{}@enum<{}>.{}",
+                                    enum_name(draft, definition.source),
+                                    definition.id.index(),
+                                    case.name,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        writeln!(
+                            output,
+                            "      case {cases} -> {}",
+                            format_destination(&group.destination),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                }
+                TypeSpecializedTerminatorKind::Unreachable { source } => {
+                    writeln!(output, "    unreachable %{}", source.index())
+                        .expect("writing to a string cannot fail");
+                }
             }
         }
     }

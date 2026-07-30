@@ -6,7 +6,9 @@
 //! and allocates typed header parameters in function-local source order. This
 //! is not a second semantic analysis: checked HIR has already resolved every
 //! assignment place, lexical scope, condition conversion, and control-flow
-//! outcome.
+//! outcome. Once the header interface exists, the condition lowers before body
+//! or exit allocation; a diverging condition therefore leaves no unreachable
+//! successor blocks.
 
 use std::collections::HashSet;
 
@@ -18,16 +20,8 @@ use crate::{
     GenericLIRBlockID, GenericLIRBranchDestination, GenericLIRTerminatorKind, GenericLIRValueID,
 };
 
-use super::{CheckedFunctionCFGLowerer, CurrentLocalValues, LoweredLocalValue};
+use super::{CheckedFunctionCFGLowerer, CurrentLocalValues, LoweredExpression, LoweredLocalValue};
 use crate::generic_lowering::Lowerer;
-
-/// The three stable blocks allocated before any nested loop content lowers.
-#[derive(Clone, Copy)]
-struct LoopSkeleton {
-    header: GenericLIRBlockID,
-    body: GenericLIRBlockID,
-    exit: GenericLIRBlockID,
-}
 
 /// The physical destinations associated with one exact semantic loop target.
 ///
@@ -103,10 +97,15 @@ impl CheckedFunctionCFGLowerer {
         );
 
         let preheader_values = self.local_values.fork();
-        let skeleton = self.allocate_loop_skeleton(loop_statement);
+        let ordinal = self.next_while_ordinal;
+        self.next_while_ordinal += 1;
+        let header = self.function_builder.create_block(
+            Some(format!("while.{ordinal}.header")),
+            Some(loop_statement.condition().span()),
+        );
         let carried_bindings = assigned_preheader_locals(loop_statement.body(), &preheader_values);
         let (header_values, header_arguments) = self.predeclare_loop_header_parameters(
-            skeleton.header,
+            header,
             loop_statement,
             &preheader_values,
             &carried_bindings,
@@ -116,29 +115,47 @@ impl CheckedFunctionCFGLowerer {
         self.terminate_active(
             Some(loop_statement.span()),
             GenericLIRTerminatorKind::Branch(GenericLIRBranchDestination::new(
-                skeleton.header,
+                header,
                 header_arguments,
             )),
         );
 
         self.local_values.reset_to(&header_values);
-        self.activate_block(skeleton.header);
-        let condition = self.lower_expression(loop_statement.condition(), lowerer);
+        self.activate_block(header);
+        let LoweredExpression::Continues(condition) =
+            self.lower_expression(loop_statement.condition(), lowerer)
+        else {
+            self.local_values = header_values;
+            return;
+        };
+
+        // The condition must produce a Bool before body or exit blocks can be
+        // reachable. Delaying their allocation prevents a noncontinuing
+        // condition from leaving unpublished dead drafts behind.
+        //
+        let body = self.function_builder.create_block(
+            Some(format!("while.{ordinal}.body")),
+            Some(loop_statement.body().span()),
+        );
+        let exit = self.function_builder.create_block(
+            Some(format!("while.{ordinal}.exit")),
+            Some(loop_statement.span()),
+        );
         self.terminate_active(
             Some(loop_statement.condition().span()),
             GenericLIRTerminatorKind::ConditionalBranch {
                 condition,
-                true_destination: GenericLIRBranchDestination::new(skeleton.body, Vec::new()),
-                false_destination: GenericLIRBranchDestination::new(skeleton.exit, Vec::new()),
+                true_destination: GenericLIRBranchDestination::new(body, Vec::new()),
+                false_destination: GenericLIRBranchDestination::new(exit, Vec::new()),
             },
         );
 
         self.local_values.reset_to(&header_values);
-        self.activate_block(skeleton.body);
+        self.activate_block(body);
         self.active_loop_frames.enter(ActiveLoopLoweringFrame {
             target: loop_statement.target(),
-            header: skeleton.header,
-            exit: skeleton.exit,
+            header,
+            exit,
             carried_bindings: carried_bindings.clone(),
         });
 
@@ -164,32 +181,12 @@ impl CheckedFunctionCFGLowerer {
         }
 
         let completed_frame = self.active_loop_frames.leave(loop_statement.target());
-        assert_eq!(completed_frame.header, skeleton.header);
-        assert_eq!(completed_frame.exit, skeleton.exit);
+        assert_eq!(completed_frame.header, header);
+        assert_eq!(completed_frame.exit, exit);
         assert_eq!(completed_frame.carried_bindings, carried_bindings);
 
         self.local_values = header_values;
         self.activate_block(completed_frame.exit);
-    }
-
-    /// Allocates outer loop blocks before nested content can consume identities.
-    fn allocate_loop_skeleton(&mut self, loop_statement: &HIRWhileStatement) -> LoopSkeleton {
-        let ordinal = self.next_while_ordinal;
-        self.next_while_ordinal += 1;
-        LoopSkeleton {
-            header: self.function_builder.create_block(
-                Some(format!("while.{ordinal}.header")),
-                Some(loop_statement.condition().span()),
-            ),
-            body: self.function_builder.create_block(
-                Some(format!("while.{ordinal}.body")),
-                Some(loop_statement.body().span()),
-            ),
-            exit: self.function_builder.create_block(
-                Some(format!("while.{ordinal}.exit")),
-                Some(loop_statement.span()),
-            ),
-        }
     }
 
     /// Creates the loop-header SSA interface and its parameterized local view.
@@ -269,8 +266,10 @@ fn collect_assignment_destinations(body: &HIRBlock, assigned: &mut HashSet<Local
             HIRStatement::While(nested) => {
                 collect_assignment_destinations(nested.body(), assigned);
             }
-            HIRStatement::Match(_) => {
-                unreachable!("enum matches stop at generic-LIR readiness preflight")
+            HIRStatement::Match(matched) => {
+                for arm in matched.arms() {
+                    collect_assignment_destinations(arm.body(), assigned);
+                }
             }
             HIRStatement::ScrapReference(scrap) => {
                 for definition in scrap.definition_bodies() {
