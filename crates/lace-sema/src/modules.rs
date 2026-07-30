@@ -173,6 +173,7 @@ fn collect_effective_module_imports<'syntax>(
                 }
             }
             DeclarationSyntax::Alias(_)
+            | DeclarationSyntax::Enum(_)
             | DeclarationSyntax::Function(_)
             | DeclarationSyntax::Foreign(_)
             | DeclarationSyntax::Interface(_)

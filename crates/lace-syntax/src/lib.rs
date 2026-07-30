@@ -164,6 +164,9 @@ impl ModuleSyntax {
 pub enum DeclarationSyntax {
     /// An `alias` declaration.
     Alias(Box<AliasDeclarationSyntax>),
+    /// A nominal closed-sum declaration.
+    ///
+    Enum(Box<EnumDeclarationSyntax>),
     /// A `func` declaration.
     Function(Box<FunctionDeclarationSyntax>),
     /// A module-scoped, bodyless function implemented outside Lace.
@@ -204,6 +207,7 @@ impl DeclarationSyntax {
     pub fn span(&self) -> Span {
         match self {
             DeclarationSyntax::Alias(alias) => alias.span(),
+            DeclarationSyntax::Enum(enumeration) => enumeration.span(),
             DeclarationSyntax::Function(function) => function.span(),
             DeclarationSyntax::Foreign(foreign) => foreign.span(),
             DeclarationSyntax::Import(import) => import.span(),
@@ -216,6 +220,155 @@ impl DeclarationSyntax {
             DeclarationSyntax::TargetFacility(target_facility) => target_facility.span(),
             DeclarationSyntax::ScrapReference(reference) => reference.span(),
         }
+    }
+}
+
+// ## Payload-Free Closed Sums
+//
+// An enum body is a closed inventory of stable case occurrences, not a
+// declaration scope. The first executable subset keeps cases payload-free so
+// syntax can establish the nominal owner and exact case order without
+// prematurely borrowing parameter or record-field machinery from later
+// milestones.
+
+/// Concrete syntax for one nominal payload-free enum declaration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnumDeclarationSyntax {
+    span: Span,
+    enum_token: SyntaxToken,
+    name: SyntaxToken,
+    generic_parameters: Option<GenericParameterClauseSyntax>,
+    body: EnumBodySyntax,
+}
+
+impl EnumDeclarationSyntax {
+    /// Returns the complete source extent of this enum declaration.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `enum` introducer.
+    pub fn enum_token(&self) -> &SyntaxToken {
+        &self.enum_token
+    }
+
+    /// Returns the declared nominal type name.
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the written generic telescope, when present.
+    ///
+    /// The payload-free execution milestone rejects this surface semantically;
+    /// preserving it here keeps declaration syntax source-faithful and leaves
+    /// generic enum meaning to its owning language milestone.
+    pub fn generic_parameters(&self) -> Option<&GenericParameterClauseSyntax> {
+        self.generic_parameters.as_ref()
+    }
+
+    /// Returns the closed source-ordered case inventory.
+    pub fn body(&self) -> &EnumBodySyntax {
+        &self.body
+    }
+}
+
+/// A brace-delimited sequence of payload-free enum cases.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnumBodySyntax {
+    span: Span,
+    left_brace: SyntaxToken,
+    elements: Vec<EnumBodyElementSyntax>,
+    right_brace: SyntaxToken,
+}
+
+impl EnumBodySyntax {
+    /// Returns the extent from the opening through the closing brace.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening brace.
+    pub fn left_brace(&self) -> &SyntaxToken {
+        &self.left_brace
+    }
+
+    /// Returns direct cases and nested case-position scraps in source order.
+    pub fn elements(&self) -> &[EnumBodyElementSyntax] {
+        &self.elements
+    }
+
+    /// Returns the closing brace.
+    pub fn right_brace(&self) -> &SyntaxToken {
+        &self.right_brace
+    }
+}
+
+/// A sequence parsed under enum-body grammar without enclosing braces.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnumBodyElementSequenceSyntax {
+    span: Span,
+    elements: Vec<EnumBodyElementSyntax>,
+}
+
+impl EnumBodyElementSequenceSyntax {
+    /// Returns the complete source extent of this element sequence.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns cases and nested references in source order.
+    pub fn elements(&self) -> &[EnumBodyElementSyntax] {
+        &self.elements
+    }
+}
+
+/// One direct element of an enum body or enum-body scrap definition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EnumBodyElementSyntax {
+    /// One payload-free case occurrence.
+    Case(Box<EnumCaseDeclarationSyntax>),
+    /// A literate scrap whose definitions contribute more cases.
+    ScrapReference(ScrapReferenceSyntax),
+}
+
+impl EnumBodyElementSyntax {
+    /// Returns the source span covered by this direct body element.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Case(case) => case.span(),
+            Self::ScrapReference(reference) => reference.span(),
+        }
+    }
+}
+
+/// One payload-free case occurrence in an enum body.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnumCaseDeclarationSyntax {
+    span: Span,
+    case_token: SyntaxToken,
+    name: SyntaxToken,
+    terminator: BodylessFormTerminatorSyntax,
+}
+
+impl EnumCaseDeclarationSyntax {
+    /// Returns the complete source extent of this case declaration.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `case` introducer.
+    pub fn case_token(&self) -> &SyntaxToken {
+        &self.case_token
+    }
+
+    /// Returns the owner-local case name.
+    pub fn name(&self) -> &SyntaxToken {
+        &self.name
+    }
+
+    /// Returns the explicit or implicit case terminator.
+    pub fn terminator(&self) -> &BodylessFormTerminatorSyntax {
+        &self.terminator
     }
 }
 
@@ -2196,6 +2349,68 @@ impl ParsedScrapDefinitionModule {
     }
 }
 
+/// Enum-body scraps parsed as ordered case-position sequences.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedEnumBodyScrapReference {
+    reference_code_block_index: usize,
+    reference: ScrapReferenceSyntax,
+    definition_bodies: Vec<ParsedEnumBodyScrapDefinition>,
+}
+
+impl ParsedEnumBodyScrapReference {
+    /// Returns the document-local code block containing the reference.
+    pub fn reference_code_block_index(&self) -> usize {
+        self.reference_code_block_index
+    }
+
+    /// Returns the preserved enum-body reference syntax.
+    pub fn reference(&self) -> &ScrapReferenceSyntax {
+        &self.reference
+    }
+
+    /// Returns definitions parsed under enum-body grammar.
+    pub fn definition_bodies(&self) -> &[ParsedEnumBodyScrapDefinition] {
+        &self.definition_bodies
+    }
+}
+
+/// One scrap definition parsed as an enum-body element sequence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedEnumBodyScrapDefinition {
+    code_block_index: usize,
+    introduction_token_index: usize,
+    introduction_span: Span,
+    raw_name: String,
+    body: EnumBodyElementSequenceSyntax,
+}
+
+impl ParsedEnumBodyScrapDefinition {
+    /// Returns the document-local code block containing this definition.
+    pub fn code_block_index(&self) -> usize {
+        self.code_block_index
+    }
+
+    /// Returns the definition introducer's token index.
+    pub fn introduction_token_index(&self) -> usize {
+        self.introduction_token_index
+    }
+
+    /// Returns the source span of the definition introduction.
+    pub fn introduction_span(&self) -> Span {
+        self.introduction_span
+    }
+
+    /// Returns the exact written scrap name.
+    pub fn raw_name(&self) -> &str {
+        &self.raw_name
+    }
+
+    /// Returns the ordered cases and nested references in this definition.
+    pub fn body(&self) -> &EnumBodyElementSequenceSyntax {
+        &self.body
+    }
+}
+
 /// Struct-body scrap definitions parsed through their resolved reference.
 ///
 /// The reference remains a direct element of its owning struct body. Matching
@@ -2339,6 +2554,8 @@ pub enum StatementSyntax {
     Assignment(Box<AssignmentStatementSyntax>),
     /// A statement-position `if` / `else if` / `else` chain.
     If(Box<IfStatementSyntax>),
+    /// An exhaustive structural choice over one scrutinee.
+    Match(Box<MatchStatementSyntax>),
     /// A condition-controlled `while` loop.
     While(Box<WhileStatementSyntax>),
     /// A `return` statement.
@@ -2355,10 +2572,175 @@ impl StatementSyntax {
             StatementSyntax::Binding(statement) => statement.span(),
             StatementSyntax::Assignment(statement) => statement.span(),
             StatementSyntax::If(statement) => statement.span(),
+            StatementSyntax::Match(statement) => statement.span(),
             StatementSyntax::While(statement) => statement.span(),
             StatementSyntax::Return(statement) => statement.span(),
             StatementSyntax::ScrapReference(statement) => statement.span(),
         }
+    }
+}
+
+// ## Narrow Structural Matching
+//
+// The initial match grammar deliberately separates pattern labels from arm
+// bodies. Exact enum cases and wildcard/default are statically comparable,
+// which lets semantic analysis compute one order-independent decision plan.
+// Statement and expression forms share the same pattern vocabulary but retain
+// distinct body shapes.
+
+/// Concrete syntax for one statement-position match.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MatchStatementSyntax {
+    span: Span,
+    match_token: SyntaxToken,
+    scrutinee: ExpressionSyntax,
+    left_brace: SyntaxToken,
+    arms: Vec<MatchArmSyntax>,
+    right_brace: SyntaxToken,
+}
+
+impl MatchStatementSyntax {
+    /// Returns the complete source extent of this match.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `match` introducer.
+    pub fn match_token(&self) -> &SyntaxToken {
+        &self.match_token
+    }
+
+    /// Returns the expression evaluated once before arm selection.
+    pub fn scrutinee(&self) -> &ExpressionSyntax {
+        &self.scrutinee
+    }
+
+    /// Returns the opening arm-list brace.
+    pub fn left_brace(&self) -> &SyntaxToken {
+        &self.left_brace
+    }
+
+    /// Returns source-written arms in presentation order.
+    pub fn arms(&self) -> &[MatchArmSyntax] {
+        &self.arms
+    }
+
+    /// Returns the closing arm-list brace.
+    pub fn right_brace(&self) -> &SyntaxToken {
+        &self.right_brace
+    }
+}
+
+/// One pattern and statement sequence in a statement match.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MatchArmSyntax {
+    span: Span,
+    head: MatchArmHeadSyntax,
+    body: StatementSequenceSyntax,
+}
+
+impl MatchArmSyntax {
+    /// Returns the source extent from the arm introducer through its body.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the source-exact pattern label and separating colon.
+    pub fn head(&self) -> &MatchArmHeadSyntax {
+        &self.head
+    }
+
+    /// Returns the structural pattern attached to this arm.
+    pub fn pattern(&self) -> &MatchArmPatternSyntax {
+        self.head.pattern()
+    }
+
+    /// Returns source statements executed when this arm is selected.
+    pub fn body(&self) -> &StatementSequenceSyntax {
+        &self.body
+    }
+}
+
+/// Source punctuation shared by statement and expression match arms.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MatchArmHeadSyntax {
+    span: Span,
+    case_token: Option<SyntaxToken>,
+    pattern: MatchArmPatternSyntax,
+    colon: SyntaxToken,
+}
+
+impl MatchArmHeadSyntax {
+    /// Returns the complete arm-label extent.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns `case` for explicit patterns or `None` for `default`.
+    pub fn case_token(&self) -> Option<&SyntaxToken> {
+        self.case_token.as_ref()
+    }
+
+    /// Returns the statically comparable arm pattern.
+    pub fn pattern(&self) -> &MatchArmPatternSyntax {
+        &self.pattern
+    }
+
+    /// Returns the colon separating the pattern from its body.
+    pub fn colon(&self) -> &SyntaxToken {
+        &self.colon
+    }
+}
+
+/// The statically comparable patterns admitted by the first match surface.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MatchArmPatternSyntax {
+    /// An exact case of the scrutinee's nominal enum.
+    EnumCase(EnumCasePatternSyntax),
+    /// The explicit `case _` general pattern.
+    Wildcard(SyntaxToken),
+    /// The `default` sugar for a wildcard arm.
+    Default(SyntaxToken),
+}
+
+impl MatchArmPatternSyntax {
+    /// Returns the source extent covered by this pattern.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::EnumCase(pattern) => pattern.span(),
+            Self::Wildcard(token) | Self::Default(token) => token.span(),
+        }
+    }
+}
+
+/// A payload-free enum-case pattern, optionally qualified by its owner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnumCasePatternSyntax {
+    span: Span,
+    qualification: Option<IdentifierExpressionSyntax>,
+    dot: SyntaxToken,
+    case_name: SyntaxToken,
+}
+
+impl EnumCasePatternSyntax {
+    /// Returns the complete source extent of the case pattern.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the written enum qualification, if present.
+    pub fn qualification(&self) -> Option<&IdentifierExpressionSyntax> {
+        self.qualification.as_ref()
+    }
+
+    /// Returns the member-selection dot.
+    pub fn dot(&self) -> &SyntaxToken {
+        &self.dot
+    }
+
+    /// Returns the owner-local case spelling.
+    pub fn case_name(&self) -> &SyntaxToken {
+        &self.case_name
     }
 }
 
@@ -2910,6 +3292,8 @@ pub enum ExpressionSyntax {
     Call(Box<CallExpressionSyntax>),
     /// An exact call authorized by a trivia-separated contextual `unsafe` prefix.
     UnsafeCall(Box<UnsafeCallExpressionSyntax>),
+    /// An exhaustive value-producing structural choice.
+    Match(Box<MatchExpressionSyntax>),
     /// A source-level function type introduced by trivia-separated `Func`.
     ///
     FunctionType(Box<FunctionTypeExpressionSyntax>),
@@ -2940,6 +3324,7 @@ impl ExpressionSyntax {
             ExpressionSyntax::Identifier(expression) => expression.span(),
             ExpressionSyntax::Call(expression) => expression.span(),
             ExpressionSyntax::UnsafeCall(expression) => expression.span(),
+            ExpressionSyntax::Match(expression) => expression.span(),
             ExpressionSyntax::FunctionType(expression) => expression.span(),
             ExpressionSyntax::GenericApplication(expression) => expression.span(),
             ExpressionSyntax::MemberAccess(expression) => expression.span(),
@@ -2963,6 +3348,79 @@ impl ExpressionSyntax {
             expression = parenthesized.expression();
         }
         expression
+    }
+}
+
+/// Concrete syntax for one value-producing match expression.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MatchExpressionSyntax {
+    span: Span,
+    match_token: SyntaxToken,
+    scrutinee: Box<ExpressionSyntax>,
+    left_brace: SyntaxToken,
+    arms: Vec<MatchExpressionArmSyntax>,
+    right_brace: SyntaxToken,
+}
+
+impl MatchExpressionSyntax {
+    /// Returns the complete source extent of this match expression.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the contextual `match` introducer.
+    pub fn match_token(&self) -> &SyntaxToken {
+        &self.match_token
+    }
+
+    /// Returns the expression evaluated once before arm selection.
+    pub fn scrutinee(&self) -> &ExpressionSyntax {
+        &self.scrutinee
+    }
+
+    /// Returns the opening arm-list brace.
+    pub fn left_brace(&self) -> &SyntaxToken {
+        &self.left_brace
+    }
+
+    /// Returns source-written value arms in presentation order.
+    pub fn arms(&self) -> &[MatchExpressionArmSyntax] {
+        &self.arms
+    }
+
+    /// Returns the closing arm-list brace.
+    pub fn right_brace(&self) -> &SyntaxToken {
+        &self.right_brace
+    }
+}
+
+/// One pattern and result expression in a match expression.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MatchExpressionArmSyntax {
+    span: Span,
+    head: MatchArmHeadSyntax,
+    expression: ExpressionSyntax,
+}
+
+impl MatchExpressionArmSyntax {
+    /// Returns the source extent from the arm introducer through its result.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the source-exact pattern label and separating colon.
+    pub fn head(&self) -> &MatchArmHeadSyntax {
+        &self.head
+    }
+
+    /// Returns the structural pattern attached to this arm.
+    pub fn pattern(&self) -> &MatchArmPatternSyntax {
+        self.head.pattern()
+    }
+
+    /// Returns the value expression produced by this arm.
+    pub fn expression(&self) -> &ExpressionSyntax {
+        &self.expression
     }
 }
 
@@ -3695,6 +4153,18 @@ pub fn parse_statement_sequence(
     Parser::new(lexed_code_block, range).parse_statement_sequence()
 }
 
+/// Parses an enum-body element sequence without owning declaration braces.
+pub fn parse_enum_body_element_sequence(
+    lexed_code_block: &LexedCodeBlock,
+    range: TokenRange,
+) -> Result<EnumBodyElementSequenceSyntax, ParseError> {
+    if range.end() > lexed_code_block.tokens().len() {
+        return Err(range_out_of_bounds_error(lexed_code_block, range));
+    }
+
+    Parser::new(lexed_code_block, range).parse_enum_body_element_sequence()
+}
+
 /// Parses a struct-body element sequence without its owning declaration braces.
 ///
 /// This entry point is intended for literate scrap definition bodies referenced
@@ -3851,6 +4321,75 @@ pub fn parse_resolved_struct_body_scrap_reference(
     })
 }
 
+/// Parses definitions resolved for one enum-body scrap reference.
+///
+/// Every definition uses the same case-position grammar as a direct enum body.
+/// The preserved reference and definition coordinates let semantic indexing
+/// flatten the inventory without losing visibility provenance.
+pub fn parse_resolved_enum_body_scrap_reference(
+    lexed_code_blocks: &[LexedCodeBlock],
+    graph: &ResolvedScrapGraph,
+    reference_code_block_index: usize,
+    reference: &ScrapReferenceSyntax,
+) -> Result<ParsedEnumBodyScrapReference, ParseError> {
+    let resolved_reference = graph
+        .references()
+        .iter()
+        .find(|resolved_reference| {
+            resolved_reference.reference().code_block_index() == reference_code_block_index
+                && resolved_reference.reference().token_index() == reference.token().token_index()
+        })
+        .ok_or_else(|| {
+            resolved_enum_body_scrap_reference_not_found_error(
+                reference_code_block_index,
+                reference,
+            )
+        })?;
+    let mut definition_bodies = Vec::with_capacity(resolved_reference.definitions().len());
+
+    for definition in resolved_reference.definitions() {
+        let lexed_code_block = lexed_code_blocks
+            .get(definition.code_block_index())
+            .ok_or_else(|| {
+                resolved_scrap_definition_code_block_out_of_bounds_error(
+                    definition.code_block_index(),
+                    lexed_code_blocks.len(),
+                    definition.span(),
+                )
+            })?;
+        let body = parse_enum_body_element_sequence(lexed_code_block, definition.body()).map_err(
+            |source| {
+                source
+                    .with_secondary_label(Label::new(
+                        reference.span(),
+                        format!(
+                            "scrap reference `{}` is parsed as enum cases here",
+                            reference.raw_name()
+                        ),
+                    ))
+                    .with_note(format!(
+                        "while parsing definition of enum-body scrap `{}`",
+                        definition.raw_name()
+                    ))
+            },
+        )?;
+
+        definition_bodies.push(ParsedEnumBodyScrapDefinition {
+            code_block_index: definition.code_block_index(),
+            introduction_token_index: definition.introduction_token_index(),
+            introduction_span: definition.span(),
+            raw_name: definition.raw_name().to_owned(),
+            body,
+        });
+    }
+
+    Ok(ParsedEnumBodyScrapReference {
+        reference_code_block_index,
+        reference: reference.clone(),
+        definition_bodies,
+    })
+}
+
 /// Parses definition bodies resolved for one statement-position scrap reference.
 ///
 /// The code-block indexes are local to the document represented by `graph` and
@@ -3929,10 +4468,12 @@ enum SyntaxCategory {
 enum SyntaxConstruct {
     AliasDeclaration,
     BindingStatement,
+    EnumDeclaration,
     FunctionDeclaration,
     IfStatement,
     InterfaceDeclaration,
     ImplementationDeclaration,
+    MatchStatement,
     PrecedenceGroupDeclaration,
     ReturnStatement,
     StructDeclaration,
@@ -4044,6 +4585,7 @@ impl SyntaxConstruct {
     fn category(self) -> SyntaxCategory {
         match self {
             SyntaxConstruct::AliasDeclaration
+            | SyntaxConstruct::EnumDeclaration
             | SyntaxConstruct::FunctionDeclaration
             | SyntaxConstruct::InterfaceDeclaration
             | SyntaxConstruct::ImplementationDeclaration
@@ -4051,6 +4593,7 @@ impl SyntaxConstruct {
             | SyntaxConstruct::StructDeclaration => SyntaxCategory::Declaration,
             SyntaxConstruct::BindingStatement
             | SyntaxConstruct::IfStatement
+            | SyntaxConstruct::MatchStatement
             | SyntaxConstruct::ReturnStatement
             | SyntaxConstruct::WhileStatement => SyntaxCategory::Statement,
         }
@@ -4069,6 +4612,7 @@ impl SyntaxRegistry {
         };
 
         registry.register("alias", SyntaxConstruct::AliasDeclaration);
+        registry.register("enum", SyntaxConstruct::EnumDeclaration);
         registry.register("func", SyntaxConstruct::FunctionDeclaration);
         registry.register("interface", SyntaxConstruct::InterfaceDeclaration);
         registry.register("implement", SyntaxConstruct::ImplementationDeclaration);
@@ -4078,6 +4622,7 @@ impl SyntaxRegistry {
         registry.register("let", SyntaxConstruct::BindingStatement);
         registry.register("var", SyntaxConstruct::BindingStatement);
         registry.register("return", SyntaxConstruct::ReturnStatement);
+        registry.register("match", SyntaxConstruct::MatchStatement);
         registry.register("while", SyntaxConstruct::WhileStatement);
 
         registry
@@ -4180,6 +4725,25 @@ impl<'code> Parser<'code> {
         self.context_stack.pop();
 
         Ok(StructBodyElementSequenceSyntax {
+            span: range_span(self.lexed_code_block, self.range),
+            elements,
+        })
+    }
+
+    fn parse_enum_body_element_sequence(
+        mut self,
+    ) -> Result<EnumBodyElementSequenceSyntax, ParseError> {
+        self.context_stack
+            .push("while parsing an enum-body scrap definition");
+
+        let mut elements = Vec::new();
+        while !self.is_at_end() {
+            elements.push(self.parse_enum_body_element()?);
+        }
+
+        self.context_stack.pop();
+
+        Ok(EnumBodyElementSequenceSyntax {
             span: range_span(self.lexed_code_block, self.range),
             elements,
         })
@@ -4714,6 +5278,10 @@ impl<'code> Parser<'code> {
                 .parse_alias_declaration()
                 .map(Box::new)
                 .map(DeclarationSyntax::Alias),
+            SyntaxConstruct::EnumDeclaration => self
+                .parse_enum_declaration()
+                .map(Box::new)
+                .map(DeclarationSyntax::Enum),
             SyntaxConstruct::FunctionDeclaration => self
                 .parse_function_declaration()
                 .map(Box::new)
@@ -4736,6 +5304,7 @@ impl<'code> Parser<'code> {
                 .map(DeclarationSyntax::Struct),
             SyntaxConstruct::BindingStatement
             | SyntaxConstruct::IfStatement
+            | SyntaxConstruct::MatchStatement
             | SyntaxConstruct::ReturnStatement
             | SyntaxConstruct::WhileStatement => {
                 unreachable!("statements are not declarations")
@@ -5040,6 +5609,105 @@ impl<'code> Parser<'code> {
 
         self.context_stack.pop();
         result
+    }
+
+    /// Parses one nominal closed-sum declaration.
+    ///
+    /// Generic parameter syntax remains source-faithful even though semantic
+    /// analysis owns admission of the first executable subset. The body uses a
+    /// dedicated grammar so its ordered cases and nested literate references
+    /// cannot be confused with associated declarations.
+    fn parse_enum_declaration(&mut self) -> Result<EnumDeclarationSyntax, ParseError> {
+        self.context_stack.push("while parsing an enum declaration");
+
+        let result = (|| {
+            let enum_token = self.expect_contextual_identifier("enum", "`enum`")?;
+            let name = self.expect_user_defined_name("enum name")?;
+            let generic_parameters = if self.current_token_starts_with_opening_angle() {
+                Some(self.parse_generic_parameter_clause()?)
+            } else {
+                None
+            };
+
+            let body = self.parse_enum_body()?;
+            let span = span_between(enum_token.span(), body.span());
+
+            Ok(EnumDeclarationSyntax {
+                span,
+                enum_token,
+                name,
+                generic_parameters,
+                body,
+            })
+        })();
+
+        self.context_stack.pop();
+        result
+    }
+
+    /// Parses the closed, source-ordered body of one enum declaration.
+    fn parse_enum_body(&mut self) -> Result<EnumBodySyntax, ParseError> {
+        let left_brace = self.expect_token_kind(TokenKind::LeftBrace, "`{` after enum name")?;
+        let mut elements = Vec::new();
+
+        while !self.is_at_end() && self.current_token_kind() != Some(&TokenKind::RightBrace) {
+            elements.push(self.parse_enum_body_element()?);
+        }
+
+        let right_brace = self.expect_token_kind(TokenKind::RightBrace, "`}` after enum cases")?;
+        let span = span_between(left_brace.span(), right_brace.span());
+
+        Ok(EnumBodySyntax {
+            span,
+            left_brace,
+            elements,
+            right_brace,
+        })
+    }
+
+    /// Parses one payload-free case or nested case-position scrap reference.
+    fn parse_enum_body_element(&mut self) -> Result<EnumBodyElementSyntax, ParseError> {
+        if self.current_token_kind() == Some(&TokenKind::ScrapReference) {
+            return self
+                .parse_scrap_reference()
+                .map(EnumBodyElementSyntax::ScrapReference);
+        }
+        if self.current_token_is_contextual_identifier("case") {
+            return self
+                .parse_enum_case_declaration()
+                .map(Box::new)
+                .map(EnumBodyElementSyntax::Case);
+        }
+
+        Err(self.error_at_current(
+            "expected an enum case or enum-body scrap reference",
+            "an enum body contains only payload-free `case` declarations",
+        ))
+    }
+
+    /// Parses one case occurrence in the payload-free syntax subset.
+    fn parse_enum_case_declaration(&mut self) -> Result<EnumCaseDeclarationSyntax, ParseError> {
+        let case_token = self.expect_contextual_identifier("case", "`case`")?;
+        let name = self.expect_user_defined_name("enum case name")?;
+        if self.current_token_kind() == Some(&TokenKind::LeftParenthesis)
+            && !self.current_token_starts_line()
+        {
+            return Err(self.error_at_current(
+                "enum case payloads are not implemented yet",
+                "this payload-free enum subset accepts a case name without parameters",
+            ));
+        }
+        let terminator = self.parse_declaration_terminator()?;
+        let end_span = terminator
+            .semicolon()
+            .map_or_else(|| name.span(), SyntaxToken::span);
+
+        Ok(EnumCaseDeclarationSyntax {
+            span: span_between(case_token.span(), end_span),
+            case_token,
+            name,
+            terminator,
+        })
     }
 
     /// Parses one brace-delimited ordered stored-field sequence.
@@ -5713,6 +6381,10 @@ impl<'code> Parser<'code> {
                     .parse_if_statement()
                     .map(Box::new)
                     .map(StatementSyntax::If),
+                SyntaxConstruct::MatchStatement => self
+                    .parse_match_statement()
+                    .map(Box::new)
+                    .map(StatementSyntax::Match),
                 SyntaxConstruct::WhileStatement => self
                     .parse_while_statement()
                     .map(Box::new)
@@ -5721,6 +6393,7 @@ impl<'code> Parser<'code> {
                     self.parse_return_statement().map(StatementSyntax::Return)
                 }
                 SyntaxConstruct::AliasDeclaration
+                | SyntaxConstruct::EnumDeclaration
                 | SyntaxConstruct::FunctionDeclaration
                 | SyntaxConstruct::InterfaceDeclaration
                 | SyntaxConstruct::ImplementationDeclaration
@@ -5889,6 +6562,159 @@ impl<'code> Parser<'code> {
 
         self.context_stack.pop();
         result
+    }
+
+    /// Parses one statement-position match and its source-ordered arms.
+    ///
+    /// Arm boundaries are recognized with the same head parser used for the
+    /// committed syntax. This keeps contextual names such as `case()` usable
+    /// inside an arm body while still making a complete `case pattern:` head a
+    /// structural delimiter.
+    fn parse_match_statement(&mut self) -> Result<MatchStatementSyntax, ParseError> {
+        self.context_stack
+            .push("while parsing a statement-position match");
+
+        let result = (|| {
+            let match_token = self.expect_contextual_identifier("match", "`match`")?;
+            if !self.current_token_can_start_primary_expression() {
+                return Err(self.error_at_current(
+                    "expected a scrutinee after `match`",
+                    "this match has no scrutinee expression",
+                ));
+            }
+            let scrutinee = self.parse_expression()?;
+            let left_brace =
+                self.expect_token_kind(TokenKind::LeftBrace, "`{` after match scrutinee")?;
+            let mut arms = Vec::new();
+
+            while !self.is_at_end() && self.current_token_kind() != Some(&TokenKind::RightBrace) {
+                if self.current_token_kind() == Some(&TokenKind::ScrapReference) {
+                    return Err(self.error_at_current(
+                        "match-arm scraps are not implemented yet",
+                        "write match arms directly in this initial subset",
+                    ));
+                }
+                arms.push(self.parse_match_statement_arm()?);
+            }
+
+            let right_brace =
+                self.expect_token_kind(TokenKind::RightBrace, "`}` after match arms")?;
+            Ok(MatchStatementSyntax {
+                span: span_between(match_token.span(), right_brace.span()),
+                match_token,
+                scrutinee,
+                left_brace,
+                arms,
+                right_brace,
+            })
+        })();
+
+        self.context_stack.pop();
+        result
+    }
+
+    /// Parses one pattern label followed by a non-empty statement sequence.
+    fn parse_match_statement_arm(&mut self) -> Result<MatchArmSyntax, ParseError> {
+        let head = self.parse_match_arm_head()?;
+        let mut statements = Vec::new();
+        let body_start = self.cursor;
+
+        while !self.is_at_end()
+            && self.current_token_kind() != Some(&TokenKind::RightBrace)
+            && !self.current_tokens_begin_match_arm_head()
+        {
+            statements.push(self.parse_statement()?);
+        }
+
+        if statements.is_empty() {
+            if !self.current_tokens_begin_match_arm_head() {
+                return Err(self.error_at_current(
+                    "expected a statement in match arm",
+                    "this pattern has no statement body",
+                ));
+            }
+            return Err(self.error_at_current(
+                "multiple case labels per match arm are not implemented yet",
+                "give each match pattern its own statement body",
+            ));
+        }
+
+        let body_range = TokenRange::new(body_start, self.cursor);
+        let body = StatementSequenceSyntax {
+            span: range_span(self.lexed_code_block, body_range),
+            statements,
+        };
+        Ok(MatchArmSyntax {
+            span: span_between(head.span(), body.span()),
+            head,
+            body,
+        })
+    }
+
+    /// Parses the pattern-and-colon head shared by both match forms.
+    fn parse_match_arm_head(&mut self) -> Result<MatchArmHeadSyntax, ParseError> {
+        if self.current_token_is_contextual_identifier("default") {
+            let default_token = self.consume_current_token()?;
+            let colon = self.expect_token_kind(TokenKind::Colon, "`:` after `default`")?;
+            return Ok(MatchArmHeadSyntax {
+                span: span_between(default_token.span(), colon.span()),
+                case_token: None,
+                pattern: MatchArmPatternSyntax::Default(default_token),
+                colon,
+            });
+        }
+
+        let case_token = self.expect_contextual_identifier("case", "`case` or `default`")?;
+        let pattern = if self.current_token_kind() == Some(&TokenKind::Wildcard) {
+            MatchArmPatternSyntax::Wildcard(self.consume_current_token()?)
+        } else {
+            let qualification = if self.current_token_kind() == Some(&TokenKind::Identifier)
+                && self.next_token_kind() == Some(&TokenKind::Dot)
+            {
+                let name = self.consume_current_token()?;
+                Some(IdentifierExpressionSyntax { name })
+            } else {
+                None
+            };
+            let dot = self.expect_token_kind(
+                TokenKind::Dot,
+                "`.` before a payload-free enum case pattern",
+            )?;
+            let case_name = self.expect_user_defined_name("enum case pattern name")?;
+            if self.current_token_kind() == Some(&TokenKind::LeftParenthesis)
+                && !self.current_token_starts_line()
+            {
+                return Err(self.error_at_current(
+                    "enum case payload patterns are not implemented yet",
+                    "match this payload-free case without parameters",
+                ));
+            }
+            MatchArmPatternSyntax::EnumCase(EnumCasePatternSyntax {
+                span: span_between(
+                    qualification
+                        .as_ref()
+                        .map_or_else(|| dot.span(), IdentifierExpressionSyntax::span),
+                    case_name.span(),
+                ),
+                qualification,
+                dot,
+                case_name,
+            })
+        };
+
+        if self.current_token_is_contextual_identifier("where") {
+            return Err(self.error_at_current(
+                "match guards are not implemented yet",
+                "this initial match subset accepts only an exact case or wildcard pattern",
+            ));
+        }
+        let colon = self.expect_token_kind(TokenKind::Colon, "`:` after match pattern")?;
+        Ok(MatchArmHeadSyntax {
+            span: span_between(case_token.span(), colon.span()),
+            case_token: Some(case_token),
+            pattern,
+            colon,
+        })
     }
 
     /// Parses one source-exact condition-controlled loop.
@@ -6846,6 +7672,12 @@ impl<'code> Parser<'code> {
         &mut self,
         boundary: ExpressionBoundary,
     ) -> Result<ExpressionSyntax, ParseError> {
+        if self.current_tokens_begin_match_expression() {
+            return self
+                .parse_match_expression()
+                .map(Box::new)
+                .map(ExpressionSyntax::Match);
+        }
         if self.current_tokens_begin_unsafe_call() {
             return self
                 .parse_unsafe_call_expression(boundary)
@@ -6941,6 +7773,67 @@ impl<'code> Parser<'code> {
                 "this token cannot start an expression",
             )),
         }
+    }
+
+    /// Parses a value-producing match with one expression per arm.
+    fn parse_match_expression(&mut self) -> Result<MatchExpressionSyntax, ParseError> {
+        self.context_stack.push("while parsing a match expression");
+
+        let result = (|| {
+            let match_token = self.expect_contextual_identifier("match", "`match`")?;
+            if !self.current_token_can_start_primary_expression() {
+                return Err(self.error_at_current(
+                    "expected a scrutinee after `match`",
+                    "this match expression has no scrutinee",
+                ));
+            }
+            let scrutinee = self.parse_expression()?;
+            let left_brace =
+                self.expect_token_kind(TokenKind::LeftBrace, "`{` after match scrutinee")?;
+            let mut arms = Vec::new();
+
+            while !self.is_at_end() && self.current_token_kind() != Some(&TokenKind::RightBrace) {
+                if self.current_token_kind() == Some(&TokenKind::ScrapReference) {
+                    return Err(self.error_at_current(
+                        "match-arm scraps are not implemented yet",
+                        "write match arms directly in this initial subset",
+                    ));
+                }
+                let head = self.parse_match_arm_head()?;
+                if self.current_tokens_begin_match_arm_head() {
+                    return Err(self.error_at_current(
+                        "multiple case labels per match arm are not implemented yet",
+                        "give each match pattern its own result expression",
+                    ));
+                }
+                if self.current_token_kind() == Some(&TokenKind::RightBrace) {
+                    return Err(self.error_at_current(
+                        "expected a result expression after match arm label",
+                        "each expression match arm produces one value",
+                    ));
+                }
+                let expression = self.parse_expression()?;
+                arms.push(MatchExpressionArmSyntax {
+                    span: span_between(head.span(), expression.span()),
+                    head,
+                    expression,
+                });
+            }
+
+            let right_brace =
+                self.expect_token_kind(TokenKind::RightBrace, "`}` after match arms")?;
+            Ok(MatchExpressionSyntax {
+                span: span_between(match_token.span(), right_brace.span()),
+                match_token,
+                scrutinee: Box::new(scrutinee),
+                left_brace,
+                arms,
+                right_brace,
+            })
+        })();
+
+        self.context_stack.pop();
+        result
     }
 
     /// Parses the two meanings of a parenthesis-delimited prefix.
@@ -7529,6 +8422,11 @@ impl<'code> Parser<'code> {
         {
             return None;
         }
+        if construct == SyntaxConstruct::MatchStatement
+            && !self.current_tokens_begin_match_statement()
+        {
+            return None;
+        }
 
         Some(construct)
     }
@@ -7953,6 +8851,58 @@ impl<'code> Parser<'code> {
             .is_err()
     }
 
+    /// Reports whether the remaining tokens complete a match head.
+    ///
+    /// This parser begins immediately after the contextual `match`. Parsing the
+    /// real expression grammar through the following `{` keeps a parenthesized
+    /// scrutinee distinct from an ordinary call whose spelling is `match(...)`.
+    fn current_tokens_finish_match_head(&self) -> bool {
+        let mut probe = self.clone();
+        probe.parse_expression().is_ok()
+            && probe.current_token_kind() == Some(&TokenKind::LeftBrace)
+    }
+
+    /// Distinguishes a statement match from an ordinary identifier expression.
+    fn current_tokens_begin_match_statement(&self) -> bool {
+        debug_assert!(self.current_token_is_contextual_identifier("match"));
+
+        let mut scrutinee_probe = self.clone();
+        scrutinee_probe
+            .consume_current_token()
+            .expect("a classified match introducer must be consumable");
+        if scrutinee_probe.current_tokens_finish_match_head() {
+            return true;
+        }
+
+        let mut expression_probe = self.clone();
+        expression_probe
+            .parse_expression_or_assignment_statement()
+            .is_err()
+    }
+
+    /// Reports whether expression grammar should claim contextual `match`.
+    fn current_tokens_begin_match_expression(&self) -> bool {
+        if !self.current_token_is_contextual_identifier("match") {
+            return false;
+        }
+
+        let mut probe = self.clone();
+        probe
+            .consume_current_token()
+            .expect("a classified match introducer must be consumable");
+        probe.current_tokens_finish_match_head()
+    }
+
+    /// Recognizes a structural arm boundary without reserving ordinary calls.
+    fn current_tokens_begin_match_arm_head(&self) -> bool {
+        if !matches!(self.current_token_text(), Some("case" | "default")) {
+            return false;
+        }
+
+        let mut probe = self.clone();
+        probe.parse_match_arm_head().is_ok()
+    }
+
     /// Returns the next token's lexical information without escaping this parser's range.
     fn next_token_info(&self) -> Option<&lace_lex::LexemeInfo> {
         if self.pending_token_fragment.is_some() {
@@ -8255,6 +9205,28 @@ fn resolved_struct_body_scrap_reference_not_found_error(
     let diagnostic = Diagnostic::new(
         Severity::Error,
         "resolved scrap graph does not contain this struct-body reference",
+        Label::new(
+            reference.span(),
+            format!(
+                "reference token {} in code block {} was not resolved",
+                reference.token().token_index(),
+                reference_code_block_index
+            ),
+        ),
+    );
+
+    ParseError {
+        diagnostic: Box::new(diagnostic),
+    }
+}
+
+fn resolved_enum_body_scrap_reference_not_found_error(
+    reference_code_block_index: usize,
+    reference: &ScrapReferenceSyntax,
+) -> ParseError {
+    let diagnostic = Diagnostic::new(
+        Severity::Error,
+        "resolved scrap graph does not contain this enum-body reference",
         Label::new(
             reference.span(),
             format!(

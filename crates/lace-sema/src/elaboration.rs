@@ -439,6 +439,23 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ),
                 environment,
             ),
+            ExpressionSyntax::Match(expression) => {
+                self.emit_inference_diagnostic(
+                    inference_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "match expressions are not checked yet",
+                        Label::new(
+                            expression.span(),
+                            "syntax preserves this match, but semantic checking is not available yet",
+                        ),
+                    ),
+                );
+                PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                    expression.span(),
+                    self.types.error(),
+                )))
+            }
             ExpressionSyntax::MemberAccess(expression) if expression.member_is_positional() => {
                 self.precheck_tuple_element_projection(inference_root, expression, environment)
             }

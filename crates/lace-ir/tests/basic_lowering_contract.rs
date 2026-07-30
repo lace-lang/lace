@@ -278,7 +278,7 @@ fn parse_source_with_scraps(text: &str) -> ParsedSourceWithScraps {
 
     for declaration in module.declarations() {
         match declaration {
-            DeclarationSyntax::Alias(_) => {}
+            DeclarationSyntax::Alias(_) | DeclarationSyntax::Enum(_) => {}
             DeclarationSyntax::Function(function) => {
                 for statement in function.body().statements() {
                     let StatementSyntax::ScrapReference(reference) = statement else {

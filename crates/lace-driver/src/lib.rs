@@ -45,9 +45,9 @@ use lace_sema::{
 };
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{
-    DeclarationSyntax, ModuleSyntax, ParseError, ParsedDeclarationScrapReference,
-    ParsedStatementScrapReference, ParsedStructBodyScrapReference, StatementSyntax,
-    StructBodyElementSyntax,
+    DeclarationSyntax, EnumBodyElementSyntax, ModuleSyntax, ParseError,
+    ParsedDeclarationScrapReference, ParsedEnumBodyScrapReference, ParsedStatementScrapReference,
+    ParsedStructBodyScrapReference, StatementSyntax, StructBodyElementSyntax,
 };
 use lace_target::{resolve_target, Target};
 
@@ -107,6 +107,7 @@ pub struct CompileResult {
     resolved_scrap_graphs: Vec<ResolvedScrapGraph>,
     parsed_module_chunks: Vec<ParsedModuleChunk>,
     parsed_declaration_scrap_references: Vec<ParsedInputDeclarationScrapReferences>,
+    parsed_enum_body_scrap_references: Vec<ParsedInputEnumBodyScrapReferences>,
     parsed_struct_body_scrap_references: Vec<ParsedInputStructBodyScrapReferences>,
     parsed_statement_scrap_references: Vec<ParsedInputStatementScrapReferences>,
     checked_programs: Vec<CheckedProgram>,
@@ -201,6 +202,11 @@ impl CompileResult {
     /// Returns declaration-position scrap definitions parsed for each compile input.
     pub fn parsed_declaration_scrap_references(&self) -> &[ParsedInputDeclarationScrapReferences] {
         &self.parsed_declaration_scrap_references
+    }
+
+    /// Returns enum-body scrap definitions parsed for each compile input.
+    pub fn parsed_enum_body_scrap_references(&self) -> &[ParsedInputEnumBodyScrapReferences] {
+        &self.parsed_enum_body_scrap_references
     }
 
     /// Returns struct-body scrap definitions parsed for each compile input.
@@ -667,6 +673,28 @@ impl ParsedInputDeclarationScrapReferences {
     /// Code-block indexes inside these references are local to this compile
     /// input, matching the corresponding resolved scrap graph.
     pub fn references(&self) -> &[ParsedDeclarationScrapReference] {
+        &self.references
+    }
+}
+
+/// Enum-body scrap references parsed for one explicit compile input.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedInputEnumBodyScrapReferences {
+    input_index: usize,
+    references: Vec<ParsedEnumBodyScrapReference>,
+}
+
+impl ParsedInputEnumBodyScrapReferences {
+    /// Returns the zero-based compile input index.
+    pub fn input_index(&self) -> usize {
+        self.input_index
+    }
+
+    /// Returns parsed enum-body references in depth-first traversal order.
+    ///
+    /// Code-block indexes inside these references are local to this compile
+    /// input, matching the corresponding resolved scrap graph.
+    pub fn references(&self) -> &[ParsedEnumBodyScrapReference] {
         &self.references
     }
 }
@@ -2099,6 +2127,7 @@ fn compile_validated_source_files(
         resolved_scrap_graphs,
         parsed_module_chunks,
         parsed_declaration_scrap_references: parsed_scrap_references.declarations,
+        parsed_enum_body_scrap_references: parsed_scrap_references.enum_bodies,
         parsed_struct_body_scrap_references: parsed_scrap_references.struct_bodies,
         parsed_statement_scrap_references: parsed_scrap_references.statements,
         checked_programs,
@@ -2142,7 +2171,8 @@ fn discover_explicit_environment_activation_roots(
             parsed_scrap_references.declarations[input_index].references(),
             parsed_scrap_references.struct_bodies[input_index].references(),
             parsed_scrap_references.statements[input_index].references(),
-        );
+        )
+        .with_enum_body_references(parsed_scrap_references.enum_bodies[input_index].references());
         let primary = LogicalModuleSyntaxInput::new("<activation-discovery>", &module_chunks);
         roots.extend(
             discover_effective_module_imports(&primary, scraps)
@@ -2199,6 +2229,7 @@ fn activate_environment_component_closure(
                     resolved_environment.available_module_role_named(import.module_name().text())
                 }
                 DeclarationSyntax::Alias(_)
+                | DeclarationSyntax::Enum(_)
                 | DeclarationSyntax::Function(_)
                 | DeclarationSyntax::Foreign(_)
                 | DeclarationSyntax::Interface(_)
@@ -2562,6 +2593,7 @@ fn parse_module_chunks(
 
 struct ParsedScrapReferenceGroups {
     declarations: Vec<ParsedInputDeclarationScrapReferences>,
+    enum_bodies: Vec<ParsedInputEnumBodyScrapReferences>,
     struct_bodies: Vec<ParsedInputStructBodyScrapReferences>,
     statements: Vec<ParsedInputStatementScrapReferences>,
 }
@@ -2569,6 +2601,7 @@ struct ParsedScrapReferenceGroups {
 #[derive(Default)]
 struct ParsedInputScrapReferences {
     declarations: Vec<ParsedDeclarationScrapReference>,
+    enum_bodies: Vec<ParsedEnumBodyScrapReference>,
     struct_bodies: Vec<ParsedStructBodyScrapReference>,
     statements: Vec<ParsedStatementScrapReference>,
 }
@@ -2583,6 +2616,7 @@ fn parse_scrap_references(
     debug_assert_eq!(inputs.len(), resolved_scrap_graphs.len());
 
     let mut declarations = Vec::with_capacity(inputs.len());
+    let mut enum_bodies = Vec::with_capacity(inputs.len());
     let mut struct_bodies = Vec::with_capacity(inputs.len());
     let mut statements = Vec::with_capacity(inputs.len());
     let mut code_block_start = 0usize;
@@ -2612,6 +2646,10 @@ fn parse_scrap_references(
             input_index,
             references: parsed_input.declarations,
         });
+        enum_bodies.push(ParsedInputEnumBodyScrapReferences {
+            input_index,
+            references: parsed_input.enum_bodies,
+        });
         struct_bodies.push(ParsedInputStructBodyScrapReferences {
             input_index,
             references: parsed_input.struct_bodies,
@@ -2627,6 +2665,7 @@ fn parse_scrap_references(
 
     Ok(ParsedScrapReferenceGroups {
         declarations,
+        enum_bodies,
         struct_bodies,
         statements,
     })
@@ -2676,6 +2715,14 @@ fn collect_scrap_references_in_declarations(
                 function.body().statements(),
                 parsed_input,
             )?,
+            DeclarationSyntax::Enum(enumeration) => collect_scrap_references_in_enum_body(
+                source_manager,
+                lexed_code_blocks,
+                resolved_scrap_graph,
+                local_code_block_index,
+                enumeration.body().elements(),
+                parsed_input,
+            )?,
             DeclarationSyntax::Interface(_)
             | DeclarationSyntax::Operator(_)
             | DeclarationSyntax::PrecedenceGroup(_) => {}
@@ -2716,6 +2763,51 @@ fn collect_scrap_references_in_declarations(
                         resolved_scrap_graph,
                         definition.code_block_index(),
                         definition.body(),
+                        parsed_input,
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Collects case-position literate references in effective source order.
+///
+/// Definitions remain in the owning enum's closed case inventory. Recursing
+/// with the definition's code-block coordinate preserves exact nested
+/// provenance while reusing the same enum-body grammar at every depth.
+fn collect_scrap_references_in_enum_body(
+    source_manager: &SourceManager,
+    lexed_code_blocks: &[LexedCodeBlock],
+    resolved_scrap_graph: &ResolvedScrapGraph,
+    local_code_block_index: usize,
+    elements: &[EnumBodyElementSyntax],
+    parsed_input: &mut ParsedInputScrapReferences,
+) -> Result<(), CompileError> {
+    for element in elements {
+        match element {
+            EnumBodyElementSyntax::Case(_) => {}
+            EnumBodyElementSyntax::ScrapReference(reference) => {
+                let parsed_reference = parse_enum_body_scrap_reference(
+                    source_manager,
+                    lexed_code_blocks,
+                    resolved_scrap_graph,
+                    local_code_block_index,
+                    reference,
+                )?;
+                let nested_bodies = parsed_reference.definition_bodies().to_vec();
+
+                parsed_input.enum_bodies.push(parsed_reference);
+
+                for definition in nested_bodies {
+                    collect_scrap_references_in_enum_body(
+                        source_manager,
+                        lexed_code_blocks,
+                        resolved_scrap_graph,
+                        definition.code_block_index(),
+                        definition.body().elements(),
                         parsed_input,
                     )?;
                 }
@@ -2816,6 +2908,18 @@ fn collect_scrap_references_in_statements(
                         resolved_scrap_graph,
                         local_code_block_index,
                         final_else.body().statements(),
+                        parsed_input,
+                    )?;
+                }
+            }
+            StatementSyntax::Match(match_statement) => {
+                for arm in match_statement.arms() {
+                    collect_scrap_references_in_statements(
+                        source_manager,
+                        lexed_code_blocks,
+                        resolved_scrap_graph,
+                        local_code_block_index,
+                        arm.body().statements(),
                         parsed_input,
                     )?;
                 }
@@ -2941,6 +3045,32 @@ fn parse_struct_body_scrap_reference(
     })
 }
 
+fn parse_enum_body_scrap_reference(
+    source_manager: &SourceManager,
+    lexed_code_blocks: &[LexedCodeBlock],
+    resolved_scrap_graph: &ResolvedScrapGraph,
+    local_code_block_index: usize,
+    reference: &lace_syntax::ScrapReferenceSyntax,
+) -> Result<ParsedEnumBodyScrapReference, CompileError> {
+    lace_syntax::parse_resolved_enum_body_scrap_reference(
+        lexed_code_blocks,
+        resolved_scrap_graph,
+        local_code_block_index,
+        reference,
+    )
+    .map_err(|source| {
+        let source_name = source_name(
+            source_manager,
+            source.diagnostic().primary().span().source_id(),
+        );
+
+        CompileError::ParseSource {
+            source_name,
+            source,
+        }
+    })
+}
+
 fn check_parsed_modules(
     source_manager: &SourceManager,
     compiler_modules: PreparedCompilerModules<'_>,
@@ -2953,6 +3083,11 @@ fn check_parsed_modules(
         inputs.len(),
         parsed_scrap_references.declarations.len(),
         "parsed declaration scrap groups should match inputs"
+    );
+    debug_assert_eq!(
+        inputs.len(),
+        parsed_scrap_references.enum_bodies.len(),
+        "parsed enum-body scrap groups should match inputs"
     );
     debug_assert_eq!(
         inputs.len(),
@@ -3009,7 +3144,8 @@ fn check_parsed_modules(
             parsed_scrap_references.declarations[input_index].references(),
             parsed_scrap_references.struct_bodies[input_index].references(),
             parsed_scrap_references.statements[input_index].references(),
-        );
+        )
+        .with_enum_body_references(parsed_scrap_references.enum_bodies[input_index].references());
         let logical_name = source_name(source_manager, input.source_id());
         let input_program = lace_sema::check_semantic_program(
             KernelSyntaxInput::new(compiler_modules.kernel.module()),
@@ -3768,6 +3904,7 @@ mod tests {
         assert_eq!(compiled.resolved_scrap_graphs().len(), 2);
         assert_eq!(compiled.parsed_module_chunks().len(), 2);
         assert_eq!(compiled.parsed_declaration_scrap_references().len(), 2);
+        assert_eq!(compiled.parsed_enum_body_scrap_references().len(), 2);
         assert_eq!(compiled.parsed_struct_body_scrap_references().len(), 2);
         assert_eq!(compiled.parsed_statement_scrap_references().len(), 2);
         assert_eq!(compiled.checked_programs().len(), 2);
@@ -3822,7 +3959,14 @@ mod tests {
             compiled.parsed_declaration_scrap_references()[0].input_index(),
             0
         );
+        assert_eq!(
+            compiled.parsed_enum_body_scrap_references()[0].input_index(),
+            0
+        );
         assert!(compiled.parsed_declaration_scrap_references()[0]
+            .references()
+            .is_empty());
+        assert!(compiled.parsed_enum_body_scrap_references()[0]
             .references()
             .is_empty());
         assert!(compiled.parsed_statement_scrap_references()[0]
@@ -3843,7 +3987,14 @@ mod tests {
             compiled.parsed_declaration_scrap_references()[1].input_index(),
             1
         );
+        assert_eq!(
+            compiled.parsed_enum_body_scrap_references()[1].input_index(),
+            1
+        );
         assert!(compiled.parsed_declaration_scrap_references()[1]
+            .references()
+            .is_empty());
+        assert!(compiled.parsed_enum_body_scrap_references()[1]
             .references()
             .is_empty());
         assert!(compiled.parsed_statement_scrap_references()[1]
@@ -5371,6 +5522,51 @@ mod tests {
     }
 
     #[test]
+    fn compile_hir_reports_each_enum_and_match_capability_boundary() {
+        let cases = [
+            (
+                "enum Direction { case North }\n",
+                "enum semantic checking is not implemented yet",
+            ),
+            (
+                "enum Generic<T> { case Empty }\n",
+                "generic enum declarations are not implemented yet",
+            ),
+            (
+                "func classify(value: Int32) -> Int32 {\n\
+                     match value { default: return 1 }\n\
+                     return 0\n\
+                 }\n",
+                "match statements are not checked yet",
+            ),
+            (
+                "func classify(value: Int32) -> Int32 {\n\
+                     return match value { default: 1 }\n\
+                 }\n",
+                "match expressions are not checked yet",
+            ),
+        ];
+
+        for (source_text, expected_message) in cases {
+            let path = temporary_path("lace");
+            fs::write(&path, source_text).unwrap();
+
+            let error = compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR)
+                .unwrap_err();
+
+            fs::remove_file(&path).unwrap();
+
+            let CompileError::CheckSource { source, .. } = error.error() else {
+                panic!("enum and match syntax should reach its semantic capability boundary")
+            };
+            let [diagnostic] = source.diagnostics() else {
+                panic!("each unsupported construct should produce one focused diagnostic")
+            };
+            assert_eq!(diagnostic.message(), expected_message);
+        }
+    }
+
+    #[test]
     fn compile_hir_reports_missing_return_as_a_semantic_error() {
         let path = temporary_path("lace");
         fs::write(&path, "func main() -> Int32\n{\n}\n").unwrap();
@@ -5680,6 +5876,48 @@ mod tests {
     }
 
     #[test]
+    fn compile_hir_visits_statement_scraps_inside_match_arms_before_semantic_checking() {
+        let path = temporary_path("lace");
+        fs::write(
+            &path,
+            "func inspect(value: Int32) -> Int32\n\
+             {\n\
+                 match value\n\
+                 {\n\
+                 default:\n\
+                     <<match body>>\n\
+                 }\n\
+                 return 0\n\
+             }\n\
+             <<match body>>=\n\
+                 func nested() {}\n",
+        )
+        .unwrap();
+
+        let error =
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        let CompileError::ParseSource {
+            source_name,
+            source,
+        } = error.error()
+        else {
+            panic!("the malformed arm-body scrap should fail before semantic match checking")
+        };
+        assert_eq!(source_name, &path.display().to_string());
+        assert_eq!(
+            source.diagnostic().message(),
+            "expected statement terminator"
+        );
+        assert_eq!(
+            source.diagnostic().primary().message(),
+            "expected `;`, a line break, a closing delimiter, or end of input"
+        );
+    }
+
+    #[test]
     fn compile_hir_visits_statement_scraps_inside_implementation_declarations() {
         let path = temporary_path("lace");
         fs::write(
@@ -5762,6 +6000,76 @@ mod tests {
         assert_eq!(
             checked.struct_runtime_readiness(point.id()),
             Some(&lace_sema::StructRuntimeReadiness::Ready)
+        );
+    }
+
+    #[test]
+    fn front_end_recursively_plumbs_enum_body_scraps_before_semantic_checking() {
+        let path = temporary_path("lace");
+        fs::write(
+            &path,
+            "enum Direction {\n\
+                 <<directions>>\n\
+             }\n\
+             <<directions>>=\n\
+                 case North\n\
+                 <<remaining directions>>\n\
+             <<remaining directions>>=\n\
+                 case South\n",
+        )
+        .unwrap();
+
+        let mut source_manager = SourceManager::new();
+        let input = load_source_file_into(&path, &mut source_manager)
+            .expect("the enum scrap fixture should load");
+        let inputs = vec![input];
+        let lexed = lex_compile_inputs(&source_manager, &inputs)
+            .expect("the enum scrap fixture should lex");
+        let chunks = chunk_lexed_code_blocks(&lexed);
+        let graphs = resolve_compile_inputs(&source_manager, &inputs, &lexed, &chunks)
+            .expect("the enum scraps should resolve");
+        let modules = parse_module_chunks(&source_manager, &lexed, &chunks)
+            .expect("the direct enum should parse");
+        let groups = parse_scrap_references(&source_manager, &inputs, &lexed, &graphs, &modules)
+            .expect("nested enum-body definitions should use case grammar");
+
+        fs::remove_file(&path).unwrap();
+
+        let [input_group] = groups.enum_bodies.as_slice() else {
+            panic!("one compile input should retain one enum-body scrap group");
+        };
+        let [outer, nested] = input_group.references() else {
+            panic!("enum-body scraps should be retained in depth-first order");
+        };
+        assert_eq!(outer.reference().raw_name(), "directions");
+        assert_eq!(nested.reference().raw_name(), "remaining directions");
+        let [EnumBodyElementSyntax::Case(north), EnumBodyElementSyntax::ScrapReference(_)] =
+            outer.definition_bodies()[0].body().elements()
+        else {
+            panic!("the outer definition should retain its case and nested reference");
+        };
+        let [EnumBodyElementSyntax::Case(south)] = nested.definition_bodies()[0].body().elements()
+        else {
+            panic!("the nested definition should retain its case");
+        };
+        assert_eq!(north.name().text(), "North");
+        assert_eq!(south.name().text(), "South");
+
+        let [DeclarationSyntax::Enum(direction)] = modules[0].module().declarations() else {
+            panic!("the module should retain the enum declaration");
+        };
+        let [EnumBodyElementSyntax::ScrapReference(reference)] = direction.body().elements() else {
+            panic!("the direct enum body should retain its exact reference");
+        };
+        let semantic_input = lace_sema::ParsedScrapSyntaxInput::empty()
+            .with_enum_body_references(input_group.references());
+        assert_eq!(
+            semantic_input
+                .enum_body_reference(0, reference)
+                .expect("the semantic boundary should match the exact reference")
+                .definition_bodies()
+                .len(),
+            1
         );
     }
 

@@ -294,11 +294,12 @@ use lace_syntax::{
     IfStatementSyntax, ImplementationDeclarationSyntax, ImportDeclarationSyntax,
     InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
     KernelDeclarationSyntax, MemberAccessExpressionSyntax, ModuleSyntax, ParameterSyntax,
-    ParsedDeclarationScrapReference, ParsedStatementScrapReference, ParsedStructBodyScrapReference,
-    ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
-    SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax, StoredFieldDeclarationSyntax,
-    StoredFieldIntroducerSyntax, StructBodyElementSyntax, StructDeclarationSyntax,
-    TargetFacilityDeclarationSyntax, WhereClauseSyntax, WhereConstraintSyntax,
+    ParsedDeclarationScrapReference, ParsedEnumBodyScrapReference, ParsedStatementScrapReference,
+    ParsedStructBodyScrapReference, ReturnStatementSyntax, ScrapReferenceStatementSyntax,
+    ScrapReferenceSyntax, SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax,
+    StoredFieldDeclarationSyntax, StoredFieldIntroducerSyntax, StructBodyElementSyntax,
+    StructDeclarationSyntax, TargetFacilityDeclarationSyntax, WhereClauseSyntax,
+    WhereConstraintSyntax,
 };
 use lace_target::{resolve_target, Target, TargetDescription};
 
@@ -362,7 +363,7 @@ pub fn check_module(
 /// `module_code_block_index` and the code-block indexes inside the parsed scrap
 /// references are local to one source document. This mirrors the resolver's
 /// first-slice scope. Call [`check_module_with_scrap_input`] when the module may
-/// also contain struct-body references.
+/// also contain enum- or struct-body references.
 ///
 /// `kernel` has the explicit trust and short-circuit contract described by
 /// [`check_module`].
@@ -384,7 +385,7 @@ pub fn check_module_with_scraps(
     )
 }
 
-/// Checks one parsed module with all three literate grammar contexts.
+/// Checks one parsed module with all four literate grammar contexts.
 ///
 /// `module_code_block_index` and every coordinate in `scraps` must be local to
 /// the same source document.
@@ -413,8 +414,9 @@ pub fn check_module_with_scrap_input(
 ///
 /// Declarations are indexed across all supplied module chunks and declaration
 /// scrap definitions before any body is checked. This compatibility seam does
-/// not accept struct-body scraps; use [`check_modules_with_scrap_input`] when
-/// those may occur. Same-name functions form structured candidate sets; other
+/// not accept enum- or struct-body scraps; use
+/// [`check_modules_with_scrap_input`] when those may occur. Same-name functions
+/// form structured candidate sets; other
 /// same-name groups and canonical same-signature function redeclarations are
 /// diagnosed before bodies.
 ///
@@ -473,7 +475,7 @@ pub fn check_modules_with_scrap_input(
 /// scope and provenance domain. Its functions are checked through the same
 /// semantic queries as primary functions, but its HIR and compiler-known roles
 /// are published separately so output remains primary-only. This
-/// compatibility seam omits struct-body scraps; use
+/// compatibility seam omits enum- and struct-body scraps; use
 /// [`check_modules_with_prelude_and_scrap_input`] when those may occur.
 ///
 /// `kernel` has the explicit trust and short-circuit contract described by
@@ -931,13 +933,14 @@ pub fn dump_hir_module(program: &CheckedProgram, module: &HIRModule) -> String {
 ///
 /// Resolution determines which definition chunks a reference expands, while
 /// syntax parsing must still interpret those chunks under the declaration,
-/// struct-body, or statement grammar selected by the reference position. This
-/// borrowed aggregate prevents those distinct inventories from being paired by
-/// convention at the semantic boundary.
+/// enum-body, struct-body, or statement grammar selected by the reference
+/// position. This borrowed aggregate prevents those distinct inventories from
+/// being paired by convention at the semantic boundary.
 ///
 #[derive(Clone, Copy, Debug)]
 pub struct ParsedScrapSyntaxInput<'syntax> {
     declaration_references: &'syntax [ParsedDeclarationScrapReference],
+    enum_body_references: &'syntax [ParsedEnumBodyScrapReference],
     struct_body_references: &'syntax [ParsedStructBodyScrapReference],
     statement_references: &'syntax [ParsedStatementScrapReference],
 }
@@ -957,9 +960,19 @@ impl<'syntax> ParsedScrapSyntaxInput<'syntax> {
     ) -> Self {
         Self {
             declaration_references,
+            enum_body_references: &[],
             struct_body_references,
             statement_references,
         }
+    }
+
+    /// Adds references whose definitions use enum-body case grammar.
+    pub const fn with_enum_body_references(
+        mut self,
+        enum_body_references: &'syntax [ParsedEnumBodyScrapReference],
+    ) -> Self {
+        self.enum_body_references = enum_body_references;
+        self
     }
 
     /// Returns references whose definitions use module declaration grammar.
@@ -991,6 +1004,25 @@ impl<'syntax> ParsedScrapSyntaxInput<'syntax> {
     ///
     pub fn struct_body_references(self) -> &'syntax [ParsedStructBodyScrapReference] {
         self.struct_body_references
+    }
+
+    /// Returns references whose definitions use enum-body case grammar.
+    pub fn enum_body_references(self) -> &'syntax [ParsedEnumBodyScrapReference] {
+        self.enum_body_references
+    }
+
+    /// Finds the parsed definition set for one exact enum-body reference.
+    pub fn enum_body_reference(
+        self,
+        code_block_index: usize,
+        reference: &ScrapReferenceSyntax,
+    ) -> Option<&'syntax ParsedEnumBodyScrapReference> {
+        self.enum_body_references.iter().find(|parsed| {
+            parsed.reference_code_block_index() == code_block_index
+                && parsed.reference().token().token_index() == reference.token().token_index()
+                && parsed.reference().token().span().source_id()
+                    == reference.token().span().source_id()
+        })
     }
 
     /// Returns references whose definitions use statement grammar.
@@ -3743,6 +3775,7 @@ struct SemanticChecker<'syntax> {
     claimed_declaration_spans: HashSet<(ModuleID, Span)>,
     diagnostics: Vec<Diagnostic>,
     declaration_scrap_references: &'syntax [ParsedDeclarationScrapReference],
+    enum_body_scrap_references: &'syntax [ParsedEnumBodyScrapReference],
     struct_body_scrap_references: &'syntax [ParsedStructBodyScrapReference],
     statement_scrap_references: &'syntax [ParsedStatementScrapReference],
 }
@@ -3906,7 +3939,7 @@ enum SemanticDiagnosticCheckpoint {
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
-    /// Creates a focused test checker without struct-body scrap references.
+    /// Creates a focused test checker without enum- or struct-body scrap references.
     ///
     #[cfg(test)]
     fn new(
@@ -3988,6 +4021,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             claimed_declaration_spans: HashSet::new(),
             diagnostics: Vec::new(),
             declaration_scrap_references: scraps.declaration_references(),
+            enum_body_scrap_references: scraps.enum_body_references(),
             struct_body_scrap_references: scraps.struct_body_references(),
             statement_scrap_references: scraps.statement_references(),
         }
@@ -5732,6 +5766,26 @@ impl<'syntax> SemanticChecker<'syntax> {
             match declaration {
                 DeclarationSyntax::Alias(alias) => {
                     self.index_alias(context, alias);
+                }
+                DeclarationSyntax::Enum(enumeration) => {
+                    if self.claim_declaration_span(context.declaration_scope, enumeration.span()) {
+                        let (message, label) = if enumeration.generic_parameters().is_some() {
+                            (
+                                "generic enum declarations are not implemented yet",
+                                "the parser preserves this telescope for its later semantic milestone",
+                            )
+                        } else {
+                            (
+                                "enum semantic checking is not implemented yet",
+                                "syntax preserves this enum and its case-position scraps",
+                            )
+                        };
+                        self.emit_diagnostic(Diagnostic::new(
+                            Severity::Error,
+                            message,
+                            Label::new(enumeration.enum_token().span(), label),
+                        ));
+                    }
                 }
                 DeclarationSyntax::Function(function) => {
                     self.index_function(context, function);
@@ -9963,6 +10017,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "compile-time calls in type annotations are not implemented yet",
                 "the syntax is valid, but the prototype cannot evaluate this type expression",
             ),
+            ExpressionSyntax::Match(_) => (
+                "match expressions in type annotations are not implemented yet",
+                "this value-producing match does not denote a type",
+            ),
             ExpressionSyntax::FunctionType(_) => {
                 unreachable!("function types are handled by recursive type resolution")
             }
@@ -10182,6 +10240,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 // Its binders are planned when that frame is entered and must
                 // never enter the enclosing sequence's future suffix.
                 StatementSyntax::If(_)
+                | StatementSyntax::Match(_)
                 | StatementSyntax::While(_)
                 | StatementSyntax::Assignment(_)
                 | StatementSyntax::Expression(_)
@@ -10298,6 +10357,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             StatementSyntax::Expression(_)
             | StatementSyntax::Assignment(_)
             | StatementSyntax::If(_)
+            | StatementSyntax::Match(_)
             | StatementSyntax::While(_)
             | StatementSyntax::Return(_)
             | StatementSyntax::ScrapReference(_) => (Vec::new(), None),
@@ -10495,6 +10555,20 @@ impl<'syntax> SemanticChecker<'syntax> {
                 environment,
                 sequence,
             ),
+            StatementSyntax::Match(match_statement) => {
+                self.emit_inference_diagnostic(
+                    statement_root,
+                    Diagnostic::new(
+                        Severity::Error,
+                        "match statements are not checked yet",
+                        Label::new(
+                            match_statement.span(),
+                            "syntax preserves this match, but semantic checking is not available yet",
+                        ),
+                    ),
+                );
+                None
+            }
             StatementSyntax::While(loop_statement) => self
                 .check_while_statement(
                     statement_root,
@@ -10963,6 +11037,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.struct_body_scrap_references,
             self.statement_scrap_references,
         )
+        .with_enum_body_references(self.enum_body_scrap_references)
         .declaration_reference(code_block_index, reference)
     }
 
@@ -12592,6 +12667,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | ExpressionSyntax::EmptyArrayLiteral(_)
             | ExpressionSyntax::Call(_)
             | ExpressionSyntax::UnsafeCall(_)
+            | ExpressionSyntax::Match(_)
             | ExpressionSyntax::Some(_)
             | ExpressionSyntax::Any(_)
             | ExpressionSyntax::TypeAscription(_) => {
@@ -15069,7 +15145,7 @@ mod tests {
 
         for declaration in module.declarations() {
             match declaration {
-                DeclarationSyntax::Alias(_) => {}
+                DeclarationSyntax::Alias(_) | DeclarationSyntax::Enum(_) => {}
                 DeclarationSyntax::Function(function) => {
                     for statement in function.body().statements() {
                         let StatementSyntax::ScrapReference(reference) = statement else {
