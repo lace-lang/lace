@@ -488,6 +488,13 @@ Foreign functions keep ordinary Lace declaration and callable identities, but
 they are neither ordinary functions with omitted bodies nor compiler
 intrinsics.
 
+The special `C.ReadOnlyByteRegion` and `C.MutableByteRegion` parameter types do
+not introduce foreign `borrow` or `inout` modes. They admit only an immediate
+authenticated region expression at a direct foreign call and normalize to
+address-plus-count ABI slots. Their call-scoped access and no-retain contract
+is specified under [Bounded Foreign Byte
+Regions](./foreign-interoperation.md#bounded-foreign-byte-regions).
+
 Struct Declarations
 -------------------
 

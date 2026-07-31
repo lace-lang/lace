@@ -77,6 +77,13 @@ initial audited `x86_64-unknown-linux-gnu` contract gives it a 64-bit signed
 range. This is an ordinary Lace language-layout fact, not a consequence of
 Rust's host types, pointer width, LLVM, or any C/POSIX ABI carrier.
 
+An expected `Byte` context instead admits exactly the values 0 through 255.
+Materializing the literal directly at that type is not an implicit conversion
+from the default `Int` type. The standard adjacent signed-integer source form
+is checked as a whole against the expected type. Its mathematical value must
+lie in the same range: `-0` materializes the `Byte` value zero, while `-1` and
+every other genuinely negative value are out of range.
+
 ```
 42
 0xFF
@@ -106,6 +113,21 @@ The default type for a string literal is `String`.
 "hello, world"
 "tab:\there"
 ```
+
+The initial executable subset accepts plain, non-interpolated single-line
+literals at that default type. It decodes ordinary source scalars and the
+closed escape set from the lexical grammar, then encodes the resulting scalar
+sequence as canonical UTF-8 without applying Unicode normalization.
+Consequently, `"é"` and `"\u{e9}"` expose the same UTF-8 code units, while
+canonically equivalent precomposed and decomposed spellings may expose
+different code units. U+0000 is ordinary content and contributes one code
+unit. The code-unit count excludes any implementation-private terminator;
+source code cannot observe whether one exists.
+
+Escape spelling is not retained in the run-time value. The empty literal has a
+code-unit count of zero. Interpolation and multi-line literals remain language
+surface, but the initial executable subset diagnoses them as unsupported
+rather than assigning them a misleading static representation.
 
 ### String Interpolation
 
@@ -168,6 +190,24 @@ When an expected fixed-array type supplies `N`, the literal must contain
 exactly `N` elements. Array element initializers and their required conversions
 evaluate exactly once in written order, from left to right. The array value
 exists only after every element continues normally.
+
+A repeated fixed-array literal is written `[element; N]`. `N` is a
+compile-time non-negative `Int` and is the resulting fixed count. The element
+expression is checked once against the expected or inferred element type and
+is evaluated exactly once, including when `N` is zero. The resulting value is
+then copied into all `N` pairwise-disjoint element places. The initial form
+therefore requires a copyable element type; it does not imply default
+initialization, repeated side effects, allocation, or unknown-count storage.
+
+```
+var input_buffer: Array<256, Byte> = [0; 256]
+let empty: Array<0, Int32> = [compute_seed(); 0] // computes once
+```
+
+When an expected `Array<M, T>` is present, `N` must be provably equal to `M`
+and `element` is checked directly as `T`. Without expected context, `element`
+synthesizes `T`. Evaluation happens only after the compile-time count and
+copyability requirements have succeeded.
 
 ### Tuple Expressions
 

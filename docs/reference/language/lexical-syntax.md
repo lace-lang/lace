@@ -183,11 +183,18 @@ The content of a string literal may include:
   * `\r` --- carriage return
   * `\t` --- horizontal tab
   * `\0` --- null (U+0000)
-  * `\u{`*hex digits*`}` --- Unicode scalar value
+  * `\u{`*hex digits*`}` --- Unicode scalar value; the braces contain one
+    through six hexadecimal digits, whose value must be at most U+10FFFF and
+    must not lie in the surrogate range U+D800 through U+DFFF
 * String interpolations, written as `\(`*expression*`)`, where the expression is evaluated and its string representation is inserted into the string
 
 A string literal must be closed on the same line it was opened.
 For multi-line strings, see below.
+
+The scalar denoted by a Unicode escape is independent of the escape's spelling
+and letter case. An empty digit sequence, more than six digits, an out-of-range
+value, or a surrogate value is a lexical diagnostic. Literal decoding preserves
+the resulting scalar sequence and does not normalize Unicode text.
 
 #### Multi-Line String Literals
 

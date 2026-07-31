@@ -370,12 +370,35 @@ Lace also provides code-unit types for working with text at the level of specifi
 
 | Type | Represents |
 |------|------------|
-| `UTF8.CodeUnit` | A single UTF-8 code unit (an octet). |
+| `UTF8.CodeUnit` | A single UTF-8 code unit; definitionally the same type as `Byte`. |
 | `UTF16.CodeUnit` | A single UTF-16 code unit. |
 | `UTF32.CodeUnit` | A single UTF-32 code unit. |
 
 Code-unit types are intended for low-level encoding and decoding operations.
 They should not be confused with code points or characters: a single code point or character may require multiple code units in a given encoding, and a raw code unit does not necessarily correspond to a meaningful textual element on its own.
+
+### The `Byte` Type
+
+`Byte` is Lace's ordinary target-independent octet type. It has exactly 256
+values, identified numerically with the integers from 0 through 255. It is a
+copyable data type, but this numeric identification does not by itself provide
+arithmetic, ordering, signedness, an address, or a C object representation.
+The bare name denotes the exact declaration `Core.Byte`; a same-spelled user
+declaration is unrelated.
+
+`UTF8.CodeUnit` is a transparent namespace alias for this same identity rather
+than a second nominal scalar. The alias records that UTF-8 is a sequence of
+octets; it does not claim that an arbitrary `Byte`, or an arbitrary sequence of
+bytes, is valid UTF-8.
+
+Integer literals may materialize `Byte` values when an expected `Byte` context
+is present and the literal lies in the closed range 0 through 255. That
+contextual literal rule is not an implicit conversion from `Int`. Ordinary
+integer values cross the boundary only through the explicit checked operations
+described under [Explicit Integer Boundary
+Operations](#explicit-integer-boundary-operations). In particular, `Byte` does not
+borrow the identity or ABI of `C.Int`, `C.Size`, or any other target-owned
+carrier.
 
 ### The `String` Type
 
@@ -395,6 +418,43 @@ Equality comparison on `String` values (and on `Character` values) is performed 
 >
 > `String` will need to provide APIs for accessing its content as a sequence of `Unicode.Scalar` values and as the underlying `UTF8.CodeUnit` storage (and potentially other encoding views).
 > The detailed design of these APIs is beyond the scope of the first version of Lace.
+
+The initial executable subset admits immutable `String` values produced from
+plain, non-interpolated single-line literals. Their implementation may use
+static UTF-8 storage, but that is not part of the value's source identity.
+`String` itself is a copyable type in this subset; copyability is not
+conditioned on how an individual value happens to be backed. Copying, passing,
+or returning a value preserves ordinary value semantics; an implementation may
+pool equal storage without exposing address identity.
+No capacity, ownership header, stable address, or trailing null code unit is
+observable.
+
+This subset exposes only the following exact Core-owned observations. The code
+block qualifies each operation to show ownership; its declaration inside
+`Core` uses the ordinary unqualified function name.
+
+```
+func Core.utf8_code_unit_count(of text: String) -> Int
+func Core.utf8_code_unit(of text: String, at index: Int) -> Byte
+```
+
+The corresponding calls are `Core.utf8_code_unit_count(of: text)` and
+`Core.utf8_code_unit(of: text, at: index)`. Both accept the copyable `String`
+by value and have no mutation, address, iterator, or C-string semantics. The
+single-unit operation requires `0 <= index <
+Core.utf8_code_unit_count(of: text)`. A statically inevitable violation is a
+compile-time error; a dynamic violation traps before observing storage. A
+successful observation returns the exact canonical UTF-8 byte at that index.
+
+The subset also admits the call-scoped read-only foreign region described
+under [Bounded Foreign Byte
+Regions](./foreign-interoperation.md#bounded-foreign-byte-regions). Byte
+observation preserves the decoded scalar sequence exactly: it performs no
+Unicode normalization. `String` equality remains the normalization-aware
+operation specified above and is not part of the initial executable subset.
+Character or scalar iteration, mutation, concatenation, interpolation,
+run-time construction, C-string conversion, hashing, and general encoding
+conversion remain unavailable until their full contracts are implemented.
 
 Tuple Types
 -----------
@@ -947,8 +1007,8 @@ func demonstrate_copy_independence() -> Int32
 }
 ```
 
-The initial executable *copyable-type closure* contains `Unit`, `Bool`, `Int`,
-`Int32`, the
+The initial executable *copyable-type closure* contains `Unit`, `Bool`, `Byte`,
+`Int`, `Int32`, `String`, the
 authenticated target-integer carriers `C.Int`, `C.Size`, and `POSIX.SSize`, the
 opaque C pointer carriers `C.RawPtr` and every admitted `C.Ptr<T>`, every
 nonempty structural tuple whose elements all recursively belong to that
@@ -1414,6 +1474,60 @@ the rule that only a unique direct conformance to the exact requested
 proposition supplies conversion evidence. A diagnostic may mention a known
 multi-edge path to help locate a missing direct declaration, but that path has
 no role in deciding whether the conversion succeeds.
+
+### Explicit Integer Boundary Operations
+
+The standard environment keeps `Byte`, ordinary Lace integers, and
+target-owned C or POSIX integers as distinct identities. Crossing among those
+identities uses the following exact module-owned operations, never an implicit
+conversion edge or an `as` coercion. The code block qualifies each operation
+to show ownership; its declaration inside that module uses the ordinary
+unqualified function name.
+
+```
+func Core.int32(byte: Byte) -> Int32
+func Core.byte(value: Int32)
+    -> Core.Result<Byte, Core.IntegerConversionError>
+
+func C.int(value: Int)
+    -> Core.Result<C.Int, Core.IntegerConversionError>
+func C.lace_int(value: C.Int)
+    -> Core.Result<Int, Core.IntegerConversionError>
+func C.size(value: Int)
+    -> Core.Result<C.Size, Core.IntegerConversionError>
+func C.lace_int(value: C.Size)
+    -> Core.Result<Int, Core.IntegerConversionError>
+
+func POSIX.ssize(value: Int)
+    -> Core.Result<POSIX.SSize, Core.IntegerConversionError>
+func POSIX.lace_int(value: POSIX.SSize)
+    -> Core.Result<Int, Core.IntegerConversionError>
+```
+
+The single parameter name in each signature is internal, so the calls are
+positional: for example, `Core.byte(value)` and `C.size(count)`. The two
+`C.lace_int` declarations form one ordinary overload family rooted in `C`.
+`POSIX.lace_int` is a separate family rooted in `POSIX`. Core owns Byte
+observation/construction and the error type; C and POSIX own operations that
+mention their optional target carriers.
+
+`Core.int32` is total. Every other operation is checked against its exact
+destination range. The `Byte` range is target-independent; the selected target
+supplies each C or POSIX carrier range.
+
+A checked operation returns `Core.Result` with a
+`Core.IntegerConversionError` whose cases distinguish `BelowMinimum` from
+`AboveMaximum`. It never traps, wraps, saturates, or assumes that two carriers
+having the same current LLVM width makes their values interchangeable. A
+direction that happens to be range-total on one target still consumes the
+selected target's evidence; it does not become an identity conversion.
+
+No initial direct operation crosses between `Byte` and a C or POSIX carrier,
+between `C.Int` and `C.Size`, or between `C.Size` and `POSIX.SSize`.
+Applications compose through `Int` or `Int32` explicitly when they genuinely
+need such a path. Contextual integer-literal materialization remains separate:
+it creates a value directly at the expected type and does not add an edge to
+this matrix.
 
 Places and Stored Types
 -----------------------

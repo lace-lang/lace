@@ -80,6 +80,13 @@ kernel or prelude authority and introduces no native dependency by itself.
 Fixed `Array<N, T>` requires neither an allocator nor a runtime provider;
 future unknown-count storage may add a separately selected runtime contract.
 
+`Byte` and `String` are also Core-owned ordinary data identities. The initial
+literal-backed `String` representation and fixed `Array<N, Byte>` storage
+require no allocator or runtime provider. Their authenticated lowering hooks
+belong beneath the Core declarations and do not make text or byte buffers
+kernel types. C/POSIX bridge operations remain optional low-level module
+facilities rather than methods smuggled into Core.
+
 Independent Dependency Axes
 ---------------------------
 
@@ -161,10 +168,14 @@ Most Core declarations remain ordinary declarations. A declaration headed by
 recognized role and exact activated Core-component provenance; copying the same
 text into another module grants no structural-type meaning.
 Its automatic import is ordinarily a checked namespace edge: source may write qualified names such as `Core.Result`, but automatic policy does not make `Result` visible without qualification or grant the module kernel authority or prelude membership.
-The fixed-array family is one deliberate exception. Automatic Core policy also
-projects the exact authenticated `Core.Array` binding into the primary module
-under the bare name `Array`. This projection creates no second declaration and
-flattens no other Core vocabulary.
+The implemented fixed-array family is one narrow exception: automatic Core
+policy projects the exact authenticated `Core.Array` binding into the primary
+module under the bare name `Array`. This projection creates no second
+declaration and flattens no other Core vocabulary. The buffered-I/O epoch
+extends the same policy to its exact `Core.Byte` and `Core.String` identities;
+until those declarations and projections land, attempting to use that planned
+surface is diagnosed as unsupported rather than resolved to an invented
+binding.
 Both profiles leave their runtime-contract, runtime-provider, profile-prefix-native-input, and profile-suffix-native-input inventories empty.
 
 | Axis | `minimal-host-test` | `hosted-native-test` |
@@ -203,8 +214,11 @@ It adds no runtime contract or provider, native input, foreign symbol, executabl
 The driver loads it because automatic-import policy places its role in the initial activation set, not merely because the compiler knows its catalog name or the profile makes it available.
 Primary source may consequently qualify `Core` declarations without writing an import, while the checked import graph still records the exact automatic edge.
 It may additionally write either `Array<N, T>` or `Core.Array<N, T>` for the
-same canonical structural type. No comparable bare binding is introduced for
-`Result` or other Core declarations.
+same canonical structural type. No comparable implemented bare binding is
+introduced for `Result` or other Core declarations. later implementation steps add
+the normative `Core.Byte` and `Core.String` identities specified by this
+reference, and extend automatic policy with their corresponding bare
+projections.
 Checking an unused `Core.Result` template may retain ordinary semantic or Generic-LIR metadata, but availability alone does not make any closed application, monomorphic definition, LLVM type, runtime dependency, foreign symbol, or native input reachable.
 
 `C` is an ordinary foreign module and `POSIX` is an ordinary platform module.
@@ -221,6 +235,22 @@ copied into source. `C.equal` is a compiler-lowered operation identity, not a
 foreign callable, libc symbol, or operator overload. Merely importing these
 facilities introduces no runtime requirement, native symbol, or link input;
 only an executable use requires a lowering representation.
+
+The active epoch's component contract adds the exact checked conversion
+operations under later implementation, the immutable and mutable call-scoped regions
+under later implementation steps, checked advancement under later implementation, raw provider operations
+and outcomes under later implementation, and the explicitly unsafe stronger `read_into` and
+`write_all` families under later implementation. Those future source APIs remain inert without
+reachable calls and do not cause their private provider symbols or native
+inputs to be selected merely by import.
+
+The initial buffered POSIX proof uses a repository-owned C shim, but that shim
+is not a hidden part of `POSIX` availability or `hosted-native-test`. Each
+artifact that executes the provider names the shim object and the C dynamic
+library in its ordered native-input request. Pure source, static text that
+never reaches I/O, and imports that do not call the provider acquire neither
+dependency. A future standard hosted provider may contribute equivalent
+inputs only through a distinct explicitly selected provider contract.
 
 Environment provenance is selected from the physical compiler component
 catalog. Equal source bytes, a matching module spelling, or a virtual-looking

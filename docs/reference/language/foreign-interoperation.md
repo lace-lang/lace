@@ -7,9 +7,10 @@ escape hatch, not a promise that ordinary Lace values have a C layout or that
 every Lace program links a C library.
 
 This chapter specifies the first C-compatible subset. It is intentionally
-limited to bodyless foreign functions, target-owned scalar types, and opaque
-pointer transport. C aggregates, variadic functions, callbacks, exports,
-dereference, pointer arithmetic, ownership, lifetimes, and safe wrappers are
+limited to bodyless foreign functions, target-owned scalar types, opaque
+pointer transport, and the special call-scoped byte-region operands specified
+below. C aggregates, variadic functions, callbacks, exports, general
+dereference or pointer arithmetic, and user-observable address values remain
 outside this initial contract.
 
 Foreign Function Declarations
@@ -133,13 +134,18 @@ The initial `C` module supplies these data types:
 | `C.Size` | The target's unsigned C `size_t` type. |
 | `C.RawPtr` | An opaque C `void*` value. |
 | `C.Ptr<T>` | An opaque pointer to a foreign-ABI object type `T`. |
+| `C.ReadOnlyByteRegion` | A special call-scoped readable byte-region parameter. |
+| `C.MutableByteRegion` | A special call-scoped exclusively mutable byte-region parameter. |
 
-These are target-owned identities supplied through the exact `C` environment
-component; they are not structural aliases that ordinary source can reproduce.
-Compiler implementations may use privileged source declarations to describe
-them, but parsing or copying such an internal declaration spelling grants no
-authority. A matching user-defined name, signature, module spelling, or
-representation shape remains an ordinary Lace declaration with no C ABI.
+The integer and pointer carriers are target-owned identities supplied through
+the exact `C` environment component; they are not structural aliases that
+ordinary source can reproduce. The two region names instead authenticate the
+special parameter contracts described below and have no independent run-time
+carrier. Compiler implementations may use privileged source declarations to
+describe either category, but parsing or copying such an internal declaration
+spelling grants no authority. A matching user-defined name, signature, module
+spelling, or representation shape remains an ordinary Lace declaration with
+no C ABI.
 
 `C` names the C language and ABI vocabulary. Making that module available does
 not select libc or any particular C implementation library. Availability also
@@ -195,6 +201,313 @@ Without a concrete carrier context the literal still defaults to Lace `Int`,
 and an already materialized Lace integer value does not later become a C or
 POSIX integer through this rule.
 
+`Byte` and `String` are ordinary Core data types and have no implicit C object
+representation. In particular, `Array<N, Byte>` does not decay to a pointer,
+and neither a byte array nor a string is admitted as a direct foreign
+parameter merely because its current lowering uses contiguous storage. The
+named checked integer operations in [Explicit Integer Boundary
+Operations](./types.md#explicit-integer-boundary-operations) likewise do not
+expand the foreign-signature closure.
+
+Bounded Foreign Byte Regions
+----------------------------
+
+`C.ReadOnlyByteRegion` and `C.MutableByteRegion` are parameter capabilities,
+not ordinary first-class Lace values. They may appear only as direct parameter
+types of a C foreign declaration. A matching argument is formed at that call
+site by one of the exact authenticated `C` region operations:
+
+```
+let buffer_count = buffer.count
+
+unsafe provider_write_once(
+    to: descriptor,
+    from: C.read_only_byte_region(
+        from: text,
+        starting_at: 0,
+        count: Core.utf8_code_unit_count(of: text)
+    )
+)
+
+unsafe provider_read_once(
+    from: descriptor,
+    into: C.mutable_byte_region(
+        into: inout buffer,
+        starting_at: 0,
+        count: buffer_count
+    )
+)
+```
+
+The read-only operation accepts copyable `String` or `Array<N, Byte>` values
+by value. Its call owns the resulting parameter value and may place that value
+in temporary contiguous storage; it does not borrow the caller's place or
+promise that storage's address. The mutable operation accepts only `inout
+Array<N, Byte>` and begins one exclusive access to the complete array.
+`start` and `count` are ordinary `Int` values and must satisfy
+`0 <= start <= start + count <= available_count` without integer overflow.
+A statically necessary violation is a compile-time error; a dynamic violation
+traps before the foreign call. Zero and full-length regions are valid.
+
+The mutable operation's exclusive access begins when its `into` argument place
+is prepared in ordinary left-to-right argument order. It remains active while
+the later `starting_at` and `count` arguments are evaluated and throughout the
+immediate consuming foreign call, then ends when that call returns. Those later
+argument expressions therefore cannot read or otherwise access the source
+array. A caller computes a buffer-derived count before preparing the mutable
+region, as the example does.
+
+The result of either operation can occur only as the immediate argument for
+the correspondingly typed parameter of the same foreign call. It cannot be
+named, copied, stored, returned, compared, embedded in another value, passed
+through an ordinary Lace function, or converted to `C.RawPtr` or `C.Ptr<T>`.
+Region creation and any bounds failure occur in ordinary left-to-right
+argument-evaluation order.
+
+The capability retains the originating storage identity, access mode, start,
+count, and call lifetime. Its address is stable only while that one foreign
+call executes. A foreign provider must not retain the address, access outside
+the selected count, write through a read-only region, or use a region after
+return. A mutable provider may change only bytes in the selected region. The
+complete array is made available to Lace again only after the call returns and
+the exclusive access ends.
+
+These rules do not promise that an array has a source-level address or expose
+its current LLVM representation. An implementation may spill a complete array
+to fresh contiguous one-byte storage for the call and reload it afterward.
+For a zero-length region the passed address need only be acceptable to the
+provider when paired with count zero: it need not be null, unique,
+dereferenceable, or equal across calls. The provider must not inspect it.
+
+The capability authenticates Lace-side bounds, nonescape, call duration, and
+exclusive access. It cannot prove that arbitrary native code honors those
+obligations. Every foreign function consuming a region therefore remains
+`unsafe`, and every ordinary wrapper whose correctness relies on that native
+promise also remains `unsafe` until a separately authenticated trusted-provider
+contract can justify a safe surface.
+
+### Region ABI Normalization
+
+One logical byte-region parameter expands at the C ABI boundary to two
+consecutive slots: a raw byte address and a `C.Size` count. The logical
+parameter retains one source ordinal so its region expression is evaluated
+once; the lowering signature maps both emitted slots back to that ordinal.
+The foreign symbol's compatibility signature includes both slots in order.
+This is a narrow normalization rule like direct `Unit` erasure, not an
+admission of ordinary Lace aggregates or a general tuple-flattening ABI.
+
+The address calculation is a backend detail of the eventual foreign call.
+Selecting a remaining portion after a partial transfer is expressed by another
+checked `start` and `count` region operation over the original storage, never
+by producing, storing, or arithmetically offsetting a pointer in Lace.
+
+The authenticated operations have these exact source-facing signatures. The
+code block qualifies each operation to show ownership; its declaration inside
+`C` uses the ordinary unqualified function name.
+
+```
+func C.read_only_byte_region<N: Int>(
+    from source: Array<N, Byte>,
+    starting_at start: Int,
+    count selected_count: Int
+) -> C.ReadOnlyByteRegion
+
+func C.read_only_byte_region(
+    from source: String,
+    starting_at start: Int,
+    count selected_count: Int
+) -> C.ReadOnlyByteRegion
+
+func C.mutable_byte_region<N: Int>(
+    into destination: inout Array<N, Byte>,
+    starting_at start: Int,
+    count selected_count: Int
+) -> C.MutableByteRegion
+```
+
+Despite their displayed result positions, these are not ordinary
+value-returning functions: the checker admits the result only as the immediate
+matching foreign-call argument described above. Their parameter labels,
+argument modes, overload ownership, source types, and bounds behavior are part
+of the contract; a same-named ordinary function cannot acquire the privilege.
+The by-value read-only overloads keep this first executable surface independent
+of ordinary borrow-parameter support. A future implementation may avoid an
+observable copy when ownership and lifetime analysis proves that optimization
+valid, but doing so does not change the source contract or expose the caller's
+address.
+
+Initial POSIX Buffered Provider Contract
+----------------------------------------
+
+The first buffered provider is an ordinary `POSIX` facility implemented over a
+repository-owned C shim. Its artifact names the shim object and its C library
+input explicitly; importing `C` or `POSIX`, selecting the hosted test profile,
+or merely compiling a pure program contributes neither input.
+
+The provider implementation owns these private foreign declarations:
+
+```
+foreign("C", symbol: "lace_posix_read_once") unsafe func provider_read_once(
+    from descriptor: C.Int,
+    into destination: C.MutableByteRegion
+) -> POSIX.SSize;
+
+foreign("C", symbol: "lace_posix_write_once") unsafe func provider_write_once(
+    to descriptor: C.Int,
+    from source: C.ReadOnlyByteRegion
+) -> POSIX.SSize;
+```
+
+Their normalized C signatures are respectively `(int, void*, size_t) ->
+ssize_t` and `(int, const void*, size_t) -> ssize_t`; C `const` is an
+obligation attached to the read-only region rather than a distinct pointer
+carrier in Lace. The symbol spellings are repository-provider ABI, not POSIX
+names exported to clients.
+
+The shim calls `read` or `write` exactly once. On failure it snapshots `errno`
+before any other call and returns one encoded `POSIX.SSize`: non-negative
+values are provider transfer counts, `-1` means interruption, `-2` means an
+invalid provider state, and values at most `-3` encode an exact positive errno
+`e` as `-(e + 2)`. The implementation proves that every supported target errno
+fits this encoding. Decoding rejects a count larger than the requested region,
+an invalid errno, or a malformed encoding as a provider violation. Lace never
+reads ambient thread-local `errno`.
+
+The unsafe one-shot operations decode that boundary into these logical
+outcomes:
+
+```
+enum RawReadOutcome
+{
+    case Progress(Int)
+    case EndOfInput
+    case Interrupted
+    case Error(C.Int)
+    case ProviderViolation
+}
+
+enum RawWriteOutcome
+{
+    case Progress(Int)
+    case ZeroProgress
+    case Interrupted
+    case Error(C.Int)
+    case ProviderViolation
+}
+
+enum ReadOutcome
+{
+    case Read(Int)
+    case EndOfInput
+}
+
+enum ReadFailure
+{
+    case System(C.Int)
+    case ProviderViolation
+}
+
+enum WriteFailure
+{
+    case ZeroProgress(after: Int)
+    case System(after: Int, code: C.Int)
+    case ProviderViolation(after: Int)
+}
+```
+
+For a nonempty request, `Progress` is in the closed range 1 through the region
+count. A raw read count of zero is `EndOfInput`; a raw write count of zero is
+`ZeroProgress`. `Error` preserves the captured target `errno` as `C.Int`.
+
+The public POSIX operations have these exact overloads. The code block uses
+qualified names as ownership notation; declarations inside `POSIX` omit the
+module prefix.
+
+```
+unsafe func POSIX.read_once<N: Int>(
+    from descriptor: C.Int,
+    into buffer: inout Array<N, Byte>,
+    starting_at start: Int,
+    count requested_count: Int
+) -> POSIX.RawReadOutcome
+
+unsafe func POSIX.write_once<N: Int>(
+    to descriptor: C.Int,
+    from buffer: Array<N, Byte>,
+    starting_at start: Int,
+    count requested_count: Int
+) -> POSIX.RawWriteOutcome
+
+unsafe func POSIX.write_once(
+    to descriptor: C.Int,
+    from text: String,
+    starting_at start: Int,
+    count requested_count: Int
+) -> POSIX.RawWriteOutcome
+
+unsafe func POSIX.read_into<N: Int>(
+    from descriptor: C.Int,
+    into buffer: inout Array<N, Byte>,
+    starting_at start: Int,
+    count requested_count: Int
+) -> Core.Result<POSIX.ReadOutcome, POSIX.ReadFailure>
+
+unsafe func POSIX.write_all<N: Int>(
+    to descriptor: C.Int,
+    from buffer: Array<N, Byte>,
+    starting_at start: Int,
+    count requested_count: Int
+) -> Core.Result<Unit, POSIX.WriteFailure>
+
+unsafe func POSIX.write_all(
+    to descriptor: C.Int,
+    from text: String,
+    starting_at start: Int,
+    count requested_count: Int
+) -> Core.Result<Unit, POSIX.WriteFailure>
+```
+
+Every descriptor is explicit; there is no ambient or default stream in these
+operations. The hosted RPN proof passes contextually materialized `C.Int`
+descriptors 0, 1, and 2 for standard input, output, and error. Another caller
+may pass any descriptor supplied by its own POSIX environment.
+Read-only source arguments use ordinary by-value copyable parameters. The
+wrapper and provider may keep those parameter values in temporary storage for
+the duration of their calls, but no caller-owned address or ordinary borrow
+enters the API contract.
+For either public read operation, ordinary direct-`inout` timing means that
+`starting_at` and `count` expressions cannot inspect `buffer` after its place
+has been prepared. A buffer-derived bound is computed into an ordinary value
+before the call.
+
+`read_once` uses provider scratch storage and publishes mutations only after
+validating the encoded result. On `Progress(n)`, exactly the first `n` selected
+elements receive the bytes read; the rest of the selected region and every
+element outside it retain their pre-call values. `EndOfInput`, `Interrupted`,
+`Error`, and `ProviderViolation` preserve the entire caller buffer. This
+sanitization also discards writes that a provider made within the scratch
+region beyond its reported progress. A native access outside the supplied
+scratch region or after return still violates the unsafe provider obligation
+and cannot be repaired by Lace.
+
+The stronger unsafe `read_into` operation retries `Interrupted` and otherwise
+returns after its first positive transfer rather than trying to fill the
+buffer. An empty request performs no provider call and reports
+`Read(0)`, not end of input. Its successful outcome distinguishes `Read(Int)`
+from `EndOfInput`; its error is exactly `ReadFailure.System` or
+`ReadFailure.ProviderViolation`. The `read_once` preservation rules apply
+across every retry.
+
+The stronger unsafe `write_all` operation also retries `Interrupted`, then
+uses checked remaining regions until all bytes have transferred. An empty
+request succeeds without a provider call. Zero progress on a nonempty request
+is an error rather than a busy loop. A failure after partial progress reports
+both the completed prefix count and the exact
+`WriteFailure.ZeroProgress`, `WriteFailure.System`, or
+`WriteFailure.ProviderViolation` cause. Repeated interruption may wait
+indefinitely, as is normal for a synchronous retrying API; callers that need
+interruption exposed use the one-shot operation.
+
 Unit And C `void`
 -----------------
 
@@ -233,18 +546,22 @@ The semantic checker derives two related **ABI-normalized signatures** from the
 checked Lace signature and selected target. The lowering signature maps each
 materialized ABI parameter slot back to its logical parameter ordinal. That
 mapping lets lowering evaluate every logical argument in source order and then
-omit only the payload of a Unit argument. The compatibility signature removes
-those source ordinals and retains only the ABI parameter sequence and result;
-it is the view used to decide whether two declarations describe the same
-external symbol contract.
+omit the payload of a Unit argument or expand one region argument without
+duplicating source evaluation. The compatibility signature removes those
+source ordinals and retains only the ABI parameter sequence and result; it is
+the view used to decide whether two declarations describe the same external
+symbol contract.
 
 Both views map every admitted scalar and pointer carrier to its target C ABI
-type, map a Unit result to `void`, and remove Unit parameter slots. Neither
+type, map a Unit result to `void`, remove Unit parameter slots, and expand a
+region parameter to raw-address then `C.Size` slots. Neither
 inserts an ordinary Lace conversion. The logical signature and both normalized
 views are retained separately; an ABI view cannot replace the source callable
 type or its logical operands in HIR or either LIR. In particular, two logical
 signatures can have different numbers or positions of Unit parameters while
-sharing one compatibility signature.
+sharing one compatibility signature; any region expansion remains explicit in
+the logical signature and cannot be reconstructed from two coincident scalar
+slots.
 
 Within one artifact/link unit, the foreign symbol key is the exact emitted
 symbol bytes. Every declaration with the same key is compatible only when
@@ -320,6 +637,9 @@ The initial checker diagnoses at least:
   default or unsupported parameter mode/effect, or uses an unsupported ABI
   type;
 * a C or POSIX type unavailable in the selected environment profile;
+* a region parameter outside a C foreign declaration, a region expression
+  outside its immediate matching argument, invalid bounds, or the wrong
+  read-only/mutable storage source;
 * an incompatible declaration for the same foreign symbol key;
 * an unsafe call without its prefix, or a redundant prefix on a safe call; and
 * a missing native implementation during executable linking.
@@ -349,9 +669,11 @@ func unmarked_call(pointer: C.RawPtr) -> Unit
 
 This first surface does not specify C variadics, aggregate layout, unions,
 bitfields, callbacks, exported Lace functions, C++ ABIs, pointer dereference or
-arithmetic, const qualification, safe lifetime wrappers, or POSIX error
-handling. A tuple, generic struct, enum, `Result`, or array therefore remains
+arithmetic, const qualification, or safe authenticated lifetime wrappers.
+POSIX behavior beyond the bounded synchronous provider above is likewise
+deferred. A tuple, generic struct, enum, `Result`, or array therefore remains
 outside the foreign-signature closure even when its current LLVM layout
-resembles a C type. Later features must extend the checked ABI vocabulary and
-safety obligations explicitly rather than inferring them from C spelling or
-LLVM types.
+resembles a C type; a region expression is the one explicit bridge, not an
+exception based on aggregate representation. Later features must extend the
+checked ABI vocabulary and safety obligations explicitly rather than inferring
+them from C spelling or LLVM types.
