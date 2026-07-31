@@ -560,6 +560,41 @@ impl PreparedCandidateSet {
             CandidateDisposition::Poisoned => self.poisoned = true,
         }
     }
+
+    /// Returns one deeper cause only when every blocking uncertainty agrees.
+    ///
+    /// An unexplained candidate or a distinct receipt means this call boundary
+    /// remains the narrowest honest explanation. Equality compares structured
+    /// source and rejection evidence; iteration order never chooses a winner.
+    fn unanimous_nested_indeterminacy(&self) -> Option<PreparedCallFailure> {
+        if self.has_unexplained_indeterminate || self.indeterminacies.is_empty() {
+            return None;
+        }
+        let mut receipts = self.indeterminacies.iter().map(|indeterminacy| {
+            let CandidateIndeterminacyReason::NestedCall(receipt) = &indeterminacy.reason else {
+                return None;
+            };
+            Some(receipt.as_ref())
+        });
+        let first = receipts.next().flatten()?;
+        receipts
+            .all(|receipt| receipt.is_some_and(|receipt| receipt == first))
+            .then(|| first.clone())
+    }
+}
+
+/// Returns one deeper cause only when every definitive rejection agrees.
+fn unanimous_nested_refutation(rejections: &[CandidateRejection]) -> Option<PreparedCallFailure> {
+    let mut receipts = rejections.iter().map(|rejection| {
+        let CandidateRejectionReason::NestedCall(receipt) = &rejection.reason else {
+            return None;
+        };
+        Some(receipt.as_ref())
+    });
+    let first = receipts.next().flatten()?;
+    receipts
+        .all(|receipt| receipt.is_some_and(|receipt| receipt == first))
+        .then(|| first.clone())
 }
 
 /// Tests whether written authorization admits one declaration's effect class.
@@ -997,6 +1032,108 @@ fn all_candidate_pairs_are_equal(
     })
 }
 
+/// Solver-free explanation retained when a speculative nested call cannot commit.
+///
+/// A candidate world may discover a precise failure before the enclosing call
+/// knows whether that world matters. Emitting there would leak diagnostics from
+/// rejected interpretations; discarding the evidence would leave the terminal
+/// call with only a vague enclosing failure. This receipt therefore owns only
+/// durable declaration identity, canonical types, source extents, and ordinary
+/// diagnostic evidence. It deliberately owns no solver world, prepared
+/// coercion, HIR, or buffered [`Diagnostic`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreparedCallFailure {
+    source: PreparedFailedCallSource,
+    kind: PreparedCallFailureKind,
+}
+
+/// Source identity shared by every candidate interpretation of one failed call.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PreparedFailedCallSource {
+    name: String,
+    callee_span: Span,
+    call_span: Span,
+}
+
+/// The ordinary terminal category and evidence available at one call boundary.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PreparedCallFailureKind {
+    /// More than one fully viable candidate survives every ranking stage.
+    Ambiguous {
+        candidates: Box<[PreparedAmbiguousCandidate]>,
+    },
+    /// At least one candidate cannot yet be proved viable or refuted.
+    Indeterminate {
+        has_unexplained: bool,
+        reasons: Box<[CandidateIndeterminacy]>,
+    },
+    /// Every structurally admitted candidate has been definitively rejected.
+    NoApplicable {
+        expected_result: Option<CheckedTypeTerm>,
+        rejections: Box<[CandidateRejection]>,
+    },
+}
+
+/// Candidate facts needed to reproduce the ordinary ambiguity explanation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PreparedAmbiguousCandidate {
+    declaration: DeclRef,
+    evidence: CandidateEvidence,
+}
+
+impl PreparedCallFailure {
+    /// Copies only the source identity shared by all candidate worlds.
+    fn source(call: &DeferredCall) -> PreparedFailedCallSource {
+        PreparedFailedCallSource {
+            name: call.callee.name.clone(),
+            callee_span: call.callee.span,
+            call_span: call.span,
+        }
+    }
+
+    /// Captures one ambiguity before its candidate transactions are discarded.
+    fn ambiguous(call: &DeferredCall, candidates: &[PreparedCandidate]) -> Self {
+        Self {
+            source: Self::source(call),
+            kind: PreparedCallFailureKind::Ambiguous {
+                candidates: candidates
+                    .iter()
+                    .map(|candidate| PreparedAmbiguousCandidate {
+                        declaration: candidate.source_declaration,
+                        evidence: candidate.evidence.clone(),
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    /// Captures an indeterminate boundary after deeper causes fail to agree.
+    fn indeterminate(call: &DeferredCall, prepared: &PreparedCandidateSet) -> Self {
+        Self {
+            source: Self::source(call),
+            kind: PreparedCallFailureKind::Indeterminate {
+                has_unexplained: prepared.has_unexplained_indeterminate,
+                reasons: prepared.indeterminacies.clone().into_boxed_slice(),
+            },
+        }
+    }
+
+    /// Captures a definitive no-applicable result and its candidate evidence.
+    fn no_applicable(
+        call: &DeferredCall,
+        expected_result: Option<CheckedTypeTerm>,
+        rejections: Vec<CandidateRejection>,
+    ) -> Self {
+        Self {
+            source: Self::source(call),
+            kind: PreparedCallFailureKind::NoApplicable {
+                expected_result,
+                rejections: rejections.into_boxed_slice(),
+            },
+        }
+    }
+}
+
 /// Solver-free meaning retained for one selected call candidate.
 ///
 /// Nested selection commits its transaction into the enclosing speculative
@@ -1125,6 +1262,7 @@ enum GenericConformancePreparation {
     Poisoned,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct CandidateRejection {
     declaration: DeclRef,
     reason: CandidateRejectionReason,
@@ -1136,11 +1274,13 @@ struct CandidateRejection {
 /// future reasoning could still prove the blocked declaration applicable.
 /// Retaining the reason lets the terminal diagnostic explain that distinction
 /// instead of asking vaguely for more argument information.
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct CandidateIndeterminacy {
     declaration: DeclRef,
     reason: CandidateIndeterminacyReason,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum CandidateIndeterminacyReason {
     SymbolicArrayCount {
         ordinal: usize,
@@ -1159,8 +1299,10 @@ enum CandidateIndeterminacyReason {
     PreparedResultEndpoint {
         call_span: Span,
     },
+    NestedCall(Box<PreparedCallFailure>),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct AmbiguousUserConversionRejection {
     site: ConversionSite,
     span: Span,
@@ -1169,6 +1311,7 @@ struct AmbiguousUserConversionRejection {
     implementations: Box<[DeclRef]>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct MissingDirectUserConversionRejection {
     site: ConversionSite,
     span: Span,
@@ -1177,6 +1320,7 @@ struct MissingDirectUserConversionRejection {
     path: KnownImplicitConversionPath,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct RecursiveUserConversionRejection {
     site: ConversionSite,
     span: Span,
@@ -1185,6 +1329,7 @@ struct RecursiveUserConversionRejection {
     provider: Option<DeclRef>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum CandidateRejectionReason {
     Argument {
         ordinal: usize,
@@ -1233,6 +1378,7 @@ enum CandidateRejectionReason {
     AmbiguousConformance {
         constructor: ProtocolConstructorID,
     },
+    NestedCall(Box<PreparedCallFailure>),
     NonCallable,
 }
 
@@ -1595,7 +1741,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
         }
         if prepared.has_indeterminate {
-            self.diagnose_indeterminate_overload(inference_root, &callee, &prepared);
+            if let Some(failure) = prepared.unanimous_nested_indeterminacy() {
+                self.emit_prepared_call_failure(inference_root, &failure);
+            } else {
+                self.diagnose_indeterminate_overload(inference_root, &callee, &prepared);
+            }
             self.recover_deferred_argument_questions(inference_root, arguments.expressions());
             return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
         }
@@ -1620,7 +1770,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
             }
             if opposite.has_indeterminate {
-                self.diagnose_indeterminate_overload(inference_root, &callee, &opposite);
+                if let Some(failure) = opposite.unanimous_nested_indeterminacy() {
+                    self.emit_prepared_call_failure(inference_root, &failure);
+                } else {
+                    self.diagnose_indeterminate_overload(inference_root, &callee, &opposite);
+                }
                 self.recover_deferred_argument_questions(inference_root, arguments.expressions());
                 return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
             }
@@ -1648,6 +1802,14 @@ impl<'syntax> SemanticChecker<'syntax> {
                 if self
                     .diagnose_context_free_synthesis_rejection(inference_root, &argument_syntheses)
                 {
+                    self.recover_deferred_argument_questions(
+                        inference_root,
+                        arguments.expressions(),
+                    );
+                    return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
+                }
+                if let Some(failure) = unanimous_nested_refutation(&rejected) {
+                    self.emit_prepared_call_failure(inference_root, &failure);
                     self.recover_deferred_argument_questions(
                         inference_root,
                         arguments.expressions(),
@@ -1829,7 +1991,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             // An opposite-effect declaration is not an interpretation of the
             // call as written. Nested preparation remains diagnostic-free; if
             // every outer interpretation fails, a later terminal-diagnostic
-            // policy may select from structured failure provenance.
+            // policy must retain the enclosing failure because this path has
+            // not collected the ordinary structural or authorization facts.
             return Ok(CoercionPreparation::Refuted);
         }
 
@@ -1871,12 +2034,27 @@ impl<'syntax> SemanticChecker<'syntax> {
             return Ok(CoercionPreparation::Poisoned);
         }
         if prepared.has_indeterminate {
-            return Ok(CoercionPreparation::Indeterminate);
+            let failure = prepared
+                .unanimous_nested_indeterminacy()
+                .unwrap_or_else(|| PreparedCallFailure::indeterminate(call, &prepared));
+            return Ok(CoercionPreparation::NestedCallIndeterminacy(Box::new(
+                failure,
+            )));
         }
 
         let mut viable = prepared.viable;
         let mut selected = match viable.len() {
-            0 => return Ok(CoercionPreparation::Refuted),
+            0 => {
+                let failure =
+                    unanimous_nested_refutation(&prepared.rejected).unwrap_or_else(|| {
+                        PreparedCallFailure::no_applicable(
+                            call,
+                            Some(expected_result),
+                            prepared.rejected,
+                        )
+                    });
+                return Ok(CoercionPreparation::NestedCallRefutation(Box::new(failure)));
+            }
             1 => viable
                 .pop()
                 .expect("one nested candidate remains after cardinality checking"),
@@ -1886,7 +2064,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .map(|candidate| &candidate.evidence)
                     .collect::<Vec<_>>();
                 let Some(selected_index) = preferred_candidate_index(&evidence) else {
-                    return Ok(CoercionPreparation::Indeterminate);
+                    return Ok(CoercionPreparation::NestedCallIndeterminacy(Box::new(
+                        PreparedCallFailure::ambiguous(call, &viable),
+                    )));
                 };
                 viable.swap_remove(selected_index)
             }
@@ -2562,6 +2742,22 @@ impl<'syntax> SemanticChecker<'syntax> {
                         },
                     ));
                 }
+                CoercionPreparation::NestedCallRefutation(failure) => {
+                    self.close_unselected_ground_candidate(candidate);
+                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                        declaration,
+                        reason: CandidateRejectionReason::NestedCall(failure),
+                    }));
+                }
+                CoercionPreparation::NestedCallIndeterminacy(failure) => {
+                    self.close_unselected_ground_candidate(candidate);
+                    return CandidateDisposition::ExplainedIndeterminate(Box::new(
+                        CandidateIndeterminacy {
+                            declaration,
+                            reason: CandidateIndeterminacyReason::NestedCall(failure),
+                        },
+                    ));
+                }
                 CoercionPreparation::Refuted => {
                     let reason = if let Some(parameter_type) = parameter_type {
                         CandidateRejectionReason::Argument {
@@ -2675,6 +2871,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 CoercionPreparation::UnsupportedPreparedEndpoint { .. } => {
                     unreachable!("checked result coercion starts from canonical endpoint types")
+                }
+                CoercionPreparation::NestedCallRefutation(_)
+                | CoercionPreparation::NestedCallIndeterminacy(_) => {
+                    unreachable!("checked result coercion contains no nested expression")
                 }
                 CoercionPreparation::Refuted => {
                     self.close_unselected_ground_candidate(candidate);
@@ -3747,6 +3947,58 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
+    /// Publishes one receipt only after the outermost call has terminally failed.
+    ///
+    /// Receipt rendering deliberately reuses the ordinary call diagnostics.
+    /// The speculative path stores semantic facts rather than presentation
+    /// objects, so later wording improvements remain shared by direct and
+    /// recursively recovered failures.
+    fn emit_prepared_call_failure(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        failure: &PreparedCallFailure,
+    ) {
+        let callee = DeferredOverloadSet::new(
+            failure.source.name.clone(),
+            failure.source.callee_span,
+            Box::<[DeclRef]>::default(),
+        );
+        match &failure.kind {
+            PreparedCallFailureKind::Ambiguous { candidates } => {
+                let diagnostic = self.ambiguous_overload_diagnostic(
+                    failure.source.call_span,
+                    &failure.source.name,
+                    candidates
+                        .iter()
+                        .map(|candidate| (candidate.declaration, &candidate.evidence)),
+                );
+                self.emit_inference_diagnostic(inference_root, diagnostic);
+            }
+            PreparedCallFailureKind::Indeterminate {
+                has_unexplained,
+                reasons,
+            } => {
+                let prepared = PreparedCandidateSet {
+                    has_indeterminate: true,
+                    has_unexplained_indeterminate: *has_unexplained,
+                    indeterminacies: reasons.to_vec(),
+                    ..PreparedCandidateSet::default()
+                };
+                self.diagnose_indeterminate_overload(inference_root, &callee, &prepared);
+            }
+            PreparedCallFailureKind::NoApplicable {
+                expected_result,
+                rejections,
+            } => self.diagnose_no_applicable_overload(
+                inference_root,
+                failure.source.call_span,
+                &callee,
+                *expected_result,
+                rejections,
+            ),
+        }
+    }
+
     fn diagnose_no_applicable_overload(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -4297,24 +4549,41 @@ impl<'syntax> SemanticChecker<'syntax> {
         callee: &DeferredOverloadSet,
         viable: &[PreparedCandidate],
     ) {
+        let diagnostic = self.ambiguous_overload_diagnostic(
+            span,
+            callee.name(),
+            viable
+                .iter()
+                .map(|candidate| (candidate.source_declaration, &candidate.evidence)),
+        );
+        self.emit_inference_diagnostic(inference_root, diagnostic);
+    }
+
+    /// Builds the shared ambiguity presentation from solver-free evidence.
+    fn ambiguous_overload_diagnostic<'e>(
+        &self,
+        span: Span,
+        callee_name: &str,
+        candidates: impl IntoIterator<Item = (DeclRef, &'e CandidateEvidence)>,
+    ) -> Diagnostic {
         let mut diagnostic = Diagnostic::new(
             Severity::Error,
-            format!("call to `{}` is ambiguous", callee.name()),
+            format!("call to `{callee_name}` is ambiguous"),
             Label::new(span, "more than one declaration accepts these arguments"),
         )
         .with_note("no candidate is better on every available conversion criterion");
-        for (ordinal, candidate) in viable.iter().enumerate() {
-            if let Some(label_span) = self.declaration_name_span(candidate.source_declaration) {
+        for (ordinal, (declaration, evidence)) in candidates.into_iter().enumerate() {
+            if let Some(label_span) = self.declaration_name_span(declaration) {
                 diagnostic = diagnostic
                     .with_secondary_label(Label::new(label_span, "viable candidate declared here"));
             }
             diagnostic = diagnostic.with_note(format!(
                 "candidate {} evidence: {}",
                 ordinal + 1,
-                candidate.evidence.description()
+                evidence.description()
             ));
         }
-        self.emit_inference_diagnostic(inference_root, diagnostic);
+        diagnostic
     }
 
     fn diagnose_indeterminate_overload(
@@ -4408,6 +4677,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         self.emit_inference_diagnostic(inference_root, diagnostic);
                         return;
                     }
+                    CandidateIndeterminacyReason::NestedCall(_) => {}
                 }
             }
         }
@@ -4738,6 +5008,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "candidate has ambiguous conformance to `{}`",
                 self.protocol_constructor_name(*constructor)
             ),
+            CandidateRejectionReason::NestedCall(failure) => format!(
+                "candidate argument contains a failed call to `{}`",
+                failure.source.name,
+            ),
             CandidateRejectionReason::NonCallable => {
                 "candidate is not a directly callable function".to_owned()
             }
@@ -4812,6 +5086,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | CandidateRejectionReason::ContradictoryRequirements
             | CandidateRejectionReason::MissingConformance { .. }
             | CandidateRejectionReason::AmbiguousConformance { .. }
+            | CandidateRejectionReason::NestedCall(_)
             | CandidateRejectionReason::NonCallable => None,
         }
     }

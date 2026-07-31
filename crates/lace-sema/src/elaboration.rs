@@ -41,6 +41,7 @@ use super::{
     operator_association::{associate_infix_operator_sequence, AssociatedInfixExpression},
     overload::{
         DeferredCall, DeferredOverloadSet, InfixOperatorCallSource, OperatorCallEnvironment,
+        PreparedCallFailure,
     },
     solver::{
         ActiveInferenceRoot, CandidateTypeConvertibility, GroundCandidateInferenceWorld,
@@ -681,6 +682,10 @@ pub(super) enum CoercionPreparation {
         span: Span,
         detail: &'static str,
     },
+    /// A nested call was definitively rejected inside this candidate world.
+    NestedCallRefutation(Box<PreparedCallFailure>),
+    /// A nested call remains ambiguous or otherwise indeterminate.
+    NestedCallIndeterminacy(Box<PreparedCallFailure>),
     Refuted,
     Indeterminate,
     Poisoned,
@@ -1429,7 +1434,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                     provider,
                 ),
             CoercionPreparation::SymbolicArrayCount { .. }
-            | CoercionPreparation::UnsupportedPreparedEndpoint { .. } => {
+            | CoercionPreparation::UnsupportedPreparedEndpoint { .. }
+            | CoercionPreparation::NestedCallRefutation(_)
+            | CoercionPreparation::NestedCallIndeterminacy(_) => {
                 unreachable!("ordinary coercion starts from a canonical expected type")
             }
             CoercionPreparation::Poisoned => CheckedExpressionDraft::durable(

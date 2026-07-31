@@ -725,6 +725,17 @@ An expected type that is still an unsolved generic question likewise cannot
 contextualize the nested call. Context-free literal defaults apply only after
 the surrounding inference and overload evidence has genuinely been exhausted.
 
+Failures discovered during that nested completion remain silent while the
+enclosing candidate is speculative. If the terminal call has no selectable
+interpretation and every relevant failed candidate identifies the same nested
+ambiguity, indeterminacy, or no-applicable failure, Lace reports that ordinary
+failure at the nested call exactly once. If candidate-specific contexts produce
+different nested causes, or any competing failure has no such explanation,
+Lace instead reports the enclosing call failure. A successful enclosing
+interpretation suppresses every nested failure discovered only in rejected
+candidates. Declaration order does not prioritize one explanation over
+another.
+
 For ranking the enclosing call, the nested expression contributes the quality
 of adapting its selected result to the enclosing parameter. For example, a
 nested call that natively returns `Int32` supplies identity evidence to an
