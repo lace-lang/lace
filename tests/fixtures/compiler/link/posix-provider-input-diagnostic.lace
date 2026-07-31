@@ -1,0 +1,39 @@
+// PROFILE: hosted-native-test
+// APPLIES: target-has-posix-abi
+// REQUIRES: target=host
+// LINKER: unavailable
+// RUN: compiler-failure -- %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{missing-aux-object-input} --native-input dynamic-library=c --diagnostic-format json | %{filecheck-json-stderr} %s
+
+// CHECK: "failure_class":"environment"
+// CHECK: "domain":"link"
+// CHECK: "diagnostics":[]
+// CHECK: "reason":"native-input-unavailable"
+// CHECK: "target":"host"
+// CHECK: "native_inputs":[{"index":0,"layer":"artifact","kind":"object-file"
+// CHECK: {"index":1,"layer":"artifact","kind":"object-file","path":{"spelling":
+// CHECK: "availability_error":{"reason":"inspect-failed","io_error":{"kind":"not-found"
+// CHECK: {"index":2,"layer":"artifact","kind":"dynamic-library-name","name":{"utf8":"c"}}
+// CHECK: "reachable_foreign_symbols":[{"utf8":"lace_posix_read_once"},{"utf8":"lace_posix_write_once"}]
+
+// Both strong wrappers are reachable in source order. The deliberately missing
+// first declared native input stops preflight before the unavailable linker can
+// run, while structured evidence must retain the generated object, explicit
+// provider-object slot, later C library, and provider symbol order.
+
+import POSIX
+
+func main() -> Int32
+{
+    var bytes: Array<1, Byte> = [0]
+    let _ = unsafe POSIX.read_into<1>(
+        from: 0,
+        into: inout bytes,
+        starting_at: 0,
+        count: 1)
+    let _ = unsafe POSIX.write_all<1>(
+        to: 1,
+        from: bytes,
+        starting_at: 0,
+        count: 1)
+    return 0
+}

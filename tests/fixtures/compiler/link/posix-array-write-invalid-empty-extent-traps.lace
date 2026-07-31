@@ -1,4 +1,5 @@
 // PROFILE: hosted-native-test
+// APPLIES: target-has-posix-abi
 // REQUIRES: target=host
 // REQUIRES: tool=c-compiler
 // LINKER: host-c-compiler

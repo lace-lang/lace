@@ -17,6 +17,10 @@
 //! command runs, and installs an explicit linker choice only on Lace executable
 //! link requests. Those resources stay typed until direct process launch; the
 //! fixture language never gains arbitrary environment assignment or a shell.
+//! Target applicability is evaluated before that resource boundary from the
+//! compiler target model's published capabilities. A non-applicable proof is
+//! reported as its own successful orchestration outcome; it never weakens a
+//! hard requirement of an applicable fixture.
 //!
 //! That dependency direction keeps syntax independent from execution and keeps
 //! process management independent from fixture grammar. All generated files
@@ -31,8 +35,8 @@ mod process;
 mod verification;
 
 use contract::{
-    CommandWord, FixtureContract, FixtureLinker, FixtureRequirement, FixtureTool,
-    OutputRouting as ContractOutputRouting, RunContract, RunOrigin, Substitution,
+    CommandWord, FixtureApplicability, FixtureContract, FixtureLinker, FixtureRequirement,
+    FixtureTool, OutputRouting as ContractOutputRouting, RunContract, RunOrigin, Substitution,
 };
 use litcheck_filecheck::{
     litcheck::diagnostics::{FileName, SourceLanguage},
@@ -59,10 +63,73 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Directives share a sandbox so that one command can produce `%{artifact}` and
 /// a later command can execute it. The sandbox is explicitly closed on every
 /// ordinary return; `TempDir` remains the unwinding fallback if the test panics.
-pub(super) fn run_fixture(workspace_root: &Path, fixture_path: &Path) -> Result<(), String> {
+pub(super) fn run_fixture(
+    workspace_root: &Path,
+    fixture_path: &Path,
+) -> Result<FixtureOutcome, String> {
+    run_fixture_with_target_capabilities(
+        workspace_root,
+        fixture_path,
+        FixtureTargetCapabilities::selected_host(),
+    )
+}
+
+/// Result of applying and, when applicable, executing one fixture contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FixtureOutcome {
+    /// Every command and observation in the fixture contract succeeded.
+    Passed,
+    /// The selected target does not provide the capability the proof concerns.
+    NotApplicable(FixtureApplicability),
+}
+
+impl FixtureOutcome {
+    /// Returns the stable predicate name for a non-applicable outcome.
+    pub(super) const fn non_applicability_name(self) -> Option<&'static str> {
+        match self {
+            Self::Passed => None,
+            Self::NotApplicable(applicability) => Some(applicability.name()),
+        }
+    }
+}
+
+/// Published selected-target facts consumed by applicability predicates.
+///
+/// Production construction copies the target model's answer rather than
+/// reproducing its platform audit. Keeping this adapter explicit also lets
+/// orchestration tests prove both classifications on one development host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FixtureTargetCapabilities {
+    has_posix_abi: bool,
+}
+
+impl FixtureTargetCapabilities {
+    fn selected_host() -> Self {
+        let target = lace_target::resolve_target(lace_target::Target::Host);
+        Self {
+            has_posix_abi: target.posix_abi().is_some(),
+        }
+    }
+}
+
+/// Runs one fixture against an explicit snapshot of selected-target facts.
+fn run_fixture_with_target_capabilities(
+    workspace_root: &Path,
+    fixture_path: &Path,
+    target: FixtureTargetCapabilities,
+) -> Result<FixtureOutcome, String> {
     let fixture_source = fs::read_to_string(fixture_path)
         .map_err(|error| format!("failed to read fixture: {error}"))?;
     let contract = FixtureContract::parse(&fixture_source)?;
+    if let Some(applicability) = contract.applicability() {
+        let applies = match applicability {
+            FixtureApplicability::TargetHasPosixAbi => target.has_posix_abi,
+        };
+        if !applies {
+            return Ok(FixtureOutcome::NotApplicable(applicability));
+        }
+    }
+
     let resources = FixtureResources::resolve(&contract, fixture_path)?;
     let sandbox = FixtureSandbox::create(fixture_path)?;
     let result = execute_contract(
@@ -75,7 +142,8 @@ pub(super) fn run_fixture(workspace_root: &Path, fixture_path: &Path) -> Result<
         COMMAND_TIMEOUT,
     );
 
-    sandbox.finish(result)
+    sandbox.finish(result)?;
+    Ok(FixtureOutcome::Passed)
 }
 
 /// Executes a previously validated contract in source order.

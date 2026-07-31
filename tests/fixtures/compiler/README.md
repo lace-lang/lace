@@ -155,6 +155,43 @@ compiler output or diagnostics. Input is materialized in the fixture sandbox
 and opened as a regular file, so the harness never needs a pipe-writing thread
 that could deadlock a stalled child.
 
+## Target Applicability
+
+A proof whose subject exists only on some selected targets may declare exactly
+one typed applicability predicate:
+
+```text
+// APPLIES: target-has-posix-abi
+// REQUIRES: target=host
+```
+
+`target-has-posix-abi` asks the compiler's selected host-target description
+whether it publishes an audited POSIX ABI. The fixture harness does not infer
+this fact from an operating-system name, libc availability, or another ambient
+host observation. `target=host` remains required so the predicate and the Lace
+compile command name the same target selection.
+
+Applicability is not a soft spelling of `REQUIRES`. A false predicate produces
+a distinct, reported *not applicable* result before native resources or child
+commands are materialized. When the predicate is true, every `REQUIRES`,
+sidecar, tool, command, and observation remains a hard contract whose absence
+fails the fixture. This distinction lets a real POSIX proof describe its
+legitimate target domain without silently discarding evidence that the target
+claims it can provide.
+
+The aggregate test emits the path and predicate for every non-applicable
+fixture. Rust's test runner captures successful-test output by default, so use
+`cargo test ... -- --nocapture` when auditing that inventory on a host where a
+target capability may be absent. The typed outcome remains available to the
+aggregate independently of this presentation policy.
+
+Every current fixture that imports the target-owned `POSIX` module carries this
+predicate, including dormant-import, scalar-carrier, provider-transition, and
+trap proofs. This uniform rule avoids making two equivalent POSIX contracts
+behave differently merely because one happens not to call a native primitive.
+Fixtures concerned only with target-neutral language behavior do not acquire
+applicability metadata.
+
 ## Host C Sidecars And Link Requirements
 
 Native-link fixtures state hard requirements rather than skip predicates:

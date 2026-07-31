@@ -1,4 +1,5 @@
 // PROFILE: hosted-native-test
+// APPLIES: target-has-posix-abi
 // REQUIRES: target=host
 // REQUIRES: tool=c-compiler
 // LINKER: host-c-compiler
@@ -15,17 +16,19 @@
 // The deterministic production-provider primitive scripts interruptions,
 // partial progress, zero progress, EOF, and system failures across repeated
 // strong-wrapper calls. The Lace observations check typed outcomes and read
-// publication; the C status checks every pointer/count suffix and exact call
+// publication; the C status checks every byte/count suffix and exact call
 // count, including the requirement that valid empty selections make no call.
+// Error-code checks deliberately clobber ambient errno after each wrapper has
+// returned, proving that typed failures retain the provider's captured value.
 
 import C
 import POSIX
 
-foreign("C", symbol: "lace_fixture_eio")
-unsafe func fixture_eio() -> C.Int;
+foreign("C", symbol: "lace_fixture_clobber_errno_and_get_eio")
+unsafe func clobber_errno_and_get_eio() -> C.Int;
 
-foreign("C", symbol: "lace_fixture_epipe")
-unsafe func fixture_epipe() -> C.Int;
+foreign("C", symbol: "lace_fixture_clobber_errno_and_get_epipe")
+unsafe func clobber_errno_and_get_epipe() -> C.Int;
 
 foreign("C", symbol: "lace_fixture_provider_status")
 unsafe func fixture_provider_status() -> C.Int;
@@ -86,7 +89,7 @@ func is_read_eio(
     case .Failure(let failure): match failure
         {
         case .System(let code):
-            C.equal(left: code, right: unsafe fixture_eio())
+            C.equal(left: code, right: unsafe clobber_errno_and_get_eio())
         }
     }
 }
@@ -138,7 +141,7 @@ func is_epipe_after(
 func is_expected_epipe(actual: Int, code: C.Int, expected: Int) -> Bool
 {
     if ints_are_equal(actual, expected) {} else { return false }
-    return C.equal(left: code, right: unsafe fixture_epipe())
+    return C.equal(left: code, right: unsafe clobber_errno_and_get_epipe())
 }
 
 func four_bytes_are_unchanged(buffer: Array<4, Byte>) -> Bool

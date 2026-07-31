@@ -1,0 +1,30 @@
+// PROFILE: hosted-native-test
+// APPLIES: target-has-posix-abi
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: trap -- %{artifact}
+
+// The adversarial primitive reports one byte beyond the exact write region it
+// received through the production provider. `write_all` must authenticate that
+// count before advancing its completed prefix or making another provider call;
+// the representative Array path therefore traps on its first transition.
+
+import POSIX
+
+func main() -> Int32
+{
+    let bytes: Array<4, Byte> = [10, 20, 30, 40]
+    let _ = unsafe POSIX.write_all<4>(
+        to: 301,
+        from: bytes,
+        starting_at: 1,
+        count: 2)
+    return 78
+}

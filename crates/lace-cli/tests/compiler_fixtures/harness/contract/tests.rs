@@ -182,6 +182,56 @@ fn publishes_requirements_linker_selection_and_native_substitutions() {
 }
 
 #[test]
+fn publishes_typed_target_applicability_separately_from_hard_requirements() {
+    let source = r#"
+// PROFILE: hosted-native-test
+// APPLIES: target-has-posix-abi
+// REQUIRES: target=host
+// RUN: /bin/true
+"#;
+    let fixture = FixtureContract::parse(source).expect("applicability should parse");
+
+    assert_eq!(
+        fixture.applicability(),
+        Some(FixtureApplicability::TargetHasPosixAbi)
+    );
+    assert_eq!(
+        fixture.requirements(),
+        [FixtureRequirement::Target(FixtureTarget::Host)]
+    );
+}
+
+#[test]
+fn rejects_empty_unknown_duplicate_and_targetless_applicability() {
+    let cases = [
+        (
+            "// APPLIES:\n// RUN: /bin/true",
+            "line 1: APPLIES has no value",
+        ),
+        (
+            "// APPLIES: target-is-convenient\n// RUN: /bin/true",
+            "line 1: unsupported fixture applicability `target-is-convenient`",
+        ),
+        (
+            "// APPLIES: target-has-posix-abi\n// APPLIES: target-has-posix-abi\n// REQUIRES: target=host\n// RUN: /bin/true",
+            "line 2: fixture declares more than one APPLIES",
+        ),
+        (
+            "// APPLIES: target-has-posix-abi\n// RUN: /bin/true",
+            "APPLIES `target-has-posix-abi` requires `// REQUIRES: target=host`",
+        ),
+    ];
+
+    for (source, expected) in cases {
+        let error = parse_minimal_fixture(source).expect_err("fixture should be rejected");
+        assert!(
+            error.contains(expected),
+            "expected {expected:?} in {error:?}"
+        );
+    }
+}
+
+#[test]
 fn stream_contracts_cross_ordinary_lines_and_decode_exact_utf8_bytes() {
     let source = r#"
 // RUN: /bin/true

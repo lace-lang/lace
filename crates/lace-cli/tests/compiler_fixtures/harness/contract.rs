@@ -3,9 +3,9 @@
 //! Fixture comments form a deliberately small declarative language. Parsing
 //! must reject ambiguous combinations before orchestration starts; otherwise a
 //! typo can silently weaken the evidence supplied by an end-to-end test. This
-//! module therefore owns directive grammar, source provenance, profile and
-//! capability requirements, explicit linker selection, and every command's
-//! input, output, and outcome expectations.
+//! module therefore owns directive grammar, source provenance, profile, typed
+//! target applicability, capability requirements, explicit linker selection,
+//! and every command's input, output, and outcome expectations.
 //!
 //! The published [`FixtureContract`] contains only validated states. A private
 //! builder accepts the order-dependent stream directives and converts them into
@@ -25,6 +25,7 @@ use lace_driver::EnvironmentProfile;
 #[derive(Debug)]
 pub(super) struct FixtureContract {
     profile: EnvironmentProfile,
+    applicability: Option<FixtureApplicability>,
     requirements: Vec<FixtureRequirement>,
     linker_selection: Option<FixtureLinker>,
     runs: Vec<RunContract>,
@@ -34,6 +35,7 @@ impl FixtureContract {
     /// Parses the fixture language and rejects every incomplete combination.
     pub(super) fn parse(source: &str) -> Result<Self, String> {
         let mut profile = None;
+        let mut applicability = None;
         let mut requirements = Vec::new();
         let mut linker_selection = None;
         let mut pending_runs = Vec::new();
@@ -49,6 +51,13 @@ impl FixtureContract {
                     ));
                 }
                 profile = Some(parse_fixture_profile(line_number, value.trim())?);
+            } else if let Some(value) = comment.strip_prefix("// APPLIES:") {
+                if applicability.is_some() {
+                    return Err(format!(
+                        "line {line_number}: fixture declares more than one APPLIES"
+                    ));
+                }
+                applicability = Some(FixtureApplicability::parse(line_number, value.trim())?);
             } else if let Some(value) = comment.strip_prefix("// REQUIRES:") {
                 let requirement = FixtureRequirement::parse(line_number, value.trim())?;
                 if requirements.contains(&requirement) {
@@ -109,6 +118,7 @@ impl FixtureContract {
             .collect::<Result<Vec<_>, _>>()?;
         let contract = Self {
             profile,
+            applicability,
             requirements,
             linker_selection,
             runs,
@@ -126,6 +136,16 @@ impl FixtureContract {
     ///
     pub(super) fn profile(&self) -> EnvironmentProfile {
         self.profile
+    }
+
+    /// Returns the selected-target predicate that bounds this proof, if any.
+    ///
+    /// Applicability describes whether the fixture's claim has meaning for the
+    /// selected target. It is deliberately separate from hard requirements:
+    /// an applicable fixture still fails when a declared tool or resource is
+    /// missing.
+    pub(super) fn applicability(&self) -> Option<FixtureApplicability> {
+        self.applicability
     }
 
     /// Returns hard capabilities this fixture requires from its execution host.
@@ -177,6 +197,13 @@ impl FixtureContract {
 
     /// Checks cross-directive capability contracts after every command is known.
     fn validate_requirements(&self) -> Result<(), String> {
+        if let Some(applicability) = self.applicability {
+            self.require(
+                FixtureRequirement::Target(FixtureTarget::Host),
+                &format!("APPLIES `{}`", applicability.name()),
+            )?;
+        }
+
         if let Some(linker) = self.linker_selection {
             self.require(
                 FixtureRequirement::Target(FixtureTarget::Host),
@@ -244,6 +271,34 @@ impl FixtureContract {
                 .words()
                 .any(|word| word.substitution() == Some(substitution))
         })
+    }
+}
+
+/// One principled predicate that determines whether a proof applies.
+///
+/// Each predicate names a capability published by the selected target model;
+/// the fixture harness never re-implements platform-name or ABI heuristics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FixtureApplicability {
+    /// The selected host target publishes an audited POSIX ABI.
+    TargetHasPosixAbi,
+}
+
+impl FixtureApplicability {
+    fn parse(line_number: usize, value: &str) -> Result<Self, String> {
+        match value {
+            "target-has-posix-abi" => Ok(Self::TargetHasPosixAbi),
+            "" => Err(format!("line {line_number}: APPLIES has no value")),
+            _ => Err(format!(
+                "line {line_number}: unsupported fixture applicability `{value}`"
+            )),
+        }
+    }
+
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::TargetHasPosixAbi => "target-has-posix-abi",
+        }
     }
 }
 

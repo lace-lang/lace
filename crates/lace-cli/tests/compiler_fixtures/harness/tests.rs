@@ -270,6 +270,74 @@ fn sidecar_validation_precedes_command_execution() {
 }
 
 #[test]
+fn selected_host_applicability_uses_the_target_models_posix_capability() {
+    let expected = lace_target::resolve_target(lace_target::Target::Host)
+        .posix_abi()
+        .is_some();
+
+    assert_eq!(
+        FixtureTargetCapabilities::selected_host().has_posix_abi,
+        expected
+    );
+}
+
+#[test]
+fn non_applicable_fixture_is_classified_before_native_resources_or_commands() {
+    let repository = tempfile::tempdir().expect("applicability repository sandbox");
+    let fixture_path = repository.path().join("posix-only.lace");
+    let source = r#"// PROFILE: minimal-host-test
+// APPLIES: target-has-posix-abi
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// RUN: /path/that/cannot/exist %{c-source}
+"#;
+    fs::write(&fixture_path, source).expect("write applicability fixture");
+
+    let outcome = run_fixture_with_target_capabilities(
+        repository.path(),
+        &fixture_path,
+        FixtureTargetCapabilities {
+            has_posix_abi: false,
+        },
+    )
+    .expect("non-applicability should be an ordinary classified outcome");
+
+    assert_eq!(
+        outcome,
+        FixtureOutcome::NotApplicable(FixtureApplicability::TargetHasPosixAbi)
+    );
+    assert!(
+        !fixture_path.with_extension("c").exists(),
+        "the missing sidecar proves resource resolution did not run"
+    );
+}
+
+#[test]
+fn applicable_fixture_retains_hard_resource_failures() {
+    let repository = tempfile::tempdir().expect("applicability failure sandbox");
+    let fixture_path = repository.path().join("posix-only.lace");
+    let source = r#"// PROFILE: minimal-host-test
+// APPLIES: target-has-posix-abi
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// RUN: /bin/true %{c-source}
+"#;
+    fs::write(&fixture_path, source).expect("write applicable fixture");
+
+    let error = run_fixture_with_target_capabilities(
+        repository.path(),
+        &fixture_path,
+        FixtureTargetCapabilities {
+            has_posix_abi: true,
+        },
+    )
+    .expect_err("applicability must not weaken a hard resource contract");
+
+    assert!(error.contains("failed to inspect required C sidecar"));
+    assert!(error.contains("posix-only.c"));
+}
+
+#[test]
 fn unavailable_selected_c_compiler_is_a_contextual_harness_failure() {
     let repository = tempfile::tempdir().expect("missing-tool repository sandbox");
     let fixture_path = repository.path().join("missing-tool.lace");

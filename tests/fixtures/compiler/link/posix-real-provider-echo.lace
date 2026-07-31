@@ -1,0 +1,123 @@
+// PROFILE: hosted-native-test
+// APPLIES: target-has-posix-abi
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDIN: ""
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDIN: "A\u0000BCD\u03bb\nlast"
+// STDOUT: "A\u0000BCD\u03bb\nlast"
+// STDERR: ""
+
+// This smoke proof supplies the repository's production provider object before
+// the C system library, then exercises actual POSIX `read` and `write` calls.
+// The harness opens stdin and captured stdout as regular files: empty input
+// proves EOF, while embedded NUL, UTF-8, and lengths crossing the four-byte
+// buffer prove exact byte echo. Calls on descriptor -1 separately prove that
+// real system errors cross the provider boundary as typed EBADF failures.
+
+import C
+import POSIX
+
+foreign("C", symbol: "lace_fixture_ebadf")
+unsafe func fixture_ebadf() -> C.Int;
+
+func is_ebadf(code: C.Int) -> Bool
+{
+    return C.equal(left: code, right: unsafe fixture_ebadf())
+}
+
+func invalid_read_reports_ebadf() -> Bool
+{
+    var bytes: Array<1, Byte> = [0]
+    let result = unsafe POSIX.read_into<1>(
+        from: -1,
+        into: inout bytes,
+        starting_at: 0,
+        count: 1)
+    return match result
+    {
+    case .Success(_): false
+    case .Failure(let failure): match failure
+        {
+        case .System(let code): is_ebadf(code)
+        }
+    }
+}
+
+func invalid_write_reports_ebadf() -> Bool
+{
+    let bytes: Array<1, Byte> = [0]
+    let result = unsafe POSIX.write_all<1>(
+        to: -1,
+        from: bytes,
+        starting_at: 0,
+        count: 1)
+    return match result
+    {
+    case .Success(_): false
+    case .Failure(let failure): match failure
+        {
+        case .ZeroProgress(_): false
+        case .System(let completed, let code):
+            system_failure_is_initial_ebadf(completed, code)
+        }
+    }
+}
+
+func system_failure_is_initial_ebadf(completed: Int, code: C.Int) -> Bool
+{
+    if completed < 0 { return false }
+    if 0 < completed { return false }
+    return is_ebadf(code)
+}
+
+func echo_standard_input() -> Int32
+{
+    var reading = true
+    while reading
+    {
+        var bytes: Array<4, Byte> = [0, 0, 0, 0]
+        let result = unsafe POSIX.read_into<4>(
+            from: 0,
+            into: inout bytes,
+            starting_at: 0,
+            count: 4)
+        match result
+        {
+        case .Failure(_): return 3
+        case .Success(let outcome): match outcome
+            {
+            case .EndOfInput: reading = false
+            case .Read(let count):
+                let write = unsafe POSIX.write_all<4>(
+                    to: 1,
+                    from: bytes,
+                    starting_at: 0,
+                    count: count)
+                match write
+                {
+                case .Success(_): ()
+                case .Failure(_): return 4
+                }
+            }
+        }
+    }
+    return 0
+}
+
+func main() -> Int32
+{
+    if invalid_read_reports_ebadf() {} else { return 1 }
+    if invalid_write_reports_ebadf() {} else { return 2 }
+    return echo_standard_input()
+}

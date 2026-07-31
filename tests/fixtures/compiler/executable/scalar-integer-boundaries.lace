@@ -1,4 +1,6 @@
 // PROFILE: hosted-native-test
+// APPLIES: target-has-posix-abi
+// REQUIRES: target=host
 // RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
 // RUN: exit 0 -- %{artifact}
 

@@ -3,7 +3,7 @@
 //! The fixture harness lives in a separate module because process ownership,
 //! timeout handling, and directive parsing form a substantial contract of their
 //! own. This file intentionally stays focused on finding every fixture and
-//! presenting all failures in one test result.
+//! presenting all failures and target-bounded non-applicability in one result.
 
 #[path = "compiler_fixtures/harness.rs"]
 mod harness;
@@ -26,14 +26,30 @@ fn compiler_fixtures() {
         fixtures_root.display()
     );
 
-    let failures = fixtures
-        .iter()
-        .filter_map(|fixture| {
-            harness::run_fixture(&workspace_root, fixture)
-                .err()
-                .map(|failure| format!("{}:\n{failure}", fixture.display()))
-        })
-        .collect::<Vec<_>>();
+    let mut failures = Vec::new();
+    let mut non_applicable = Vec::new();
+    for fixture in &fixtures {
+        match harness::run_fixture(&workspace_root, fixture) {
+            Ok(harness::FixtureOutcome::Passed) => {}
+            Ok(outcome @ harness::FixtureOutcome::NotApplicable(_)) => {
+                non_applicable.push(format!(
+                    "{} ({})",
+                    fixture.display(),
+                    outcome
+                        .non_applicability_name()
+                        .expect("matched non-applicable outcome")
+                ));
+            }
+            Err(failure) => failures.push(format!("{}:\n{failure}", fixture.display())),
+        }
+    }
+
+    if !non_applicable.is_empty() {
+        eprintln!(
+            "compiler fixtures not applicable to the selected host target:\n{}",
+            non_applicable.join("\n")
+        );
+    }
 
     assert!(
         failures.is_empty(),

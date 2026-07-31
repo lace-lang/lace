@@ -5,7 +5,9 @@
  * scalar encoding boundary. Descriptor-specific states then prove that the
  * strong Lace wrappers retry only interruption, stop reads after their first
  * positive result, advance writes by confirmed progress, and never invoke a
- * provider for a valid empty selection.
+ * provider for a valid empty selection. The exported errno helpers replace
+ * ambient errno before Lace compares a returned failure code, demonstrating
+ * that the provider snapshot—not later process state—owns that typed result.
  */
 #include "../../../../stdlib/posix-provider.c"
 
@@ -210,13 +212,15 @@ ssize_t write(int descriptor, void const *source, size_t count)
     }
 }
 
-int lace_fixture_eio(void)
+int lace_fixture_clobber_errno_and_get_eio(void)
 {
+    errno = EINVAL;
     return EIO;
 }
 
-int lace_fixture_epipe(void)
+int lace_fixture_clobber_errno_and_get_epipe(void)
 {
+    errno = EINVAL;
     return EPIPE;
 }
 
