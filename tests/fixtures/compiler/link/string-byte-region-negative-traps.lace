@@ -1,0 +1,45 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: trap -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// A transported String's negative start traps before either the provider or
+// any later outer argument can execute.
+
+import C
+
+foreign("C", symbol: "lace_fixture_string_region_must_not_run")
+unsafe func must_not_run(from bytes: C.ReadOnlyByteRegion, later value: C.Int) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_string_region_later_must_not_run")
+unsafe func later_must_not_run() -> C.Int;
+
+func invalid_start() -> Int
+{
+    return -1
+}
+
+func invoke(text: String) -> C.Int
+{
+    return unsafe must_not_run(
+        from: C.read_only_byte_region(
+            from: text,
+            starting_at: invalid_start(),
+            count: 0),
+        later: unsafe later_must_not_run())
+}
+
+func main() -> Int32
+{
+    let _ = invoke("abc")
+    return 0
+}

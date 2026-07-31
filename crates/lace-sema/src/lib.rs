@@ -292,8 +292,8 @@ pub use target_facilities::{
     CheckedForeignByteRegionOperation, CheckedForeignByteRegionType, CheckedTargetCarrier,
     CheckedTargetFacilityRegistry, CheckedTargetOperation, CheckedTargetPointerConstructor,
     ForeignByteRegionKind, ForeignByteRegionOperation, ForeignByteRegionOperationID,
-    ForeignByteRegionTypeID, TargetCarrier, TargetIntegerLiteralContract, TargetOperation,
-    TargetPointerConstructorID,
+    ForeignByteRegionSourceKind, ForeignByteRegionTypeID, TargetCarrier,
+    TargetIntegerLiteralContract, TargetOperation, TargetPointerConstructorID,
 };
 pub use tuples::{HIRTupleElementProjectionExpression, HIRTupleExpression};
 pub use types::{
@@ -2548,7 +2548,8 @@ impl HIRExpression {
                         }
                         HIRCallArgument::ForeignByteRegion(argument) => {
                             match argument.source() {
-                                HIRForeignByteRegionSource::ReadOnlyArray(source) => {
+                                HIRForeignByteRegionSource::ReadOnlyArray(source)
+                                | HIRForeignByteRegionSource::ReadOnlyString(source) => {
                                     source.collect_accessed_places(accesses)
                                 }
                                 HIRForeignByteRegionSource::MutableArray(source) => {
@@ -2737,7 +2738,8 @@ fn summarize_hir_expression_control_flow(
                     }
                     HIRCallArgument::ForeignByteRegion(argument) => {
                         let source = match argument.source() {
-                            HIRForeignByteRegionSource::ReadOnlyArray(source) => {
+                            HIRForeignByteRegionSource::ReadOnlyArray(source)
+                            | HIRForeignByteRegionSource::ReadOnlyString(source) => {
                                 summarize_hir_expression_control_flow(
                                     types,
                                     enums,
@@ -3482,6 +3484,8 @@ impl HIRCallArgument {
 pub enum HIRForeignByteRegionSource {
     /// One by-value Array expression whose selected bytes become read-only.
     ReadOnlyArray(Box<HIRExpression>),
+    /// One by-value String expression whose selected UTF-8 bytes become read-only.
+    ReadOnlyString(Box<HIRExpression>),
     /// One exclusive whole-Array place republished after a normal native return.
     MutableArray(Box<HIRInoutCallArgument>),
 }
@@ -3489,14 +3493,14 @@ pub enum HIRForeignByteRegionSource {
 /// Whether semantic checking discharged a region's complete bounds obligation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HIRForeignByteRegionBoundsEvidence {
-    /// Concrete source literals proved `0 <= start <= start + count <= N`.
+    /// Concrete source literals proved the complete interval within its extent.
     KnownInBounds {
         /// Exact nonnegative literal offset.
         start: i128,
         /// Exact nonnegative literal extent.
         count: i128,
     },
-    /// A concrete Array count requires runtime start/count checks.
+    /// A runtime-known source count requires runtime start/count checks.
     RuntimeGuardRequired,
     /// A rigid Array count defers the final judgment to specialization.
     DeferredToSpecialization {
@@ -3505,6 +3509,16 @@ pub enum HIRForeignByteRegionBoundsEvidence {
         /// Literal count when the source supplied one.
         count: Option<i128>,
     },
+}
+
+/// Extent authority available while semantic checking proves one region.
+///
+/// Fixed Arrays may retain a rigid count for specialization. Strings always
+/// carry a runtime descriptor count, while a transparent literal additionally
+/// supplies an exact semantic count that can discharge literal bounds now.
+enum ForeignByteRegionAvailableCount {
+    FixedArray(CompileTimeNormalForm),
+    String { literal_count: Option<i128> },
 }
 
 /// One immediate foreign-call byte-region operand.
@@ -3517,7 +3531,7 @@ pub struct HIRForeignByteRegionCallArgument {
     span: Span,
     operation: ForeignByteRegionOperationID,
     source: HIRForeignByteRegionSource,
-    array_type: CheckedTypeTerm,
+    source_type: CheckedTypeTerm,
     start: Box<HIRExpression>,
     count: Box<HIRExpression>,
     bounds_evidence: HIRForeignByteRegionBoundsEvidence,
@@ -3540,9 +3554,9 @@ impl HIRForeignByteRegionCallArgument {
         &self.source
     }
 
-    /// Returns the complete fixed Byte Array type.
-    pub const fn array_type(&self) -> CheckedTypeTerm {
-        self.array_type
+    /// Returns the exact ordinary source type carried by the descriptor.
+    pub const fn source_type(&self) -> CheckedTypeTerm {
+        self.source_type
     }
 
     /// Returns the checked start expression, evaluated after the source.
@@ -3567,7 +3581,8 @@ impl HIRForeignByteRegionCallArgument {
 
     fn contains_error(&self) -> bool {
         let source_error = match &self.source {
-            HIRForeignByteRegionSource::ReadOnlyArray(source) => source.contains_error(),
+            HIRForeignByteRegionSource::ReadOnlyArray(source)
+            | HIRForeignByteRegionSource::ReadOnlyString(source) => source.contains_error(),
             HIRForeignByteRegionSource::MutableArray(_) => false,
         };
         source_error || self.start.contains_error() || self.count.contains_error()
@@ -5286,6 +5301,37 @@ struct ActiveRedeclarationValidation {
     deferred_overload_diagnostics: Vec<DeferredOverloadDiagnostic>,
 }
 
+/// Structural membership facts for one same-name declaration bucket.
+///
+/// Ordinary callables may overload one another, while authenticated foreign
+/// byte-region operations form one separate compiler-owned bucket whose
+/// members are selected by exact source identity. Mixing those categories
+/// would make ordinary lookup see privileged non-callable declarations, so it
+/// is rejected with the same declaration-site policy as every other
+/// structurally invalid same-name group.
+#[derive(Default)]
+struct RedeclarationGroupShape {
+    count: usize,
+    has_non_overload_member: bool,
+    has_region_operation: bool,
+    has_non_region_member: bool,
+}
+
+impl RedeclarationGroupShape {
+    fn add(&mut self, ordinary_callable: bool, region_operation: bool) {
+        self.count += 1;
+        self.has_non_overload_member |= !ordinary_callable && !region_operation;
+        self.has_region_operation |= region_operation;
+        self.has_non_region_member |= !region_operation;
+    }
+
+    fn is_structurally_invalid(&self) -> bool {
+        self.count > 1
+            && (self.has_non_overload_member
+                || (self.has_region_operation && self.has_non_region_member))
+    }
+}
+
 struct SemanticChecker<'syntax> {
     /// Request-wide target evidence used by every target-dependent check.
     target_description: TargetDescription,
@@ -6836,7 +6882,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     // remaining terms against exact program-owned declarations. Its successful
     // wrapper is the sole input accepted by the declaration binder.
 
-    /// Authenticates one reserved Array-to-byte-region operation.
+    /// Authenticates one reserved Core-source-to-byte-region operation.
     fn authenticate_foreign_byte_region_operation_signature(
         &mut self,
         claim: target_facilities::StructurallyValidatedForeignByteRegionOperationClaim<'syntax>,
@@ -6848,67 +6894,102 @@ impl<'syntax> SemanticChecker<'syntax> {
             .module_scope_for(claim.module())
             .expect("an authenticated C module retains its root scope");
         let diagnostic_count = self.diagnostics.len();
-        let generic_parameter = &signature
-            .generic_parameters()
-            .expect("structural authentication requires the count binder")
-            .parameters()[0];
-        let count_classifier = generic_parameter
-            .annotation()
-            .expect("structural authentication requires the count classifier");
-        if !is_exact_builtin_lace_int_term(count_classifier.expression().unparenthesized()) {
-            self.emit_diagnostic(Diagnostic::new(
-                Severity::Error,
-                format!(
-                    "foreign byte-region operation `{}` has the wrong count classifier",
-                    operation.declaration_name(),
-                ),
-                Label::new(
-                    count_classifier.span(),
-                    "the compiler-owned count binder must be written `N: builtin(Int)`",
-                ),
-            ));
-        }
-
         let [source, start, count] = signature.parameters().parameters() else {
             unreachable!("structural authentication fixes byte-region parameter arity")
         };
         let source_type = source
             .type_expression()
             .expect("structural authentication requires the source annotation");
-        if !self.is_authenticated_core_byte_array_application(
-            source_type,
-            signature_scope,
-            generic_parameter.name().text(),
-        ) {
-            let array = self
-                .checked_core
-                .array_constructor()
-                .expect("byte-region authentication requires activated Core.Array");
-            let byte = self
-                .checked_core
-                .byte_type()
-                .expect("byte-region authentication requires activated Core.Byte");
-            self.emit_diagnostic(
-                Diagnostic::new(
-                    Severity::Error,
-                    format!(
-                        "foreign byte-region operation `{}` has the wrong source type",
-                        operation.declaration_name(),
-                    ),
-                    Label::new(
-                        source_type.span(),
-                        "this must denote the authenticated `Core.Array<N, Core.Byte>` family",
-                    ),
-                )
-                .with_secondary_label(Label::new(
-                    array.name_span(),
-                    "the authenticated Array family is declared here",
-                ))
-                .with_secondary_label(Label::new(
-                    byte.name_span(),
-                    "the authenticated Byte type is declared here",
-                )),
-            );
+        match operation.source_kind() {
+            ForeignByteRegionSourceKind::ByteArray => {
+                let generic_parameter = &signature
+                    .generic_parameters()
+                    .expect("an Array operation retains its count binder")
+                    .parameters()[0];
+                let count_classifier = generic_parameter
+                    .annotation()
+                    .expect("structural authentication requires the count classifier");
+                if !is_exact_builtin_lace_int_term(count_classifier.expression().unparenthesized())
+                {
+                    self.emit_diagnostic(Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "foreign byte-region operation `{}` has the wrong count classifier",
+                            operation.declaration_name(),
+                        ),
+                        Label::new(
+                            count_classifier.span(),
+                            "the compiler-owned count binder must be written `N: builtin(Int)`",
+                        ),
+                    ));
+                }
+
+                if !self.is_authenticated_core_byte_array_application(
+                    source_type,
+                    signature_scope,
+                    generic_parameter.name().text(),
+                ) {
+                    let array = self
+                        .checked_core
+                        .array_constructor()
+                        .expect("byte-region authentication requires activated Core.Array");
+                    let byte = self
+                        .checked_core
+                        .byte_type()
+                        .expect("byte-region authentication requires activated Core.Byte");
+                    self.emit_diagnostic(
+                        Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "foreign byte-region operation `{}` has the wrong source type",
+                                operation.declaration_name(),
+                            ),
+                            Label::new(
+                                source_type.span(),
+                                "this must denote the authenticated `Core.Array<N, Core.Byte>` family",
+                            ),
+                        )
+                        .with_secondary_label(Label::new(
+                            array.name_span(),
+                            "the authenticated Array family is declared here",
+                        ))
+                        .with_secondary_label(Label::new(
+                            byte.name_span(),
+                            "the authenticated Byte type is declared here",
+                        )),
+                    );
+                }
+            }
+            ForeignByteRegionSourceKind::String => {
+                let string = self
+                    .checked_core
+                    .string_type()
+                    .expect("byte-region authentication requires activated Core.String");
+                if !self.qualified_type_expression_selects(
+                    source_type,
+                    signature_scope,
+                    string.module(),
+                    string.declaration(),
+                ) {
+                    self.emit_diagnostic(
+                        Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "foreign byte-region operation `{}` has the wrong source type",
+                                operation.declaration_name(),
+                            ),
+                            Label::new(
+                                source_type.span(),
+                                "this must denote the authenticated `Core.String` type",
+                            ),
+                        )
+                        .with_secondary_label(Label::new(
+                            string.name_span(),
+                            "the authenticated String type is declared here",
+                        )),
+                    );
+                }
+            }
         }
 
         for parameter in [start, count] {
@@ -13541,6 +13622,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                         DeclContentKind::CompilerOperation(_) | DeclContentKind::ForeignFunction(_),
                     )
                 );
+                let authenticated_region_operation = matches!(
+                    self.declarations
+                        .content(binding.outermost_content())
+                        .map(DeclContent::kind),
+                    Some(DeclContentKind::ForeignByteRegionOperation(_))
+                );
 
                 (
                     name,
@@ -13548,26 +13635,36 @@ impl<'syntax> SemanticChecker<'syntax> {
                     binding.outermost_content(),
                     function,
                     direct_nongeneric_callable,
+                    authenticated_region_operation,
                 )
             })
             .collect::<Vec<_>>();
-        let mut group_shapes = HashMap::<String, (usize, bool)>::new();
-        for (name, _, _, function, direct_nongeneric_callable) in &declarations {
-            let shape = group_shapes.entry(name.clone()).or_insert((0, true));
-            shape.0 += 1;
-            shape.1 &= function.is_some() || *direct_nongeneric_callable;
+        let mut group_shapes = HashMap::<String, RedeclarationGroupShape>::new();
+        for (name, _, _, function, direct_nongeneric_callable, authenticated_region_operation) in
+            &declarations
+        {
+            group_shapes.entry(name.clone()).or_default().add(
+                function.is_some() || *direct_nongeneric_callable,
+                *authenticated_region_operation,
+            );
         }
         let structurally_invalid_names = group_shapes
             .into_iter()
-            .filter_map(|(name, (count, all_functions))| {
-                (count > 1 && !all_functions).then_some(name)
-            })
+            .filter_map(|(name, shape)| shape.is_structurally_invalid().then_some(name))
             .collect::<HashSet<_>>();
         let mut first_structural_declarations = HashMap::<String, Span>::new();
         let mut prior_functions = HashMap::<String, Vec<(DeclarationSignature, Span)>>::new();
         let mut duplicate_contents = Vec::new();
 
-        for (name, name_span, content, function, direct_nongeneric_callable) in declarations {
+        for (
+            name,
+            name_span,
+            content,
+            function,
+            direct_nongeneric_callable,
+            authenticated_region_operation,
+        ) in declarations
+        {
             if structurally_invalid_names.contains(&name) {
                 duplicate_contents.push(content);
                 if let Some(first_span) = first_structural_declarations.get(&name) {
@@ -13583,6 +13680,15 @@ impl<'syntax> SemanticChecker<'syntax> {
                 } else {
                     first_structural_declarations.insert(name, name_span);
                 }
+                continue;
+            }
+
+            // Region operations are deliberately non-callable, so they have
+            // no ordinary callable signature to compare here. Authentication
+            // already proves each closed role unique. Their shared source name
+            // is an intentional overload bucket whose exact source identity is
+            // selected only by the foreign-argument checker.
+            if authenticated_region_operation {
                 continue;
             }
 
@@ -16564,6 +16670,33 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ));
             }
             NameLookup::Overloaded(overloads) => {
+                if overloads.candidates().iter().all(|candidate| {
+                    self.declarations
+                        .content(candidate.declaration().content())
+                        .is_some_and(|content| {
+                            matches!(
+                                content.kind(),
+                                DeclContentKind::ForeignByteRegionOperation(_)
+                            )
+                        })
+                }) {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "`{spelling}` is only valid as an immediate foreign-call region argument"
+                            ),
+                            Label::new(
+                                member.span(),
+                                "this non-first-class operation cannot produce a Lace value",
+                            ),
+                        ),
+                    );
+                    return PrecheckedExpression::Checked(HIRExpression::Error(
+                        HIRErrorExpression::new(expression.span(), self.types.error()),
+                    ));
+                }
                 let OverloadCandidateValidation::Valid(candidates) =
                     self.validated_overload_candidates(inference_root, &overloads)
                 else {
@@ -17215,15 +17348,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             );
             return None;
         };
-        let operation = self.resolve_foreign_byte_region_operation(
+        let candidate_operations = self.resolve_foreign_byte_region_operations(
             inference_root,
             construction,
             expected_kind,
             environment,
         )?;
-        let expected_labels = match operation.operation() {
-            ForeignByteRegionOperation::ReadOnlyArray => ["from", "starting_at", "count"],
-            ForeignByteRegionOperation::MutableArray => ["into", "starting_at", "count"],
+        let expected_labels = match expected_kind {
+            ForeignByteRegionKind::ReadOnly => ["from", "starting_at", "count"],
+            ForeignByteRegionKind::Mutable => ["into", "starting_at", "count"],
         };
         let [source_syntax, start_syntax, count_syntax] = construction.arguments() else {
             self.emit_inference_diagnostic(
@@ -17278,14 +17411,19 @@ impl<'syntax> SemanticChecker<'syntax> {
             return None;
         }
 
-        let (source, array_type) = match operation.operation() {
-            ForeignByteRegionOperation::ReadOnlyArray => {
+        // Source evaluation precedes overload selection. Both read-only
+        // operations have the same source-facing name, so result capability
+        // cannot distinguish them. The once-prepared value's exact checked
+        // Core identity is the sole overload discriminator and is retained in
+        // HIR rather than rediscovered by lowering.
+        let (source, source_type, source_kind, available_count) = match expected_kind {
+            ForeignByteRegionKind::ReadOnly => {
                 if source_syntax.passing_mode().is_some() {
                     self.emit_inference_diagnostic(
                         inference_root,
                         Diagnostic::new(
                             Severity::Error,
-                            "read-only Array byte regions take their source by value",
+                            "read-only byte regions take their source by value",
                             Label::new(source_syntax.span(), "remove this passing-mode marker"),
                         ),
                     );
@@ -17302,17 +17440,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                         inference_root,
                         Diagnostic::new(
                             Severity::Error,
-                            "cannot infer this byte-region source without an Array type",
+                            "cannot infer this byte-region source without a known Core type",
                             Label::new(
                                 source_syntax.expression().span(),
-                                "provide an expression with a known fixed Array type",
+                                "provide an expression with a known fixed Byte Array or String type",
                             ),
                         ),
                     );
                     return None;
                 }
                 let checked = draft.into_subexpression(self, inference_root);
-                let array_type = checked.checked_type();
+                let source_type = checked.checked_type();
                 let HIRCallArgument::Value(checked) = self.accept_value_call_argument(
                     inference_root,
                     checked,
@@ -17321,12 +17459,62 @@ impl<'syntax> SemanticChecker<'syntax> {
                 else {
                     unreachable!("value admission returns a value argument")
                 };
-                (
-                    HIRForeignByteRegionSource::ReadOnlyArray(Box::new(checked)),
-                    array_type,
-                )
+
+                if let Some(array) = self.types.array_type_data(source_type) {
+                    if Some(array.element()) != self.types.core_byte() {
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                "byte-region source Array must contain `Byte` elements",
+                                Label::new(
+                                    source_syntax.expression().span(),
+                                    format!(
+                                        "this Array contains `{}`",
+                                        format_diagnostic_display(
+                                            &self.types.display(array.element())
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        );
+                        return None;
+                    }
+                    (
+                        HIRForeignByteRegionSource::ReadOnlyArray(Box::new(checked)),
+                        source_type,
+                        ForeignByteRegionSourceKind::ByteArray,
+                        ForeignByteRegionAvailableCount::FixedArray(array.count().clone()),
+                    )
+                } else if Some(source_type) == self.types.core_string() {
+                    let literal_count = transparent_string_literal(&checked)
+                        .map(HIRStringLiteralExpression::utf8_code_unit_count)
+                        .and_then(|count| i128::try_from(count).ok());
+                    (
+                        HIRForeignByteRegionSource::ReadOnlyString(Box::new(checked)),
+                        source_type,
+                        ForeignByteRegionSourceKind::String,
+                        ForeignByteRegionAvailableCount::String { literal_count },
+                    )
+                } else {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            "read-only byte-region source must be a fixed Byte Array or String",
+                            Label::new(
+                                source_syntax.expression().span(),
+                                format!(
+                                    "this source has type `{}`",
+                                    format_diagnostic_display(&self.types.display(source_type)),
+                                ),
+                            ),
+                        ),
+                    );
+                    return None;
+                }
             }
-            ForeignByteRegionOperation::MutableArray => {
+            ForeignByteRegionKind::Mutable => {
                 let marker_span = source_syntax
                     .passing_mode()
                     .map(PassingModeSyntax::span)
@@ -17377,47 +17565,71 @@ impl<'syntax> SemanticChecker<'syntax> {
                 else {
                     unreachable!("inout admission returns an inout argument")
                 };
+                let Some(array) = self.types.array_type_data(array_type) else {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            "mutable byte-region source must be a fixed Array",
+                            Label::new(
+                                source_syntax.expression().span(),
+                                format!(
+                                    "this source has type `{}`",
+                                    format_diagnostic_display(&self.types.display(array_type)),
+                                ),
+                            ),
+                        ),
+                    );
+                    return None;
+                };
+                if Some(array.element()) != self.types.core_byte() {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            "byte-region source Array must contain `Byte` elements",
+                            Label::new(
+                                source_syntax.expression().span(),
+                                format!(
+                                    "this Array contains `{}`",
+                                    format_diagnostic_display(&self.types.display(array.element())),
+                                ),
+                            ),
+                        ),
+                    );
+                    return None;
+                }
                 (
                     HIRForeignByteRegionSource::MutableArray(Box::new(checked)),
                     array_type,
+                    ForeignByteRegionSourceKind::ByteArray,
+                    ForeignByteRegionAvailableCount::FixedArray(array.count().clone()),
                 )
             }
         };
 
-        let Some(array) = self.types.array_type_data(array_type) else {
+        let matching_operations = candidate_operations
+            .into_iter()
+            .filter(|candidate| candidate.operation().source_kind() == source_kind)
+            .collect::<Vec<_>>();
+        let [operation] = matching_operations.as_slice() else {
             self.emit_inference_diagnostic(
                 inference_root,
                 Diagnostic::new(
                     Severity::Error,
-                    "byte-region source must be a fixed Array",
+                    format!(
+                        "the compiler-provided C component has no authenticated {} overload for this source",
+                        expected_kind.qualified_name(),
+                    ),
                     Label::new(
                         source_syntax.expression().span(),
-                        format!(
-                            "this source has type `{}`",
-                            format_diagnostic_display(&self.types.display(array_type)),
-                        ),
+                        "the prepared source identity does not match exactly one region operation",
                     ),
                 ),
             );
             return None;
         };
-        if Some(array.element()) != self.types.core_byte() {
-            self.emit_inference_diagnostic(
-                inference_root,
-                Diagnostic::new(
-                    Severity::Error,
-                    "byte-region source Array must contain `Byte` elements",
-                    Label::new(
-                        source_syntax.expression().span(),
-                        format!(
-                            "this Array contains `{}`",
-                            format_diagnostic_display(&self.types.display(array.element())),
-                        ),
-                    ),
-                ),
-            );
-            return None;
-        }
+        let operation = *operation;
 
         let start = self
             .fully_check_expression(
@@ -17448,7 +17660,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let bounds_evidence = self.check_foreign_byte_region_bounds(
             inference_root,
             construction.span(),
-            array.count(),
+            available_count,
             &start,
             &count,
         )?;
@@ -17463,7 +17675,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 span: construction.span(),
                 operation,
                 source,
-                array_type,
+                source_type,
                 start: Box::new(start),
                 count: Box::new(count),
                 bounds_evidence,
@@ -17472,14 +17684,19 @@ impl<'syntax> SemanticChecker<'syntax> {
         )))
     }
 
-    /// Resolves a constructor only through an already imported module namespace.
-    fn resolve_foreign_byte_region_operation(
+    /// Resolves candidate operations only through an imported module namespace.
+    ///
+    /// Read-only Array and String operations intentionally survive this lookup
+    /// together. Their shared result capability and source-facing name do not
+    /// choose an overload; the caller selects exactly one only after preparing
+    /// the source and observing its authenticated checked identity.
+    fn resolve_foreign_byte_region_operations(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         construction: &CallExpressionSyntax,
         expected_kind: ForeignByteRegionKind,
         environment: &FunctionBodyEnvironment<'_>,
-    ) -> Option<ForeignByteRegionOperationID> {
+    ) -> Option<Vec<ForeignByteRegionOperationID>> {
         let ExpressionSyntax::MemberAccess(member) = construction.callee().unparenthesized() else {
             self.emit_inference_diagnostic(
                 inference_root,
@@ -17533,7 +17750,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     })
             })
             .collect::<Vec<_>>();
-        let [operation] = matching.as_slice() else {
+        if matching.is_empty() {
             self.emit_inference_diagnostic(
                 inference_root,
                 Diagnostic::new(
@@ -17551,8 +17768,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ),
             );
             return None;
-        };
-        Some(*operation)
+        }
+        Some(matching)
     }
 
     /// Discharges literal bounds or retains the exact later-phase obligation.
@@ -17560,15 +17777,23 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         inference_root: &ActiveInferenceRoot,
         span: Span,
-        array_count: &CompileTimeNormalForm,
+        available_count: ForeignByteRegionAvailableCount,
         start: &HIRExpression,
         count: &HIRExpression,
     ) -> Option<HIRForeignByteRegionBoundsEvidence> {
-        let source_count = match array_count {
-            CompileTimeNormalForm::Concrete(value) => {
-                value.as_signed_integer().map(|(_, _, value)| value)
+        let (source_count, can_defer_to_specialization) = match available_count {
+            ForeignByteRegionAvailableCount::FixedArray(array_count) => {
+                let source_count = match array_count {
+                    CompileTimeNormalForm::Concrete(value) => {
+                        value.as_signed_integer().map(|(_, _, value)| value)
+                    }
+                    CompileTimeNormalForm::Neutral(_) | CompileTimeNormalForm::Poisoned { .. } => {
+                        None
+                    }
+                };
+                (source_count, true)
             }
-            CompileTimeNormalForm::Neutral(_) | CompileTimeNormalForm::Poisoned { .. } => None,
+            ForeignByteRegionAvailableCount::String { literal_count } => (literal_count, false),
         };
         let literal_start = match start {
             HIRExpression::IntegerLiteral(value) => Some(value.value()),
@@ -17629,7 +17854,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         {
             return Some(HIRForeignByteRegionBoundsEvidence::KnownInBounds { start, count });
         }
-        Some(if source_count.is_some() {
+        Some(if source_count.is_some() || !can_defer_to_specialization {
             HIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired
         } else {
             HIRForeignByteRegionBoundsEvidence::DeferredToSpecialization {
@@ -19554,7 +19779,12 @@ impl<'program> HIRTreeDumper<'program> {
                                 dumper.indented(|dumper| {
                                     match argument.source() {
                                         HIRForeignByteRegionSource::ReadOnlyArray(source) => {
-                                            dumper.line("read-only by-value source");
+                                            dumper.line("read-only Array source");
+                                            dumper
+                                                .indented(|dumper| dumper.dump_expression(source));
+                                        }
+                                        HIRForeignByteRegionSource::ReadOnlyString(source) => {
+                                            dumper.line("read-only String source");
                                             dumper
                                                 .indented(|dumper| dumper.dump_expression(source));
                                         }

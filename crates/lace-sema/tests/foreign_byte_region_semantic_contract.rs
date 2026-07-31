@@ -1,10 +1,11 @@
 //! Black-box contracts for call-scoped C byte regions.
 //!
 //! Regions are foreign-call operands, not Lace values. These tests activate the
-//! authentic Core and C components so success depends on exact Array/Byte and
-//! target-facility identity rather than copied spelling. The positive matrix
-//! observes the bounds obligation retained in HIR; the rejection matrix proves
-//! every partially known, necessarily invalid interval fails before lowering.
+//! authentic Core and C components so success depends on exact Array/Byte or
+//! String source identity and target-facility identity rather than copied
+//! spelling. The positive matrix observes the bounds obligation retained in
+//! HIR; the rejection matrix proves every partially known, necessarily invalid
+//! interval fails before lowering.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -52,8 +53,29 @@ fn region_operation_roles_do_not_trust_component_type_spelling() {
     );
     let wrong_result = replace_once(
         C_SOURCE,
-        "count selected_count: builtin(Int)) -> ReadOnlyByteRegion;",
-        "count selected_count: builtin(Int)) -> MutableByteRegion;",
+        concat!(
+            "from source: Core.Array<N, Core.Byte>,\n",
+            "    starting_at start: builtin(Int),\n",
+            "    count selected_count: builtin(Int)) -> ReadOnlyByteRegion;",
+        ),
+        concat!(
+            "from source: Core.Array<N, Core.Byte>,\n",
+            "    starting_at start: builtin(Int),\n",
+            "    count selected_count: builtin(Int)) -> MutableByteRegion;",
+        ),
+    );
+    let unqualified_string =
+        replace_once(C_SOURCE, "from source: Core.String", "from source: String");
+    let missing_string_overload = replace_once(
+        C_SOURCE,
+        concat!(
+            "target(c_read_only_string_byte_region)\n",
+            "func read_only_byte_region(\n",
+            "    from source: Core.String,\n",
+            "    starting_at start: builtin(Int),\n",
+            "    count selected_count: builtin(Int)) -> ReadOnlyByteRegion;\n",
+        ),
+        "",
     );
     let partial_family = replace_once(
         C_SOURCE,
@@ -93,8 +115,16 @@ fn region_operation_roles_do_not_trust_component_type_spelling() {
             "foreign byte-region operation `read_only_byte_region` has the wrong result type",
         ),
         (
+            unqualified_string,
+            "foreign byte-region operation `read_only_byte_region` has the wrong source type",
+        ),
+        (
             partial_family,
             "compiler C component is missing foreign byte-region operation `c_mutable_array_byte_region`",
+        ),
+        (
+            missing_string_overload,
+            "compiler C component is missing foreign byte-region operation `c_read_only_string_byte_region`",
         ),
     ] {
         let error = semantic_error(
@@ -110,6 +140,162 @@ fn region_operation_roles_do_not_trust_component_type_spelling() {
             error.diagnostics(),
         );
     }
+}
+
+#[test]
+fn authenticated_region_operation_bucket_rejects_ordinary_members() {
+    let source = format!(
+        "{C_SOURCE}\n\
+         func read_only_byte_region(from value: Core.String) -> Core.String {{\n\
+             return value\n\
+         }}\n",
+    );
+    let error = semantic_error(
+        check_with_c_source("", &source)
+            .expect_err("an ordinary function must not enter the authenticated region bucket"),
+    );
+
+    assert!(
+        error.diagnostics().iter().any(|diagnostic| {
+            diagnostic.message() == "duplicate declaration `read_only_byte_region`"
+        }),
+        "the mixed bucket should be rejected at its declarations: {:#?}",
+        error.diagnostics(),
+    );
+}
+
+#[test]
+fn string_regions_select_by_exact_source_identity_and_never_defer_extent() {
+    let checked = check(&format!(
+        "{FOREIGN_DECLARATION}\
+         func literal() -> C.Int {{\n\
+             return unsafe inspect(from: C.read_only_byte_region(\n\
+                 from: \"A\\0é\", starting_at: 1, count: 3))\n\
+         }}\n\
+         func transported(text: String, start: Int, count: Int) -> C.Int {{\n\
+             return unsafe inspect(from: C.read_only_byte_region(\n\
+                 from: text, starting_at: start, count: count))\n\
+         }}\n\
+         func generic_context<T: Type>(text: String) -> C.Int {{\n\
+             return unsafe inspect(from: C.read_only_byte_region(\n\
+                 from: text, starting_at: 0, count: 0))\n\
+         }}\n"
+    ))
+    .expect("literal and transported String sources should select the authenticated overload");
+    let dump = dump_hir_program(&checked);
+
+    assert_eq!(
+        dump.matches("read-only String source").count(),
+        3,
+        "HIR should retain String rather than an Array-shaped source:\n{dump}",
+    );
+    assert!(
+        dump.contains("foreign byte region KnownInBounds { start: 1, count: 3 }"),
+        "the exact four-byte literal should discharge its partial region:\n{dump}",
+    );
+    assert_eq!(
+        dump.matches("foreign byte region RuntimeGuardRequired")
+            .count(),
+        2,
+        "transported String descriptors should retain runtime count guards:\n{dump}",
+    );
+    assert!(
+        !dump.contains("DeferredToSpecialization"),
+        "String extent never depends on a generic specialization:\n{dump}",
+    );
+}
+
+#[test]
+fn static_string_region_failures_use_the_literal_utf8_extent() {
+    for (start, count) in [(-1, 0), (4, 0), (0, 4), (2, 2), (0, -1)] {
+        let error = semantic_error(
+            check(&format!(
+                "{FOREIGN_DECLARATION}\
+                 func bad() -> C.Int {{\n\
+                     return unsafe inspect(from: C.read_only_byte_region(\n\
+                         from: \"abc\", starting_at: {start}, count: {count}))\n\
+                 }}\n",
+            ))
+            .expect_err("a necessarily invalid literal String interval must be rejected"),
+        );
+
+        assert!(
+            error.diagnostics().iter().any(|diagnostic| {
+                diagnostic.message() == "byte-region bounds are statically out of range"
+            }),
+            "String interval ({start}, {count}) should receive the static bounds diagnostic: {:#?}",
+            error.diagnostics(),
+        );
+    }
+}
+
+#[test]
+fn read_only_string_overload_requires_the_authenticated_core_identity() {
+    let error = semantic_error(
+        check(&format!(
+            "{FOREIGN_DECLARATION}\
+             struct OtherString {{}}\n\
+             func bad(text: OtherString) -> C.Int {{\n\
+                 return unsafe inspect(from: C.read_only_byte_region(\n\
+                     from: text, starting_at: 0, count: 0))\n\
+             }}\n",
+        ))
+        .expect_err("a nominal lookalike must not select the Core.String overload"),
+    );
+
+    assert!(
+        error.diagnostics().iter().any(|diagnostic| {
+            diagnostic.message()
+                == "read-only byte-region source must be a fixed Byte Array or String"
+        }),
+        "the copied nominal identity should receive the source-type diagnostic: {:#?}",
+        error.diagnostics(),
+    );
+}
+
+#[test]
+fn string_cannot_back_a_mutable_region() {
+    let error = semantic_error(
+        check(
+            "import C\n\
+             foreign(\"C\", symbol: \"lace_mutate\")\n\
+             unsafe func mutate(into bytes: C.MutableByteRegion);\n\
+             func bad(text: inout String) {\n\
+                 unsafe mutate(into: C.mutable_byte_region(\n\
+                     into: inout text, starting_at: 0, count: 0))\n\
+             }\n",
+        )
+        .expect_err("String storage must remain read-only at the foreign-region boundary"),
+    );
+
+    assert!(
+        error.diagnostics().iter().any(|diagnostic| {
+            diagnostic.message() == "mutable byte-region source must be a fixed Array"
+        }),
+        "the mutable String attempt should receive the Array-only diagnostic: {:#?}",
+        error.diagnostics(),
+    );
+}
+
+#[test]
+fn array_and_string_read_only_regions_coexist_in_source_order() {
+    check(
+        "import C\n\
+         foreign(\"C\", symbol: \"lace_mix\")\n\
+         unsafe func mix(\n\
+             first bytes: C.ReadOnlyByteRegion,\n\
+             marker marker_value: C.Int,\n\
+             second text: C.ReadOnlyByteRegion) -> C.Int;\n\
+         func invoke(bytes: Array<4, Byte>, text: String, marker: C.Int) -> C.Int {\n\
+             return unsafe mix(\n\
+                 first: C.read_only_byte_region(\n\
+                     from: bytes, starting_at: 1, count: 2),\n\
+                 marker: marker,\n\
+                 second: C.read_only_byte_region(\n\
+                     from: text, starting_at: 0, count: 0))\n\
+         }\n",
+    )
+    .expect("authenticated Array and String overloads should coexist in one foreign call");
 }
 
 #[test]

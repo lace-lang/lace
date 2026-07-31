@@ -761,7 +761,6 @@ impl<'program> GenericLIRTreeDumper<'program> {
                 ));
             }
             GenericLIRInstructionKind::CheckForeignByteRegionBounds {
-                array_type,
                 source,
                 start,
                 count,
@@ -781,9 +780,10 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     } => format!("deferred({start:?}, {count:?})"),
                 };
                 self.line(format_args!(
-                    "{result} = check foreign byte region {} as {}[{} + {}] [{bounds}] : {result_type}",
-                    value_name(*source),
-                    self.render_type(*array_type),
+                    "{result} = check foreign byte region {:?} {} as {}[{} + {}] [{bounds}] : {result_type}",
+                    source.kind(),
+                    value_name(source.value()),
+                    self.render_type(source.source_type()),
                     value_name(*start),
                     value_name(*count),
                 ));
@@ -965,7 +965,7 @@ impl<'program> GenericLIRTreeDumper<'program> {
                         crate::GenericLIRForeignCallArgument::ByteRegion(region) => format!(
                             "region<{:?}>({}, {}, {}; checked {})",
                             region.kind(),
-                            value_name(region.source()),
+                            value_name(region.source().value()),
                             value_name(region.start()),
                             value_name(region.count()),
                             value_name(region.bounds_check()),

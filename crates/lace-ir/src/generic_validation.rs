@@ -985,7 +985,6 @@ impl<'program> FunctionValidator<'program> {
         use_location: ValueUseLocation,
     ) {
         let GenericLIRInstructionKind::CheckForeignByteRegionBounds {
-            array_type,
             source,
             start,
             count,
@@ -994,25 +993,47 @@ impl<'program> FunctionValidator<'program> {
         else {
             unreachable!("the byte-region validator receives its dedicated instruction")
         };
-        let RuntimeType(TermShape::ArrayType {
-            count: array_count,
-            element,
-        }) = self.type_shape(*array_type)
-        else {
-            panic!("a foreign byte-region check retains one structural Array")
-        };
-        assert_eq!(
-            *element,
-            TermShape::Concrete(ConcreteShape::CoreScalarType(
-                crate::GenericLIRCoreScalar::Byte,
-            )),
-            "a foreign byte region selects Core.Byte elements",
-        );
         self.assert_same_type(
-            self.require_available_value(*source, use_location),
-            *array_type,
-            "a foreign byte-region check consumes its exact source Array",
+            self.require_available_value(source.value(), use_location),
+            source.source_type(),
+            "a foreign byte-region check consumes its exact source value",
         );
+        let (available, can_defer_to_specialization) = match *source {
+            crate::GenericLIRForeignByteRegionSource::ReadOnlyArray { array_type, .. }
+            | crate::GenericLIRForeignByteRegionSource::MutableArray { array_type, .. } => {
+                let RuntimeType(TermShape::ArrayType {
+                    count: array_count,
+                    element,
+                }) = self.type_shape(array_type)
+                else {
+                    panic!("an Array region source retains one structural Array")
+                };
+                assert_eq!(
+                    *element,
+                    TermShape::Concrete(ConcreteShape::CoreScalarType(
+                        crate::GenericLIRCoreScalar::Byte,
+                    )),
+                    "a foreign Array region selects Core.Byte elements",
+                );
+                (signed_integer_term_value(&array_count), true)
+            }
+            crate::GenericLIRForeignByteRegionSource::ReadOnlyString { string_type, value } => {
+                assert_eq!(
+                    self.type_shape(string_type),
+                    RuntimeType::core_string(),
+                    "a String region source retains authenticated Core.String",
+                );
+                let literal_count = self.defining_instruction(value).and_then(|instruction| {
+                    match instruction.kind() {
+                        GenericLIRInstructionKind::StringLiteral(value) => {
+                            i128::try_from(value.utf8_code_unit_count()).ok()
+                        }
+                        _ => None,
+                    }
+                });
+                (literal_count, false)
+            }
+        };
         for operand in [start, count] {
             assert_eq!(
                 self.type_shape(self.require_available_value(*operand, use_location)),
@@ -1025,7 +1046,6 @@ impl<'program> FunctionValidator<'program> {
             RuntimeType::builtin(GenericLIRBuiltinType::Unit),
             "a region bounds check produces only opaque Unit evidence",
         );
-        let available = signed_integer_term_value(&array_count);
         let literal_value = |operand| {
             self.defining_instruction(operand)
                 .and_then(|instruction| match instruction.kind() {
@@ -1037,7 +1057,8 @@ impl<'program> FunctionValidator<'program> {
         let literal_count = literal_value(*count);
         match bounds_evidence {
             crate::GenericLIRForeignByteRegionBoundsEvidence::KnownInBounds { start, count } => {
-                let available = available.expect("known region bounds retain concrete Array count");
+                let available =
+                    available.expect("known region bounds retain a concrete source count");
                 assert_eq!(
                     (Some(*start), Some(*count)),
                     (literal_start, literal_count),
@@ -1048,31 +1069,39 @@ impl<'program> FunctionValidator<'program> {
                         && *count >= 0
                         && *start <= available
                         && *count <= available - *start,
-                    "known region bounds are within the complete Array",
+                    "known region bounds are within the complete source",
                 );
             }
             crate::GenericLIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {
-                let available =
-                    available.expect("runtime region bounds retain a concrete Array count");
                 assert!(
-                    literal_start.is_none() || literal_count.is_none(),
-                    "two literal region bounds under a concrete Array count have a static judgment",
+                    literal_start.is_none_or(|start| start >= 0),
+                    "a runtime-guarded literal region start is nonnegative",
                 );
                 assert!(
-                    literal_start.is_none_or(|start| start >= 0 && start <= available),
-                    "a literal region start is independently within the concrete Array",
+                    literal_count.is_none_or(|count| count >= 0),
+                    "a runtime-guarded literal region count is nonnegative",
                 );
-                assert!(
-                    literal_count.is_none_or(|count| count >= 0 && count <= available),
-                    "a literal region count is independently within the concrete Array",
-                );
+                if let Some(available) = available {
+                    assert!(
+                        literal_start.is_none() || literal_count.is_none(),
+                        "two literal region bounds under a concrete source count have a static judgment",
+                    );
+                    assert!(
+                        literal_start.is_none_or(|start| start <= available),
+                        "a literal region start is independently within the concrete source",
+                    );
+                    assert!(
+                        literal_count.is_none_or(|count| count <= available),
+                        "a literal region count is independently within the concrete source",
+                    );
+                }
             }
             crate::GenericLIRForeignByteRegionBoundsEvidence::DeferredToSpecialization {
                 start,
                 count,
             } => {
                 assert!(
-                    available.is_none(),
+                    available.is_none() && can_defer_to_specialization,
                     "deferred region bounds retain a rigid Array count",
                 );
                 assert_eq!(
@@ -1138,9 +1167,9 @@ impl<'program> FunctionValidator<'program> {
                 ) => {
                     assert_eq!(region.kind(), kind);
                     self.assert_same_type(
-                        self.require_available_value(region.source(), use_location),
-                        region.array_type(),
-                        "a region source has its retained whole-Array type",
+                        self.require_available_value(region.source().value(), use_location),
+                        region.source().source_type(),
+                        "a region source has its retained ordinary type",
                     );
                     for bound in [region.start(), region.count()] {
                         assert_eq!(
@@ -1158,7 +1187,6 @@ impl<'program> FunctionValidator<'program> {
                         .defining_instruction(region.bounds_check())
                         .expect("a region operand retains one defining bounds check");
                     let GenericLIRInstructionKind::CheckForeignByteRegionBounds {
-                        array_type,
                         source,
                         start,
                         count,
@@ -1168,17 +1196,17 @@ impl<'program> FunctionValidator<'program> {
                         panic!("a region evidence value is defined by its bounds check")
                     };
                     assert_eq!(
-                        (*array_type, *source, *start, *count),
-                        (
-                            region.array_type(),
-                            region.source(),
-                            region.start(),
-                            region.count(),
-                        ),
+                        (*source, *start, *count),
+                        (region.source(), region.start(), region.count(),),
                         "a region operand consumes its exact dominating bounds proof",
                     );
                     if kind.is_mutable() {
-                        mutable_arrays.push(region.array_type());
+                        mutable_arrays.push(
+                            region
+                                .source()
+                                .array_type()
+                                .expect("only a mutable Array can back a mutable region"),
+                        );
                     }
                 }
                 _ => panic!("foreign region/value operands match declaration categories"),

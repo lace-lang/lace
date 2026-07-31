@@ -91,7 +91,7 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                         count,
                         ..
                     } => {
-                        assert_eq!(source.function(), function.id());
+                        assert_eq!(source.value().function(), function.id());
                         assert_eq!(start.function(), function.id());
                         assert_eq!(count.function(), function.id());
                     }
@@ -155,7 +155,7 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                                 }
                                 lace_ir::MonomorphicLIRForeignCallArgument::ByteRegion(region) => {
                                     for value in [
-                                        region.source(),
+                                        region.source().value(),
                                         region.start(),
                                         region.count(),
                                         region.bounds_check(),

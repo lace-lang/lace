@@ -36,6 +36,10 @@ func runtime_literal_start(bytes: Array<4, Byte>, count: Int) -> C.Int {\n\
 func runtime_literal_count(bytes: Array<4, Byte>, start: Int) -> C.Int {\n\
     return unsafe inspect(from: C.read_only_byte_region(\n\
         from: bytes, starting_at: start, count: 0))\n\
+}\n\
+func string_runtime(text: String, count: Int) -> C.Int {\n\
+    return unsafe inspect(from: C.read_only_byte_region(\n\
+        from: text, starting_at: 0, count: count))\n\
 }\n";
 
 #[test]
@@ -59,7 +63,38 @@ fn a_region_check_cannot_be_retargeted_to_an_equal_typed_array() {
     else {
         unreachable!("the search selected a region check")
     };
-    *source = second;
+    let GenericLIRForeignByteRegionSource::ReadOnlyArray { value, .. } = source else {
+        panic!("the fixture uses a read-only Array source")
+    };
+    *value = second;
+
+    program.replace_test_function(choose);
+}
+
+#[test]
+#[should_panic(expected = "a String region source retains authenticated Core.String")]
+fn an_array_source_cannot_be_reclassified_as_a_string_region() {
+    let mut program = fixture();
+    let mut choose = function_named(&program, "choose").clone();
+    let check = choose
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+        .find(|instruction| {
+            matches!(
+                instruction.kind,
+                GenericLIRInstructionKind::CheckForeignByteRegionBounds { .. }
+            )
+        })
+        .expect("the region call retains one bounds check");
+    let GenericLIRInstructionKind::CheckForeignByteRegionBounds { source, .. } = &mut check.kind
+    else {
+        unreachable!("the search selected a region check")
+    };
+    *source = GenericLIRForeignByteRegionSource::ReadOnlyString {
+        string_type: source.source_type(),
+        value: source.value(),
+    };
 
     program.replace_test_function(choose);
 }
@@ -196,7 +231,7 @@ fn deferred_evidence_cannot_retain_a_forged_negative_literal() {
 }
 
 #[test]
-#[should_panic(expected = "a literal region start is independently within the concrete Array")]
+#[should_panic(expected = "a literal region start is independently within the concrete source")]
 fn runtime_evidence_cannot_hide_an_impossible_literal_start() {
     let mut program = fixture();
     let mut function = function_named(&program, "runtime_literal_start").clone();
@@ -206,11 +241,43 @@ fn runtime_evidence_cannot_hide_an_impossible_literal_start() {
 }
 
 #[test]
-#[should_panic(expected = "a literal region count is independently within the concrete Array")]
+#[should_panic(expected = "a literal region count is independently within the concrete source")]
 fn runtime_evidence_cannot_hide_an_impossible_literal_count() {
     let mut program = fixture();
     let mut function = function_named(&program, "runtime_literal_count").clone();
     forge_runtime_bound_literal(&mut function, RegionBound::Count);
+
+    program.replace_test_function(function);
+}
+
+#[test]
+#[should_panic(expected = "a runtime-guarded literal region start is nonnegative")]
+fn runtime_string_evidence_cannot_hide_a_negative_literal_start() {
+    let mut program = fixture();
+    let mut function = function_named(&program, "string_runtime").clone();
+    let start = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find_map(|instruction| match instruction.kind() {
+            GenericLIRInstructionKind::CheckForeignByteRegionBounds {
+                start,
+                bounds_evidence: GenericLIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired,
+                ..
+            } => Some(*start),
+            _ => None,
+        })
+        .expect("the transported String should retain one runtime start operand");
+    let defining_start = function
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+        .find(|instruction| instruction.result() == start)
+        .expect("the runtime start should retain one defining instruction");
+    let GenericLIRInstructionKind::IntegerConstant(value) = &mut defining_start.kind else {
+        panic!("the runtime start should be defined by an integer constant")
+    };
+    *value = -1;
 
     program.replace_test_function(function);
 }

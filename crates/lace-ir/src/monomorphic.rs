@@ -38,12 +38,14 @@
 //! Foreign byte regions remain non-first-class after sealing. One dedicated
 //! bounds instruction carries either a closed literal proof or an explicit
 //! runtime-guard obligation, and one dedicated foreign-call operand ties that
-//! proof to the exact complete `Array<N, Byte>` value, bounds operands, and
-//! region kind. Mutable arguments contribute whole-Array normal-return values
-//! to the call's hidden outcome. No pointer, address, or region-typed SSA value
+//! proof to an exact read-only Array, read-only String, or mutable Array source
+//! plus its bounds operands. Mutable arguments contribute whole-Array
+//! normal-return values to the call's hidden outcome; String retains only its
+//! immutable descriptor value. No pointer, address, or region-typed SSA value
 //! enters this representation; those are backend adapter concerns. Validation
-//! proves one-to-one proof consumption and rejects overlapping mutable source
-//! identities before this public graph can reach native lowering.
+//! proves source kind and type, literal-evidence identity, one-to-one proof
+//! consumption, and non-overlapping mutable sources before this public graph
+//! can reach native lowering.
 //!
 //! The authenticated `Core.Byte` scalar crosses as a closed logical runtime
 //! type whose integer constants are sealed to the exact inclusive range
@@ -2103,11 +2105,11 @@ pub enum MonomorphicLIRArrayBoundsEvidence {
 /// Specialization-complete bounds evidence for one foreign byte region.
 ///
 /// Deferred generic evidence cannot reach the sealed graph. A backend may
-/// omit the guard only when both exact bounds were proved against the closed
-/// Array count; otherwise it must execute the complete overflow-safe check.
+/// omit the guard only when both exact bounds were proved against the source
+/// extent; otherwise it must execute the complete overflow-safe check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MonomorphicLIRForeignByteRegionBoundsEvidence {
-    /// Specialization proved one exact interval lies within the source Array.
+    /// Specialization proved one exact interval lies within the source extent.
     KnownInBounds {
         /// Exact nonnegative starting offset.
         start: i128,
@@ -2118,17 +2120,60 @@ pub enum MonomorphicLIRForeignByteRegionBoundsEvidence {
     RuntimeGuardRequired,
 }
 
+/// One sealed ordinary source that can back a call-scoped byte region.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MonomorphicLIRForeignByteRegionSource {
+    /// One by-value fixed Byte Array exposed read-only.
+    ReadOnlyArray {
+        array: MonomorphicLIRArrayID,
+        value: MonomorphicLIRValueID,
+    },
+    /// One by-value length-bearing String descriptor exposed read-only.
+    ReadOnlyString { value: MonomorphicLIRValueID },
+    /// One fixed Byte Array republished after native return.
+    MutableArray {
+        array: MonomorphicLIRArrayID,
+        value: MonomorphicLIRValueID,
+    },
+}
+
+impl MonomorphicLIRForeignByteRegionSource {
+    /// Returns the native access mode authenticated for this source.
+    pub const fn kind(self) -> ForeignByteRegionKind {
+        match self {
+            Self::ReadOnlyArray { .. } | Self::ReadOnlyString { .. } => {
+                ForeignByteRegionKind::ReadOnly
+            }
+            Self::MutableArray { .. } => ForeignByteRegionKind::Mutable,
+        }
+    }
+
+    /// Returns the already evaluated ordinary SSA source value.
+    pub const fn value(self) -> MonomorphicLIRValueID {
+        match self {
+            Self::ReadOnlyArray { value, .. }
+            | Self::ReadOnlyString { value }
+            | Self::MutableArray { value, .. } => value,
+        }
+    }
+
+    /// Returns the closed Array descriptor when Array storage backs the source.
+    pub const fn array(self) -> Option<MonomorphicLIRArrayID> {
+        match self {
+            Self::ReadOnlyArray { array, .. } | Self::MutableArray { array, .. } => Some(array),
+            Self::ReadOnlyString { .. } => None,
+        }
+    }
+}
+
 /// One sealed call-scoped byte-region operand.
 ///
 /// The operand describes a temporary native adapter view without producing a
-/// region-typed SSA value. Its complete Array source remains representation
-/// independent, and `bounds_check` identifies the sole dominating proof that
-/// authorizes this exact direct foreign-call argument.
+/// region-typed SSA value. `bounds_check` identifies the sole dominating proof
+/// over this exact source descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MonomorphicLIRForeignByteRegionArgument {
-    kind: ForeignByteRegionKind,
-    array: MonomorphicLIRArrayID,
-    source: MonomorphicLIRValueID,
+    source: MonomorphicLIRForeignByteRegionSource,
     start: MonomorphicLIRValueID,
     count: MonomorphicLIRValueID,
     bounds_check: MonomorphicLIRValueID,
@@ -2137,16 +2182,11 @@ pub struct MonomorphicLIRForeignByteRegionArgument {
 impl MonomorphicLIRForeignByteRegionArgument {
     /// Returns whether native access is read-only or mutable.
     pub const fn kind(self) -> ForeignByteRegionKind {
-        self.kind
+        self.source.kind()
     }
 
-    /// Returns the closed structural Array descriptor for the source.
-    pub const fn array(self) -> MonomorphicLIRArrayID {
-        self.array
-    }
-
-    /// Returns the already-evaluated complete source Array value.
-    pub const fn source(self) -> MonomorphicLIRValueID {
+    /// Returns the exact evaluated source descriptor.
+    pub const fn source(self) -> MonomorphicLIRForeignByteRegionSource {
         self.source
     }
 
@@ -2243,10 +2283,8 @@ pub enum MonomorphicLIRInstructionKind {
     },
     /// Checks `[start, start + count)` before any later logical argument.
     CheckForeignByteRegionBounds {
-        /// The closed structural Array descriptor for the source.
-        array: MonomorphicLIRArrayID,
-        /// The already-evaluated complete source Array.
-        source: MonomorphicLIRValueID,
+        /// The already-evaluated source and storage-specific extent authority.
+        source: MonomorphicLIRForeignByteRegionSource,
         /// The already-evaluated target-`Int` starting offset.
         start: MonomorphicLIRValueID,
         /// The already-evaluated target-`Int` selected extent.
@@ -3313,6 +3351,48 @@ fn seal_block(
     })
 }
 
+/// Seals one source descriptor while preserving its storage discriminant.
+fn seal_foreign_byte_region_source(
+    body_sealing: &MonomorphicBodySealingContext<'_, '_>,
+    source: crate::type_specialization::TypeSpecializedForeignByteRegionSource,
+    identities: &MonomorphicFunctionIdentityMap,
+    span: Option<Span>,
+) -> Result<MonomorphicLIRForeignByteRegionSource, MonomorphizationError> {
+    Ok(match source {
+        crate::type_specialization::TypeSpecializedForeignByteRegionSource::ReadOnlyArray {
+            array_type,
+            value,
+        } => MonomorphicLIRForeignByteRegionSource::ReadOnlyArray {
+            array: body_sealing.type_identities.get_array(array_type.term()),
+            value: identities.get_value(value),
+        },
+        crate::type_specialization::TypeSpecializedForeignByteRegionSource::ReadOnlyString {
+            string_type,
+            value,
+        } => {
+            assert_eq!(
+                seal_type(
+                    body_sealing.draft,
+                    body_sealing.type_identities,
+                    string_type,
+                    span,
+                )?,
+                MonomorphicLIRType::String,
+            );
+            MonomorphicLIRForeignByteRegionSource::ReadOnlyString {
+                value: identities.get_value(value),
+            }
+        }
+        crate::type_specialization::TypeSpecializedForeignByteRegionSource::MutableArray {
+            array_type,
+            value,
+        } => MonomorphicLIRForeignByteRegionSource::MutableArray {
+            array: body_sealing.type_identities.get_array(array_type.term()),
+            value: identities.get_value(value),
+        },
+    })
+}
+
 /// Seals one executable instruction and every identity that it references.
 fn seal_instruction(
     body_sealing: &MonomorphicBodySealingContext<'_, '_>,
@@ -3397,14 +3477,17 @@ fn seal_instruction(
             },
         },
         TypeSpecializedInstructionKind::CheckForeignByteRegionBounds {
-            array_type,
             source,
             start,
             count,
             bounds_evidence,
         } => MonomorphicLIRInstructionKind::CheckForeignByteRegionBounds {
-            array: body_sealing.type_identities.get_array(array_type.term()),
-            source: identities.get_value(*source),
+            source: seal_foreign_byte_region_source(
+                body_sealing,
+                *source,
+                identities,
+                span,
+            )?,
             start: identities.get_value(*start),
             count: identities.get_value(*count),
             bounds_evidence: match bounds_evidence {
@@ -3541,7 +3624,7 @@ fn seal_instruction(
             ),
             arguments: arguments
                 .iter()
-                .map(|argument| match argument {
+                .map(|argument| Ok(match argument {
                     crate::type_specialization::TypeSpecializedForeignCallArgument::Value(
                         value,
                     ) => MonomorphicLIRForeignCallArgument::Value(
@@ -3551,18 +3634,19 @@ fn seal_instruction(
                         region,
                     ) => MonomorphicLIRForeignCallArgument::ByteRegion(
                         MonomorphicLIRForeignByteRegionArgument {
-                            kind: region.kind,
-                            array: body_sealing
-                                .type_identities
-                                .get_array(region.array_type.term()),
-                            source: identities.get_value(region.source),
+                            source: seal_foreign_byte_region_source(
+                                body_sealing,
+                                region.source,
+                                identities,
+                                span,
+                            )?,
                             start: identities.get_value(region.start),
                             count: identities.get_value(region.count),
                             bounds_check: identities.get_value(region.bounds_check),
                         },
                     ),
-                })
-                .collect(),
+                }))
+                .collect::<Result<Vec<_>, MonomorphizationError>>()?,
             authorization: *authorization,
         },
     };

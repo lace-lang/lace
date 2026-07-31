@@ -39,6 +39,8 @@ unsafe func mixed_regions(\n\
     suffix suffix_value: Unit);\n\
 foreign(\"C\", symbol: \"lace_loop_region\")\n\
 unsafe func loop_region(into bytes: C.MutableByteRegion);\n\
+foreign(\"C\", symbol: \"lace_string_region\")\n\
+unsafe func inspect_string(from bytes: C.ReadOnlyByteRegion) -> C.Int;\n\
 func adapt(bytes: inout Array<4, Byte>, start: Int, count: Int) -> C.Int {\n\
     return unsafe mutate(into: C.mutable_byte_region(\n\
         into: inout bytes, starting_at: start, count: count))\n\
@@ -73,6 +75,14 @@ func loop_call(bytes: inout Array<4, Byte>, condition: Bool) {\n\
         unsafe loop_region(into: C.mutable_byte_region(\n\
             into: inout bytes, starting_at: 0, count: 4))\n\
     }\n\
+}\n\
+func adapt_string(text: String, start: Int, count: Int) -> C.Int {\n\
+    return unsafe inspect_string(from: C.read_only_byte_region(\n\
+        from: text, starting_at: start, count: count))\n\
+}\n\
+func adapt_string_literal() -> C.Int {\n\
+    return unsafe inspect_string(from: C.read_only_byte_region(\n\
+        from: \"A\\0é\", starting_at: 1, count: 3))\n\
 }\n";
 
 #[test]
@@ -168,6 +178,47 @@ fn a_region_call_in_a_loop_uses_entry_allocated_scratch() {
         loop_body.matches(".scratch = alloca [4 x i8]").count(),
         1,
         "one exact call site should reuse one entry slot across iterations:\n{loop_body}",
+    );
+}
+
+#[test]
+fn string_regions_use_the_descriptor_without_array_scratch_or_writeback() {
+    let sealed = sealed_program();
+    let linkage = sealed
+        .functions()
+        .iter()
+        .find(|function| function.display_name() == "adapt_string")
+        .expect("the sealed fixture should retain adapt_string")
+        .linkage_name()
+        .to_owned();
+    let llvm = generate_llvm_for(&sealed);
+    let function_start = llvm
+        .lines()
+        .enumerate()
+        .find_map(|(line, text)| {
+            (text.starts_with("define ") && text.contains(&linkage)).then_some(line)
+        })
+        .expect("LLVM should define the transported String adapter");
+    let function_body = llvm
+        .lines()
+        .skip(function_start)
+        .take_while(|line| *line != "}")
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        llvm.contains("declare i32 @lace_string_region(ptr, i64)"),
+        "the String region should use the existing pointer/count ABI:\n{llvm}",
+    );
+    assert!(
+        function_body.contains("extractvalue { ptr, i64 }")
+            && function_body.contains("lace.foreign.region")
+            && function_body.contains(".available"),
+        "the runtime guard and address should derive from the String descriptor:\n{function_body}",
+    );
+    assert!(
+        !function_body.contains(".scratch") && !function_body.contains("alloca"),
+        "String regions must not allocate, spill, reload, or publish Array scratch:\n{function_body}",
     );
 }
 

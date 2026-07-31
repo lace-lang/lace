@@ -62,7 +62,7 @@ struct LLVMForeignParameter<'ctx> {
 /// One complete logical operand prepared before physical ABI projection.
 ///
 /// Region operands deliberately carry only call-scoped backend values. Their
-/// source Array, bounds evidence, and writeback destination remain in
+/// source descriptor, bounds evidence, and any Array writeback destination remain in
 /// monomorphic LIR and are handled by the owning instruction lowerer.
 #[derive(Clone, Copy)]
 pub(super) enum LLVMForeignCallArgument<'ctx> {

@@ -3200,7 +3200,8 @@ impl<'program> Lowerer<'program> {
                         HIRCallArgument::Inout(argument) => self.discover_place(argument.place()),
                         HIRCallArgument::ForeignByteRegion(argument) => {
                             match argument.source() {
-                                lace_sema::HIRForeignByteRegionSource::ReadOnlyArray(source) => {
+                                lace_sema::HIRForeignByteRegionSource::ReadOnlyArray(source)
+                                | lace_sema::HIRForeignByteRegionSource::ReadOnlyString(source) => {
                                     self.discover_expression(source);
                                 }
                                 lace_sema::HIRForeignByteRegionSource::MutableArray(source) => {

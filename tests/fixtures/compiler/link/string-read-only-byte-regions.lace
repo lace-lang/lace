@@ -1,0 +1,122 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// A String region exposes exactly the selected UTF-8 code units for one
+// immediate foreign call. Empty, embedded-NUL, non-ASCII, partial, and
+// transported values cross that boundary without terminators or pointer
+// values. The final mixed call uses a C observer to prove that each complete
+// source, start, and count executes once in written argument order across
+// String and Array overloads.
+
+import C
+
+foreign("C", symbol: "lace_fixture_verify_empty_string_region")
+unsafe func verify_empty(from bytes: C.ReadOnlyByteRegion) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_verify_complete_string_region")
+unsafe func verify_complete(from bytes: C.ReadOnlyByteRegion) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_verify_partial_string_region")
+unsafe func verify_partial(from bytes: C.ReadOnlyByteRegion) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_observe_string_region_order")
+unsafe func observe_order(position expected_position: C.Int);
+
+foreign("C", symbol: "lace_fixture_observe_string_region_marker")
+unsafe func observed_marker(position expected_position: C.Int) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_verify_mixed_string_array_regions")
+unsafe func verify_mixed(
+    text text_bytes: C.ReadOnlyByteRegion,
+    marker marker_value: C.Int,
+    array array_bytes: C.ReadOnlyByteRegion) -> C.Int;
+
+func transport(text: String) -> String
+{
+    return text
+}
+
+func observed_text() -> String
+{
+    unsafe observe_order(position: 0)
+    return "A\0éZ"
+}
+
+func observed_text_start() -> Int
+{
+    unsafe observe_order(position: 1)
+    return 1
+}
+
+func observed_text_count() -> Int
+{
+    unsafe observe_order(position: 2)
+    return 3
+}
+
+func observed_array() -> Array<4, Byte>
+{
+    unsafe observe_order(position: 4)
+    return [10, 20, 30, 40]
+}
+
+func observed_array_start() -> Int
+{
+    unsafe observe_order(position: 5)
+    return 1
+}
+
+func observed_array_count() -> Int
+{
+    unsafe observe_order(position: 6)
+    return 2
+}
+
+func main() -> Int32
+{
+    let empty_succeeded = unsafe verify_empty(
+        from: C.read_only_byte_region(
+            from: "",
+            starting_at: 0,
+            count: 0))
+    if C.equal(left: empty_succeeded, right: 1) {} else { return 1 }
+
+    let complete_succeeded = unsafe verify_complete(
+        from: C.read_only_byte_region(
+            from: "A\0éZ",
+            starting_at: 0,
+            count: 5))
+    if C.equal(left: complete_succeeded, right: 1) {} else { return 2 }
+
+    let transported = transport("A\0éZ")
+    let partial_succeeded = unsafe verify_partial(
+        from: C.read_only_byte_region(
+            from: transported,
+            starting_at: 1,
+            count: 3))
+    if C.equal(left: partial_succeeded, right: 1) {} else { return 3 }
+
+    let mixed_succeeded = unsafe verify_mixed(
+        text: C.read_only_byte_region(
+            from: observed_text(),
+            starting_at: observed_text_start(),
+            count: observed_text_count()),
+        marker: unsafe observed_marker(position: 3),
+        array: C.read_only_byte_region(
+            from: observed_array(),
+            starting_at: observed_array_start(),
+            count: observed_array_count()))
+    if C.equal(left: mixed_succeeded, right: 1) { return 0 }
+    return 4
+}

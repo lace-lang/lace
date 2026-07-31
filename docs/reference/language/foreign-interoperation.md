@@ -316,7 +316,7 @@ func C.read_only_byte_region<N: builtin(Int)>(
 ) -> C.ReadOnlyByteRegion
 
 func C.read_only_byte_region(
-    from source: String,
+    from source: Core.String,
     starting_at start: builtin(Int),
     count selected_count: builtin(Int)
 ) -> C.ReadOnlyByteRegion

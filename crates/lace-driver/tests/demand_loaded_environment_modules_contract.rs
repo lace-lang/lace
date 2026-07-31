@@ -133,7 +133,7 @@ fn hosted_activation_follows_only_explicit_first_demand() {
     );
     assert_eq!(
         components[2].public_interface_module().declarations().len(),
-        14,
+        15,
     );
     assert_eq!(
         components[3].public_interface_module().declarations().len(),

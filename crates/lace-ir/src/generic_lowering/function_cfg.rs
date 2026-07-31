@@ -104,10 +104,11 @@ use crate::{
     GenericLIRArrayBoundsEvidence, GenericLIRArrayElementUpdate, GenericLIRBlockID,
     GenericLIRBranchDestination, GenericLIRCallableReference, GenericLIREnumPayloadInitializer,
     GenericLIREnumSwitchCaseGroup, GenericLIRForeignByteRegionArgument,
-    GenericLIRForeignByteRegionBoundsEvidence, GenericLIRForeignCallArgument, GenericLIRFunction,
-    GenericLIRFunctionID, GenericLIRIncomingOperand, GenericLIRInstructionKind,
-    GenericLIRStructFieldInitializer, GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
-    LIRCallAuthorization, LIRStaticUTF8Value, LIRStringBoundsEvidence,
+    GenericLIRForeignByteRegionBoundsEvidence, GenericLIRForeignByteRegionSource,
+    GenericLIRForeignCallArgument, GenericLIRFunction, GenericLIRFunctionID,
+    GenericLIRIncomingOperand, GenericLIRInstructionKind, GenericLIRStructFieldInitializer,
+    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID, LIRCallAuthorization,
+    LIRStaticUTF8Value, LIRStringBoundsEvidence,
 };
 
 use super::Lowerer;
@@ -1465,14 +1466,36 @@ impl CheckedFunctionCFGLowerer {
                         }
                         HIRCallArgument::ForeignByteRegion(argument) => {
                             has_byte_region = true;
+                            let source_type = lowerer
+                                .lower_checked_type(argument.source_type(), &self.normalization);
                             let (source, writeback) = match argument.source() {
                                 HIRForeignByteRegionSource::ReadOnlyArray(source) => {
-                                    let LoweredExpression::Continues(source) =
+                                    let LoweredExpression::Continues(value) =
                                         self.lower_expression(source, lowerer)
                                     else {
                                         return LoweredExpression::DoesNotContinue;
                                     };
-                                    (source, None)
+                                    (
+                                        GenericLIRForeignByteRegionSource::ReadOnlyArray {
+                                            array_type: source_type,
+                                            value,
+                                        },
+                                        None,
+                                    )
+                                }
+                                HIRForeignByteRegionSource::ReadOnlyString(source) => {
+                                    let LoweredExpression::Continues(value) =
+                                        self.lower_expression(source, lowerer)
+                                    else {
+                                        return LoweredExpression::DoesNotContinue;
+                                    };
+                                    (
+                                        GenericLIRForeignByteRegionSource::ReadOnlyString {
+                                            string_type: source_type,
+                                            value,
+                                        },
+                                        None,
+                                    )
                                 }
                                 HIRForeignByteRegionSource::MutableArray(source) => {
                                     let Some(prepared_place) =
@@ -1481,7 +1504,13 @@ impl CheckedFunctionCFGLowerer {
                                         return LoweredExpression::DoesNotContinue;
                                     };
                                     let value = self.read_prepared_place(&prepared_place, lowerer);
-                                    (value, Some(PreparedInoutWriteback { prepared_place }))
+                                    (
+                                        GenericLIRForeignByteRegionSource::MutableArray {
+                                            array_type: source_type,
+                                            value,
+                                        },
+                                        Some(PreparedInoutWriteback { prepared_place }),
+                                    )
                                 }
                             };
                             let LoweredExpression::Continues(start) =
@@ -1494,8 +1523,6 @@ impl CheckedFunctionCFGLowerer {
                             else {
                                 return LoweredExpression::DoesNotContinue;
                             };
-                            let array_type = lowerer
-                                .lower_checked_type(argument.array_type(), &self.normalization);
                             let bounds_evidence = match argument.bounds_evidence() {
                                 HIRForeignByteRegionBoundsEvidence::KnownInBounds {
                                     start,
@@ -1522,7 +1549,6 @@ impl CheckedFunctionCFGLowerer {
                                 ),
                                 Some(argument.span()),
                                 GenericLIRInstructionKind::CheckForeignByteRegionBounds {
-                                    array_type,
                                     source,
                                     start,
                                     count,
@@ -1531,8 +1557,6 @@ impl CheckedFunctionCFGLowerer {
                             );
                             foreign_arguments.push(GenericLIRForeignCallArgument::ByteRegion(
                                 GenericLIRForeignByteRegionArgument {
-                                    kind: argument.operation().operation().result_kind(),
-                                    array_type,
                                     source,
                                     start,
                                     count,

@@ -53,12 +53,12 @@
 //!
 //! Foreign byte regions follow the same evidence-preserving translation while
 //! remaining outside the ordinary value/type vocabulary. Materialization
-//! rehomes each closed Array source, start/count operand, proof result, and
-//! region-bearing foreign-call edge under draft-owned SSA identities. It copies
-//! the planner's known-or-runtime bounds decision mechanically and retains
-//! mutable regions as hidden whole-Array call outcomes. Native pointer/count
-//! expansion and contiguous scratch storage remain strictly later backend
-//! responsibilities.
+//! rehomes each discriminated Array-or-String source, start/count operand, proof
+//! result, and region-bearing foreign-call edge under draft-owned SSA
+//! identities. It copies the planner's known-or-runtime bounds decision
+//! mechanically and retains mutable Array regions as hidden whole-Array call
+//! outcomes. Native pointer/count expansion, Array scratch storage, and String
+//! descriptor projection remain strictly later backend responsibilities.
 //!
 //! Direct-`inout` state threading is equally mechanical here. Each specialized
 //! parameter retains its transfer mode, while a function carries both its
@@ -764,10 +764,89 @@ pub(crate) struct TypeSpecializedArrayElementUpdate {
 /// execute the complete runtime check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TypeSpecializedForeignByteRegionBoundsEvidence {
-    /// Both literal operands lie within the closed source Array.
+    /// Both literal operands lie within the closed source extent.
     KnownInBounds { start: i128, count: i128 },
     /// At least one runtime operand requires an executable guard.
     RuntimeGuardRequired,
+}
+
+/// One specialization-complete ordinary source for a byte-region operand.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TypeSpecializedForeignByteRegionSource {
+    /// One by-value fixed Byte Array exposed read-only.
+    ReadOnlyArray {
+        array_type: TypeSpecializedType,
+        value: TypeSpecializedValueID,
+    },
+    /// One by-value String descriptor exposed read-only.
+    ReadOnlyString {
+        string_type: TypeSpecializedType,
+        value: TypeSpecializedValueID,
+    },
+    /// One fixed Byte Array republished after native return.
+    MutableArray {
+        array_type: TypeSpecializedType,
+        value: TypeSpecializedValueID,
+    },
+}
+
+impl TypeSpecializedForeignByteRegionSource {
+    /// Returns the native access mode authenticated for this source.
+    pub(crate) fn kind(self) -> ForeignByteRegionKind {
+        match self {
+            Self::ReadOnlyArray { .. } | Self::ReadOnlyString { .. } => {
+                ForeignByteRegionKind::ReadOnly
+            }
+            Self::MutableArray { .. } => ForeignByteRegionKind::Mutable,
+        }
+    }
+
+    /// Returns the exact rehomed ordinary source value.
+    pub(crate) fn value(self) -> TypeSpecializedValueID {
+        match self {
+            Self::ReadOnlyArray { value, .. }
+            | Self::ReadOnlyString { value, .. }
+            | Self::MutableArray { value, .. } => value,
+        }
+    }
+
+    /// Returns the exact specialization-complete source type.
+    pub(crate) fn source_type(self) -> TypeSpecializedType {
+        match self {
+            Self::ReadOnlyArray { array_type, .. } | Self::MutableArray { array_type, .. } => {
+                array_type
+            }
+            Self::ReadOnlyString { string_type, .. } => string_type,
+        }
+    }
+}
+
+/// Rehomes one planned source descriptor without collapsing its discriminant.
+fn specialize_foreign_byte_region_source(
+    source: crate::GenericLIRForeignByteRegionSource,
+    source_type: TypeSpecializedType,
+    identities: &InstanceIdentityMap,
+) -> TypeSpecializedForeignByteRegionSource {
+    match source {
+        crate::GenericLIRForeignByteRegionSource::ReadOnlyArray { value, .. } => {
+            TypeSpecializedForeignByteRegionSource::ReadOnlyArray {
+                array_type: source_type,
+                value: identities.get_value(value),
+            }
+        }
+        crate::GenericLIRForeignByteRegionSource::ReadOnlyString { value, .. } => {
+            TypeSpecializedForeignByteRegionSource::ReadOnlyString {
+                string_type: source_type,
+                value: identities.get_value(value),
+            }
+        }
+        crate::GenericLIRForeignByteRegionSource::MutableArray { value, .. } => {
+            TypeSpecializedForeignByteRegionSource::MutableArray {
+                array_type: source_type,
+                value: identities.get_value(value),
+            }
+        }
+    }
 }
 
 /// One specialized non-first-class byte-region call operand.
@@ -778,12 +857,8 @@ pub(crate) enum TypeSpecializedForeignByteRegionBoundsEvidence {
 /// authorization proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TypeSpecializedForeignByteRegionArgument {
-    /// Read-only or mutable native-access contract.
-    pub(crate) kind: ForeignByteRegionKind,
-    /// Closed structural `Array<N, Byte>` source type.
-    pub(crate) array_type: TypeSpecializedType,
-    /// Already-evaluated complete source Array.
-    pub(crate) source: TypeSpecializedValueID,
+    /// Exact evaluated source and storage-specific extent authority.
+    pub(crate) source: TypeSpecializedForeignByteRegionSource,
     /// Already-evaluated starting-offset operand.
     pub(crate) start: TypeSpecializedValueID,
     /// Already-evaluated selected-extent operand.
@@ -846,10 +921,8 @@ pub(crate) enum TypeSpecializedInstructionKind {
     },
     /// Checks one complete byte interval before a region-bearing foreign call.
     CheckForeignByteRegionBounds {
-        /// Closed structural source `Array<N, Byte>` type.
-        array_type: TypeSpecializedType,
-        /// Complete source Array whose logical elements will back the region.
-        source: TypeSpecializedValueID,
+        /// Complete evaluated source and its extent authority.
+        source: TypeSpecializedForeignByteRegionSource,
         /// Already-evaluated starting-offset operand.
         start: TypeSpecializedValueID,
         /// Already-evaluated selected-extent operand.
@@ -1784,8 +1857,11 @@ fn materialize_instruction(
                 }
             };
             TypeSpecializedInstructionKind::CheckForeignByteRegionBounds {
-                array_type: TypeSpecializedType::new(check.array_type),
-                source: identities.get_value(*source),
+                source: specialize_foreign_byte_region_source(
+                    *source,
+                    TypeSpecializedType::new(check.source_type),
+                    identities,
+                ),
                 start: identities.get_value(*start),
                 count: identities.get_value(*count),
                 bounds_evidence,
@@ -2041,34 +2117,35 @@ fn materialize_instruction(
                 planned,
                 materialization.function_ids,
             );
-            let mut region_types = closed.foreign_byte_region_argument_types.iter();
-            let arguments = arguments
-                .iter()
-                .map(|argument| match argument {
-                    crate::GenericLIRForeignCallArgument::Value(value) => {
-                        TypeSpecializedForeignCallArgument::Value(identities.get_value(*value))
-                    }
-                    crate::GenericLIRForeignCallArgument::ByteRegion(region) => {
-                        TypeSpecializedForeignCallArgument::ByteRegion(
-                            TypeSpecializedForeignByteRegionArgument {
-                                kind: region.kind(),
-                                array_type: TypeSpecializedType(
-                                    *region_types
-                                        .next()
-                                        .expect("each region operand has one closed Array type"),
-                                ),
-                                source: identities.get_value(region.source()),
-                                start: identities.get_value(region.start()),
-                                count: identities.get_value(region.count()),
-                                bounds_check: identities.get_value(region.bounds_check()),
-                            },
-                        )
-                    }
-                })
-                .collect();
+            let mut region_types = closed.foreign_byte_region_source_types.iter();
+            let arguments =
+                arguments
+                    .iter()
+                    .map(|argument| match argument {
+                        crate::GenericLIRForeignCallArgument::Value(value) => {
+                            TypeSpecializedForeignCallArgument::Value(identities.get_value(*value))
+                        }
+                        crate::GenericLIRForeignCallArgument::ByteRegion(region) => {
+                            TypeSpecializedForeignCallArgument::ByteRegion(
+                                TypeSpecializedForeignByteRegionArgument {
+                                    source: specialize_foreign_byte_region_source(
+                                        region.source(),
+                                        TypeSpecializedType(*region_types.next().expect(
+                                            "each region operand has one closed source type",
+                                        )),
+                                        identities,
+                                    ),
+                                    start: identities.get_value(region.start()),
+                                    count: identities.get_value(region.count()),
+                                    bounds_check: identities.get_value(region.bounds_check()),
+                                },
+                            )
+                        }
+                    })
+                    .collect();
             assert!(
                 region_types.next().is_none(),
-                "closed region Array types correspond one-for-one with operands",
+                "closed region source types correspond one-for-one with operands",
             );
             TypeSpecializedInstructionKind::ForeignCall {
                 callable,
@@ -3309,14 +3386,13 @@ impl TypeSpecializationDraft<'_> {
                             }
                         }
                         TypeSpecializedInstructionKind::CheckForeignByteRegionBounds {
-                            array_type,
                             source,
                             start,
                             count,
                             bounds_evidence,
                         } => {
                             let GenericLIRInstructionKind::CheckForeignByteRegionBounds {
-                                source: source_array,
+                                source: source_value,
                                 start: source_start,
                                 count: source_count,
                                 ..
@@ -3327,8 +3403,15 @@ impl TypeSpecializationDraft<'_> {
                             let check = closed_instruction
                                 .foreign_byte_region_check
                                 .expect("a specialized region check has planned evidence");
-                            assert_eq!(array_type.term(), check.array_type);
-                            assert_eq!(*source, identities.get_value(*source_array));
+                            assert_eq!(source.source_type().term(), check.source_type);
+                            assert_eq!(
+                                *source,
+                                specialize_foreign_byte_region_source(
+                                    *source_value,
+                                    TypeSpecializedType::new(check.source_type),
+                                    &identities,
+                                )
+                            );
                             assert_eq!(*start, identities.get_value(*source_start));
                             assert_eq!(*count, identities.get_value(*source_count));
                             assert_eq!(
@@ -3606,10 +3689,13 @@ impl TypeSpecializationDraft<'_> {
                                         TypeSpecializedForeignCallArgument::ByteRegion(region),
                                         crate::GenericLIRForeignCallArgument::ByteRegion(source),
                                     ) => {
-                                        assert_eq!(region.kind, source.kind());
                                         assert_eq!(
                                             region.source,
-                                            identities.get_value(source.source())
+                                            specialize_foreign_byte_region_source(
+                                                source.source(),
+                                                region.source.source_type(),
+                                                &identities,
+                                            )
                                         );
                                         assert_eq!(
                                             region.start,

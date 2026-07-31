@@ -471,7 +471,7 @@ pub enum DeclContentKind {
     CompilerOperation(CompilerOperationDeclContent),
     /// A non-first-class byte-region capability authenticated from `C`.
     ForeignByteRegionType(ForeignByteRegionTypeDeclContent),
-    /// A non-first-class Array byte-region constructor authenticated from `C`.
+    /// A non-first-class Array or String byte-region operation authenticated from `C`.
     ForeignByteRegionOperation(ForeignByteRegionOperationDeclContent),
 }
 

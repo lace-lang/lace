@@ -376,7 +376,6 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         .expect("writing to a string cannot fail");
                     }
                     TypeSpecializedInstructionKind::CheckForeignByteRegionBounds {
-                        array_type,
                         source,
                         start,
                         count,
@@ -393,9 +392,10 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         };
                         writeln!(
                             output,
-                            "    %{result} = check foreign byte region %{} as {}[%{} + %{}] [{bounds}] : {type_}",
-                            source.index(),
-                            format_term(draft.source, draft.plan, array_type.term()),
+                            "    %{result} = check foreign byte region {:?} %{} as {}[%{} + %{}] [{bounds}] : {type_}",
+                            source.kind(),
+                            source.value().index(),
+                            format_term(draft.source, draft.plan, source.source_type().term()),
                             start.index(),
                             count.index(),
                         )
@@ -595,8 +595,8 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                                 crate::type_specialization::TypeSpecializedForeignCallArgument::ByteRegion(region) => {
                                     format!(
                                         "region<{:?}>(%{}, %{}, %{}; checked %{})",
-                                        region.kind,
-                                        region.source.index(),
+                                        region.source.kind(),
+                                        region.source.value().index(),
                                         region.start.index(),
                                         region.count.index(),
                                         region.bounds_check.index(),

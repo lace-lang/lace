@@ -47,14 +47,17 @@
 //! identity, appending a terminator, or granting a foreign projection.
 //! Call-scoped C byte regions deliberately avoid both the runtime type and
 //! ordinary-call vocabularies. A dedicated foreign-call argument joins one
-//! whole `Array<N, Byte>` SSA source with its start/count operands and the
-//! identity of one earlier dominating same-source bounds check. Mutable regions
-//! remain whole-Array value transfers with normal-return writeback, not
-//! pointers or aliased places. When `N` is rigid, bounds evidence retains each
-//! literal independently so specialization can reject an impossible closed
-//! instantiation; dynamic operands remain explicit obligations. This shape
-//! preserves source evaluation order and prevents a capability from flowing
-//! through locals, branches, ordinary calls, or results.
+//! discriminated source descriptor with its start/count operands and the
+//! identity of one earlier dominating same-source bounds check. Read-only
+//! sources retain either a complete `Array<N, Byte>` value or a length-bearing
+//! String value; mutable sources retain only a whole Array value and its
+//! normal-return writeback. When Array `N` is rigid, bounds evidence retains
+//! each literal independently so specialization can reject an impossible
+//! closed instantiation. String instead always carries the descriptor-count
+//! runtime obligation unless its literal extent discharged the check already.
+//! This shape preserves source evaluation order without publishing a pointer,
+//! aliased place, or capability value through locals, branches, ordinary calls,
+//! or results.
 //! Target-owned type identities follow the same metadata/runtime split.
 //! Generic LIR preserves carriers and recursive `C.Ptr<T>` applications as
 //! structural compile-time terms, while the authenticated declarations that
@@ -4583,10 +4586,10 @@ pub enum GenericLIRArrayBoundsEvidence {
 
 /// Bounds evidence retained by one call-scoped foreign byte region.
 ///
-/// Unlike an Array element index, a region owns two runtime operands. Literal
-/// values are retained while the Array count is generic so specialization can
-/// reject an always-invalid instantiation instead of publishing a runtime trap
-/// that is statically inevitable.
+/// Unlike an Array element index, a region owns two runtime operands. A generic
+/// Array retains literal bounds so specialization can reject an always-invalid
+/// instantiation; a String never defers because its descriptor supplies the
+/// runtime extent directly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GenericLIRForeignByteRegionBoundsEvidence {
     /// Semantic checking proved both literal bounds against a concrete count.
@@ -4596,7 +4599,7 @@ pub enum GenericLIRForeignByteRegionBoundsEvidence {
         /// Exact nonnegative selected extent.
         count: i128,
     },
-    /// At least one bound is dynamic under a concrete Array count.
+    /// At least one bound requires a check against a runtime-known extent.
     RuntimeGuardRequired,
     /// A generic Array count prevents the final bounds judgment.
     DeferredToSpecialization {
@@ -4607,18 +4610,80 @@ pub enum GenericLIRForeignByteRegionBoundsEvidence {
     },
 }
 
+/// One evaluated ordinary value that can back a non-first-class byte region.
+///
+/// The discriminant preserves both storage identity and access mode. Later
+/// phases can therefore obtain an Array's compile-time count or a String
+/// descriptor's runtime count without rediscovering a checked source type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GenericLIRForeignByteRegionSource {
+    /// One by-value fixed Byte Array exposed read-only.
+    ReadOnlyArray {
+        array_type: GenericLIRType,
+        value: GenericLIRValueID,
+    },
+    /// One by-value length-bearing String exposed read-only.
+    ReadOnlyString {
+        string_type: GenericLIRType,
+        value: GenericLIRValueID,
+    },
+    /// One fixed Byte Array whose complete value is republished after return.
+    MutableArray {
+        array_type: GenericLIRType,
+        value: GenericLIRValueID,
+    },
+}
+
+impl GenericLIRForeignByteRegionSource {
+    /// Returns the native access mode authenticated for this source.
+    pub const fn kind(self) -> ForeignByteRegionKind {
+        match self {
+            Self::ReadOnlyArray { .. } | Self::ReadOnlyString { .. } => {
+                ForeignByteRegionKind::ReadOnly
+            }
+            Self::MutableArray { .. } => ForeignByteRegionKind::Mutable,
+        }
+    }
+
+    /// Returns the already evaluated ordinary SSA source value.
+    pub const fn value(self) -> GenericLIRValueID {
+        match self {
+            Self::ReadOnlyArray { value, .. }
+            | Self::ReadOnlyString { value, .. }
+            | Self::MutableArray { value, .. } => value,
+        }
+    }
+
+    /// Returns the exact ordinary runtime source type.
+    pub const fn source_type(self) -> GenericLIRType {
+        match self {
+            Self::ReadOnlyArray { array_type, .. } | Self::MutableArray { array_type, .. } => {
+                array_type
+            }
+            Self::ReadOnlyString { string_type, .. } => string_type,
+        }
+    }
+
+    /// Returns the fixed Array type when Array storage backs this source.
+    pub const fn array_type(self) -> Option<GenericLIRType> {
+        match self {
+            Self::ReadOnlyArray { array_type, .. } | Self::MutableArray { array_type, .. } => {
+                Some(array_type)
+            }
+            Self::ReadOnlyString { .. } => None,
+        }
+    }
+}
+
 /// One non-first-class argument of a direct foreign call.
 ///
-/// The source remains an ordinary whole-Array SSA value. `bounds_check` names
-/// an earlier dominating same-source proof instruction which owns any runtime
-/// trap.
-/// Neither this record nor the call instruction produces a region-typed value,
-/// so a region cannot enter locals, branches, returns, or ordinary calls.
+/// `bounds_check` names an earlier dominating proof over the exact same source
+/// descriptor. Neither this record nor the call instruction produces a
+/// region-typed value, so a region cannot enter locals, branches, returns, or
+/// ordinary calls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GenericLIRForeignByteRegionArgument {
-    pub(crate) kind: ForeignByteRegionKind,
-    pub(crate) array_type: GenericLIRType,
-    pub(crate) source: GenericLIRValueID,
+    pub(crate) source: GenericLIRForeignByteRegionSource,
     pub(crate) start: GenericLIRValueID,
     pub(crate) count: GenericLIRValueID,
     pub(crate) bounds_check: GenericLIRValueID,
@@ -4627,16 +4692,11 @@ pub struct GenericLIRForeignByteRegionArgument {
 impl GenericLIRForeignByteRegionArgument {
     /// Returns whether this operand grants read-only or mutable native access.
     pub const fn kind(self) -> ForeignByteRegionKind {
-        self.kind
+        self.source.kind()
     }
 
-    /// Returns the exact structural `Array<N, Byte>` source type.
-    pub const fn array_type(self) -> GenericLIRType {
-        self.array_type
-    }
-
-    /// Returns the already-evaluated complete source Array value.
-    pub const fn source(self) -> GenericLIRValueID {
+    /// Returns the exact evaluated source descriptor.
+    pub const fn source(self) -> GenericLIRForeignByteRegionSource {
         self.source
     }
 
@@ -4775,7 +4835,7 @@ pub enum GenericLIRInstructionKind {
         /// The retained semantic or specialization-time bounds obligation.
         bounds_evidence: GenericLIRArrayBoundsEvidence,
     },
-    /// Proves one complete `[start, start + count)` region is within an Array.
+    /// Proves one complete `[start, start + count)` region is within its source.
     ///
     /// The instruction appears immediately after source, start, and count
     /// evaluation. Its `Unit` result is opaque dominating evidence consumed by
@@ -4783,10 +4843,8 @@ pub enum GenericLIRInstructionKind {
     /// the overflow-safe predicate `start < 0 || count < 0 || start > N ||
     /// count > N - start`.
     CheckForeignByteRegionBounds {
-        /// The exact structural `Array<N, Byte>` source type.
-        array_type: GenericLIRType,
-        /// The already-evaluated complete source Array.
-        source: GenericLIRValueID,
+        /// The already-evaluated source and its exact extent authority.
+        source: GenericLIRForeignByteRegionSource,
         /// The already-evaluated target-`Int` starting offset.
         start: GenericLIRValueID,
         /// The already-evaluated target-`Int` selected extent.

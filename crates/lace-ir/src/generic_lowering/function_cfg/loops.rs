@@ -341,7 +341,8 @@ fn collect_expression_mutations(
                     }
                     HIRCallArgument::ForeignByteRegion(argument) => {
                         match argument.source() {
-                            lace_sema::HIRForeignByteRegionSource::ReadOnlyArray(source) => {
+                            lace_sema::HIRForeignByteRegionSource::ReadOnlyArray(source)
+                            | lace_sema::HIRForeignByteRegionSource::ReadOnlyString(source) => {
                                 collect_expression_mutations(source, mutated);
                             }
                             lace_sema::HIRForeignByteRegionSource::MutableArray(source) => {

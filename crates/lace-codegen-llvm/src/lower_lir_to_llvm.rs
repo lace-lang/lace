@@ -48,16 +48,16 @@
 //! Nonempty structural values are always materialized, including all-Unit
 //! shapes whose target store size is zero.
 //!
-//! Call-scoped foreign byte regions need contiguous native storage without
-//! turning the private Array carrier into a C ABI promise. Each exact region
-//! operand therefore owns one function-entry scratch allocation, including a
-//! one-byte address-only carrier for a zero extent. After the source-ordered
-//! overflow-safe bounds check succeeds, lowering spills `Byte` elements
-//! individually, passes the selected address and extent in the foreign
-//! parameter's ABI position, performs the direct call, and individually
-//! rebuilds each mutable whole Array after normal return. Multiple operands
-//! receive disjoint scratch allocations and writebacks; no region pointer is
-//! entered in the ordinary LLVM value ledger or retained beyond the call.
+//! Call-scoped foreign byte regions adapt either fixed `Byte` Arrays or
+//! length-bearing Strings without making their private carriers a C ABI
+//! promise. Each Array region owns one function-entry scratch allocation,
+//! including a one-byte address-only carrier for a zero extent; an immutable
+//! String region instead projects its descriptor only after the source-ordered
+//! overflow-safe check against that descriptor's exact count. Lowering passes
+//! the selected address and extent in the foreign parameter's ABI position,
+//! performs the direct call, and individually rebuilds each mutable whole
+//! Array after normal return. No region pointer enters the ordinary LLVM value
+//! ledger or survives the call.
 //!
 //! Enums cross as distinct identified LLVM structs whose backend-private
 //! sum-of-products layouts retain one packed tag and typed products for
@@ -85,7 +85,8 @@
 //! need no sentinel. Count extraction never reads storage. A dynamic code-unit
 //! access checks both signed bounds and traps before its continuation forms an
 //! inbounds byte GEP and load. This internal transport neither exposes address
-//! identity nor implements the separately specified foreign bridge.
+//! identity. The authenticated foreign bridge may project the same descriptor
+//! only as one immediate read-only call operand.
 //!
 //! Ordinary Lace `Int` retains its own monomorphic identity and maps through
 //! the selected target's [`lace_target::LaceDataLayout`]. Equal physical facts
@@ -116,7 +117,7 @@ use inkwell::module::{Linkage, Module};
 use inkwell::types::{ArrayType, BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType};
 use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PhiValue,
-    PointerValue, UnnamedAddress,
+    PointerValue, StructValue, UnnamedAddress,
 };
 use inkwell::IntPredicate;
 use lace_ir::{
@@ -126,14 +127,14 @@ use lace_ir::{
     MonomorphicLIRCallable, MonomorphicLIRCompilerOperation, MonomorphicLIRCompilerOperationID,
     MonomorphicLIRCompilerOperationKind, MonomorphicLIREnumCaseID,
     MonomorphicLIREnumPayloadInitializer, MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID,
-    MonomorphicLIRForeignByteRegionBoundsEvidence, MonomorphicLIRForeignCallArgument,
-    MonomorphicLIRForeignFunctionID, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
-    MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction, MonomorphicLIRInstructionKind,
-    MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram, MonomorphicLIRScalarBoundaryOperation,
-    MonomorphicLIRScalarBoundaryRangeEvidence, MonomorphicLIRScalarIntegerDomain,
-    MonomorphicLIRStructConstructorID, MonomorphicLIRStructFieldInitializer,
-    MonomorphicLIRTerminator, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
-    MonomorphicLIRValueID,
+    MonomorphicLIRForeignByteRegionBoundsEvidence, MonomorphicLIRForeignByteRegionSource,
+    MonomorphicLIRForeignCallArgument, MonomorphicLIRForeignFunctionID, MonomorphicLIRFunction,
+    MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction,
+    MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram,
+    MonomorphicLIRScalarBoundaryOperation, MonomorphicLIRScalarBoundaryRangeEvidence,
+    MonomorphicLIRScalarIntegerDomain, MonomorphicLIRStructConstructorID,
+    MonomorphicLIRStructFieldInitializer, MonomorphicLIRTerminator, MonomorphicLIRTerminatorKind,
+    MonomorphicLIRType, MonomorphicLIRValueID,
 };
 use lace_target::IntegerSignedness;
 
@@ -283,6 +284,35 @@ struct LLVMForeignByteRegionScratch<'ctx> {
     storage: PointerValue<'ctx>,
     storage_type: ArrayType<'ctx>,
     array: MonomorphicLIRArrayID,
+}
+
+/// One validated backend-private `{ address, count }` String descriptor.
+///
+/// Keeping its projections here gives ordinary String observation and the
+/// call-scoped C adapter one physical-layout authority. The wrapper never
+/// enters the LIR value vocabulary and therefore cannot expose the address as
+/// an ordinary Lace value.
+#[derive(Clone, Copy)]
+struct LLVMStringDescriptor<'ctx> {
+    carrier: StructValue<'ctx>,
+}
+
+impl<'ctx> LLVMStringDescriptor<'ctx> {
+    fn address(self, builder: &inkwell::builder::Builder<'ctx>, name: &str) -> PointerValue<'ctx> {
+        expect_llvm_builder_result(
+            "String descriptor address extraction",
+            builder.build_extract_value(self.carrier, 0, name),
+        )
+        .into_pointer_value()
+    }
+
+    fn count(self, builder: &inkwell::builder::Builder<'ctx>, name: &str) -> IntValue<'ctx> {
+        expect_llvm_builder_result(
+            "String descriptor count extraction",
+            builder.build_extract_value(self.carrier, 1, name),
+        )
+        .into_int_value()
+    }
 }
 
 /// Entry storage indexed by exact call-result identity and argument ordinal.
@@ -831,7 +861,10 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     let MonomorphicLIRForeignCallArgument::ByteRegion(region) = argument else {
                         continue;
                     };
-                    let (count, element) = self.aggregates.array_layout_shape(region.array());
+                    let Some(array) = region.source().array() else {
+                        continue;
+                    };
+                    let (count, element) = self.aggregates.array_layout_shape(array);
                     assert_eq!(
                         element,
                         MonomorphicLIRType::Byte,
@@ -857,7 +890,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                                 LLVMForeignByteRegionScratch {
                                     storage,
                                     storage_type,
-                                    array: region.array(),
+                                    array,
                                 },
                             )
                             .is_none(),
@@ -1280,6 +1313,17 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         LoweredRuntimeValue::Materialized(descriptor.as_basic_value_enum())
     }
 
+    /// Reifies the single backend-private String descriptor layout authority.
+    fn string_descriptor(&self, value: BasicValueEnum<'ctx>) -> LLVMStringDescriptor<'ctx> {
+        let carrier = value.into_struct_value();
+        assert_eq!(
+            carrier.get_type(),
+            self.aggregates.string_type(),
+            "every String consumer receives the exact backend descriptor",
+        );
+        LLVMStringDescriptor { carrier }
+    }
+
     /// Extracts a descriptor's explicit count without inspecting byte storage.
     fn lower_string_code_unit_count(
         &self,
@@ -1288,18 +1332,15 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) -> LoweredRuntimeValue<'ctx> {
         assert_eq!(instruction.result_type(), MonomorphicLIRType::Int);
-        let descriptor = values_by_id
-            .get(&operand)
-            .copied()
-            .expect("a String count operand is already defined")
-            .materialized("a String descriptor is materialized")
-            .into_struct_value();
-        let name = format!("lace.string.count.{}", instruction.result().index());
-        let count = expect_llvm_builder_result(
-            "String descriptor count extraction",
-            self.builder.build_extract_value(descriptor, 1, &name),
+        let descriptor = self.string_descriptor(
+            values_by_id
+                .get(&operand)
+                .copied()
+                .expect("a String count operand is already defined")
+                .materialized("a String descriptor is materialized"),
         );
-        LoweredRuntimeValue::Materialized(count)
+        let name = format!("lace.string.count.{}", instruction.result().index());
+        LoweredRuntimeValue::Materialized(descriptor.count(self.builder, &name).into())
     }
 
     /// Guards a dynamic index before forming an address or loading one byte.
@@ -1313,24 +1354,15 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) -> LoweredRuntimeValue<'ctx> {
         assert_eq!(instruction.result_type(), MonomorphicLIRType::Byte);
-        let descriptor = values_by_id
-            .get(&operand)
-            .copied()
-            .expect("a String code-unit operand is already defined")
-            .materialized("a String descriptor is materialized")
-            .into_struct_value();
-        let pointer = expect_llvm_builder_result(
-            "String descriptor address extraction",
-            self.builder
-                .build_extract_value(descriptor, 0, "lace.string.address"),
-        )
-        .into_pointer_value();
-        let count = expect_llvm_builder_result(
-            "String descriptor count extraction",
-            self.builder
-                .build_extract_value(descriptor, 1, "lace.string.count"),
-        )
-        .into_int_value();
+        let descriptor = self.string_descriptor(
+            values_by_id
+                .get(&operand)
+                .copied()
+                .expect("a String code-unit operand is already defined")
+                .materialized("a String descriptor is materialized"),
+        );
+        let pointer = descriptor.address(self.builder, "lace.string.address");
+        let count = descriptor.count(self.builder, "lace.string.count");
         let index = values_by_id
             .get(&index)
             .copied()
@@ -1678,7 +1710,6 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) -> LoweredRuntimeValue<'ctx> {
         let MonomorphicLIRInstructionKind::CheckForeignByteRegionBounds {
-            array,
             source,
             start,
             count,
@@ -1710,46 +1741,64 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         };
         let start_value = materialized_int(*start, "start");
         let count_value = materialized_int(*count, "count");
-        let source_value = values_by_id
-            .get(source)
-            .copied()
-            .expect("a sealed byte-region source is already defined")
-            .materialized("a byte-region source is a structural Array");
-        let (available, element) = self.aggregates.array_layout_shape(*array);
-        assert_eq!(
-            element,
-            MonomorphicLIRType::Byte,
-            "a foreign byte region is drawn from Core.Array<N, Core.Byte>",
-        );
-        assert_eq!(
-            source_value.get_type(),
-            self.aggregates.array_type(*array),
-            "a checked byte-region source has its sealed Array carrier",
-        );
-
         match *bounds_evidence {
             MonomorphicLIRForeignByteRegionBoundsEvidence::KnownInBounds { start, count } => {
-                assert!(
-                    start >= 0
-                        && count >= 0
-                        && start <= i128::from(available)
-                        && count <= i128::from(available) - start,
-                    "specialization-established byte-region bounds remain valid",
-                );
+                match *source {
+                    MonomorphicLIRForeignByteRegionSource::ReadOnlyArray { array, .. }
+                    | MonomorphicLIRForeignByteRegionSource::MutableArray { array, .. } => {
+                        let (available, element) = self.aggregates.array_layout_shape(array);
+                        assert_eq!(element, MonomorphicLIRType::Byte);
+                        assert!(
+                            start >= 0
+                                && count >= 0
+                                && start <= i128::from(available)
+                                && count <= i128::from(available) - start,
+                            "specialization-established byte-region bounds remain valid",
+                        );
+                    }
+                    MonomorphicLIRForeignByteRegionSource::ReadOnlyString { .. } => {
+                        assert!(start >= 0 && count >= 0);
+                    }
+                }
             }
             MonomorphicLIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {
+                let available = match *source {
+                    MonomorphicLIRForeignByteRegionSource::ReadOnlyArray { array, value }
+                    | MonomorphicLIRForeignByteRegionSource::MutableArray { array, value } => {
+                        let source_value = values_by_id
+                            .get(&value)
+                            .copied()
+                            .expect("a sealed byte-region source is already defined")
+                            .materialized("a byte-region source is a structural Array");
+                        let (available, element) = self.aggregates.array_layout_shape(array);
+                        assert_eq!(element, MonomorphicLIRType::Byte);
+                        assert_eq!(source_value.get_type(), self.aggregates.array_type(array));
+                        self.backend_target.lace_int_constant(i128::from(available))
+                    }
+                    MonomorphicLIRForeignByteRegionSource::ReadOnlyString { value } => {
+                        let descriptor = self.string_descriptor(
+                            values_by_id
+                                .get(&value)
+                                .copied()
+                                .expect("a sealed String-region source is already defined")
+                                .materialized("a String-region source is a descriptor"),
+                        );
+                        descriptor.count(
+                            self.builder,
+                            &format!(
+                                "lace.foreign.region.{}.available",
+                                instruction.result().index()
+                            ),
+                        )
+                    }
+                };
                 let continuation = checked_byte_region::CheckedByteRegionLowerer::new(
                     self.context,
                     self.module,
                     self.builder,
                     llvm_function,
                 )
-                .lower(
-                    start_value,
-                    count_value,
-                    self.backend_target.lace_int_constant(i128::from(available)),
-                    instruction.result(),
-                );
+                .lower(start_value, count_value, available, instruction.result());
                 self.builder.position_at_end(continuation);
             }
         }
@@ -2589,11 +2638,13 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
     /// Expands one logical region-bearing call into spill/call/reload.
     ///
     /// The contiguous carrier is an ABI adaptation detail: fixed Arrays remain
-    /// structural Lace values before and after this instruction. Every region
-    /// spills its complete source before the native call, and only mutable
-    /// operands reload their complete Array after a normal return. The hidden
-    /// tuple result keeps the foreign result and mutable writebacks atomic, so
-    /// a trap or non-returning C call cannot publish a partial mutation.
+    /// structural Lace values before and after this instruction, while Strings
+    /// remain immutable length-bearing descriptors. Array regions spill their
+    /// complete source before the native call, String regions project their
+    /// already-checked interval directly, and only mutable Array operands
+    /// reload after a normal return. The hidden tuple result keeps the foreign
+    /// result and mutable writebacks atomic, so a trap or non-returning C call
+    /// cannot publish a partial mutation.
     fn lower_foreign_byte_region_call(
         &self,
         instruction: &MonomorphicLIRInstruction,
@@ -2614,30 +2665,6 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     ));
                 }
                 MonomorphicLIRForeignCallArgument::ByteRegion(region) => {
-                    let scratch = regions.scratch(instruction.result(), argument_ordinal);
-                    assert_eq!(
-                        scratch.array,
-                        region.array(),
-                        "a region operand uses its exact preallocated carrier",
-                    );
-                    let (_, element) = self.aggregates.array_layout_shape(region.array());
-                    assert_eq!(element, MonomorphicLIRType::Byte);
-                    let LoweredRuntimeValue::Materialized(source) = values_by_id
-                        .get(&region.source())
-                        .copied()
-                        .expect("a sealed region source is already defined")
-                    else {
-                        panic!("a fixed byte Array has a materialized structural carrier")
-                    };
-
-                    self.spill_byte_array_to_foreign_scratch(
-                        instruction.result(),
-                        argument_ordinal,
-                        region.array(),
-                        source,
-                        scratch,
-                    );
-
                     let start = values_by_id
                         .get(&region.start())
                         .copied()
@@ -2653,27 +2680,78 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     assert_eq!(start.get_type(), self.backend_target.lace_int_type());
                     assert_eq!(count.get_type(), self.backend_target.lace_int_type());
 
-                    let zero = self.context.i32_type().const_zero();
                     let address_name = format!(
                         "lace.foreign.region.{}.{}.address",
                         instruction.result().index(),
                         argument_ordinal,
                     );
-                    // SAFETY: the dominating LIR check proves
-                    // `0 <= start <= array_count`. Positive carriers contain
-                    // exactly `array_count` bytes, so the result is either an
-                    // element address or the permitted one-past address. The
-                    // zero case uses a private one-byte carrier and start 0.
-                    let address = unsafe {
-                        expect_llvm_builder_result(
-                            "foreign byte-region address",
-                            self.builder.build_in_bounds_gep(
-                                scratch.storage_type,
-                                scratch.storage,
-                                &[zero, start],
-                                &address_name,
-                            ),
-                        )
+                    let address = match region.source() {
+                        MonomorphicLIRForeignByteRegionSource::ReadOnlyArray { array, value }
+                        | MonomorphicLIRForeignByteRegionSource::MutableArray { array, value } => {
+                            let scratch = regions.scratch(instruction.result(), argument_ordinal);
+                            assert_eq!(
+                                scratch.array, array,
+                                "an Array region uses its exact preallocated carrier",
+                            );
+                            let (_, element) = self.aggregates.array_layout_shape(array);
+                            assert_eq!(element, MonomorphicLIRType::Byte);
+                            let source = values_by_id
+                                .get(&value)
+                                .copied()
+                                .expect("a sealed Array-region source is already defined")
+                                .materialized("a fixed byte Array has a structural carrier");
+                            self.spill_byte_array_to_foreign_scratch(
+                                instruction.result(),
+                                argument_ordinal,
+                                array,
+                                source,
+                                scratch,
+                            );
+                            let zero = self.context.i32_type().const_zero();
+                            // SAFETY: the dominating check proves the selected
+                            // interval lies within this exact Array carrier.
+                            unsafe {
+                                expect_llvm_builder_result(
+                                    "foreign Array-region address",
+                                    self.builder.build_in_bounds_gep(
+                                        scratch.storage_type,
+                                        scratch.storage,
+                                        &[zero, start],
+                                        &address_name,
+                                    ),
+                                )
+                            }
+                        }
+                        MonomorphicLIRForeignByteRegionSource::ReadOnlyString { value } => {
+                            let descriptor = self.string_descriptor(
+                                values_by_id
+                                    .get(&value)
+                                    .copied()
+                                    .expect("a sealed String-region source is already defined")
+                                    .materialized("a String-region source is a descriptor"),
+                            );
+                            let pointer = descriptor.address(
+                                self.builder,
+                                &format!(
+                                    "lace.foreign.region.{}.{}.base",
+                                    instruction.result().index(),
+                                    argument_ordinal,
+                                ),
+                            );
+                            // SAFETY: the same-source dominating bounds check
+                            // proves `start` is at most the descriptor count.
+                            unsafe {
+                                expect_llvm_builder_result(
+                                    "foreign String-region address",
+                                    self.builder.build_in_bounds_gep(
+                                        self.context.i8_type(),
+                                        pointer,
+                                        &[start],
+                                        &address_name,
+                                    ),
+                                )
+                            }
+                        }
                     };
 
                     let c_size_type = self.backend_target.c_size_type();
@@ -2740,11 +2818,16 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             if !region.kind().is_mutable() {
                 continue;
             }
+            let MonomorphicLIRForeignByteRegionSource::MutableArray { array, value } =
+                region.source()
+            else {
+                panic!("only an Array source can authenticate mutable region access")
+            };
             let scratch = regions.scratch(instruction.result(), argument_ordinal);
-            let (array_count, _) = self.aggregates.array_layout_shape(region.array());
+            let (array_count, _) = self.aggregates.array_layout_shape(array);
             let reloaded = if array_count == 0 {
                 values_by_id
-                    .get(&region.source())
+                    .get(&value)
                     .copied()
                     .expect("a zero byte Array source remains available")
                     .materialized("a zero byte Array has an empty structural carrier")
@@ -2752,7 +2835,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 self.reload_byte_array_from_foreign_scratch(
                     instruction.result(),
                     argument_ordinal,
-                    region.array(),
+                    array,
                     scratch,
                 )
             };
@@ -2760,7 +2843,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 self.aggregates.tuple_element(outcome, writeback_ordinal);
             assert_eq!(
                 expected,
-                MonomorphicLIRType::Array(region.array()),
+                MonomorphicLIRType::Array(array),
                 "a hidden writeback preserves its exact source Array",
             );
             carrier = expect_llvm_builder_result(

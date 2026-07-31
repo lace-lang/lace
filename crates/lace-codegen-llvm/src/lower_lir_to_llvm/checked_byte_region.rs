@@ -1,7 +1,9 @@
 //! LLVM control-flow expansion for call-scoped byte-region bounds.
 //!
-//! The region adapter receives two signed Lace `Int` operands and one closed
-//! fixed-Array count. It must establish the half-open extent
+//! The region adapter receives two signed Lace `Int` operands and one exact
+//! available count. Fixed Arrays supply a closed structural count, while
+//! Strings supply the count projected from their immutable descriptor. The
+//! adapter must establish the half-open extent
 //! `[start, start + count)` without ever evaluating the potentially
 //! overflowing sum. The complement is expressed as:
 //!

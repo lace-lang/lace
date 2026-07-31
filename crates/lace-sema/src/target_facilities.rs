@@ -95,23 +95,44 @@ impl ForeignByteRegionKind {
     }
 }
 
-/// Closed identity of an authenticated Array-to-byte-region operation.
+/// Storage identity accepted by one authenticated byte-region operation.
+///
+/// This identity controls overload selection after semantic checking has
+/// prepared the source expression exactly once. It is deliberately narrower
+/// than representation resemblance: only the compiler-owned Core declaration
+/// can select either case.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ForeignByteRegionSourceKind {
+    /// One fixed `Core.Array<N, Core.Byte>` value.
+    ByteArray,
+    /// One length-bearing `Core.String` value.
+    String,
+}
+
+/// Closed identity of an authenticated source-to-byte-region operation.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ForeignByteRegionOperation {
     /// Forms a read-only region from one by-value fixed Byte Array.
     ReadOnlyArray,
+    /// Forms a read-only region from one by-value length-bearing String.
+    ReadOnlyString,
     /// Forms a mutable region from one exclusively borrowed fixed Byte Array.
     MutableArray,
 }
 
 impl ForeignByteRegionOperation {
     /// All region operations in deterministic registry order.
-    pub const ALL: [Self; 2] = [Self::ReadOnlyArray, Self::MutableArray];
+    pub const ALL: [Self; 3] = [
+        Self::ReadOnlyArray,
+        Self::ReadOnlyString,
+        Self::MutableArray,
+    ];
 
     const fn index(self) -> usize {
         match self {
             Self::ReadOnlyArray => 0,
-            Self::MutableArray => 1,
+            Self::ReadOnlyString => 1,
+            Self::MutableArray => 2,
         }
     }
 
@@ -119,6 +140,7 @@ impl ForeignByteRegionOperation {
     pub const fn role_name(self) -> &'static str {
         match self {
             Self::ReadOnlyArray => "c_read_only_array_byte_region",
+            Self::ReadOnlyString => "c_read_only_string_byte_region",
             Self::MutableArray => "c_mutable_array_byte_region",
         }
     }
@@ -126,15 +148,23 @@ impl ForeignByteRegionOperation {
     /// Returns the declaration name shared by future source overloads.
     pub const fn declaration_name(self) -> &'static str {
         match self {
-            Self::ReadOnlyArray => "read_only_byte_region",
+            Self::ReadOnlyArray | Self::ReadOnlyString => "read_only_byte_region",
             Self::MutableArray => "mutable_byte_region",
+        }
+    }
+
+    /// Returns the exact authenticated Core source family.
+    pub const fn source_kind(self) -> ForeignByteRegionSourceKind {
+        match self {
+            Self::ReadOnlyArray | Self::MutableArray => ForeignByteRegionSourceKind::ByteArray,
+            Self::ReadOnlyString => ForeignByteRegionSourceKind::String,
         }
     }
 
     /// Returns the capability produced by this operation.
     pub const fn result_kind(self) -> ForeignByteRegionKind {
         match self {
-            Self::ReadOnlyArray => ForeignByteRegionKind::ReadOnly,
+            Self::ReadOnlyArray | Self::ReadOnlyString => ForeignByteRegionKind::ReadOnly,
             Self::MutableArray => ForeignByteRegionKind::Mutable,
         }
     }
@@ -682,7 +712,7 @@ pub struct CheckedTargetFacilityRegistry {
     pointer_constructor: Option<CheckedTargetPointerConstructor>,
     operations: [Option<CheckedTargetOperation>; 1],
     byte_region_types: [Option<CheckedForeignByteRegionType>; 2],
-    byte_region_operations: [Option<CheckedForeignByteRegionOperation>; 2],
+    byte_region_operations: [Option<CheckedForeignByteRegionOperation>; 3],
 }
 
 impl CheckedTargetFacilityRegistry {
@@ -692,7 +722,7 @@ impl CheckedTargetFacilityRegistry {
             pointer_constructor: None,
             operations: [None],
             byte_region_types: [None; 2],
-            byte_region_operations: [None; 2],
+            byte_region_operations: [None; 3],
         }
     }
 
@@ -1708,7 +1738,7 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
                             ),
                             Label::new(
                                 function_declaration.span(),
-                                "this declaration must use the compiler-defined Array byte-region signature",
+                                "this declaration must use the compiler-defined source-specific byte-region signature",
                             ),
                         ));
                         continue;
@@ -2167,9 +2197,10 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
 ///
 /// Type-expression spellings are deliberately absent from this phase. Imports,
 /// aliases, and same-named declarations have not been resolved yet, so a CST
-/// comparison here could not prove that `Core.Array`, `Core.Byte`, or a region
-/// result denotes the compiler-owned declaration. The later semantic gate
-/// consumes this claim and performs those exact identity checks.
+/// comparison here could not prove that `Core.Array`, `Core.Byte`,
+/// `Core.String`, or a region result denotes the compiler-owned declaration.
+/// The later semantic gate consumes this claim and performs those exact
+/// identity checks.
 fn byte_region_operation_structure_is_exact(
     operation: ForeignByteRegionOperation,
     declaration: &TargetFacilityFunctionDeclarationSyntax,
@@ -2178,27 +2209,38 @@ fn byte_region_operation_structure_is_exact(
     if signature.name().text() != operation.declaration_name() {
         return false;
     }
-    let Some(generic_parameters) = signature.generic_parameters() else {
-        return false;
-    };
-    let [count_parameter] = generic_parameters.parameters() else {
-        return false;
-    };
-    if count_parameter.name().text() != "N" || count_parameter.annotation().is_none() {
-        return false;
+    match operation.source_kind() {
+        ForeignByteRegionSourceKind::ByteArray => {
+            let Some(generic_parameters) = signature.generic_parameters() else {
+                return false;
+            };
+            let [count_parameter] = generic_parameters.parameters() else {
+                return false;
+            };
+            if count_parameter.name().text() != "N" || count_parameter.annotation().is_none() {
+                return false;
+            }
+        }
+        ForeignByteRegionSourceKind::String => {
+            if signature.generic_parameters().is_some() {
+                return false;
+            }
+        }
     }
 
     let [source, start, count] = signature.parameters().parameters() else {
         return false;
     };
     let source_mode_is_exact = match operation {
-        ForeignByteRegionOperation::ReadOnlyArray => source.passing_mode().is_none(),
+        ForeignByteRegionOperation::ReadOnlyArray | ForeignByteRegionOperation::ReadOnlyString => {
+            source.passing_mode().is_none()
+        }
         ForeignByteRegionOperation::MutableArray => source
             .passing_mode()
             .is_some_and(|mode| mode.keyword().text() == "inout"),
     };
     let source_names_are_exact = match operation {
-        ForeignByteRegionOperation::ReadOnlyArray => {
+        ForeignByteRegionOperation::ReadOnlyArray | ForeignByteRegionOperation::ReadOnlyString => {
             source
                 .external_label()
                 .is_some_and(|label| label.text() == "from")

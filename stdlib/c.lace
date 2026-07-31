@@ -25,13 +25,20 @@ target(lace_int_from_c_size) func lace_int(value: Size)
 // Byte-region capabilities exist only while an immediate foreign call is
 // executing. Their constructors remain non-first-class compiler contracts:
 // ordinary Lace code cannot name a resulting value, retain one, or observe an
-// address. The mutable Array form grants one exclusive whole-Array access and
+// address. Read-only Array and String sources remain distinct authenticated
+// overloads even though both produce the same foreign parameter capability.
+// The mutable Array form grants one exclusive whole-Array access and
 // republishes the complete value only after the native call returns.
 target(c_read_only_byte_region) type ReadOnlyByteRegion;
 target(c_mutable_byte_region) type MutableByteRegion;
 target(c_read_only_array_byte_region)
 func read_only_byte_region<N: builtin(Int)>(
     from source: Core.Array<N, Core.Byte>,
+    starting_at start: builtin(Int),
+    count selected_count: builtin(Int)) -> ReadOnlyByteRegion;
+target(c_read_only_string_byte_region)
+func read_only_byte_region(
+    from source: Core.String,
     starting_at start: builtin(Int),
     count selected_count: builtin(Int)) -> ReadOnlyByteRegion;
 target(c_mutable_array_byte_region)

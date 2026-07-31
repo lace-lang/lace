@@ -1,0 +1,41 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: trap -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// A transported String's descriptor count governs its dynamic upper bound.
+// The provider cannot run when start + count exceeds that exact count.
+
+import C
+
+foreign("C", symbol: "lace_fixture_string_region_upper_must_not_run")
+unsafe func must_not_run(from bytes: C.ReadOnlyByteRegion) -> C.Int;
+
+func dynamic_count() -> Int
+{
+    return 2
+}
+
+func invoke(text: String) -> C.Int
+{
+    return unsafe must_not_run(
+        from: C.read_only_byte_region(
+            from: text,
+            starting_at: 2,
+            count: dynamic_count()))
+}
+
+func main() -> Int32
+{
+    let _ = invoke("abc")
+    return 0
+}

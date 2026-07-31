@@ -87,13 +87,14 @@
 //! escape into an executable draft.
 //!
 //! A call-scoped foreign byte region adds a related two-bound obligation.
-//! Planning closes the exact `Array<N, Byte>` source type and independently
-//! validates every retained literal start or count against the resulting
-//! concrete `N`. Either partial fact may prove the specialization impossible
-//! even while its peer remains dynamic. A complete valid pair becomes exact
-//! known evidence; every remaining valid combination becomes an explicit
-//! runtime guard. The plan also closes each region operand's Array identity
-//! without introducing a capability value, pointer, or address-shaped term.
+//! Planning closes the exact source type while retaining its Array-or-String
+//! discriminant. An Array closes `N` and validates every retained literal start
+//! or count against that concrete extent; either partial fact may prove the
+//! specialization impossible even while its peer remains dynamic. A String
+//! never carries deferred extent evidence because its runtime descriptor owns
+//! the count. A complete valid pair becomes exact known evidence; every
+//! remaining valid combination becomes an explicit runtime guard. No case
+//! introduces a capability value, pointer, or address-shaped term.
 //!
 //! Runtime structural shapes share one child-first dependency ledger across
 //! tuples and Arrays. Runtime type closure separately follows physical
@@ -577,10 +578,10 @@ pub(crate) struct PlannedInstructionClosure {
     pub(crate) array_count_type: Option<CanonicalSpecializationTermID>,
     /// Closed Array identity and discharged obligation for one index check.
     pub(crate) array_index_check: Option<PlannedArrayIndexCheck>,
-    /// Closed Array identity and discharged obligation for one region check.
+    /// Closed source identity and discharged obligation for one region check.
     pub(crate) foreign_byte_region_check: Option<PlannedForeignByteRegionCheck>,
-    /// Closed Array types for one ForeignCall's region operands, in region order.
-    pub(crate) foreign_byte_region_argument_types: Vec<CanonicalSpecializationTermID>,
+    /// Closed source types for one ForeignCall's region operands, in region order.
+    pub(crate) foreign_byte_region_source_types: Vec<CanonicalSpecializationTermID>,
     /// Closed Array identity used by one payload selection or functional update.
     pub(crate) array_element_operation_type: Option<CanonicalSpecializationTermID>,
 }
@@ -608,13 +609,13 @@ pub(crate) enum PlannedArrayBoundsEvidence {
 
 /// Specialization-complete facts for one foreign byte-region bounds check.
 ///
-/// The Array term is closed exactly once under the containing function key.
-/// Its paired evidence has no deferred state and can therefore be copied into
-/// the private runtime draft without reinterpreting generic operands.
+/// The source term is closed exactly once under the containing function key.
+/// An Array closes any deferred extent; a String already carries either exact
+/// semantic proof or a runtime descriptor-count obligation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PlannedForeignByteRegionCheck {
-    /// Closed structural `Array<N, Byte>` term checked by this instruction.
-    pub(crate) array_type: CanonicalSpecializationTermID,
+    /// Closed Array or String source term checked by this instruction.
+    pub(crate) source_type: CanonicalSpecializationTermID,
     /// Final static proof or executable guard requirement.
     pub(crate) bounds_evidence: PlannedForeignByteRegionBoundsEvidence,
 }
@@ -622,7 +623,7 @@ pub(crate) struct PlannedForeignByteRegionCheck {
 /// A byte-region bounds obligation ready for executable materialization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PlannedForeignByteRegionBoundsEvidence {
-    /// Both exact bounds were proved against the closed Array count.
+    /// Both exact bounds were proved against the closed source extent.
     KnownInBounds { start: i128, count: i128 },
     /// At least one runtime operand requires the complete native guard.
     RuntimeGuardRequired,
@@ -2256,18 +2257,42 @@ impl<'program> Planner<'program> {
     /// Closes a byte-region check and eliminates its deferred bounds state.
     fn close_foreign_byte_region_check(
         &mut self,
-        source_array_type: GenericLIRType,
+        source_type: GenericLIRType,
         source_evidence: GenericLIRForeignByteRegionBoundsEvidence,
         context: &ClosingContext,
         span: Option<Span>,
     ) -> Result<PlannedForeignByteRegionCheck, MonomorphizationPlanningError> {
-        let array_type = self.close_runtime_type(source_array_type.term(), context, span)?;
+        let source_type = self.close_runtime_type(source_type.term(), context, span)?;
+        if matches!(
+            self.terms
+                .get(source_type.index)
+                .filter(|term| term.id() == source_type)
+                .expect("a closed foreign byte-region type belongs to its plan")
+                .kind,
+            CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::CoreStringType)
+        ) {
+            let bounds_evidence = match source_evidence {
+                GenericLIRForeignByteRegionBoundsEvidence::KnownInBounds { start, count } => {
+                    PlannedForeignByteRegionBoundsEvidence::KnownInBounds { start, count }
+                }
+                GenericLIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {
+                    PlannedForeignByteRegionBoundsEvidence::RuntimeGuardRequired
+                }
+                GenericLIRForeignByteRegionBoundsEvidence::DeferredToSpecialization { .. } => {
+                    panic!("generic validation forbids deferred String-region extent")
+                }
+            };
+            return Ok(PlannedForeignByteRegionCheck {
+                source_type,
+                bounds_evidence,
+            });
+        }
         let CanonicalSpecializationTermKind::ArrayType {
             count: count_term, ..
         } = &self
             .terms
-            .get(array_type.index)
-            .filter(|term| term.id() == array_type)
+            .get(source_type.index)
+            .filter(|term| term.id() == source_type)
             .expect("a closed foreign byte-region type belongs to its plan")
             .kind
         else {
@@ -2340,7 +2365,7 @@ impl<'program> Planner<'program> {
             );
         }
         Ok(PlannedForeignByteRegionCheck {
-            array_type,
+            source_type,
             bounds_evidence,
         })
     }
@@ -3424,7 +3449,7 @@ impl<'program> Planner<'program> {
                 let mut array_count_type = None;
                 let mut array_index_check = None;
                 let mut foreign_byte_region_check = None;
-                let mut foreign_byte_region_argument_types = Vec::new();
+                let mut foreign_byte_region_source_types = Vec::new();
                 let mut array_element_operation_type = None;
                 match instruction.kind() {
                     GenericLIRInstructionKind::UnitConstant
@@ -3462,12 +3487,12 @@ impl<'program> Planner<'program> {
                         )?);
                     }
                     GenericLIRInstructionKind::CheckForeignByteRegionBounds {
-                        array_type,
+                        source,
                         bounds_evidence,
                         ..
                     } => {
                         foreign_byte_region_check = Some(self.close_foreign_byte_region_check(
-                            *array_type,
+                            source.source_type(),
                             *bounds_evidence,
                             &context,
                             instruction.source_span().or(declaration_span),
@@ -3478,8 +3503,8 @@ impl<'program> Planner<'program> {
                             if let crate::GenericLIRForeignCallArgument::ByteRegion(region) =
                                 argument
                             {
-                                foreign_byte_region_argument_types.push(self.close_runtime_type(
-                                    region.array_type().term(),
+                                foreign_byte_region_source_types.push(self.close_runtime_type(
+                                    region.source().source_type().term(),
                                     &context,
                                     instruction.source_span().or(declaration_span),
                                 )?);
@@ -3558,7 +3583,7 @@ impl<'program> Planner<'program> {
                     array_count_type,
                     array_index_check,
                     foreign_byte_region_check,
-                    foreign_byte_region_argument_types,
+                    foreign_byte_region_source_types,
                     array_element_operation_type,
                 });
             }
@@ -4706,7 +4731,6 @@ impl MonomorphizationPlan {
                     match (source.kind(), closed.foreign_byte_region_check) {
                         (
                             GenericLIRInstructionKind::CheckForeignByteRegionBounds {
-                                array_type,
                                 source,
                                 start,
                                 count,
@@ -4715,9 +4739,9 @@ impl MonomorphizationPlan {
                             Some(check),
                         ) => {
                             assert_eq!(
-                                planned_value_type(function, closure, *source),
-                                check.array_type,
-                                "a planned region check closes its exact source Array",
+                                planned_value_type(function, closure, source.value()),
+                                check.source_type,
+                                "a planned region check closes its exact source value",
                             );
                             for operand in [*start, *count] {
                                 assert!(matches!(
@@ -4741,50 +4765,66 @@ impl MonomorphizationPlan {
                                     )
                                 )
                             ));
-                            let CanonicalSpecializationTermKind::ArrayType {
-                                count: available,
-                                element,
-                            } = self
-                                .term(check.array_type)
-                                .expect("a planned region type belongs to its plan")
+                            match self
+                                .term(check.source_type)
+                                .expect("a planned region source belongs to its plan")
                                 .kind()
-                            else {
-                                panic!("a planned region check retains structural Array type")
-                            };
-                            assert!(matches!(
-                                self.term(*element)
-                                    .expect("a planned region element belongs to its plan")
-                                    .kind(),
-                                CanonicalSpecializationTermKind::Concrete(
-                                    CanonicalSpecializationValue::CoreScalarType(
-                                        crate::GenericLIRCoreScalar::Byte
-                                    )
-                                )
-                            ));
-                            let CanonicalSpecializationTermKind::Concrete(
-                                CanonicalSpecializationValue::SignedInteger {
-                                    value: available,
-                                    ..
-                                },
-                            ) = self
-                                .term(*available)
-                                .expect("a planned region count belongs to its plan")
-                                .kind()
-                            else {
-                                panic!("a published region check has a concrete Array count")
-                            };
-                            assert!(*available >= 0);
-                            if let PlannedForeignByteRegionBoundsEvidence::KnownInBounds {
-                                start,
-                                count,
-                            } = check.bounds_evidence
                             {
-                                assert!(
-                                    start >= 0
-                                        && count >= 0
-                                        && start <= *available
-                                        && count <= *available - start,
-                                );
+                                CanonicalSpecializationTermKind::ArrayType {
+                                    count: available,
+                                    element,
+                                } => {
+                                    assert!(matches!(
+                                        self.term(*element)
+                                            .expect("a planned region element belongs to its plan")
+                                            .kind(),
+                                        CanonicalSpecializationTermKind::Concrete(
+                                            CanonicalSpecializationValue::CoreScalarType(
+                                                crate::GenericLIRCoreScalar::Byte
+                                            )
+                                        )
+                                    ));
+                                    let CanonicalSpecializationTermKind::Concrete(
+                                        CanonicalSpecializationValue::SignedInteger {
+                                            value: available,
+                                            ..
+                                        },
+                                    ) = self
+                                        .term(*available)
+                                        .expect("a planned region count belongs to its plan")
+                                        .kind()
+                                    else {
+                                        panic!(
+                                            "a published Array region has a concrete source count"
+                                        )
+                                    };
+                                    assert!(*available >= 0);
+                                    if let PlannedForeignByteRegionBoundsEvidence::KnownInBounds {
+                                        start,
+                                        count,
+                                    } = check.bounds_evidence
+                                    {
+                                        assert!(
+                                            start >= 0
+                                                && count >= 0
+                                                && start <= *available
+                                                && count <= *available - start,
+                                        );
+                                    }
+                                }
+                                CanonicalSpecializationTermKind::Concrete(
+                                    CanonicalSpecializationValue::CoreStringType,
+                                ) => {
+                                    assert!(!matches!(
+                                        bounds_evidence,
+                                        GenericLIRForeignByteRegionBoundsEvidence::DeferredToSpecialization {
+                                            ..
+                                        }
+                                    ));
+                                }
+                                _ => panic!(
+                                    "a planned region source is a fixed Byte Array or String"
+                                ),
                             }
                             match bounds_evidence {
                                 GenericLIRForeignByteRegionBoundsEvidence::KnownInBounds {
@@ -4803,7 +4843,6 @@ impl MonomorphizationPlan {
                                     ..
                                 } => {}
                             }
-                            let _ = array_type;
                         }
                         (GenericLIRInstructionKind::CheckForeignByteRegionBounds { .. }, None) => {
                             panic!("every region bounds check has one planned closure")
@@ -4829,23 +4868,23 @@ impl MonomorphizationPlan {
                                 "the dedicated ForeignCall form contains at least one region",
                             );
                             assert_eq!(
-                                closed.foreign_byte_region_argument_types.len(),
+                                closed.foreign_byte_region_source_types.len(),
                                 regions.len(),
-                                "the plan closes one Array type per region operand",
+                                "the plan closes one source type per region operand",
                             );
                             for (region, planned_type) in regions
                                 .into_iter()
-                                .zip(&closed.foreign_byte_region_argument_types)
+                                .zip(&closed.foreign_byte_region_source_types)
                             {
                                 assert_eq!(
-                                    planned_value_type(function, closure, region.source()),
+                                    planned_value_type(function, closure, region.source().value(),),
                                     *planned_type,
                                     "a planned ForeignCall region closes its exact source type",
                                 );
                             }
                         }
                         _ => assert!(
-                            closed.foreign_byte_region_argument_types.is_empty(),
+                            closed.foreign_byte_region_source_types.is_empty(),
                             "only ForeignCall carries planned region operand types",
                         ),
                     }

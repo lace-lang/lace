@@ -373,7 +373,6 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         .expect("writing to a string cannot fail");
                     }
                     MonomorphicLIRInstructionKind::CheckForeignByteRegionBounds {
-                        array,
                         source,
                         start,
                         count,
@@ -388,11 +387,16 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                                 "runtime guard".to_owned()
                             }
                         };
+                        let source_type = source
+                            .array()
+                            .map(MonomorphicLIRType::Array)
+                            .unwrap_or(MonomorphicLIRType::String);
                         writeln!(
                             output,
-                            "    %{result} = check foreign byte region %{} as {}[%{} + %{}] [{bounds}] : {type_}",
-                            source.index(),
-                            format_type(program, MonomorphicLIRType::Array(*array)),
+                            "    %{result} = check foreign byte region {:?} %{} as {}[%{} + %{}] [{bounds}] : {type_}",
+                            source.kind(),
+                            source.value().index(),
+                            format_type(program, source_type),
                             start.index(),
                             count.index(),
                         )
@@ -581,7 +585,7 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                                     format!(
                                         "region<{:?}>(%{}, %{}, %{}; checked %{})",
                                         region.kind(),
-                                        region.source().index(),
+                                        region.source().value().index(),
                                         region.start().index(),
                                         region.count().index(),
                                         region.bounds_check().index(),

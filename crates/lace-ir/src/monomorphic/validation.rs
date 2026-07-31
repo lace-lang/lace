@@ -1615,26 +1615,12 @@ impl<'program> FunctionValidator<'program> {
                 }
             }
             MonomorphicLIRInstructionKind::CheckForeignByteRegionBounds {
-                array,
                 source,
                 start,
                 count,
                 bounds_evidence,
             } => {
-                let array_type = self
-                    .program
-                    .array_type(*array)
-                    .expect("a region check Array belongs to its sealed program");
-                assert_eq!(
-                    array_type.element(),
-                    MonomorphicLIRType::Byte,
-                    "foreign byte regions contain exactly Core.Byte",
-                );
-                assert_eq!(
-                    self.require_available_value(*source, use_location),
-                    MonomorphicLIRType::Array(*array),
-                    "a foreign region check consumes its exact source Array",
-                );
+                let available = self.validate_foreign_byte_region_source(*source, use_location);
                 for operand in [*start, *count] {
                     assert_eq!(
                         self.require_available_value(operand, use_location),
@@ -1643,18 +1629,61 @@ impl<'program> FunctionValidator<'program> {
                     );
                 }
                 assert_eq!(instruction.result_type, MonomorphicLIRType::Unit);
+                let literal_value = |operand| {
+                    self.defining_instruction(operand).and_then(|instruction| {
+                        match instruction.kind() {
+                            MonomorphicLIRInstructionKind::IntegerConstant(value) => Some(*value),
+                            _ => None,
+                        }
+                    })
+                };
+                let literal_start = literal_value(*start);
+                let literal_count = literal_value(*count);
                 match bounds_evidence {
                     super::MonomorphicLIRForeignByteRegionBoundsEvidence::KnownInBounds {
                         start,
                         count,
-                    } => assert!(
-                        *start >= 0
-                            && *count >= 0
-                            && *start <= array_type.count()
-                            && *count <= array_type.count() - *start,
-                        "known foreign region bounds lie within their closed Array",
-                    ),
-                    super::MonomorphicLIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {}
+                    } => {
+                        let available = available.expect(
+                            "known foreign region bounds retain an exact static source extent",
+                        );
+                        assert_eq!(
+                            (Some(*start), Some(*count)),
+                            (literal_start, literal_count),
+                            "known foreign region evidence matches its literal operands",
+                        );
+                        assert!(
+                            *start >= 0
+                                && *count >= 0
+                                && *start <= available
+                                && *count <= available - *start,
+                            "known foreign region bounds lie within their exact source extent",
+                        );
+                    }
+                    super::MonomorphicLIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {
+                        assert!(
+                            literal_start.is_none_or(|start| start >= 0),
+                            "a runtime-guarded literal region start is nonnegative",
+                        );
+                        assert!(
+                            literal_count.is_none_or(|count| count >= 0),
+                            "a runtime-guarded literal region count is nonnegative",
+                        );
+                        if let Some(available) = available {
+                            assert!(
+                                literal_start.is_none() || literal_count.is_none(),
+                                "two literal region bounds under a static source extent have a static judgment",
+                            );
+                            assert!(
+                                literal_start.is_none_or(|start| start <= available),
+                                "a literal region start is independently within the static source extent",
+                            );
+                            assert!(
+                                literal_count.is_none_or(|count| count <= available),
+                                "a literal region count is independently within the static source extent",
+                            );
+                        }
+                    }
                 }
             }
             MonomorphicLIRInstructionKind::SelectArrayElement {
@@ -1917,10 +1946,7 @@ impl<'program> FunctionValidator<'program> {
                             super::MonomorphicLIRForeignParameterType::ByteRegion(kind),
                         ) => {
                             assert_eq!(region.kind(), kind);
-                            assert_eq!(
-                                self.require_available_value(region.source(), use_location),
-                                MonomorphicLIRType::Array(region.array()),
-                            );
+                            self.validate_foreign_byte_region_source(region.source(), use_location);
                             for bound in [region.start(), region.count()] {
                                 assert_eq!(
                                     self.require_available_value(bound, use_location),
@@ -1935,7 +1961,6 @@ impl<'program> FunctionValidator<'program> {
                                 .defining_instruction(region.bounds_check())
                                 .expect("a region operand retains one defining bounds check");
                             let MonomorphicLIRInstructionKind::CheckForeignByteRegionBounds {
-                                array,
                                 source,
                                 start,
                                 count,
@@ -1945,17 +1970,17 @@ impl<'program> FunctionValidator<'program> {
                                 panic!("a region evidence value is defined by its bounds check")
                             };
                             assert_eq!(
-                                (*array, *source, *start, *count),
-                                (
-                                    region.array(),
-                                    region.source(),
-                                    region.start(),
-                                    region.count(),
-                                ),
+                                (*source, *start, *count),
+                                (region.source(), region.start(), region.count()),
                                 "a region operand consumes its exact dominating bounds proof",
                             );
                             if kind.is_mutable() {
-                                mutable_arrays.push(region.array());
+                                mutable_arrays.push(
+                                    region
+                                        .source()
+                                        .array()
+                                        .expect("a mutable byte region is backed by an Array"),
+                                );
                             }
                         }
                         _ => panic!("ForeignCall operands match logical parameter categories"),
@@ -2297,6 +2322,50 @@ impl<'program> FunctionValidator<'program> {
                 .get(ordinal)
                 .expect("an instruction definition names its exact sealed block ordinal"),
         )
+    }
+
+    /// Validates one sealed region source and returns its static extent, when
+    /// the source itself carries compile-time extent authority.
+    fn validate_foreign_byte_region_source(
+        &self,
+        source: super::MonomorphicLIRForeignByteRegionSource,
+        use_location: ValueUseLocation,
+    ) -> Option<i128> {
+        match source {
+            super::MonomorphicLIRForeignByteRegionSource::ReadOnlyArray { array, value }
+            | super::MonomorphicLIRForeignByteRegionSource::MutableArray { array, value } => {
+                let array_type = self
+                    .program
+                    .array_type(array)
+                    .expect("a foreign region Array belongs to its sealed program");
+                assert_eq!(
+                    array_type.element(),
+                    MonomorphicLIRType::Byte,
+                    "foreign byte regions contain exactly Core.Byte",
+                );
+                assert_eq!(
+                    self.require_available_value(value, use_location),
+                    MonomorphicLIRType::Array(array),
+                    "a foreign region consumes its exact source Array",
+                );
+                Some(array_type.count())
+            }
+            super::MonomorphicLIRForeignByteRegionSource::ReadOnlyString { value } => {
+                assert_eq!(
+                    self.require_available_value(value, use_location),
+                    MonomorphicLIRType::String,
+                    "a String foreign region consumes its exact Core.String descriptor",
+                );
+                self.defining_instruction(value)
+                    .and_then(|instruction| match instruction.kind() {
+                        MonomorphicLIRInstructionKind::StringLiteral(value) => Some(
+                            i128::try_from(value.utf8_code_unit_count())
+                                .expect("a static String extent fits i128"),
+                        ),
+                        _ => None,
+                    })
+            }
+        }
     }
 
     /// Proves that an element operation reuses a dominating same-Array check.
