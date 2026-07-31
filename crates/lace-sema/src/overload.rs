@@ -37,6 +37,15 @@
 //! is consumed to intern one environment and demand one specialized callable
 //! fact; every other plan disappears without rollback.
 //!
+//! Substitution may make a callable endpoint ground without giving a newly
+//! composed Array or tuple durable type identity. Candidate checking therefore
+//! probes structural literals against the immutable prepared endpoint tree,
+//! not only the `TypeStore`. Its coercion plan records that the winner's exact
+//! endpoint will supply HIR identity after specialization commits. Pending
+//! shapes outside that structural contract remain selection-blocking rather
+//! than being misclassified as refutations, and retain a focused capability
+//! reason for the terminal diagnostic.
+//!
 //! An omitted generic clause creates candidate-local existentials for the
 //! declaration's telescope. Checked argument types and an expected result type
 //! constrain those variables without contributing provisional ranking evidence.
@@ -514,6 +523,7 @@ enum CandidateDisposition {
     Viable(Box<PreparedCandidate>),
     Refuted(Box<CandidateRejection>),
     Indeterminate,
+    ExplainedIndeterminate(Box<CandidateIndeterminacy>),
     Poisoned,
 }
 
@@ -528,6 +538,8 @@ struct PreparedCandidateSet {
     viable: Vec<PreparedCandidate>,
     rejected: Vec<CandidateRejection>,
     has_indeterminate: bool,
+    has_unexplained_indeterminate: bool,
+    indeterminacies: Vec<CandidateIndeterminacy>,
     poisoned: bool,
 }
 
@@ -537,7 +549,14 @@ impl PreparedCandidateSet {
         match disposition {
             CandidateDisposition::Viable(candidate) => self.viable.push(*candidate),
             CandidateDisposition::Refuted(rejection) => self.rejected.push(*rejection),
-            CandidateDisposition::Indeterminate => self.has_indeterminate = true,
+            CandidateDisposition::Indeterminate => {
+                self.has_indeterminate = true;
+                self.has_unexplained_indeterminate = true;
+            }
+            CandidateDisposition::ExplainedIndeterminate(indeterminacy) => {
+                self.has_indeterminate = true;
+                self.indeterminacies.push(*indeterminacy);
+            }
             CandidateDisposition::Poisoned => self.poisoned = true,
         }
     }
@@ -845,6 +864,37 @@ struct CandidateRejection {
     reason: CandidateRejectionReason,
 }
 
+/// One candidate blocked by a known checker capability at a source site.
+///
+/// Unlike a rejection, this evidence prevents another candidate from winning:
+/// future reasoning could still prove the blocked declaration applicable.
+/// Retaining the reason lets the terminal diagnostic explain that distinction
+/// instead of asking vaguely for more argument information.
+struct CandidateIndeterminacy {
+    declaration: DeclRef,
+    reason: CandidateIndeterminacyReason,
+}
+
+enum CandidateIndeterminacyReason {
+    SymbolicArrayCount {
+        ordinal: usize,
+        argument_span: Span,
+        actual: usize,
+    },
+    GenericSpecializationCapability {
+        application_span: Span,
+        error: Box<GenericSpecializationError>,
+    },
+    PreparedArgumentEndpoint {
+        ordinal: usize,
+        argument_span: Span,
+        detail: &'static str,
+    },
+    PreparedResultEndpoint {
+        call_span: Span,
+    },
+}
+
 struct AmbiguousUserConversionRejection {
     site: ConversionSite,
     span: Span,
@@ -873,6 +923,10 @@ enum CandidateRejectionReason {
     Argument {
         ordinal: usize,
         expected: super::CheckedTypeTerm,
+        source: String,
+    },
+    PreparedArgument {
+        ordinal: usize,
         source: String,
     },
     InoutRequiresWritablePlace {
@@ -1271,7 +1325,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
         }
         if prepared.has_indeterminate {
-            self.diagnose_indeterminate_overload(inference_root, &callee);
+            self.diagnose_indeterminate_overload(inference_root, &callee, &prepared);
             self.recover_deferred_argument_questions(inference_root, arguments.expressions());
             return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
         }
@@ -1292,7 +1346,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
             }
             if opposite.has_indeterminate {
-                self.diagnose_indeterminate_overload(inference_root, &callee);
+                self.diagnose_indeterminate_overload(inference_root, &callee, &opposite);
                 self.recover_deferred_argument_questions(inference_root, arguments.expressions());
                 return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
             }
@@ -1713,9 +1767,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                                 },
                             }));
                         }
-                        Err(CallableSpecializationInstantiationError::Capability(_)) => {
+                        Err(CallableSpecializationInstantiationError::Capability(error)) => {
                             self.close_unselected_candidate(candidate);
-                            return CandidateDisposition::Indeterminate;
+                            return CandidateDisposition::ExplainedIndeterminate(Box::new(
+                                CandidateIndeterminacy {
+                                    declaration,
+                                    reason:
+                                        CandidateIndeterminacyReason::GenericSpecializationCapability {
+                                            application_span:
+                                                explicit_generic_arguments.application_span(),
+                                            error,
+                                        },
+                                },
+                            ));
                         }
                         Err(error @ CallableSpecializationInstantiationError::Invariant { .. }) => {
                             panic!(
@@ -1893,15 +1957,23 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.close_unselected_ground_candidate(candidate);
                 return CandidateDisposition::Poisoned;
             }
-            let Some(parameter_type) = signature.parameters()[*parameter_ordinal]
-                .checked_type()
-                .find_existing(&self.types)
-            else {
-                self.close_unselected_ground_candidate(candidate);
-                return CandidateDisposition::Indeterminate;
-            };
             let parameter = &signature.parameters()[*parameter_ordinal];
+            let parameter_type = parameter.checked_type().find_existing(&self.types);
             if parameter.passing_mode() == ParameterPassingMode::Inout {
+                let Some(parameter_type) = parameter_type else {
+                    self.close_unselected_ground_candidate(candidate);
+                    return CandidateDisposition::ExplainedIndeterminate(Box::new(
+                        CandidateIndeterminacy {
+                            declaration,
+                            reason: CandidateIndeterminacyReason::PreparedArgumentEndpoint {
+                                ordinal: argument_ordinal,
+                                argument_span: argument.span(),
+                                detail:
+                                    "`inout` identity checking requires the specialized parameter type to have canonical identity",
+                            },
+                        },
+                    ));
+                };
                 let place = match argument {
                     PrecheckedExpression::Place(place) => place,
                     _ => {
@@ -1947,12 +2019,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                 continue;
             }
             let preparation = self
-                .prepare_candidate_coercion(
+                .prepare_candidate_coercion_for_expected(
                     inference_root,
                     &candidate,
                     argument,
                     argument_syntheses[argument_ordinal].source_type(),
-                    parameter_type,
+                    parameter.checked_type(),
                     visibility,
                 )
                 .expect("candidate endpoints belong to this semantic program");
@@ -1965,6 +2037,20 @@ impl<'syntax> SemanticChecker<'syntax> {
                     plans.push(PreparedCallArgument::Value(Box::new(plan)));
                 }
                 CoercionPreparation::AmbiguousUserConversion { implementations } => {
+                    let Some(parameter_type) = parameter_type else {
+                        self.close_unselected_ground_candidate(candidate);
+                        return CandidateDisposition::ExplainedIndeterminate(Box::new(
+                            CandidateIndeterminacy {
+                                declaration,
+                                reason: CandidateIndeterminacyReason::PreparedArgumentEndpoint {
+                                    ordinal: argument_ordinal,
+                                    argument_span: argument.span(),
+                                    detail:
+                                        "a nested conversion is ambiguous while the specialized parameter type is still pending",
+                                },
+                            },
+                        ));
+                    };
                     let source = argument
                         .value_source_type()
                         .or_else(|| argument_syntheses[argument_ordinal].source_type())
@@ -1984,6 +2070,20 @@ impl<'syntax> SemanticChecker<'syntax> {
                     }));
                 }
                 CoercionPreparation::MissingDirectUserConversion(path) => {
+                    let Some(parameter_type) = parameter_type else {
+                        self.close_unselected_ground_candidate(candidate);
+                        return CandidateDisposition::ExplainedIndeterminate(Box::new(
+                            CandidateIndeterminacy {
+                                declaration,
+                                reason: CandidateIndeterminacyReason::PreparedArgumentEndpoint {
+                                    ordinal: argument_ordinal,
+                                    argument_span: argument.span(),
+                                    detail:
+                                        "a nested conversion path requires a direct provider while the specialized parameter type is still pending",
+                                },
+                            },
+                        ));
+                    };
                     let source = argument
                         .value_source_type()
                         .or_else(|| argument_syntheses[argument_ordinal].source_type())
@@ -2003,6 +2103,20 @@ impl<'syntax> SemanticChecker<'syntax> {
                     }));
                 }
                 CoercionPreparation::RecursiveUserConversion { provider } => {
+                    let Some(parameter_type) = parameter_type else {
+                        self.close_unselected_ground_candidate(candidate);
+                        return CandidateDisposition::ExplainedIndeterminate(Box::new(
+                            CandidateIndeterminacy {
+                                declaration,
+                                reason: CandidateIndeterminacyReason::PreparedArgumentEndpoint {
+                                    ordinal: argument_ordinal,
+                                    argument_span: argument.span(),
+                                    detail:
+                                        "a nested conversion recursively depends on its provider while the specialized parameter type is still pending",
+                                },
+                            },
+                        ));
+                    };
                     let source = argument
                         .value_source_type()
                         .or_else(|| argument_syntheses[argument_ordinal].source_type())
@@ -2021,18 +2135,55 @@ impl<'syntax> SemanticChecker<'syntax> {
                         )),
                     }));
                 }
-                CoercionPreparation::Refuted => {
+                CoercionPreparation::SymbolicArrayCount { span, actual } => {
                     self.close_unselected_ground_candidate(candidate);
-                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
-                        declaration,
-                        reason: CandidateRejectionReason::Argument {
+                    return CandidateDisposition::ExplainedIndeterminate(Box::new(
+                        CandidateIndeterminacy {
+                            declaration,
+                            reason: CandidateIndeterminacyReason::SymbolicArrayCount {
+                                ordinal: argument_ordinal,
+                                argument_span: span,
+                                actual,
+                            },
+                        },
+                    ));
+                }
+                CoercionPreparation::UnsupportedPreparedEndpoint { span, detail } => {
+                    self.close_unselected_ground_candidate(candidate);
+                    return CandidateDisposition::ExplainedIndeterminate(Box::new(
+                        CandidateIndeterminacy {
+                            declaration,
+                            reason: CandidateIndeterminacyReason::PreparedArgumentEndpoint {
+                                ordinal: argument_ordinal,
+                                argument_span: span,
+                                detail,
+                            },
+                        },
+                    ));
+                }
+                CoercionPreparation::Refuted => {
+                    let reason = if let Some(parameter_type) = parameter_type {
+                        CandidateRejectionReason::Argument {
                             ordinal: argument_ordinal,
                             expected: parameter_type,
                             source: self.overload_argument_description(
                                 argument,
                                 argument_syntheses[argument_ordinal].source_type(),
                             ),
-                        },
+                        }
+                    } else {
+                        CandidateRejectionReason::PreparedArgument {
+                            ordinal: argument_ordinal,
+                            source: self.overload_argument_description(
+                                argument,
+                                argument_syntheses[argument_ordinal].source_type(),
+                            ),
+                        }
+                    };
+                    self.close_unselected_ground_candidate(candidate);
+                    return CandidateDisposition::Refuted(Box::new(CandidateRejection {
+                        declaration,
+                        reason,
                     }));
                 }
                 CoercionPreparation::Indeterminate => {
@@ -2049,7 +2200,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         let result_plan = if let Some(expected_result) = expected_result {
             let Some(return_type) = signature.return_type().find_existing(&self.types) else {
                 self.close_unselected_ground_candidate(candidate);
-                return CandidateDisposition::Indeterminate;
+                return CandidateDisposition::ExplainedIndeterminate(Box::new(
+                    CandidateIndeterminacy {
+                        declaration,
+                        reason: CandidateIndeterminacyReason::PreparedResultEndpoint { call_span },
+                    },
+                ));
             };
             let preparation = self
                 .prepare_candidate_checked_type_coercion(
@@ -2112,6 +2268,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                             },
                         )),
                     }));
+                }
+                CoercionPreparation::SymbolicArrayCount { .. } => {
+                    unreachable!("checked result coercion cannot prepare an Array literal count")
+                }
+                CoercionPreparation::UnsupportedPreparedEndpoint { .. } => {
+                    unreachable!("checked result coercion starts from canonical endpoint types")
                 }
                 CoercionPreparation::Refuted => {
                     self.close_unselected_ground_candidate(candidate);
@@ -3001,7 +3163,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         {
             let checked = match plan {
                 PreparedCallArgument::Value(plan) => {
-                    let draft = self.apply_prepared_coercion(inference_root, argument, *plan);
+                    let draft = self.apply_prepared_coercion_at_endpoint(
+                        inference_root,
+                        argument,
+                        *plan,
+                        Some(selected_signature.parameters()[parameter_ordinal].checked_type()),
+                    );
                     let checked = draft.into_subexpression(self, inference_root);
                     let Some(argument) = self.accept_value_call_argument(
                         inference_root,
@@ -3691,7 +3858,96 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         inference_root: &ActiveInferenceRoot,
         callee: &DeferredOverloadSet,
+        prepared: &PreparedCandidateSet,
     ) {
+        if !prepared.has_unexplained_indeterminate {
+            if let [indeterminacy] = prepared.indeterminacies.as_slice() {
+                match &indeterminacy.reason {
+                    CandidateIndeterminacyReason::SymbolicArrayCount {
+                        ordinal,
+                        argument_span,
+                        actual,
+                    } => {
+                        let mut diagnostic = Diagnostic::new(
+                            Severity::Error,
+                            "array literal count cannot be proven equal to this symbolic Array count",
+                            Label::new(
+                                *argument_span,
+                                format!(
+                                    "argument {} has {actual} elements, but the specialized count remains generic",
+                                    *ordinal + 1,
+                                ),
+                            ),
+                        )
+                        .with_note(
+                            "a future compile-time proof may establish this equality; the current checker requires a concrete expected count",
+                        );
+                        if let Some(span) = self.declaration_name_span(indeterminacy.declaration) {
+                            diagnostic = diagnostic.with_secondary_label(Label::new(
+                                span,
+                                "this candidate retains the symbolic Array parameter",
+                            ));
+                        }
+                        self.emit_inference_diagnostic(inference_root, diagnostic);
+                        return;
+                    }
+                    CandidateIndeterminacyReason::GenericSpecializationCapability {
+                        application_span,
+                        error,
+                    } => {
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                format!("could not specialize generic `{}`", callee.name()),
+                                Label::new(*application_span, error.to_string()),
+                            ),
+                        );
+                        return;
+                    }
+                    CandidateIndeterminacyReason::PreparedArgumentEndpoint {
+                        ordinal,
+                        argument_span,
+                        detail,
+                    } => {
+                        let mut diagnostic = Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "cannot check argument {} against this specialized pending shape",
+                                *ordinal + 1,
+                            ),
+                            Label::new(*argument_span, *detail),
+                        );
+                        if let Some(span) = self.declaration_name_span(indeterminacy.declaration) {
+                            diagnostic = diagnostic.with_secondary_label(Label::new(
+                                span,
+                                "this candidate requires the unsupported pending endpoint",
+                            ));
+                        }
+                        self.emit_inference_diagnostic(inference_root, diagnostic);
+                        return;
+                    }
+                    CandidateIndeterminacyReason::PreparedResultEndpoint { call_span } => {
+                        let mut diagnostic = Diagnostic::new(
+                            Severity::Error,
+                            "cannot check this specialized pending result type",
+                            Label::new(
+                                *call_span,
+                                "result conversion requires canonical type identity that selection has not published",
+                            ),
+                        );
+                        if let Some(span) = self.declaration_name_span(indeterminacy.declaration) {
+                            diagnostic = diagnostic.with_secondary_label(Label::new(
+                                span,
+                                "this candidate produces the pending result shape",
+                            ));
+                        }
+                        self.emit_inference_diagnostic(inference_root, diagnostic);
+                        return;
+                    }
+                }
+            }
+        }
         self.emit_inference_diagnostic(
             inference_root,
             Diagnostic::new(
@@ -3933,6 +4189,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ordinal + 1,
                 format_diagnostic_display(&self.types.display(*expected))
             ),
+            CandidateRejectionReason::PreparedArgument { ordinal, source } => format!(
+                "argument {} `{source}` does not match the specialized structural parameter",
+                ordinal + 1,
+            ),
             CandidateRejectionReason::InoutRequiresWritablePlace {
                 ordinal, read_only, ..
             } => {
@@ -4075,6 +4335,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 Some((*argument_span, message))
             }
             CandidateRejectionReason::Argument { .. }
+            | CandidateRejectionReason::PreparedArgument { .. }
             | CandidateRejectionReason::Result { .. }
             | CandidateRejectionReason::AmbiguousUserConversion(_)
             | CandidateRejectionReason::MissingDirectUserConversion(_)

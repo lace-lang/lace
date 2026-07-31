@@ -27,10 +27,11 @@ use lace_syntax::{
 };
 
 use super::{
+    callable_instantiation::PreparedArrayType,
     elaboration::{
         CheckedExpressionDraft, CoercionPreparation, ContextFreeSourceType,
         ContextFreeSourceTypeProvenance, ContextFreeSynthesis, ContextFreeSynthesisRejection,
-        DeferredExpression, PrecheckedExpression, PreparedCoercion,
+        DeferredExpression, PrecheckedExpression, PreparedCoercion, PreparedMaterializationType,
     },
     solver::{
         ActiveInferenceRoot, GroundCandidateInferenceWorld, InferenceConstraintOutcome,
@@ -1195,6 +1196,50 @@ impl<'syntax> SemanticChecker<'syntax> {
     }
 
     /// Probes one contextual array shape without mutating candidate or parent state.
+    ///
+    /// This variant consumes a ground structural recipe whose canonical Array
+    /// identity does not yet exist. Cardinality and element checking remain
+    /// candidate-local; the returned plan obtains its HIR type from the
+    /// committed callable endpoint if this candidate wins.
+    pub(super) fn prepare_candidate_array_coercion_for_expected(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        candidate: &GroundCandidateInferenceWorld,
+        span: Span,
+        elements: &[PrecheckedExpression],
+        expected: &PreparedArrayType,
+        visibility: ProviderVisibilityContext,
+    ) -> Result<CoercionPreparation, super::solver::SolverError> {
+        let Some(count) = concrete_array_count(&self.types, expected.count()) else {
+            return Ok(CoercionPreparation::SymbolicArrayCount {
+                span,
+                actual: elements.len(),
+            });
+        };
+        if count != elements.len() {
+            return Ok(CoercionPreparation::Refuted);
+        }
+        let mut plans = Vec::with_capacity(elements.len());
+        for element in elements {
+            match self.prepare_candidate_coercion_for_expected(
+                inference_root,
+                candidate,
+                element,
+                None,
+                expected.element(),
+                visibility,
+            )? {
+                CoercionPreparation::Ready(plan) => plans.push(plan),
+                failure => return Ok(failure),
+            }
+        }
+        Ok(CoercionPreparation::Ready(PreparedCoercion::Array {
+            checked_type: PreparedMaterializationType::SelectedEndpoint,
+            elements: plans,
+        }))
+    }
+
+    /// Probes one already-canonical contextual Array shape.
     pub(super) fn prepare_candidate_array_coercion(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -1236,7 +1281,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 CoercionPreparation::Ready(conversion) => {
                     CoercionPreparation::Ready(PreparedCoercion::SynthesizedThenConverted {
                         materialization: Box::new(PreparedCoercion::Array {
-                            checked_type: source_type,
+                            checked_type: PreparedMaterializationType::Canonical(source_type),
                             elements: plans,
                         }),
                         conversion: Box::new(conversion),
@@ -1264,7 +1309,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         }
         let materialization = PreparedCoercion::Array {
-            checked_type: expected_type,
+            checked_type: PreparedMaterializationType::Canonical(expected_type),
             elements: plans,
         };
         if context_free_source == Some(expected_type) {
@@ -1314,8 +1359,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             .into_iter()
             .zip(plans)
             .map(|(element, plan)| {
-                self.apply_prepared_coercion(inference_root, element, plan)
-                    .into_subexpression(self, inference_root)
+                self.apply_prepared_coercion_at_endpoint(
+                    inference_root,
+                    element,
+                    plan,
+                    Some(array.element()),
+                )
+                .into_subexpression(self, inference_root)
             })
             .collect();
         self.publish_array_expression(span, checked_elements, checked_type)

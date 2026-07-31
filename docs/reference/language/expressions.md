@@ -691,6 +691,28 @@ conformance or conversion evidence. Consequently a rejected candidate cannot
 change the meaning, specialization identity, or conversion-witness inventory
 of the winning call.
 
+Explicit generic arguments follow the same isolation boundary. After a
+candidate validates and substitutes its written generic clause, the resulting
+parameter types are ordinary expected contexts for corresponding value
+arguments. This rule applies even when substitution produces a fresh Array or
+tuple type that has not previously acquired canonical identity elsewhere in
+the program:
+
+```
+func first<Value>(values: Array<1, Value>) -> Value { return values[0] }
+
+let value = first<Int32>([43])
+```
+
+Here `[43]` is checked directly as `Array<1, Int32>`; a prior type annotation
+or typed local is not required. Pending structural identities and their
+element-conversion plans remain private to the candidate until selection, so a
+rejected explicit specialization cannot prime a later candidate by
+materializing its parameter types. Nested Array and tuple literals receive
+their expected child types recursively. A literal cardinality must still be
+provably equal to an expected Array count; substituting a rigid symbolic count
+does not itself prove that equality.
+
 ### Parameter-Passing Modes
 
 When a parameter uses a non-default passing mode (such as `inout`, `out`, or `ref`), the argument expression must be preceded by the corresponding keyword:

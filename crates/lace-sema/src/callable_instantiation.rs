@@ -628,6 +628,22 @@ impl PreparedCheckedType {
 }
 
 impl PreparedArrayType {
+    /// Returns the normalized cardinality retained by this unpublished Array.
+    ///
+    /// Candidate applicability may compare this value with literal arity, but
+    /// it must not turn the enclosing Array recipe into durable type identity.
+    pub(crate) fn count(&self) -> &CompileTimeNormalForm {
+        &self.count
+    }
+
+    /// Returns the prepared element contract of this unpublished Array.
+    ///
+    /// Structural literal probing descends through this borrowed recipe. The
+    /// selected callable remains the sole owner allowed to materialize it.
+    pub(crate) fn element(&self) -> &PreparedCheckedType {
+        &self.element
+    }
+
     /// Reassembles the exact structural normal when the element already exists.
     fn find_existing_with_normal(
         &self,

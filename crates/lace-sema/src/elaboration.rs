@@ -31,6 +31,7 @@ use lace_syntax::{ExpressionSyntax, InfixOperatorSequenceExpressionSyntax};
 use lace_target::{LaceIntegerLayout, TargetDescription};
 
 use super::{
+    callable_instantiation::PreparedCheckedType,
     implicit_conversions::{
         DirectImplicitConversionFailure, DirectImplicitConversionIndeterminacy,
         DirectImplicitConversionResolution, KnownImplicitConversionPath,
@@ -565,12 +566,12 @@ pub(super) enum PreparedCoercion {
     /// cannot accidentally rebuild a different structural identity from
     /// element defaults.
     Tuple {
-        checked_type: CheckedTypeTerm,
+        checked_type: PreparedMaterializationType,
         elements: Vec<PreparedCoercion>,
     },
     /// Contextually checks every fixed-array initializer against one element type.
     Array {
-        checked_type: CheckedTypeTerm,
+        checked_type: PreparedMaterializationType,
         elements: Vec<PreparedCoercion>,
     },
     /// Materialize context-free structural meaning, then adapt the whole value.
@@ -588,12 +589,56 @@ pub(super) enum PreparedCoercion {
     },
 }
 
+/// How a structural coercion obtains the canonical type written into HIR.
+///
+/// Ordinary contextual checking already owns a durable endpoint and retains it
+/// directly. A fully explicit generic specialization can instead expose a
+/// ground Array or tuple whose `TypeID` does not exist until that candidate
+/// wins. Such a plan names the selected parameter endpoint rather than
+/// publishing speculative type identity; call materialization supplies the
+/// exact committed signature before any child HIR is formed.
+pub(super) enum PreparedMaterializationType {
+    /// A structural type that was canonical before candidate selection.
+    Canonical(CheckedTypeTerm),
+    /// The exact endpoint from the selected callable signature.
+    SelectedEndpoint,
+}
+
+impl PreparedMaterializationType {
+    /// Resolves one plan target at the selected-candidate materialization seam.
+    fn resolve(self, selected_endpoint: Option<CheckedTypeTerm>) -> CheckedTypeTerm {
+        match self {
+            Self::Canonical(checked_type) => checked_type,
+            Self::SelectedEndpoint => selected_endpoint
+                .expect("a selected-endpoint plan is applied only at a committed call boundary"),
+        }
+    }
+}
+
 /// Applicability of one prechecked argument to a required parameter type.
 pub(super) enum CoercionPreparation {
     Ready(PreparedCoercion),
-    AmbiguousUserConversion { implementations: Box<[DeclRef]> },
+    AmbiguousUserConversion {
+        implementations: Box<[DeclRef]>,
+    },
     MissingDirectUserConversion(KnownImplicitConversionPath),
-    RecursiveUserConversion { provider: Option<DeclRef> },
+    RecursiveUserConversion {
+        provider: Option<DeclRef>,
+    },
+    /// A literal cardinality cannot yet be compared with a rigid Array count.
+    ///
+    /// This is not a refutation: selecting another overload while this one may
+    /// still apply would make meaning depend on a checker capability gap.
+    SymbolicArrayCount {
+        span: Span,
+        actual: usize,
+    },
+    /// Candidate checking needs a destination identity that selection has not
+    /// yet published, and no structural literal rule can decide the relation.
+    UnsupportedPreparedEndpoint {
+        span: Span,
+        detail: &'static str,
+    },
     Refuted,
     Indeterminate,
     Poisoned,
@@ -1274,6 +1319,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                     expected_type,
                     provider,
                 ),
+            CoercionPreparation::SymbolicArrayCount { .. }
+            | CoercionPreparation::UnsupportedPreparedEndpoint { .. } => {
+                unreachable!("ordinary coercion starts from a canonical expected type")
+            }
             CoercionPreparation::Poisoned => CheckedExpressionDraft::durable(
                 owner,
                 HIRExpression::Error(HIRErrorExpression::new(expression.span(), expected_type)),
@@ -1379,6 +1428,108 @@ impl<'syntax> SemanticChecker<'syntax> {
     }
 
     /// Tests one candidate argument without diagnostics or parent mutation.
+    ///
+    /// A source specialization can be semantically ground before all of its
+    /// substituted structural types have durable identity. This entry point
+    /// accepts that prepared endpoint directly: existing endpoints use the
+    /// ordinary coercion engine, while pending Arrays and tuples are probed by
+    /// shape and retain selected-endpoint materialization plans.
+    pub(super) fn prepare_candidate_coercion_for_expected(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        candidate: &GroundCandidateInferenceWorld,
+        expression: &PrecheckedExpression,
+        context_free_source: Option<CheckedTypeTerm>,
+        expected_type: &PreparedCheckedType,
+        visibility: ProviderVisibilityContext,
+    ) -> Result<CoercionPreparation, SolverError> {
+        if let Some(existing) = expected_type.find_existing(&self.types) {
+            return self.prepare_candidate_coercion(
+                inference_root,
+                candidate,
+                expression,
+                context_free_source,
+                existing,
+                visibility,
+            );
+        }
+
+        match (expression, expected_type) {
+            (
+                PrecheckedExpression::Deferred(DeferredExpression::Array { elements, .. }),
+                PreparedCheckedType::Array(expected),
+            ) => self.prepare_candidate_array_coercion_for_expected(
+                inference_root,
+                candidate,
+                expression.span(),
+                elements,
+                expected,
+                visibility,
+            ),
+            (
+                PrecheckedExpression::Deferred(DeferredExpression::Tuple { elements, .. }),
+                PreparedCheckedType::Tuple(expected_elements),
+            ) => {
+                if elements.len() != expected_elements.len() {
+                    return Ok(CoercionPreparation::Refuted);
+                }
+                let mut plans = Vec::with_capacity(elements.len());
+                for (element, expected_element) in elements.iter().zip(expected_elements) {
+                    match self.prepare_candidate_coercion_for_expected(
+                        inference_root,
+                        candidate,
+                        element,
+                        None,
+                        expected_element,
+                        visibility,
+                    )? {
+                        CoercionPreparation::Ready(plan) => plans.push(plan),
+                        failure => return Ok(failure),
+                    }
+                }
+                Ok(CoercionPreparation::Ready(PreparedCoercion::Tuple {
+                    checked_type: PreparedMaterializationType::SelectedEndpoint,
+                    elements: plans,
+                }))
+            }
+            // A checked source, match expression, or unlike literal may need
+            // convertibility evidence whose destination `TypeID` does not yet
+            // exist. Keeping that candidate indeterminate is conservative:
+            // refuting it could incorrectly select a competing overload.
+            (_, PreparedCheckedType::Function { .. }) => {
+                Ok(CoercionPreparation::UnsupportedPreparedEndpoint {
+                    span: expression.span(),
+                    detail: "conversion to a fresh specialized function type is not yet supported",
+                })
+            }
+            (_, PreparedCheckedType::AppliedNominal(_)) => {
+                Ok(CoercionPreparation::UnsupportedPreparedEndpoint {
+                    span: expression.span(),
+                    detail:
+                        "conversion to a fresh specialized nominal type is not yet supported here",
+                })
+            }
+            (_, PreparedCheckedType::Array(_)) => {
+                Ok(CoercionPreparation::UnsupportedPreparedEndpoint {
+                    span: expression.span(),
+                    detail:
+                        "only an Array literal can use this fresh specialized Array context directly",
+                })
+            }
+            (_, PreparedCheckedType::Tuple(_)) => {
+                Ok(CoercionPreparation::UnsupportedPreparedEndpoint {
+                    span: expression.span(),
+                    detail:
+                        "only a tuple literal can use this fresh specialized tuple context directly",
+                })
+            }
+            (_, PreparedCheckedType::Existing { .. }) => {
+                unreachable!("an existing prepared type resolves before structural dispatch")
+            }
+        }
+    }
+
+    /// Tests one candidate argument against an already canonical endpoint.
     pub(super) fn prepare_candidate_coercion(
         &mut self,
         inference_root: &ActiveInferenceRoot,
@@ -1444,7 +1595,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
             }
             let materialization = PreparedCoercion::Tuple {
-                checked_type: materialized_type,
+                checked_type: PreparedMaterializationType::Canonical(materialized_type),
                 elements: plans,
             };
             let conversion = if let Some(conversion) = conversion {
@@ -1789,6 +1940,23 @@ impl<'syntax> SemanticChecker<'syntax> {
         expression: PrecheckedExpression,
         plan: PreparedCoercion,
     ) -> CheckedExpressionDraft {
+        self.apply_prepared_coercion_at_endpoint(inference_root, expression, plan, None)
+    }
+
+    /// Applies one plan with the exact endpoint of a selected call parameter.
+    ///
+    /// Most plans retain canonical destinations and ignore this argument. A
+    /// structural literal checked against a fresh explicit specialization
+    /// cannot own a `TypeID` during candidate probing, so its plan instead
+    /// consumes this already-committed endpoint and recursively projects child
+    /// endpoints from it.
+    pub(super) fn apply_prepared_coercion_at_endpoint(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: PrecheckedExpression,
+        plan: PreparedCoercion,
+        selected_endpoint: Option<CheckedTypeTerm>,
+    ) -> CheckedExpressionDraft {
         let owner = self
             .solver
             .draft_owner(inference_root)
@@ -1811,7 +1979,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                 },
             ) => {
                 let materialized = self
-                    .apply_prepared_coercion(inference_root, expression, *materialization)
+                    .apply_prepared_coercion_at_endpoint(
+                        inference_root,
+                        expression,
+                        *materialization,
+                        selected_endpoint,
+                    )
                     .into_subexpression(self, inference_root);
                 match *conversion {
                     PreparedCoercion::Checked(TypeConvertibilityWitness::Identity(_)) => {
@@ -1899,14 +2072,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                     checked_type,
                     elements: plans,
                 },
-            ) => self.apply_prepared_array_coercion(
-                inference_root,
-                span,
-                elements,
-                element_type_question,
-                checked_type,
-                plans,
-            ),
+            ) => {
+                let checked_type = checked_type.resolve(selected_endpoint);
+                self.apply_prepared_array_coercion(
+                    inference_root,
+                    span,
+                    elements,
+                    element_type_question,
+                    checked_type,
+                    plans,
+                )
+            }
             (
                 PrecheckedExpression::Deferred(DeferredExpression::Tuple { span, elements }),
                 PreparedCoercion::Tuple {
@@ -1914,17 +2090,30 @@ impl<'syntax> SemanticChecker<'syntax> {
                     elements: plans,
                 },
             ) => {
+                let checked_type = checked_type.resolve(selected_endpoint);
                 assert_eq!(
                     elements.len(),
                     plans.len(),
                     "a selected contextual tuple plan covers every written element",
                 );
+                let tuple_elements = self
+                    .types
+                    .tuple_type_data(checked_type)
+                    .expect("a prepared tuple plan resolves to an authenticated tuple")
+                    .elements()
+                    .to_vec();
                 let checked_elements = elements
                     .into_iter()
                     .zip(plans)
-                    .map(|(element, plan)| {
-                        self.apply_prepared_coercion(inference_root, element, plan)
-                            .into_subexpression(self, inference_root)
+                    .zip(tuple_elements)
+                    .map(|((element, plan), endpoint)| {
+                        self.apply_prepared_coercion_at_endpoint(
+                            inference_root,
+                            element,
+                            plan,
+                            Some(endpoint),
+                        )
+                        .into_subexpression(self, inference_root)
                     })
                     .collect::<Vec<_>>();
                 HIRExpression::Tuple(Box::new(super::HIRTupleExpression::new(
