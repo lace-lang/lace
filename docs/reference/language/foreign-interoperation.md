@@ -303,25 +303,28 @@ by producing, storing, or arithmetically offsetting a pointer in Lace.
 
 The authenticated operations have these exact source-facing signatures. The
 code block qualifies each operation to show ownership; its declaration inside
-`C` uses the ordinary unqualified function name.
+`C` uses the ordinary unqualified function name. `builtin(Int)` is the
+component-only spelling for ordinary Lace `Int`, needed because `C.Int`
+deliberately shadows that name inside the C component. It grants no authority
+in user source.
 
 ```
-func C.read_only_byte_region<N: Int>(
-    from source: Array<N, Byte>,
-    starting_at start: Int,
-    count selected_count: Int
+func C.read_only_byte_region<N: builtin(Int)>(
+    from source: Core.Array<N, Core.Byte>,
+    starting_at start: builtin(Int),
+    count selected_count: builtin(Int)
 ) -> C.ReadOnlyByteRegion
 
 func C.read_only_byte_region(
     from source: String,
-    starting_at start: Int,
-    count selected_count: Int
+    starting_at start: builtin(Int),
+    count selected_count: builtin(Int)
 ) -> C.ReadOnlyByteRegion
 
-func C.mutable_byte_region<N: Int>(
-    into destination: inout Array<N, Byte>,
-    starting_at start: Int,
-    count selected_count: Int
+func C.mutable_byte_region<N: builtin(Int)>(
+    into destination: inout Core.Array<N, Core.Byte>,
+    starting_at start: builtin(Int),
+    count selected_count: builtin(Int)
 ) -> C.MutableByteRegion
 ```
 

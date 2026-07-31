@@ -218,29 +218,31 @@ fn foreign_metadata_copies_exact_callable_linkage_abi_and_source_evidence() {
         );
         assert_eq!(source_parameter.type_span(), checked_parameter.type_span());
     }
-    assert_builtin_type(&lowered, logical[0].type_(), GenericLIRBuiltinType::Unit);
-    assert_target_carrier_type(&lowered, logical[1].type_(), GenericLIRTargetCarrier::CInt);
-    assert_builtin_type(&lowered, logical[2].type_(), GenericLIRBuiltinType::Unit);
-    assert_target_carrier_type(&lowered, logical[3].type_(), GenericLIRTargetCarrier::CSize);
+    let value_type = |ordinal: usize| {
+        logical[ordinal]
+            .type_()
+            .value_type()
+            .expect("the legacy foreign fixture contains only ordinary values")
+    };
+    assert_builtin_type(&lowered, value_type(0), GenericLIRBuiltinType::Unit);
+    assert_target_carrier_type(&lowered, value_type(1), GenericLIRTargetCarrier::CInt);
+    assert_builtin_type(&lowered, value_type(2), GenericLIRBuiltinType::Unit);
+    assert_target_carrier_type(&lowered, value_type(3), GenericLIRTargetCarrier::CSize);
     assert_target_carrier_type(
         &lowered,
-        logical[4].type_(),
+        value_type(4),
         GenericLIRTargetCarrier::CRawPointer,
     );
-    let typed_pointee = assert_target_pointer_type(&lowered, logical[5].type_());
+    let typed_pointee = assert_target_pointer_type(&lowered, value_type(5));
     assert_target_carrier_type(&lowered, typed_pointee, GenericLIRTargetCarrier::CInt);
-    let nested_pointee = assert_target_pointer_type(&lowered, logical[6].type_());
+    let nested_pointee = assert_target_pointer_type(&lowered, value_type(6));
     let nested_inner_pointee = assert_target_pointer_type(&lowered, nested_pointee);
     assert_target_carrier_type(
         &lowered,
         nested_inner_pointee,
         GenericLIRTargetCarrier::CSize,
     );
-    assert_target_carrier_type(
-        &lowered,
-        logical[7].type_(),
-        GenericLIRTargetCarrier::POSIXSSize,
-    );
+    assert_target_carrier_type(&lowered, value_type(7), GenericLIRTargetCarrier::POSIXSSize);
 
     let linkage = foreign.linkage();
     let symbol_contract = linkage.symbol_contract();

@@ -49,9 +49,10 @@ use crate::kernel::{
 };
 use crate::modules::SemanticModuleLayout;
 use crate::target_facilities::{
-    AuthenticatedTargetOperationClaim, AuthenticatedTargetPointerConstructorClaim,
-    AuthenticatedTargetScalarBoundaryClaim, TargetCarrier, TargetPointerConstructorID,
-    ValidatedTargetCarrierClaim,
+    AuthenticatedForeignByteRegionOperationClaim, AuthenticatedTargetOperationClaim,
+    AuthenticatedTargetPointerConstructorClaim, AuthenticatedTargetScalarBoundaryClaim,
+    ForeignByteRegionOperationID, ForeignByteRegionTypeID, TargetCarrier,
+    TargetPointerConstructorID, ValidatedForeignByteRegionTypeClaim, ValidatedTargetCarrierClaim,
 };
 use crate::{
     CheckedKernelIntrinsicSignature, CheckedTypeTerm, CompileTimeNormalForm, CompilerOperationID,
@@ -110,6 +111,10 @@ pub enum IndexedSyntaxKind {
     TargetPointerConstructorDeclaration,
     /// An authenticated target-owned callable operation occurrence.
     CompilerOperationDeclaration,
+    /// An authenticated non-first-class C byte-region capability type.
+    ForeignByteRegionTypeDeclaration,
+    /// An authenticated non-first-class C byte-region construction operation.
+    ForeignByteRegionOperationDeclaration,
     /// An ordinary source declaration implemented by an external symbol.
     ForeignFunctionDeclaration,
     /// An alias declaration occurrence.
@@ -451,6 +456,10 @@ pub enum DeclContentKind {
     TargetPointerConstructor(TargetPointerConstructorDeclContent),
     /// A bodyless callable authenticated by one closed compiler-operation family.
     CompilerOperation(CompilerOperationDeclContent),
+    /// A non-first-class byte-region capability authenticated from `C`.
+    ForeignByteRegionType(ForeignByteRegionTypeDeclContent),
+    /// A non-first-class Array byte-region constructor authenticated from `C`.
+    ForeignByteRegionOperation(ForeignByteRegionOperationDeclContent),
 }
 
 /// Declaration content for one checked foreign callable.
@@ -571,6 +580,38 @@ impl CompilerOperationDeclContent {
     /// Returns the authenticated canonical callable signature.
     pub fn signature(&self) -> &crate::CallableSignature {
         &self.signature
+    }
+}
+
+/// Type-denoting content for one compiler-authenticated region capability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForeignByteRegionTypeDeclContent {
+    region_type: ForeignByteRegionTypeID,
+    checked_type: CheckedTypeTerm,
+}
+
+impl ForeignByteRegionTypeDeclContent {
+    /// Returns the exact authenticated declaration identity.
+    pub const fn region_type(self) -> ForeignByteRegionTypeID {
+        self.region_type
+    }
+
+    /// Returns the canonical non-first-class capability type.
+    pub const fn checked_type(self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+}
+
+/// Content for a region constructor that is intentionally not a callable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForeignByteRegionOperationDeclContent {
+    operation: ForeignByteRegionOperationID,
+}
+
+impl ForeignByteRegionOperationDeclContent {
+    /// Returns the exact authenticated region operation.
+    pub const fn operation(self) -> ForeignByteRegionOperationID {
+        self.operation
     }
 }
 
@@ -4321,6 +4362,52 @@ impl DeclarationIndex {
         self.reference_to_content(content_id)
     }
 
+    /// Binds one authenticated non-first-class region capability type.
+    pub(crate) fn bind_foreign_byte_region_type(
+        &mut self,
+        claim: ValidatedForeignByteRegionTypeClaim<'_>,
+        checked_type: CheckedTypeTerm,
+    ) -> ForeignByteRegionTypeID {
+        let module = claim.module();
+        let syntax = claim.declaration();
+        let type_declaration = claim.type_declaration();
+        let containing_scope = self
+            .module_scope_for(module)
+            .expect("the authenticated C module retains its root scope");
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: claim.code_block_index(),
+                span: syntax.span(),
+            },
+            kind: IndexedSyntaxKind::ForeignByteRegionTypeDeclaration,
+        });
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+        let declaration = self.reference_to_content(content_id);
+        let region_type = claim.type_id(declaration);
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::TargetFacility(syntax_id),
+            module,
+            name: DeclName::named(
+                type_declaration.name().text(),
+                Some(type_declaration.name().span()),
+            ),
+            containing_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::ForeignByteRegionType(ForeignByteRegionTypeDeclContent {
+                region_type,
+                checked_type,
+            }),
+        });
+        self.insert_binding_into_scope(binding_id);
+        region_type
+    }
+
     /// Binds the fully authenticated Core array family in its component scope.
     ///
     /// The declaration content stores only the closed structural role. The
@@ -4568,7 +4655,6 @@ impl DeclarationIndex {
         let content_id = DeclContentID::new(self.program, self.contents.len());
         let declaration = self.reference_to_content(content_id);
         let operation = claim.operation_id(declaration);
-
         self.bindings.push(DeclBinding {
             origin: DeclOrigin::TargetFacility(syntax_id),
             module,
@@ -4636,6 +4722,54 @@ impl DeclarationIndex {
                 operation: operation.compiler_operation(),
                 signature: claim.signature().clone(),
             }),
+        });
+        self.insert_binding_into_scope(binding_id);
+        operation
+    }
+
+    /// Binds one authenticated region constructor as a deliberately non-callable name.
+    ///
+    /// The binding participates in qualified source lookup only so the
+    /// foreign-argument checker can prove provenance. It carries no callable
+    /// signature and cannot enter ordinary overload selection or value use.
+    pub(crate) fn bind_foreign_byte_region_operation(
+        &mut self,
+        claim: AuthenticatedForeignByteRegionOperationClaim<'_>,
+    ) -> ForeignByteRegionOperationID {
+        let module = claim.module();
+        let declaration_syntax = claim.declaration();
+        let function = claim.function_declaration();
+        let containing_scope = self
+            .module_scope_for(module)
+            .expect("the authenticated C module retains its root scope");
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: claim.code_block_index(),
+                span: declaration_syntax.span(),
+            },
+            kind: IndexedSyntaxKind::ForeignByteRegionOperationDeclaration,
+        });
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+        let declaration = self.reference_to_content(content_id);
+        let operation = claim.operation_id(declaration);
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::TargetFacility(syntax_id),
+            module,
+            name: DeclName::named(
+                function.signature().name().text(),
+                Some(function.signature().name().span()),
+            ),
+            containing_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::ForeignByteRegionOperation(
+                ForeignByteRegionOperationDeclContent { operation },
+            ),
         });
         self.insert_binding_into_scope(binding_id);
         operation

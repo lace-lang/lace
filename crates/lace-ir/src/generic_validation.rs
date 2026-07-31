@@ -93,6 +93,7 @@ impl<'program> FunctionValidator<'program> {
         self.validate_reachability();
         self.calculate_dominators();
         self.validate_operations_and_uses();
+        self.validate_foreign_byte_region_evidence_consumption();
         self.validate_outcome_contract();
     }
 
@@ -580,6 +581,9 @@ impl<'program> FunctionValidator<'program> {
                 *bounds_evidence,
                 use_location,
             ),
+            GenericLIRInstructionKind::CheckForeignByteRegionBounds { .. } => {
+                self.validate_foreign_byte_region_check(instruction, use_location)
+            }
             GenericLIRInstructionKind::SelectArrayElement {
                 base,
                 checked_index,
@@ -659,6 +663,17 @@ impl<'program> FunctionValidator<'program> {
                 arguments,
                 authorization,
             } => self.validate_call(
+                instruction.result_type(),
+                *callable,
+                arguments,
+                *authorization,
+                use_location,
+            ),
+            GenericLIRInstructionKind::ForeignCall {
+                callable,
+                arguments,
+                authorization,
+            } => self.validate_foreign_call(
                 instruction.result_type(),
                 *callable,
                 arguments,
@@ -891,6 +906,286 @@ impl<'program> FunctionValidator<'program> {
                 );
             }
         }
+    }
+
+    /// Proves one source-ordered complete byte-region bounds obligation.
+    fn validate_foreign_byte_region_check(
+        &self,
+        instruction: &GenericLIRInstruction,
+        use_location: ValueUseLocation,
+    ) {
+        let GenericLIRInstructionKind::CheckForeignByteRegionBounds {
+            array_type,
+            source,
+            start,
+            count,
+            bounds_evidence,
+        } = instruction.kind()
+        else {
+            unreachable!("the byte-region validator receives its dedicated instruction")
+        };
+        let RuntimeType(TermShape::ArrayType {
+            count: array_count,
+            element,
+        }) = self.type_shape(*array_type)
+        else {
+            panic!("a foreign byte-region check retains one structural Array")
+        };
+        assert_eq!(
+            *element,
+            TermShape::Concrete(ConcreteShape::CoreScalarType(
+                crate::GenericLIRCoreScalar::Byte,
+            )),
+            "a foreign byte region selects Core.Byte elements",
+        );
+        self.assert_same_type(
+            self.require_available_value(*source, use_location),
+            *array_type,
+            "a foreign byte-region check consumes its exact source Array",
+        );
+        for operand in [start, count] {
+            assert_eq!(
+                self.type_shape(self.require_available_value(*operand, use_location)),
+                RuntimeType::builtin(GenericLIRBuiltinType::Int),
+                "foreign byte-region bounds use canonical Lace Int",
+            );
+        }
+        assert_eq!(
+            self.type_shape(instruction.result_type()),
+            RuntimeType::builtin(GenericLIRBuiltinType::Unit),
+            "a region bounds check produces only opaque Unit evidence",
+        );
+        let available = signed_integer_term_value(&array_count);
+        let literal_value = |operand| {
+            self.defining_instruction(operand)
+                .and_then(|instruction| match instruction.kind() {
+                    GenericLIRInstructionKind::IntegerConstant(value) => Some(*value),
+                    _ => None,
+                })
+        };
+        let literal_start = literal_value(*start);
+        let literal_count = literal_value(*count);
+        match bounds_evidence {
+            crate::GenericLIRForeignByteRegionBoundsEvidence::KnownInBounds { start, count } => {
+                let available = available.expect("known region bounds retain concrete Array count");
+                assert_eq!(
+                    (Some(*start), Some(*count)),
+                    (literal_start, literal_count),
+                    "known region evidence matches its literal operands",
+                );
+                assert!(
+                    *start >= 0
+                        && *count >= 0
+                        && *start <= available
+                        && *count <= available - *start,
+                    "known region bounds are within the complete Array",
+                );
+            }
+            crate::GenericLIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {
+                let available =
+                    available.expect("runtime region bounds retain a concrete Array count");
+                assert!(
+                    literal_start.is_none() || literal_count.is_none(),
+                    "two literal region bounds under a concrete Array count have a static judgment",
+                );
+                assert!(
+                    literal_start.is_none_or(|start| start >= 0 && start <= available),
+                    "a literal region start is independently within the concrete Array",
+                );
+                assert!(
+                    literal_count.is_none_or(|count| count >= 0 && count <= available),
+                    "a literal region count is independently within the concrete Array",
+                );
+            }
+            crate::GenericLIRForeignByteRegionBoundsEvidence::DeferredToSpecialization {
+                start,
+                count,
+            } => {
+                assert!(
+                    available.is_none(),
+                    "deferred region bounds retain a rigid Array count",
+                );
+                assert_eq!(
+                    (*start, *count),
+                    (literal_start, literal_count),
+                    "deferred region evidence exactly retains each literal operand",
+                );
+                assert!(
+                    start.is_none_or(|value| value >= 0) && count.is_none_or(|value| value >= 0),
+                    "deferred region evidence retains only nonnegative literal bounds",
+                );
+            }
+        }
+    }
+
+    /// Validates the dedicated non-first-class region-bearing call form.
+    fn validate_foreign_call(
+        &self,
+        result_type: GenericLIRType,
+        callable: GenericLIRCallableReference,
+        arguments: &[crate::GenericLIRForeignCallArgument],
+        authorization: crate::LIRCallAuthorization,
+        use_location: ValueUseLocation,
+    ) {
+        let GenericLIRCallableReference::ForeignFunction(foreign) = callable else {
+            panic!("ForeignCall targets one exact foreign declaration")
+        };
+        let declaration = self
+            .program
+            .foreign_function_declaration(foreign)
+            .expect("ForeignCall target belongs to its generic LIR program");
+        assert!(
+            arguments.iter().any(|argument| {
+                matches!(
+                    argument,
+                    crate::GenericLIRForeignCallArgument::ByteRegion(_)
+                )
+            }),
+            "the dedicated ForeignCall form contains at least one byte region",
+        );
+        assert_eq!(arguments.len(), declaration.signature().parameters().len());
+        assert_eq!(
+            authorization.is_explicit(),
+            declaration
+                .signature()
+                .effects()
+                .requires_unsafe_authorization(),
+        );
+        let mut mutable_arrays = Vec::new();
+        for (argument, parameter) in arguments.iter().zip(declaration.signature().parameters()) {
+            match (argument, parameter.type_()) {
+                (
+                    crate::GenericLIRForeignCallArgument::Value(value),
+                    crate::GenericLIRForeignParameterType::Value(expected),
+                ) => self.assert_same_type(
+                    self.require_available_value(*value, use_location),
+                    expected,
+                    "a foreign value operand matches its logical parameter",
+                ),
+                (
+                    crate::GenericLIRForeignCallArgument::ByteRegion(region),
+                    crate::GenericLIRForeignParameterType::ByteRegion(kind),
+                ) => {
+                    assert_eq!(region.kind(), kind);
+                    self.assert_same_type(
+                        self.require_available_value(region.source(), use_location),
+                        region.array_type(),
+                        "a region source has its retained whole-Array type",
+                    );
+                    for bound in [region.start(), region.count()] {
+                        assert_eq!(
+                            self.type_shape(self.require_available_value(bound, use_location)),
+                            RuntimeType::builtin(GenericLIRBuiltinType::Int),
+                        );
+                    }
+                    assert_eq!(
+                        self.type_shape(
+                            self.require_available_value(region.bounds_check(), use_location)
+                        ),
+                        RuntimeType::builtin(GenericLIRBuiltinType::Unit),
+                    );
+                    let check = self
+                        .defining_instruction(region.bounds_check())
+                        .expect("a region operand retains one defining bounds check");
+                    let GenericLIRInstructionKind::CheckForeignByteRegionBounds {
+                        array_type,
+                        source,
+                        start,
+                        count,
+                        ..
+                    } = check.kind()
+                    else {
+                        panic!("a region evidence value is defined by its bounds check")
+                    };
+                    assert_eq!(
+                        (*array_type, *source, *start, *count),
+                        (
+                            region.array_type(),
+                            region.source(),
+                            region.start(),
+                            region.count(),
+                        ),
+                        "a region operand consumes its exact dominating bounds proof",
+                    );
+                    if kind.is_mutable() {
+                        mutable_arrays.push(region.array_type());
+                    }
+                }
+                _ => panic!("foreign region/value operands match declaration categories"),
+            }
+        }
+        let RuntimeType(TermShape::TupleType { elements }) = self.type_shape(result_type) else {
+            panic!("a region-bearing call returns its hidden outcome tuple")
+        };
+        assert_eq!(elements.len(), mutable_arrays.len() + 1);
+        assert_eq!(
+            elements[0],
+            self.type_shape(declaration.signature().result_type()).0,
+            "a ForeignCall outcome starts with the logical result",
+        );
+        for (element, array) in elements.iter().skip(1).zip(mutable_arrays) {
+            assert_eq!(
+                element,
+                &self.type_shape(array).0,
+                "each mutable region contributes one normal-return Array reload",
+            );
+        }
+    }
+
+    /// Proves every region check is consumed once by the dedicated call form.
+    ///
+    /// The evidence result is not a general Unit value. It exists only as a
+    /// direct identity edge from one check to one same-source region operand;
+    /// duplication would let one runtime guard authorize multiple native
+    /// accesses, while omission would leave dead capability machinery that
+    /// later rewrites could accidentally revive.
+    fn validate_foreign_byte_region_evidence_consumption(&self) {
+        let checks = self
+            .function
+            .blocks()
+            .iter()
+            .flat_map(GenericLIRBlock::instructions)
+            .filter_map(|instruction| {
+                matches!(
+                    instruction.kind(),
+                    GenericLIRInstructionKind::CheckForeignByteRegionBounds { .. }
+                )
+                .then_some(instruction.result())
+            })
+            .collect::<Vec<_>>();
+        let consumers = self
+            .function
+            .blocks()
+            .iter()
+            .flat_map(GenericLIRBlock::instructions)
+            .flat_map(|instruction| match instruction.kind() {
+                GenericLIRInstructionKind::ForeignCall { arguments, .. } => arguments
+                    .iter()
+                    .filter_map(|argument| match argument {
+                        crate::GenericLIRForeignCallArgument::Value(_) => None,
+                        crate::GenericLIRForeignCallArgument::ByteRegion(region) => {
+                            Some(region.bounds_check())
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        for check in &checks {
+            assert_eq!(
+                consumers
+                    .iter()
+                    .filter(|consumer| *consumer == check)
+                    .count(),
+                1,
+                "one region bounds check authorizes exactly one direct region operand",
+            );
+        }
+        assert_eq!(
+            checks.len(),
+            consumers.len(),
+            "every direct region operand consumes one unique bounds check",
+        );
     }
 
     /// Proves one pure selection through a same-Array checked index.
@@ -1468,7 +1763,11 @@ impl<'program> FunctionValidator<'program> {
                         parameter_types: signature
                             .parameters()
                             .iter()
-                            .map(|parameter| parameter.type_())
+                            .map(|parameter| {
+                                parameter.type_().value_type().expect(
+                                    "ordinary Call cannot target a region-bearing foreign function",
+                                )
+                            })
                             .collect(),
                         effects: signature.effects(),
                         result_type: signature.result_type(),
@@ -2713,6 +3012,9 @@ mod external_call_contract;
 
 #[cfg(test)]
 mod external_witness_contract;
+
+#[cfg(test)]
+mod foreign_byte_region_contract;
 
 #[cfg(test)]
 mod tests {

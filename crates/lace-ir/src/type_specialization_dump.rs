@@ -46,7 +46,7 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
         .expect("writing to a string cannot fail");
     }
     for foreign in &draft.foreign_functions {
-        let parameters = format_external_parameters(draft, &foreign.parameters);
+        let parameters = format_foreign_parameters(draft, &foreign.parameters);
         let contract = draft
             .foreign_symbol_contract(foreign.linkage.symbol_contract)
             .expect("a rendered foreign linkage belongs to its draft");
@@ -332,6 +332,32 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         )
                         .expect("writing to a string cannot fail");
                     }
+                    TypeSpecializedInstructionKind::CheckForeignByteRegionBounds {
+                        array_type,
+                        source,
+                        start,
+                        count,
+                        bounds_evidence,
+                    } => {
+                        let bounds = match bounds_evidence {
+                            crate::type_specialization::TypeSpecializedForeignByteRegionBoundsEvidence::KnownInBounds {
+                                start,
+                                count,
+                            } => format!("known({start}, {count})"),
+                            crate::type_specialization::TypeSpecializedForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {
+                                "runtime guard".to_owned()
+                            }
+                        };
+                        writeln!(
+                            output,
+                            "    %{result} = check foreign byte region %{} as {}[%{} + %{}] [{bounds}] : {type_}",
+                            source.index(),
+                            format_term(draft.source, draft.plan, array_type.term()),
+                            start.index(),
+                            count.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     TypeSpecializedInstructionKind::SelectArrayElement {
                         array_type,
                         base,
@@ -512,6 +538,42 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         )
                         .expect("writing to a string cannot fail");
                     }
+                    TypeSpecializedInstructionKind::ForeignCall {
+                        callable,
+                        arguments,
+                        authorization,
+                    } => {
+                        let arguments = arguments
+                            .iter()
+                            .map(|argument| match argument {
+                                crate::type_specialization::TypeSpecializedForeignCallArgument::Value(value) => {
+                                    format!("%{}", value.index())
+                                }
+                                crate::type_specialization::TypeSpecializedForeignCallArgument::ByteRegion(region) => {
+                                    format!(
+                                        "region<{:?}>(%{}, %{}, %{}; checked %{})",
+                                        region.kind,
+                                        region.source.index(),
+                                        region.start.index(),
+                                        region.count.index(),
+                                        region.bounds_check.index(),
+                                    )
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        writeln!(
+                            output,
+                            "    %{result} = {}foreign call {}({arguments}) : {type_}",
+                            if authorization.is_explicit() {
+                                "unsafe "
+                            } else {
+                                ""
+                            },
+                            format_callable(draft, *callable)
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                 }
             }
             match &block.terminator.kind {
@@ -594,6 +656,31 @@ fn format_external_parameters(
         .iter()
         .map(|parameter| {
             let type_ = format_term(draft.source, draft.plan, parameter.type_.term());
+            parameter
+                .external_label
+                .as_deref()
+                .map_or(type_.clone(), |label| format!("{label}: {type_}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Renders a foreign signature without pretending regions are runtime types.
+fn format_foreign_parameters(
+    draft: &TypeSpecializationDraft<'_>,
+    parameters: &[crate::type_specialization::TypeSpecializedForeignCallableParameter],
+) -> String {
+    parameters
+        .iter()
+        .map(|parameter| {
+            let type_ = match parameter.type_ {
+                crate::type_specialization::TypeSpecializedForeignParameterType::Value(type_) => {
+                    format_term(draft.source, draft.plan, type_.term())
+                }
+                crate::type_specialization::TypeSpecializedForeignParameterType::ByteRegion(
+                    kind,
+                ) => format!("region<{kind:?}>"),
+            };
             parameter
                 .external_label
                 .as_deref()

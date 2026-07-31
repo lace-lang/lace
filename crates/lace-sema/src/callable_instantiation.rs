@@ -1150,6 +1150,7 @@ fn first_rigid_parameter_in_type(
         | TypeData::ProtocolProposition(_)
         | TypeData::TargetCarrier(_)
         | TypeData::TargetPointer(_)
+        | TypeData::ForeignByteRegion(_)
         | TypeData::RigidParameterType(_) => None,
     }
 }

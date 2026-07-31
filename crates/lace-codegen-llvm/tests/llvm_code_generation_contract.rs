@@ -838,7 +838,9 @@ fn only_called_function<'program>(
                     MonomorphicLIRCallable::ForeignFunction(_)
                     | MonomorphicLIRCallable::CompilerOperation(_),
                 ..
-            } => panic!(
+            }
+            | MonomorphicLIRInstructionKind::CheckForeignByteRegionBounds { .. }
+            | MonomorphicLIRInstructionKind::ForeignCall { .. } => panic!(
                 "`{}` unexpectedly contains an external call",
                 caller.display_name()
             ),

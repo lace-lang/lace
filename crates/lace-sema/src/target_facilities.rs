@@ -37,6 +37,164 @@ use crate::{
     TypeStore,
 };
 
+/// Closed identity of one non-first-class foreign byte-region capability.
+///
+/// These identities classify compiler-authenticated call operands. They are
+/// not C object carriers: no Lace value can store, copy, return, or otherwise
+/// observe a region independently of the consuming foreign call.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ForeignByteRegionKind {
+    /// A call-scoped read-only view of a selected by-value source copy.
+    ReadOnly,
+    /// An exclusive, mutable view whose complete source Array is written back.
+    Mutable,
+}
+
+impl ForeignByteRegionKind {
+    /// All region kinds in deterministic registry order.
+    pub const ALL: [Self; 2] = [Self::ReadOnly, Self::Mutable];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::ReadOnly => 0,
+            Self::Mutable => 1,
+        }
+    }
+
+    /// Returns the exact authenticated target-role spelling.
+    pub const fn role_name(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "c_read_only_byte_region",
+            Self::Mutable => "c_mutable_byte_region",
+        }
+    }
+
+    /// Returns the exact declaration name in `C`.
+    pub const fn declaration_name(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "ReadOnlyByteRegion",
+            Self::Mutable => "MutableByteRegion",
+        }
+    }
+
+    /// Returns whether the region reloads and republishes its source Array.
+    pub const fn is_mutable(self) -> bool {
+        matches!(self, Self::Mutable)
+    }
+
+    /// Returns the canonical qualified diagnostic spelling.
+    pub const fn qualified_name(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "C.ReadOnlyByteRegion",
+            Self::Mutable => "C.MutableByteRegion",
+        }
+    }
+
+    fn for_role_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.role_name() == name)
+    }
+}
+
+/// Closed identity of an authenticated Array-to-byte-region operation.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ForeignByteRegionOperation {
+    /// Forms a read-only region from one by-value fixed Byte Array.
+    ReadOnlyArray,
+    /// Forms a mutable region from one exclusively borrowed fixed Byte Array.
+    MutableArray,
+}
+
+impl ForeignByteRegionOperation {
+    /// All region operations in deterministic registry order.
+    pub const ALL: [Self; 2] = [Self::ReadOnlyArray, Self::MutableArray];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::ReadOnlyArray => 0,
+            Self::MutableArray => 1,
+        }
+    }
+
+    /// Returns the exact authenticated target-role spelling.
+    pub const fn role_name(self) -> &'static str {
+        match self {
+            Self::ReadOnlyArray => "c_read_only_array_byte_region",
+            Self::MutableArray => "c_mutable_array_byte_region",
+        }
+    }
+
+    /// Returns the declaration name shared by future source overloads.
+    pub const fn declaration_name(self) -> &'static str {
+        match self {
+            Self::ReadOnlyArray => "read_only_byte_region",
+            Self::MutableArray => "mutable_byte_region",
+        }
+    }
+
+    /// Returns the capability produced by this operation.
+    pub const fn result_kind(self) -> ForeignByteRegionKind {
+        match self {
+            Self::ReadOnlyArray => ForeignByteRegionKind::ReadOnly,
+            Self::MutableArray => ForeignByteRegionKind::Mutable,
+        }
+    }
+
+    fn for_role_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|operation| operation.role_name() == name)
+    }
+}
+
+/// Program-owned identity of one authenticated byte-region type declaration.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ForeignByteRegionTypeID {
+    kind: ForeignByteRegionKind,
+    declaration: DeclRef,
+}
+
+impl ForeignByteRegionTypeID {
+    fn new(kind: ForeignByteRegionKind, declaration: DeclRef) -> Self {
+        Self { kind, declaration }
+    }
+
+    /// Returns the capability kind denoted by this declaration.
+    pub const fn kind(self) -> ForeignByteRegionKind {
+        self.kind
+    }
+
+    /// Returns the exact authenticated declaration.
+    pub const fn declaration(self) -> DeclRef {
+        self.declaration
+    }
+}
+
+/// Program-owned identity of one authenticated byte-region constructor.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ForeignByteRegionOperationID {
+    operation: ForeignByteRegionOperation,
+    declaration: DeclRef,
+}
+
+impl ForeignByteRegionOperationID {
+    fn new(operation: ForeignByteRegionOperation, declaration: DeclRef) -> Self {
+        Self {
+            operation,
+            declaration,
+        }
+    }
+
+    /// Returns the closed operation selected by this declaration.
+    pub const fn operation(self) -> ForeignByteRegionOperation {
+        self.operation
+    }
+
+    /// Returns the exact authenticated declaration.
+    pub const fn declaration(self) -> DeclRef {
+        self.declaration
+    }
+}
+
 /// Closed identity of one compiler-understood operation supplied by a target module.
 ///
 /// Target operations are ordinary safe callables at use sites, but they are
@@ -248,6 +406,88 @@ pub struct CheckedTargetCarrier {
     module: ModuleID,
 }
 
+/// Checked declaration and canonical type for one byte-region capability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CheckedForeignByteRegionType {
+    id: ForeignByteRegionTypeID,
+    checked_type: CheckedTypeTerm,
+    module: ModuleID,
+}
+
+impl CheckedForeignByteRegionType {
+    pub(crate) fn new(
+        id: ForeignByteRegionTypeID,
+        checked_type: CheckedTypeTerm,
+        module: ModuleID,
+    ) -> Self {
+        Self {
+            id,
+            checked_type,
+            module,
+        }
+    }
+
+    /// Returns the authenticated declaration identity.
+    pub const fn id(self) -> ForeignByteRegionTypeID {
+        self.id
+    }
+
+    /// Returns the canonical semantic capability type.
+    pub const fn checked_type(self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+
+    /// Returns the owning C environment module.
+    pub const fn module(self) -> ModuleID {
+        self.module
+    }
+}
+
+/// Checked source identity for one non-first-class region operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CheckedForeignByteRegionOperation {
+    id: ForeignByteRegionOperationID,
+    module: ModuleID,
+    declaration_span: Span,
+    name_span: Span,
+}
+
+impl CheckedForeignByteRegionOperation {
+    pub(crate) fn new(
+        id: ForeignByteRegionOperationID,
+        module: ModuleID,
+        declaration_span: Span,
+        name_span: Span,
+    ) -> Self {
+        Self {
+            id,
+            module,
+            declaration_span,
+            name_span,
+        }
+    }
+
+    /// Returns the authenticated operation identity.
+    pub const fn id(self) -> ForeignByteRegionOperationID {
+        self.id
+    }
+
+    /// Returns the owning C environment module.
+    pub const fn module(self) -> ModuleID {
+        self.module
+    }
+
+    /// Returns the complete declaration source extent.
+    pub const fn declaration_span(self) -> Span {
+        self.declaration_span
+    }
+
+    /// Returns the declared operation-name extent.
+    pub const fn name_span(self) -> Span {
+        self.name_span
+    }
+}
+
 impl CheckedTargetCarrier {
     pub(crate) fn new(
         carrier: TargetCarrier,
@@ -434,11 +674,15 @@ impl CheckedTargetPointerConstructor {
 /// entries, while an activated C component contributes all three carriers,
 /// its pointer constructor, and its operation inventory or semantic checking
 /// fails. The same invariant applies independently to POSIX's carrier.
+/// Closed extension families, currently scalar conversions and byte regions,
+/// may be absent from a synthetic or earlier component, but cannot be partial.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckedTargetFacilityRegistry {
     carriers: [Option<CheckedTargetCarrier>; 4],
     pointer_constructor: Option<CheckedTargetPointerConstructor>,
     operations: [Option<CheckedTargetOperation>; 1],
+    byte_region_types: [Option<CheckedForeignByteRegionType>; 2],
+    byte_region_operations: [Option<CheckedForeignByteRegionOperation>; 2],
 }
 
 impl CheckedTargetFacilityRegistry {
@@ -447,6 +691,8 @@ impl CheckedTargetFacilityRegistry {
             carriers: [None; 4],
             pointer_constructor: None,
             operations: [None],
+            byte_region_types: [None; 2],
+            byte_region_operations: [None; 2],
         }
     }
 
@@ -481,10 +727,30 @@ impl CheckedTargetFacilityRegistry {
         );
     }
 
+    pub(crate) fn insert_byte_region_type(&mut self, entry: CheckedForeignByteRegionType) {
+        let slot = &mut self.byte_region_types[entry.id().kind().index()];
+        assert!(
+            slot.replace(entry).is_none(),
+            "one authenticated byte-region type is published once",
+        );
+    }
+
+    pub(crate) fn insert_byte_region_operation(
+        &mut self,
+        entry: CheckedForeignByteRegionOperation,
+    ) {
+        let slot = &mut self.byte_region_operations[entry.id().operation().index()];
+        assert!(
+            slot.replace(entry).is_none(),
+            "one authenticated byte-region operation is published once",
+        );
+    }
+
     /// Asserts the complete-or-absent invariant before program publication.
     pub(crate) fn assert_complete_for_activated_roles(
         &self,
         activated_roles: impl IntoIterator<Item = EnvironmentModuleRole>,
+        target_description: TargetDescription,
     ) {
         let activated_roles = activated_roles.into_iter().collect::<Vec<_>>();
         for carrier in TargetCarrier::ALL {
@@ -507,6 +773,39 @@ impl CheckedTargetFacilityRegistry {
                 "operation registry presence must exactly follow complete activated components",
             );
         }
+        let byte_regions_are_available = activated_roles.contains(&EnvironmentModuleRole::C)
+            && target_description
+                .c_abi()
+                .and_then(lace_target::CABI::byte_regions)
+                .is_some();
+        let region_types_are_complete = ForeignByteRegionKind::ALL
+            .into_iter()
+            .all(|kind| self.byte_region_type(kind).is_some());
+        let region_types_are_absent = ForeignByteRegionKind::ALL
+            .into_iter()
+            .all(|kind| self.byte_region_type(kind).is_none());
+        let region_operations_are_complete = ForeignByteRegionOperation::ALL
+            .into_iter()
+            .all(|operation| self.byte_region_operation(operation).is_some());
+        let region_operations_are_absent = ForeignByteRegionOperation::ALL
+            .into_iter()
+            .all(|operation| self.byte_region_operation(operation).is_none());
+        assert!(
+            region_types_are_complete || region_types_are_absent,
+            "a checked byte-region type family is complete or absent",
+        );
+        assert!(
+            region_operations_are_complete || region_operations_are_absent,
+            "a checked byte-region operation family is complete or absent",
+        );
+        assert_eq!(
+            region_types_are_complete, region_operations_are_complete,
+            "byte-region capabilities and construction operations publish together",
+        );
+        assert!(
+            !region_types_are_complete || byte_regions_are_available,
+            "a published byte-region family requires the audited target capability",
+        );
     }
 
     /// Iterates authenticated entries in deterministic carrier order.
@@ -532,6 +831,22 @@ impl CheckedTargetFacilityRegistry {
     /// Iterates authenticated operations in deterministic compiler order.
     pub fn operations(&self) -> impl Iterator<Item = &CheckedTargetOperation> {
         self.operations.iter().flatten()
+    }
+
+    /// Returns one authenticated byte-region capability type.
+    pub fn byte_region_type(
+        &self,
+        kind: ForeignByteRegionKind,
+    ) -> Option<&CheckedForeignByteRegionType> {
+        self.byte_region_types[kind.index()].as_ref()
+    }
+
+    /// Returns one authenticated byte-region construction operation.
+    pub fn byte_region_operation(
+        &self,
+        operation: ForeignByteRegionOperation,
+    ) -> Option<&CheckedForeignByteRegionOperation> {
+        self.byte_region_operations[operation.index()].as_ref()
     }
 
     /// Resolves a contextual target integer only from exact canonical type identity.
@@ -573,6 +888,126 @@ pub(crate) struct ValidatedTargetCarrierClaim<'syntax> {
     code_block_index: usize,
     declaration: &'syntax TargetFacilityDeclarationSyntax,
     type_declaration: &'syntax TargetFacilityTypeDeclarationSyntax,
+}
+
+/// A structurally exact byte-region type claim awaiting semantic binding.
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedForeignByteRegionTypeClaim<'syntax> {
+    kind: ForeignByteRegionKind,
+    module: ModuleID,
+    code_block_index: usize,
+    declaration: &'syntax TargetFacilityDeclarationSyntax,
+    type_declaration: &'syntax TargetFacilityTypeDeclarationSyntax,
+}
+
+impl<'syntax> ValidatedForeignByteRegionTypeClaim<'syntax> {
+    pub(crate) const fn kind(self) -> ForeignByteRegionKind {
+        self.kind
+    }
+
+    pub(crate) const fn module(self) -> ModuleID {
+        self.module
+    }
+
+    pub(crate) const fn code_block_index(self) -> usize {
+        self.code_block_index
+    }
+
+    pub(crate) const fn declaration(self) -> &'syntax TargetFacilityDeclarationSyntax {
+        self.declaration
+    }
+
+    pub(crate) const fn type_declaration(self) -> &'syntax TargetFacilityTypeDeclarationSyntax {
+        self.type_declaration
+    }
+
+    pub(crate) fn type_id(self, declaration: DeclRef) -> ForeignByteRegionTypeID {
+        ForeignByteRegionTypeID::new(self.kind, declaration)
+    }
+}
+
+/// A structurally plausible non-first-class region operation awaiting authentication.
+///
+/// This claim proves only the declaration shape that cannot depend on name
+/// resolution: the compiler-owned role, binder/parameter arity, parameter
+/// labels and modes, and the presence of every required annotation. The type
+/// expressions remain untrusted until imports and the exact Core vocabulary
+/// have been bound. Keeping that distinction in the type system prevents a
+/// copied `Array` or `Byte` spelling from acquiring component authority.
+#[derive(Clone, Copy)]
+pub(crate) struct StructurallyValidatedForeignByteRegionOperationClaim<'syntax> {
+    operation: ForeignByteRegionOperation,
+    module: ModuleID,
+    code_block_index: usize,
+    declaration: &'syntax TargetFacilityDeclarationSyntax,
+    function_declaration: &'syntax TargetFacilityFunctionDeclarationSyntax,
+}
+
+impl<'syntax> StructurallyValidatedForeignByteRegionOperationClaim<'syntax> {
+    pub(crate) const fn operation(self) -> ForeignByteRegionOperation {
+        self.operation
+    }
+
+    pub(crate) const fn module(self) -> ModuleID {
+        self.module
+    }
+
+    pub(crate) const fn code_block_index(self) -> usize {
+        self.code_block_index
+    }
+
+    pub(crate) const fn declaration(self) -> &'syntax TargetFacilityDeclarationSyntax {
+        self.declaration
+    }
+
+    pub(crate) const fn function_declaration(
+        self,
+    ) -> &'syntax TargetFacilityFunctionDeclarationSyntax {
+        self.function_declaration
+    }
+
+    /// Mints binding authority only after canonical signature authentication.
+    pub(crate) const fn authenticate(
+        self,
+    ) -> AuthenticatedForeignByteRegionOperationClaim<'syntax> {
+        AuthenticatedForeignByteRegionOperationClaim { validated: self }
+    }
+}
+
+/// Complete provenance and canonical-signature authority for one region operation.
+///
+/// Construction is private to this module. Semantic checking receives only a
+/// structurally validated claim and can obtain this wrapper after proving that
+/// its source, bounds, and result annotations denote the exact compiler-owned
+/// declarations. The declaration binder therefore cannot accidentally publish
+/// a role based on CST spelling alone.
+#[derive(Clone, Copy)]
+pub(crate) struct AuthenticatedForeignByteRegionOperationClaim<'syntax> {
+    validated: StructurallyValidatedForeignByteRegionOperationClaim<'syntax>,
+}
+
+impl<'syntax> AuthenticatedForeignByteRegionOperationClaim<'syntax> {
+    pub(crate) const fn module(self) -> ModuleID {
+        self.validated.module()
+    }
+
+    pub(crate) const fn code_block_index(self) -> usize {
+        self.validated.code_block_index()
+    }
+
+    pub(crate) const fn declaration(self) -> &'syntax TargetFacilityDeclarationSyntax {
+        self.validated.declaration()
+    }
+
+    pub(crate) const fn function_declaration(
+        self,
+    ) -> &'syntax TargetFacilityFunctionDeclarationSyntax {
+        self.validated.function_declaration()
+    }
+
+    pub(crate) fn operation_id(self, declaration: DeclRef) -> ForeignByteRegionOperationID {
+        ForeignByteRegionOperationID::new(self.validated.operation(), declaration)
+    }
 }
 
 impl<'syntax> ValidatedTargetCarrierClaim<'syntax> {
@@ -908,6 +1343,8 @@ pub(crate) enum StructurallyValidatedTargetFacilityClaim<'syntax> {
     PointerConstructor(StructurallyValidatedTargetPointerConstructorClaim<'syntax>),
     Operation(StructurallyValidatedTargetOperationClaim<'syntax>),
     ScalarBoundary(StructurallyValidatedTargetScalarBoundaryClaim<'syntax>),
+    ByteRegionType(ValidatedForeignByteRegionTypeClaim<'syntax>),
+    ByteRegionOperation(StructurallyValidatedForeignByteRegionOperationClaim<'syntax>),
 }
 
 /// One authenticated target-type claim admitted to provisional binding.
@@ -919,6 +1356,7 @@ pub(crate) enum StructurallyValidatedTargetFacilityClaim<'syntax> {
 pub(crate) enum AuthenticatedTargetTypeClaim<'syntax> {
     Carrier(ValidatedTargetCarrierClaim<'syntax>),
     PointerConstructor(AuthenticatedTargetPointerConstructorClaim<'syntax>),
+    ByteRegion(ValidatedForeignByteRegionTypeClaim<'syntax>),
 }
 
 /// Closed roles participating in the current component transaction.
@@ -928,10 +1366,18 @@ enum TargetFacilityRole {
     CPointer,
     Operation(TargetOperation),
     ScalarBoundary(ScalarBoundaryOperation),
+    ByteRegionType(ForeignByteRegionKind),
+    ByteRegionOperation(ForeignByteRegionOperation),
 }
 
 impl TargetFacilityRole {
-    const ALL: [Self; 6] = [
+    /// Roles every activated component must provide in all language epochs.
+    ///
+    /// Optional extension families are intentionally absent and validate their
+    /// own complete-or-absent contract below. This lets focused compiler tests
+    /// and older component revisions omit a family without allowing a partial
+    /// family to publish ambiguous authority.
+    const REQUIRED: [Self; 6] = [
         Self::Carrier(TargetCarrier::CInt),
         Self::Carrier(TargetCarrier::CSize),
         Self::Carrier(TargetCarrier::CRawPointer),
@@ -953,6 +1399,10 @@ impl TargetFacilityRole {
                         .find_map(|role| ScalarBoundaryOperation::for_role(role, name))
                         .map(Self::ScalarBoundary)
                 })
+                .or_else(|| ForeignByteRegionKind::for_role_name(name).map(Self::ByteRegionType))
+                .or_else(|| {
+                    ForeignByteRegionOperation::for_role_name(name).map(Self::ByteRegionOperation)
+                })
         }
     }
 
@@ -962,6 +1412,7 @@ impl TargetFacilityRole {
             Self::CPointer => EnvironmentModuleRole::C,
             Self::Operation(operation) => operation.environment_module_role(),
             Self::ScalarBoundary(operation) => operation.environment_module_role(),
+            Self::ByteRegionType(_) | Self::ByteRegionOperation(_) => EnvironmentModuleRole::C,
         }
     }
 
@@ -971,6 +1422,8 @@ impl TargetFacilityRole {
             Self::CPointer => "c_pointer",
             Self::Operation(operation) => operation.role_name(),
             Self::ScalarBoundary(operation) => operation.role_name(),
+            Self::ByteRegionType(kind) => kind.role_name(),
+            Self::ByteRegionOperation(operation) => operation.role_name(),
         }
     }
 }
@@ -1044,6 +1497,10 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
                         TargetFacilityRole::CPointer => "target-pointer",
                         TargetFacilityRole::Operation(_) => "target-operation",
                         TargetFacilityRole::ScalarBoundary(_) => "scalar-boundary operation",
+                        TargetFacilityRole::ByteRegionType(_) => "foreign byte-region type",
+                        TargetFacilityRole::ByteRegionOperation(_) => {
+                            "foreign byte-region operation"
+                        }
                     };
                     diagnostics.push(Diagnostic::new(
                         Severity::Error,
@@ -1156,6 +1613,134 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
                             function_declaration,
                         },
                     ));
+                    continue;
+                }
+
+                if let TargetFacilityRole::ByteRegionType(kind) = facility {
+                    let TargetFacilityDeclarationKindSyntax::Type(type_declaration) =
+                        declaration.kind()
+                    else {
+                        diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "foreign byte-region role `{}` requires a type declaration",
+                                kind.role_name(),
+                            ),
+                            Label::new(
+                                declaration.kind().span(),
+                                format!(
+                                    "declare this role with `type {};`",
+                                    kind.declaration_name()
+                                ),
+                            ),
+                        ));
+                        continue;
+                    };
+                    if type_declaration.name().text() != kind.declaration_name()
+                        || type_declaration.generic_parameters().is_some()
+                    {
+                        diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "foreign byte-region role `{}` requires exact nongeneric type `{}`",
+                                kind.role_name(),
+                                kind.declaration_name(),
+                            ),
+                            Label::new(
+                                type_declaration.span(),
+                                "this capability declaration does not match its compiler contract",
+                            ),
+                        ));
+                        continue;
+                    }
+                    if let Some(first_span) = first_claim_span {
+                        diagnostics.push(
+                            Diagnostic::new(
+                                Severity::Error,
+                                format!(
+                                    "duplicate foreign byte-region role `{}`",
+                                    kind.role_name()
+                                ),
+                                Label::new(declaration.span(), "this role was already claimed"),
+                            )
+                            .with_secondary_label(Label::new(
+                                first_span,
+                                "the first claim is here",
+                            )),
+                        );
+                        continue;
+                    }
+                    claims.push(StructurallyValidatedTargetFacilityClaim::ByteRegionType(
+                        ValidatedForeignByteRegionTypeClaim {
+                            kind,
+                            module,
+                            code_block_index: chunk.code_block_index(),
+                            declaration,
+                            type_declaration,
+                        },
+                    ));
+                    continue;
+                }
+
+                if let TargetFacilityRole::ByteRegionOperation(operation) = facility {
+                    let TargetFacilityDeclarationKindSyntax::Function(function_declaration) =
+                        declaration.kind()
+                    else {
+                        diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "foreign byte-region role `{}` requires a function declaration",
+                                operation.role_name(),
+                            ),
+                            Label::new(
+                                declaration.kind().span(),
+                                "declare the exact compiler-owned region-construction signature",
+                            ),
+                        ));
+                        continue;
+                    };
+                    if !byte_region_operation_structure_is_exact(operation, function_declaration) {
+                        diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "foreign byte-region operation `{}` has the wrong signature",
+                                operation.declaration_name(),
+                            ),
+                            Label::new(
+                                function_declaration.span(),
+                                "this declaration must use the compiler-defined Array byte-region signature",
+                            ),
+                        ));
+                        continue;
+                    }
+                    if let Some(first_span) = first_claim_span {
+                        diagnostics.push(
+                            Diagnostic::new(
+                                Severity::Error,
+                                format!(
+                                    "duplicate foreign byte-region role `{}`",
+                                    operation.role_name()
+                                ),
+                                Label::new(declaration.span(), "this role was already claimed"),
+                            )
+                            .with_secondary_label(Label::new(
+                                first_span,
+                                "the first claim is here",
+                            )),
+                        );
+                        continue;
+                    }
+                    claims.push(
+                        StructurallyValidatedTargetFacilityClaim::ByteRegionOperation(
+                            StructurallyValidatedForeignByteRegionOperationClaim {
+                                operation,
+                                module,
+                                code_block_index: chunk.code_block_index(),
+                                declaration,
+                                function_declaration,
+                            },
+                        ),
+                    );
                     continue;
                 }
 
@@ -1425,7 +2010,7 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
             .chunks()
             .first()
             .map(|chunk| chunk.module().span());
-        for required in TargetFacilityRole::ALL
+        for required in TargetFacilityRole::REQUIRED
             .into_iter()
             .filter(|facility| facility.environment_module_role() == role)
         {
@@ -1460,6 +2045,12 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
                     ),
                     TargetFacilityRole::ScalarBoundary(_) => {
                         unreachable!("scalar completeness is checked as its own optional family")
+                    },
+                    TargetFacilityRole::ByteRegionType(_)
+                    | TargetFacilityRole::ByteRegionOperation(_) => {
+                        unreachable!(
+                            "byte-region completeness is checked as its own optional family"
+                        )
                     }
                 };
                 diagnostics.push(Diagnostic::new(
@@ -1500,6 +2091,69 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
                 }
             }
         }
+
+        let byte_region_family_is_demanded = role == EnvironmentModuleRole::C
+            && seen.keys().any(|facility| {
+                matches!(
+                    facility,
+                    TargetFacilityRole::ByteRegionType(_)
+                        | TargetFacilityRole::ByteRegionOperation(_)
+                )
+            });
+        if byte_region_family_is_demanded {
+            let required_roles = ForeignByteRegionKind::ALL
+                .into_iter()
+                .map(TargetFacilityRole::ByteRegionType)
+                .chain(
+                    ForeignByteRegionOperation::ALL
+                        .into_iter()
+                        .map(TargetFacilityRole::ByteRegionOperation),
+                );
+            for required in required_roles {
+                if seen.contains_key(&required) {
+                    continue;
+                }
+                let (message, label) = match required {
+                    TargetFacilityRole::ByteRegionType(kind) => (
+                        format!(
+                            "compiler C component is missing foreign byte-region role `{}`",
+                            kind.role_name(),
+                        ),
+                        format!(
+                            "this component must declare `target({}) type {};`",
+                            kind.role_name(),
+                            kind.declaration_name(),
+                        ),
+                    ),
+                    TargetFacilityRole::ByteRegionOperation(operation) => (
+                        format!(
+                            "compiler C component is missing foreign byte-region operation `{}`",
+                            operation.role_name(),
+                        ),
+                        format!(
+                            "this component must declare the authenticated `{}` Array operation",
+                            operation.declaration_name(),
+                        ),
+                    ),
+                    TargetFacilityRole::Carrier(_)
+                    | TargetFacilityRole::CPointer
+                    | TargetFacilityRole::Operation(_)
+                    | TargetFacilityRole::ScalarBoundary(_) => {
+                        unreachable!("the byte-region family enumerates only byte-region roles")
+                    }
+                };
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    message,
+                    Label::new(
+                        component_span.expect(
+                            "an activated target component retains a source diagnostic span",
+                        ),
+                        label,
+                    ),
+                ));
+            }
+        }
     }
 
     if diagnostics.is_empty() {
@@ -1507,6 +2161,71 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
     } else {
         Err(diagnostics)
     }
+}
+
+/// Recognizes the source structure shared by authenticated region operations.
+///
+/// Type-expression spellings are deliberately absent from this phase. Imports,
+/// aliases, and same-named declarations have not been resolved yet, so a CST
+/// comparison here could not prove that `Core.Array`, `Core.Byte`, or a region
+/// result denotes the compiler-owned declaration. The later semantic gate
+/// consumes this claim and performs those exact identity checks.
+fn byte_region_operation_structure_is_exact(
+    operation: ForeignByteRegionOperation,
+    declaration: &TargetFacilityFunctionDeclarationSyntax,
+) -> bool {
+    let signature = declaration.signature();
+    if signature.name().text() != operation.declaration_name() {
+        return false;
+    }
+    let Some(generic_parameters) = signature.generic_parameters() else {
+        return false;
+    };
+    let [count_parameter] = generic_parameters.parameters() else {
+        return false;
+    };
+    if count_parameter.name().text() != "N" || count_parameter.annotation().is_none() {
+        return false;
+    }
+
+    let [source, start, count] = signature.parameters().parameters() else {
+        return false;
+    };
+    let source_mode_is_exact = match operation {
+        ForeignByteRegionOperation::ReadOnlyArray => source.passing_mode().is_none(),
+        ForeignByteRegionOperation::MutableArray => source
+            .passing_mode()
+            .is_some_and(|mode| mode.keyword().text() == "inout"),
+    };
+    let source_names_are_exact = match operation {
+        ForeignByteRegionOperation::ReadOnlyArray => {
+            source
+                .external_label()
+                .is_some_and(|label| label.text() == "from")
+                && source.internal_name().text() == "source"
+        }
+        ForeignByteRegionOperation::MutableArray => {
+            source
+                .external_label()
+                .is_some_and(|label| label.text() == "into")
+                && source.internal_name().text() == "destination"
+        }
+    };
+    source_mode_is_exact
+        && source_names_are_exact
+        && source.type_expression().is_some()
+        && start
+            .external_label()
+            .is_some_and(|label| label.text() == "starting_at")
+        && start.internal_name().text() == "start"
+        && start.passing_mode().is_none()
+        && start.type_expression().is_some()
+        && count
+            .external_label()
+            .is_some_and(|label| label.text() == "count")
+        && count.internal_name().text() == "selected_count"
+        && count.passing_mode().is_none()
+        && count.type_expression().is_some()
 }
 
 fn module_role_name(role: EnvironmentModuleRole) -> &'static str {

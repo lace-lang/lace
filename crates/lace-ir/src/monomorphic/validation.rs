@@ -41,18 +41,18 @@ fn assert_contains_span(outer: lace_source::Span, inner: lace_source::Span, mess
 
 /// Common logical-type view used to validate both bodyless callable kinds.
 trait ExternalParameter {
-    fn type_(&self) -> MonomorphicLIRType;
+    fn value_type(&self) -> Option<MonomorphicLIRType>;
 }
 
 impl ExternalParameter for super::MonomorphicLIRForeignFunctionSignatureParameter {
-    fn type_(&self) -> MonomorphicLIRType {
-        self.type_
+    fn value_type(&self) -> Option<MonomorphicLIRType> {
+        self.type_.value_type()
     }
 }
 
 impl ExternalParameter for super::MonomorphicLIRCompilerOperationParameter {
-    fn type_(&self) -> MonomorphicLIRType {
-        self.type_
+    fn value_type(&self) -> Option<MonomorphicLIRType> {
+        Some(self.type_)
     }
 }
 
@@ -379,7 +379,9 @@ impl MonomorphicLIRProgram {
                 assert_eq!(parameter.logical_ordinal, ordinal);
                 assert_eq!(parameter.external_label, signature.external_label);
                 assert_eq!(parameter.type_, signature.type_);
-                self.assert_type_belongs(parameter.type_);
+                if let Some(type_) = parameter.type_.value_type() {
+                    self.assert_type_belongs(type_);
+                }
             }
             self.assert_type_belongs(foreign.signature.result_type);
             self.assert_foreign_abi_lowering(foreign);
@@ -568,29 +570,57 @@ impl MonomorphicLIRProgram {
     }
 
     fn assert_foreign_abi_lowering(&self, foreign: &super::MonomorphicLIRForeignFunction) {
-        let expected_parameters = foreign
-            .signature
-            .parameters
-            .iter()
-            .enumerate()
-            .filter_map(|(ordinal, parameter)| {
-                self.foreign_abi_value_type(parameter.type_)
-                    .map(|abi_type| (ordinal, abi_type))
-            })
-            .collect::<Vec<_>>();
+        let mut expected_parameters = Vec::new();
+        for (ordinal, parameter) in foreign.signature.parameters.iter().enumerate() {
+            match parameter.type_ {
+                super::MonomorphicLIRForeignParameterType::Value(type_) => {
+                    if let Some(abi_type) = self.foreign_abi_value_type(type_) {
+                        expected_parameters.push((
+                            ordinal,
+                            crate::LIRForeignABIParameterProjection::Direct,
+                            abi_type,
+                        ));
+                    }
+                }
+                super::MonomorphicLIRForeignParameterType::ByteRegion(_) => {
+                    let c_abi = self
+                        .target_description
+                        .c_abi()
+                        .expect("a sealed region-bearing signature retains C ABI evidence");
+                    assert!(
+                        c_abi.byte_regions().is_some(),
+                        "a sealed region-bearing signature retains byte-region evidence",
+                    );
+                    expected_parameters.push((
+                        ordinal,
+                        crate::LIRForeignABIParameterProjection::ByteRegionAddress,
+                        LIRForeignABIValueType::Pointer(c_abi.pointer()),
+                    ));
+                    expected_parameters.push((
+                        ordinal,
+                        crate::LIRForeignABIParameterProjection::ByteRegionCount,
+                        LIRForeignABIValueType::Integer(c_abi.size()),
+                    ));
+                }
+            }
+        }
         assert_eq!(
             foreign.abi_lowering_signature.parameters().len(),
             expected_parameters.len()
         );
-        for (slot, (ordinal, abi_type)) in foreign
+        for (slot, (ordinal, projection, abi_type)) in foreign
             .abi_lowering_signature
             .parameters()
             .iter()
             .zip(expected_parameters)
         {
             assert_eq!(
-                (slot.logical_parameter_ordinal(), slot.abi_type()),
-                (ordinal, abi_type),
+                (
+                    slot.logical_parameter_ordinal(),
+                    slot.projection(),
+                    slot.abi_type(),
+                ),
+                (ordinal, projection, abi_type),
                 "a foreign ABI slot maps to the exact materialized logical parameter ordinal"
             );
         }
@@ -707,7 +737,9 @@ impl MonomorphicLIRProgram {
 
         for foreign in &self.foreign_functions {
             for parameter in &foreign.signature.parameters {
-                visit_contained_type(self, parameter.type_, &mut enum_states, &mut struct_states);
+                if let Some(type_) = parameter.type_.value_type() {
+                    visit_contained_type(self, type_, &mut enum_states, &mut struct_states);
+                }
             }
             visit_contained_type(
                 self,
@@ -919,6 +951,7 @@ impl<'program> FunctionValidator<'program> {
         self.validate_reachability();
         self.calculate_dominance();
         self.validate_operations_and_uses();
+        self.validate_foreign_byte_region_evidence_consumption();
         self.validate_outcome_contract();
     }
 
@@ -1491,6 +1524,49 @@ impl<'program> FunctionValidator<'program> {
                     MonomorphicLIRArrayBoundsEvidence::RuntimeGuardRequired => {}
                 }
             }
+            MonomorphicLIRInstructionKind::CheckForeignByteRegionBounds {
+                array,
+                source,
+                start,
+                count,
+                bounds_evidence,
+            } => {
+                let array_type = self
+                    .program
+                    .array_type(*array)
+                    .expect("a region check Array belongs to its sealed program");
+                assert_eq!(
+                    array_type.element(),
+                    MonomorphicLIRType::Byte,
+                    "foreign byte regions contain exactly Core.Byte",
+                );
+                assert_eq!(
+                    self.require_available_value(*source, use_location),
+                    MonomorphicLIRType::Array(*array),
+                    "a foreign region check consumes its exact source Array",
+                );
+                for operand in [*start, *count] {
+                    assert_eq!(
+                        self.require_available_value(operand, use_location),
+                        MonomorphicLIRType::Int,
+                        "foreign region bounds use canonical Lace Int",
+                    );
+                }
+                assert_eq!(instruction.result_type, MonomorphicLIRType::Unit);
+                match bounds_evidence {
+                    super::MonomorphicLIRForeignByteRegionBoundsEvidence::KnownInBounds {
+                        start,
+                        count,
+                    } => assert!(
+                        *start >= 0
+                            && *count >= 0
+                            && *start <= array_type.count()
+                            && *count <= array_type.count() - *start,
+                        "known foreign region bounds lie within their closed Array",
+                    ),
+                    super::MonomorphicLIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {}
+                }
+            }
             MonomorphicLIRInstructionKind::SelectArrayElement {
                 array,
                 base,
@@ -1713,6 +1789,101 @@ impl<'program> FunctionValidator<'program> {
                     "a sealed update result preserves its base's exact nominal type"
                 );
             }
+            MonomorphicLIRInstructionKind::ForeignCall {
+                callable,
+                arguments,
+                authorization,
+            } => {
+                assert!(
+                    arguments.iter().any(|argument| matches!(
+                        argument,
+                        super::MonomorphicLIRForeignCallArgument::ByteRegion(_)
+                    )),
+                    "the dedicated ForeignCall form contains at least one region",
+                );
+                let MonomorphicLIRCallable::ForeignFunction(target) = callable else {
+                    panic!("ForeignCall targets one exact foreign declaration")
+                };
+                let target = self
+                    .program
+                    .foreign_function(*target)
+                    .expect("a ForeignCall target belongs to its sealed program");
+                assert_eq!(arguments.len(), target.signature.parameters.len());
+                assert_eq!(
+                    authorization.is_explicit(),
+                    target.signature.effects.requires_unsafe_authorization(),
+                );
+                let mut mutable_arrays = Vec::new();
+                for (argument, parameter) in arguments.iter().zip(&target.signature.parameters) {
+                    match (argument, parameter.type_) {
+                        (
+                            super::MonomorphicLIRForeignCallArgument::Value(value),
+                            super::MonomorphicLIRForeignParameterType::Value(expected),
+                        ) => {
+                            assert_eq!(self.require_available_value(*value, use_location), expected,)
+                        }
+                        (
+                            super::MonomorphicLIRForeignCallArgument::ByteRegion(region),
+                            super::MonomorphicLIRForeignParameterType::ByteRegion(kind),
+                        ) => {
+                            assert_eq!(region.kind(), kind);
+                            assert_eq!(
+                                self.require_available_value(region.source(), use_location),
+                                MonomorphicLIRType::Array(region.array()),
+                            );
+                            for bound in [region.start(), region.count()] {
+                                assert_eq!(
+                                    self.require_available_value(bound, use_location),
+                                    MonomorphicLIRType::Int,
+                                );
+                            }
+                            assert_eq!(
+                                self.require_available_value(region.bounds_check(), use_location,),
+                                MonomorphicLIRType::Unit,
+                            );
+                            let check = self
+                                .defining_instruction(region.bounds_check())
+                                .expect("a region operand retains one defining bounds check");
+                            let MonomorphicLIRInstructionKind::CheckForeignByteRegionBounds {
+                                array,
+                                source,
+                                start,
+                                count,
+                                ..
+                            } = check.kind()
+                            else {
+                                panic!("a region evidence value is defined by its bounds check")
+                            };
+                            assert_eq!(
+                                (*array, *source, *start, *count),
+                                (
+                                    region.array(),
+                                    region.source(),
+                                    region.start(),
+                                    region.count(),
+                                ),
+                                "a region operand consumes its exact dominating bounds proof",
+                            );
+                            if kind.is_mutable() {
+                                mutable_arrays.push(region.array());
+                            }
+                        }
+                        _ => panic!("ForeignCall operands match logical parameter categories"),
+                    }
+                }
+                let MonomorphicLIRType::Tuple(outcome) = instruction.result_type else {
+                    panic!("ForeignCall produces one hidden outcome tuple")
+                };
+                let outcome = self
+                    .program
+                    .tuple_type(outcome)
+                    .expect("ForeignCall outcome belongs to its sealed program");
+                assert_eq!(outcome.elements().len(), mutable_arrays.len() + 1);
+                assert_eq!(outcome.elements()[0], target.signature.result_type);
+                for (element, array) in outcome.elements().iter().skip(1).zip(mutable_arrays) {
+                    assert_eq!(*element, MonomorphicLIRType::Array(array));
+                }
+            }
             MonomorphicLIRInstructionKind::Call {
                 callable: MonomorphicLIRCallable::Function(target),
                 arguments,
@@ -1832,6 +2003,63 @@ impl<'program> FunctionValidator<'program> {
         }
     }
 
+    /// Proves that region-check results are linear authorization evidence.
+    ///
+    /// A bounds check is deliberately not a reusable Unit computation. Each
+    /// result authorizes exactly one direct foreign-region operand, and every
+    /// such operand must consume a distinct result. This graph-wide check
+    /// complements the per-call same-source check above: together they prevent
+    /// a malformed sealed program from duplicating, dropping, or retargeting
+    /// the evidence which stands between a native call and unchecked memory.
+    fn validate_foreign_byte_region_evidence_consumption(&self) {
+        let checks = self
+            .function
+            .blocks()
+            .iter()
+            .flat_map(MonomorphicLIRBlock::instructions)
+            .filter_map(|instruction| {
+                matches!(
+                    instruction.kind(),
+                    MonomorphicLIRInstructionKind::CheckForeignByteRegionBounds { .. }
+                )
+                .then_some(instruction.result())
+            })
+            .collect::<Vec<_>>();
+        let consumers = self
+            .function
+            .blocks()
+            .iter()
+            .flat_map(MonomorphicLIRBlock::instructions)
+            .flat_map(|instruction| match instruction.kind() {
+                MonomorphicLIRInstructionKind::ForeignCall { arguments, .. } => arguments
+                    .iter()
+                    .filter_map(|argument| match argument {
+                        super::MonomorphicLIRForeignCallArgument::Value(_) => None,
+                        super::MonomorphicLIRForeignCallArgument::ByteRegion(region) => {
+                            Some(region.bounds_check())
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        for check in &checks {
+            assert_eq!(
+                consumers
+                    .iter()
+                    .filter(|consumer| *consumer == check)
+                    .count(),
+                1,
+                "one region bounds check authorizes exactly one direct region operand",
+            );
+        }
+        assert_eq!(
+            checks.len(),
+            consumers.len(),
+            "every direct region operand consumes one unique bounds check",
+        );
+    }
+
     fn validate_external_call<P: ExternalParameter>(
         &self,
         signature: ExternalCallSignature<'_, P>,
@@ -1850,7 +2078,9 @@ impl<'program> FunctionValidator<'program> {
         for (argument, parameter) in call.arguments.iter().zip(signature.parameters) {
             assert_eq!(
                 self.require_available_value(*argument, call.use_location),
-                parameter.type_(),
+                parameter.value_type().expect(
+                    "ordinary external Call cannot target a region-bearing foreign signature",
+                ),
                 "a sealed external-call operand has its logical parameter type"
             );
         }
@@ -2129,6 +2359,8 @@ mod cfg_contract;
 mod enum_contract;
 #[cfg(test)]
 mod external_callable_contract;
+#[cfg(test)]
+mod foreign_byte_region_contract;
 #[cfg(test)]
 mod struct_contract;
 #[cfg(test)]

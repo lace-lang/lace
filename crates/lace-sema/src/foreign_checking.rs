@@ -319,6 +319,45 @@ impl<'syntax> SemanticChecker<'syntax> {
         if self.diagnostics.len() != diagnostic_count || signature.contains_error() {
             return None;
         }
+        let mut direct_region_types_are_exact = true;
+        for (source, logical) in signature_syntax
+            .parameters()
+            .parameters()
+            .iter()
+            .zip(signature.parameters())
+        {
+            let Some(kind) = self.types.foreign_byte_region_kind(logical.checked_type()) else {
+                continue;
+            };
+            let type_expression = source
+                .type_expression()
+                .expect("foreign parameters require explicit types");
+            let expected = self
+                .target_facilities
+                .byte_region_type(kind)
+                .expect("an activated C component publishes every region type")
+                .id()
+                .declaration();
+            if self.direct_type_declaration(type_expression, indexed.declaration_scope)
+                != Some(expected)
+            {
+                direct_region_types_are_exact = false;
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "foreign byte-region parameter must name `{}` directly",
+                        kind.qualified_name(),
+                    ),
+                    Label::new(
+                        type_expression.span(),
+                        "aliases and reconstructed type expressions cannot grant capability authority",
+                    ),
+                ));
+            }
+        }
+        if !direct_region_types_are_exact {
+            return None;
+        }
 
         let parameters = signature_syntax
             .parameters()
@@ -391,6 +430,44 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 None
             }
+        }
+    }
+
+    /// Resolves a type annotation's declaration without following aliases.
+    ///
+    /// Ordinary type resolution canonicalizes aliases, which is desirable for
+    /// nearly every Lace type. A byte-region annotation is instead a
+    /// capability claim: only the exact compiler-authenticated declaration may
+    /// authorize foreign transport. This deliberately shallow lookup accepts
+    /// either an unqualified binding or one direct member of an already visible
+    /// module namespace and returns the declaration selected before any alias
+    /// expansion.
+    fn direct_type_declaration(
+        &self,
+        expression: &ExpressionSyntax,
+        starting_scope: ScopeID,
+    ) -> Option<DeclRef> {
+        match expression.unparenthesized() {
+            ExpressionSyntax::Identifier(identifier) => {
+                match self
+                    .declarations
+                    .lookup(starting_scope, identifier.name().text())
+                {
+                    NameLookup::Unique(candidate) => Some(candidate.declaration()),
+                    NameLookup::NotFound | NameLookup::Overloaded(_) => None,
+                }
+            }
+            ExpressionSyntax::MemberAccess(member) => {
+                let ExpressionSyntax::Identifier(base) = member.base().unparenthesized() else {
+                    return None;
+                };
+                let module = self.visible_module_namespace(starting_scope, base.name().text())?;
+                match self.lookup_direct_module_member(module, member.member().text()) {
+                    NameLookup::Unique(candidate) => Some(candidate.declaration()),
+                    NameLookup::NotFound | NameLookup::Overloaded(_) => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -577,7 +654,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetCarrier(_)
-            | DeclContentKind::TargetPointerConstructor(_) => None,
+            | DeclContentKind::TargetPointerConstructor(_)
+            | DeclContentKind::ForeignByteRegionType(_)
+            | DeclContentKind::ForeignByteRegionOperation(_) => None,
         }
     }
 

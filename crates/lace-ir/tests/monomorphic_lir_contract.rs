@@ -77,6 +77,16 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                     MonomorphicLIRInstructionKind::CheckArrayIndex { index, .. } => {
                         assert_eq!(index.function(), function.id());
                     }
+                    MonomorphicLIRInstructionKind::CheckForeignByteRegionBounds {
+                        source,
+                        start,
+                        count,
+                        ..
+                    } => {
+                        assert_eq!(source.function(), function.id());
+                        assert_eq!(start.function(), function.id());
+                        assert_eq!(count.function(), function.id());
+                    }
                     MonomorphicLIRInstructionKind::SelectArrayElement {
                         base,
                         checked_index,
@@ -123,6 +133,30 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                         assert!(arguments
                             .iter()
                             .all(|argument| argument.function() == function.id()));
+                    }
+                    MonomorphicLIRInstructionKind::ForeignCall {
+                        callable,
+                        arguments,
+                        ..
+                    } => {
+                        assert_callable_is_closed(&program, *callable);
+                        for argument in arguments {
+                            match argument {
+                                lace_ir::MonomorphicLIRForeignCallArgument::Value(value) => {
+                                    assert_eq!(value.function(), function.id());
+                                }
+                                lace_ir::MonomorphicLIRForeignCallArgument::ByteRegion(region) => {
+                                    for value in [
+                                        region.source(),
+                                        region.start(),
+                                        region.count(),
+                                        region.bounds_check(),
+                                    ] {
+                                        assert_eq!(value.function(), function.id());
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

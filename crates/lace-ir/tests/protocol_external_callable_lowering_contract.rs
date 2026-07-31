@@ -71,7 +71,10 @@ fn a_foreign_requirement_target_resolves_its_exact_logical_and_linkage_inventory
     };
     assert_builtin_type(
         &lowered,
-        logical_parameter.type_(),
+        logical_parameter
+            .type_()
+            .value_type()
+            .expect("the witness fixture has an ordinary Unit parameter"),
         GenericLIRBuiltinType::Unit,
     );
     assert_builtin_type(

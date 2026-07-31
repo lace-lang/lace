@@ -141,6 +141,20 @@ impl<'ctx> LLVMBackendTarget<'ctx> {
         self.integer_type_for_lace_layout(self.lace_int_layout())
     }
 
+    /// Returns the selected C `size_t` carrier for byte-region extents.
+    ///
+    /// This is an ABI adapter fact, not a second spelling for Lace `Int`.
+    /// Region checking keeps source bounds in the language integer type and
+    /// converts only the already-proven nonnegative count at the call edge.
+    pub(super) fn c_size_type(&self) -> IntType<'ctx> {
+        self.integer_type_for_abi_layout(
+            self.description
+                .c_abi()
+                .expect("sealed byte-region calls have selected C ABI evidence")
+                .size(),
+        )
+    }
+
     /// Returns the exact-width LLVM integer for one logical target carrier.
     ///
     /// The width and alignment checks make the compiler-neutral ABI evidence

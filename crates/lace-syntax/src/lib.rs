@@ -1333,7 +1333,7 @@ impl TargetFacilityFunctionDeclarationSyntax {
         self.span
     }
 
-    /// Returns the complete nongeneric target-operation signature.
+    /// Returns the complete target-operation signature.
     ///
     pub fn signature(&self) -> &TargetFacilityFunctionSignatureSyntax {
         &self.signature
@@ -1348,8 +1348,8 @@ impl TargetFacilityFunctionDeclarationSyntax {
 
 /// The required signature of a compiler-bound target operation.
 ///
-/// Target operations in the initial ABI model are nongeneric and always write
-/// a result clause. Parameter and result terms use ordinary expression CST so
+/// A target operation may carry a generic binder when its authenticated role
+/// defines one. Parameter and result terms use ordinary expression CST so
 /// target-facility syntax does not invent a second type-expression language.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1357,6 +1357,7 @@ pub struct TargetFacilityFunctionSignatureSyntax {
     span: Span,
     func_token: SyntaxToken,
     name: SyntaxToken,
+    generic_parameters: Option<GenericParameterClauseSyntax>,
     parameters: ParameterListSyntax,
     return_type: ReturnTypeClauseSyntax,
 }
@@ -1378,6 +1379,12 @@ impl TargetFacilityFunctionSignatureSyntax {
     ///
     pub fn name(&self) -> &SyntaxToken {
         &self.name
+    }
+
+    /// Returns the written generic binder, when the authenticated role has one.
+    ///
+    pub fn generic_parameters(&self) -> Option<&GenericParameterClauseSyntax> {
+        self.generic_parameters.as_ref()
     }
 
     /// Returns the source-exact parameter list.
@@ -6066,13 +6073,18 @@ impl<'code> Parser<'code> {
         })
     }
 
-    /// Parses the closed `func name(parameters) -> Result;` target-operation form.
+    /// Parses the closed `func name<...>(parameters) -> Result;` target-operation form.
     fn parse_target_facility_function_declaration(
         &mut self,
     ) -> Result<TargetFacilityFunctionDeclarationSyntax, ParseError> {
         let func_token =
             self.expect_contextual_identifier("func", "the contextual `func` declaration kind")?;
         let name = self.expect_user_defined_name("target-operation name")?;
+        let generic_parameters = if self.current_token_starts_with_opening_angle() {
+            Some(self.parse_generic_parameter_clause()?)
+        } else {
+            None
+        };
         let parameters = self.parse_parameter_list()?;
         let return_type = self.parse_return_type_clause()?;
         let signature_span = span_between(func_token.span(), return_type.span());
@@ -6080,6 +6092,7 @@ impl<'code> Parser<'code> {
             span: signature_span,
             func_token,
             name,
+            generic_parameters,
             parameters,
             return_type,
         };

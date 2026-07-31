@@ -247,6 +247,21 @@ pub enum ForeignABIResult {
     Direct(ForeignABIValueType),
 }
 
+/// Physical projection contributed by one logical foreign parameter.
+///
+/// Ordinary values contribute one direct slot. A byte-region capability
+/// remains one logical parameter while expanding to adjacent address and
+/// length slots only at this ABI boundary.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ForeignABIParameterProjection {
+    /// The complete ordinary logical value.
+    Direct,
+    /// The call-scoped address of the selected byte extent.
+    ByteRegionAddress,
+    /// The selected extent measured in bytes as target `C.Size`.
+    ByteRegionCount,
+}
+
 /// One materialized ABI parameter and its logical source position.
 ///
 /// Ordinals are intentionally retained even when earlier `Unit` parameters
@@ -255,6 +270,7 @@ pub enum ForeignABIResult {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ForeignABIParameterSlot {
     logical_parameter_ordinal: usize,
+    projection: ForeignABIParameterProjection,
     abi_type: ForeignABIValueType,
 }
 
@@ -262,6 +278,27 @@ impl ForeignABIParameterSlot {
     pub(crate) fn new(logical_parameter_ordinal: usize, abi_type: ForeignABIValueType) -> Self {
         Self {
             logical_parameter_ordinal,
+            projection: ForeignABIParameterProjection::Direct,
+            abi_type,
+        }
+    }
+
+    pub(crate) fn byte_region(
+        logical_parameter_ordinal: usize,
+        projection: ForeignABIParameterProjection,
+        abi_type: ForeignABIValueType,
+    ) -> Self {
+        assert!(
+            matches!(
+                projection,
+                ForeignABIParameterProjection::ByteRegionAddress
+                    | ForeignABIParameterProjection::ByteRegionCount
+            ),
+            "region slot construction requires one region projection",
+        );
+        Self {
+            logical_parameter_ordinal,
+            projection,
             abi_type,
         }
     }
@@ -269,6 +306,11 @@ impl ForeignABIParameterSlot {
     /// Returns the corresponding parameter position in the logical signature.
     pub fn logical_parameter_ordinal(self) -> usize {
         self.logical_parameter_ordinal
+    }
+
+    /// Returns the physical projection selected from the logical argument.
+    pub const fn projection(self) -> ForeignABIParameterProjection {
+        self.projection
     }
 
     /// Returns the target representation of the materialized slot.
@@ -366,6 +408,38 @@ fn derive_abi_lowering_signature(
     let mut errors = Vec::new();
     let mut parameters = Vec::new();
     for (ordinal, parameter) in logical.parameters().iter().enumerate() {
+        if types
+            .foreign_byte_region_kind(parameter.checked_type())
+            .is_some()
+        {
+            let Some((c_abi, byte_regions)) = target
+                .c_abi()
+                .and_then(|c_abi| c_abi.byte_regions().map(|regions| (c_abi, regions)))
+            else {
+                errors.push(ForeignABITypeError {
+                    position: ForeignABITypePosition::Parameter(ordinal),
+                    checked_type: parameter.checked_type(),
+                    failure: ForeignABITypeFailure::MissingTargetFacts,
+                });
+                continue;
+            };
+            assert_eq!(
+                byte_regions.addressable_byte_bit_width(),
+                8,
+                "published byte-region capability must preserve Lace Byte values one-for-one",
+            );
+            parameters.push(ForeignABIParameterSlot::byte_region(
+                ordinal,
+                ForeignABIParameterProjection::ByteRegionAddress,
+                ForeignABIValueType::Pointer(c_abi.pointer()),
+            ));
+            parameters.push(ForeignABIParameterSlot::byte_region(
+                ordinal,
+                ForeignABIParameterProjection::ByteRegionCount,
+                ForeignABIValueType::Integer(c_abi.size()),
+            ));
+            continue;
+        }
         match classify_direct_abi_type(parameter.checked_type(), types, target) {
             Ok(None) => {}
             Ok(Some(abi_type)) => parameters.push(ForeignABIParameterSlot::new(ordinal, abi_type)),

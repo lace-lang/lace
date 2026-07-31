@@ -39,7 +39,14 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
             .parameters()
             .iter()
             .map(|parameter| {
-                let type_ = format_type(program, parameter.type_());
+                let type_ = match parameter.type_() {
+                    crate::MonomorphicLIRForeignParameterType::Value(type_) => {
+                        format_type(program, type_)
+                    }
+                    crate::MonomorphicLIRForeignParameterType::ByteRegion(kind) => {
+                        format!("region<{kind:?}>")
+                    }
+                };
                 parameter
                     .external_label()
                     .map_or(type_.clone(), |label| format!("{label}: {type_}"))
@@ -322,6 +329,32 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         )
                         .expect("writing to a string cannot fail");
                     }
+                    MonomorphicLIRInstructionKind::CheckForeignByteRegionBounds {
+                        array,
+                        source,
+                        start,
+                        count,
+                        bounds_evidence,
+                    } => {
+                        let bounds = match bounds_evidence {
+                            super::MonomorphicLIRForeignByteRegionBoundsEvidence::KnownInBounds {
+                                start,
+                                count,
+                            } => format!("known({start}, {count})"),
+                            super::MonomorphicLIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {
+                                "runtime guard".to_owned()
+                            }
+                        };
+                        writeln!(
+                            output,
+                            "    %{result} = check foreign byte region %{} as {}[%{} + %{}] [{bounds}] : {type_}",
+                            source.index(),
+                            format_type(program, MonomorphicLIRType::Array(*array)),
+                            start.index(),
+                            count.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     MonomorphicLIRInstructionKind::SelectArrayElement {
                         array,
                         base,
@@ -481,6 +514,42 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         writeln!(
                             output,
                             "    %{result} = {}call {}({arguments}) : {type_}",
+                            if authorization.is_explicit() {
+                                "unsafe "
+                            } else {
+                                ""
+                            },
+                            format_callable(program, *callable)
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                    MonomorphicLIRInstructionKind::ForeignCall {
+                        callable,
+                        arguments,
+                        authorization,
+                    } => {
+                        let arguments = arguments
+                            .iter()
+                            .map(|argument| match argument {
+                                crate::MonomorphicLIRForeignCallArgument::Value(value) => {
+                                    format!("%{}", value.index())
+                                }
+                                crate::MonomorphicLIRForeignCallArgument::ByteRegion(region) => {
+                                    format!(
+                                        "region<{:?}>(%{}, %{}, %{}; checked %{})",
+                                        region.kind(),
+                                        region.source().index(),
+                                        region.start().index(),
+                                        region.count().index(),
+                                        region.bounds_check().index(),
+                                    )
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        writeln!(
+                            output,
+                            "    %{result} = {}foreign call {}({arguments}) : {type_}",
                             if authorization.is_explicit() {
                                 "unsafe "
                             } else {

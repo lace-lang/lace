@@ -40,6 +40,16 @@
 //! `Core.Byte` crosses as one closed target-independent compile-time value,
 //! without acquiring a target carrier identity, C ABI meaning, or physical
 //! layout at this boundary.
+//! Call-scoped C byte regions deliberately avoid both the runtime type and
+//! ordinary-call vocabularies. A dedicated foreign-call argument joins one
+//! whole `Array<N, Byte>` SSA source with its start/count operands and the
+//! identity of one earlier dominating same-source bounds check. Mutable regions
+//! remain whole-Array value transfers with normal-return writeback, not
+//! pointers or aliased places. When `N` is rigid, bounds evidence retains each
+//! literal independently so specialization can reject an impossible closed
+//! instantiation; dynamic operands remain explicit obligations. This shape
+//! preserves source evaluation order and prevents a capability from flowing
+//! through locals, branches, ordinary calls, or results.
 //! Target-owned type identities follow the same metadata/runtime split.
 //! Generic LIR preserves carriers and recursive `C.Ptr<T>` applications as
 //! structural compile-time terms, while the authenticated declarations that
@@ -89,7 +99,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lace_sema::EnvironmentModuleRole;
+use lace_sema::{EnvironmentModuleRole, ForeignByteRegionKind};
 use lace_source::Span;
 use lace_target::{
     ABIIntegerLayout, ForeignCallingConvention, LaceIntegerLayout, TargetDescription,
@@ -100,8 +110,8 @@ use crate::{
     GenericLIREnumPayloadInitializer, GenericLIREnumPayloadSlot, GenericLIREnumPayloadSlotID,
     GenericLIRFieldID, GenericLIRStoredField, GenericLIRStructDefinition,
     GenericLIRStructFieldInitializer, GenericLIRStructID, LIRForeignABICompatibilitySignature,
-    LIRForeignABILoweringSignature, LIRForeignABIParameterSlot, LIRForeignABIResult,
-    LIRForeignABIValueType, LIRForeignSymbolContract, LIRForeignSymbolName,
+    LIRForeignABILoweringSignature, LIRForeignABIParameterProjection, LIRForeignABIParameterSlot,
+    LIRForeignABIResult, LIRForeignABIValueType, LIRForeignSymbolContract, LIRForeignSymbolName,
 };
 
 static NEXT_GENERIC_LIR_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
@@ -1354,8 +1364,10 @@ impl GenericLIRProgram {
             assert_eq!(source.logical_ordinal(), ordinal);
             assert_eq!(source.external_label(), logical.external_label());
             assert_eq!(source.type_(), logical.type_());
-            self.term(logical.type_().term())
-                .expect("foreign logical parameter types belong to generic LIR");
+            if let Some(type_) = logical.type_().value_type() {
+                self.term(type_.term())
+                    .expect("foreign logical value parameter types belong to generic LIR");
+            }
         }
         self.term(foreign.signature().result_type().term())
             .expect("a foreign logical result type belongs to generic LIR");
@@ -2435,13 +2447,36 @@ fn assert_foreign_abi_projection(
         .parameters()
         .iter()
         .enumerate()
-        .filter_map(|(ordinal, parameter)| {
-            foreign_abi_value_type_for_logical_type(program, parameter.type_()).map(|abi_type| {
-                LIRForeignABIParameterSlot {
-                    logical_parameter_ordinal: ordinal,
-                    abi_type,
-                }
-            })
+        .flat_map(|(ordinal, parameter)| match parameter.type_() {
+            GenericLIRForeignParameterType::Value(type_) => {
+                foreign_abi_value_type_for_logical_type(program, type_)
+                    .map(|abi_type| {
+                        vec![LIRForeignABIParameterSlot {
+                            logical_parameter_ordinal: ordinal,
+                            projection: LIRForeignABIParameterProjection::Direct,
+                            abi_type,
+                        }]
+                    })
+                    .unwrap_or_default()
+            }
+            GenericLIRForeignParameterType::ByteRegion(_) => {
+                let c_abi = program
+                    .target_description()
+                    .c_abi()
+                    .expect("a checked byte-region parameter requires C ABI facts");
+                vec![
+                    LIRForeignABIParameterSlot {
+                        logical_parameter_ordinal: ordinal,
+                        projection: LIRForeignABIParameterProjection::ByteRegionAddress,
+                        abi_type: LIRForeignABIValueType::Pointer(c_abi.pointer()),
+                    },
+                    LIRForeignABIParameterSlot {
+                        logical_parameter_ordinal: ordinal,
+                        projection: LIRForeignABIParameterProjection::ByteRegionCount,
+                        abi_type: LIRForeignABIValueType::Integer(c_abi.size()),
+                    },
+                ]
+            }
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -3613,7 +3648,7 @@ impl GenericLIRForeignLinkage {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct GenericLIRForeignFunctionSignatureParameter {
     pub(crate) external_label: Option<String>,
-    pub(crate) type_: GenericLIRType,
+    pub(crate) type_: GenericLIRForeignParameterType,
 }
 
 impl GenericLIRForeignFunctionSignatureParameter {
@@ -3623,8 +3658,31 @@ impl GenericLIRForeignFunctionSignatureParameter {
     }
 
     /// Returns the structural logical parameter type.
-    pub const fn type_(&self) -> GenericLIRType {
+    pub const fn type_(&self) -> GenericLIRForeignParameterType {
         self.type_
+    }
+}
+
+/// Logical parameter category of a checked foreign callable.
+///
+/// Byte regions are retained beside ordinary LIR values rather than being
+/// smuggled into [`GenericLIRType`]. This makes it impossible for an ordinary
+/// instruction, local, or return value to acquire capability type identity.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRForeignParameterType {
+    /// One ordinary logical Lace value.
+    Value(GenericLIRType),
+    /// One non-first-class call-scoped byte-region operand.
+    ByteRegion(ForeignByteRegionKind),
+}
+
+impl GenericLIRForeignParameterType {
+    /// Returns the ordinary type term, or `None` for a region capability.
+    pub const fn value_type(self) -> Option<GenericLIRType> {
+        match self {
+            Self::Value(type_) => Some(type_),
+            Self::ByteRegion(_) => None,
+        }
     }
 }
 
@@ -3667,7 +3725,7 @@ pub struct GenericLIRForeignFunctionParameter {
     pub(crate) external_label_span: Option<Span>,
     pub(crate) internal_name_span: Span,
     pub(crate) type_span: Span,
-    pub(crate) type_: GenericLIRType,
+    pub(crate) type_: GenericLIRForeignParameterType,
 }
 
 impl GenericLIRForeignFunctionParameter {
@@ -3707,7 +3765,7 @@ impl GenericLIRForeignFunctionParameter {
     }
 
     /// Returns the canonical logical parameter type.
-    pub const fn type_(&self) -> GenericLIRType {
+    pub const fn type_(&self) -> GenericLIRForeignParameterType {
         self.type_
     }
 }
@@ -4457,6 +4515,90 @@ pub enum GenericLIRArrayBoundsEvidence {
     DeferredToSpecialization,
 }
 
+/// Bounds evidence retained by one call-scoped foreign byte region.
+///
+/// Unlike an Array element index, a region owns two runtime operands. Literal
+/// values are retained while the Array count is generic so specialization can
+/// reject an always-invalid instantiation instead of publishing a runtime trap
+/// that is statically inevitable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GenericLIRForeignByteRegionBoundsEvidence {
+    /// Semantic checking proved both literal bounds against a concrete count.
+    KnownInBounds {
+        /// Exact nonnegative starting offset.
+        start: i128,
+        /// Exact nonnegative selected extent.
+        count: i128,
+    },
+    /// At least one bound is dynamic under a concrete Array count.
+    RuntimeGuardRequired,
+    /// A generic Array count prevents the final bounds judgment.
+    DeferredToSpecialization {
+        /// Exact nonnegative literal start, or `None` for a runtime operand.
+        start: Option<i128>,
+        /// Exact nonnegative literal count, or `None` for a runtime operand.
+        count: Option<i128>,
+    },
+}
+
+/// One non-first-class argument of a direct foreign call.
+///
+/// The source remains an ordinary whole-Array SSA value. `bounds_check` names
+/// an earlier dominating same-source proof instruction which owns any runtime
+/// trap.
+/// Neither this record nor the call instruction produces a region-typed value,
+/// so a region cannot enter locals, branches, returns, or ordinary calls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GenericLIRForeignByteRegionArgument {
+    pub(crate) kind: ForeignByteRegionKind,
+    pub(crate) array_type: GenericLIRType,
+    pub(crate) source: GenericLIRValueID,
+    pub(crate) start: GenericLIRValueID,
+    pub(crate) count: GenericLIRValueID,
+    pub(crate) bounds_check: GenericLIRValueID,
+}
+
+impl GenericLIRForeignByteRegionArgument {
+    /// Returns whether this operand grants read-only or mutable native access.
+    pub const fn kind(self) -> ForeignByteRegionKind {
+        self.kind
+    }
+
+    /// Returns the exact structural `Array<N, Byte>` source type.
+    pub const fn array_type(self) -> GenericLIRType {
+        self.array_type
+    }
+
+    /// Returns the already-evaluated complete source Array value.
+    pub const fn source(self) -> GenericLIRValueID {
+        self.source
+    }
+
+    /// Returns the target-`Int` starting-offset operand.
+    pub const fn start(self) -> GenericLIRValueID {
+        self.start
+    }
+
+    /// Returns the target-`Int` selected-extent operand.
+    pub const fn count(self) -> GenericLIRValueID {
+        self.count
+    }
+
+    /// Returns the dominating same-source bounds-check result.
+    pub const fn bounds_check(self) -> GenericLIRValueID {
+        self.bounds_check
+    }
+}
+
+/// One logical operand of a foreign call containing region capabilities.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GenericLIRForeignCallArgument {
+    /// An ordinary by-value logical parameter.
+    Value(GenericLIRValueID),
+    /// A compiler-owned call-scoped byte-region operand.
+    ByteRegion(GenericLIRForeignByteRegionArgument),
+}
+
 /// One checked index and replacement value in a functional Array update.
 ///
 /// The checked index must be the result of a [`GenericLIRInstructionKind::CheckArrayIndex`]
@@ -4557,6 +4699,25 @@ pub enum GenericLIRInstructionKind {
         /// The retained semantic or specialization-time bounds obligation.
         bounds_evidence: GenericLIRArrayBoundsEvidence,
     },
+    /// Proves one complete `[start, start + count)` region is within an Array.
+    ///
+    /// The instruction appears immediately after source, start, and count
+    /// evaluation. Its `Unit` result is opaque dominating evidence consumed by
+    /// exactly one later [`Self::ForeignCall`]. Native runtime checking must use
+    /// the overflow-safe predicate `start < 0 || count < 0 || start > N ||
+    /// count > N - start`.
+    CheckForeignByteRegionBounds {
+        /// The exact structural `Array<N, Byte>` source type.
+        array_type: GenericLIRType,
+        /// The already-evaluated complete source Array.
+        source: GenericLIRValueID,
+        /// The already-evaluated target-`Int` starting offset.
+        start: GenericLIRValueID,
+        /// The already-evaluated target-`Int` selected extent.
+        count: GenericLIRValueID,
+        /// The semantic proof state retained for specialization.
+        bounds_evidence: GenericLIRForeignByteRegionBoundsEvidence,
+    },
     /// Selects one logical element through a same-Array checked index.
     ///
     /// The operation remains independent of physical storage. The checked
@@ -4649,6 +4810,20 @@ pub enum GenericLIRInstructionKind {
         callable: GenericLIRCallableReference,
         arguments: Vec<GenericLIRValueID>,
         /// Checked source authorization retained outside the runtime operands.
+        authorization: LIRCallAuthorization,
+    },
+    /// Invokes a foreign symbol with at least one non-first-class byte region.
+    ///
+    /// Logical arguments remain in source order. The physical C adapter alone
+    /// expands each region into address/count slots, spills representation-
+    /// independent Arrays to contiguous bytes, and reloads mutable regions
+    /// after normal return.
+    ForeignCall {
+        /// The exact direct foreign declaration selected by semantic checking.
+        callable: GenericLIRCallableReference,
+        /// Logical value and region operands in source parameter order.
+        arguments: Vec<GenericLIRForeignCallArgument>,
+        /// Checked source authorization retained outside runtime operands.
         authorization: LIRCallAuthorization,
     },
     /// Crosses explicitly from compile-time representation into runtime data.

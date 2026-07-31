@@ -22,10 +22,10 @@ use inkwell::context::Context;
 use inkwell::module::Linkage;
 use inkwell::module::Module;
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType};
-use inkwell::values::{BasicMetadataValueEnum, FunctionValue};
+use inkwell::values::{BasicMetadataValueEnum, BasicValue, FunctionValue, IntValue, PointerValue};
 use lace_ir::{
-    LIRForeignABIResult, MonomorphicLIRForeignFunctionID, MonomorphicLIRInstruction,
-    MonomorphicLIRProgram, MonomorphicLIRType, MonomorphicLIRValueID,
+    LIRForeignABIParameterProjection, LIRForeignABIResult, MonomorphicLIRForeignFunctionID,
+    MonomorphicLIRInstruction, MonomorphicLIRProgram, MonomorphicLIRType, MonomorphicLIRValueID,
 };
 
 use super::{expect_llvm_builder_result, LoweredRuntimeValue};
@@ -55,7 +55,22 @@ struct LLVMForeignCallable<'ctx> {
 #[derive(Clone, Copy)]
 struct LLVMForeignParameter<'ctx> {
     logical_ordinal: usize,
+    projection: LIRForeignABIParameterProjection,
     llvm_type: BasicTypeEnum<'ctx>,
+}
+
+/// One complete logical operand prepared before physical ABI projection.
+///
+/// Region operands deliberately carry only call-scoped backend values. Their
+/// source Array, bounds evidence, and writeback destination remain in
+/// monomorphic LIR and are handled by the owning instruction lowerer.
+#[derive(Clone, Copy)]
+pub(super) enum LLVMForeignCallArgument<'ctx> {
+    Value(LoweredRuntimeValue<'ctx>),
+    ByteRegion {
+        address: PointerValue<'ctx>,
+        count: IntValue<'ctx>,
+    },
 }
 
 /// The physical result shape of one logical foreign callable.
@@ -152,6 +167,7 @@ impl<'ctx> LLVMForeignFunctions<'ctx> {
                 .iter()
                 .map(|slot| LLVMForeignParameter {
                     logical_ordinal: slot.logical_parameter_ordinal(),
+                    projection: slot.projection(),
                     llvm_type: backend_target.foreign_abi_value_type(slot.abi_type()),
                 })
                 .collect::<Box<[_]>>();
@@ -218,30 +234,105 @@ impl<'ctx> LLVMForeignFunctions<'ctx> {
         let logical_arguments = arguments
             .iter()
             .map(|argument| {
-                values_by_id
-                    .get(argument)
-                    .copied()
-                    .expect("a sealed foreign-call operand is already defined")
+                LLVMForeignCallArgument::Value(
+                    values_by_id
+                        .get(argument)
+                        .copied()
+                        .expect("a sealed foreign-call operand is already defined"),
+                )
             })
             .collect::<Vec<_>>();
-        let mut parameters = callable.parameters.iter().peekable();
+        self.lower_prepared_call(
+            builder,
+            instruction.result(),
+            instruction.result_type(),
+            callable,
+            &logical_arguments,
+        )
+    }
+
+    /// Emits a region-bearing call after its owner has prepared call storage.
+    pub(super) fn lower_region_call(
+        &self,
+        builder: &Builder<'ctx>,
+        result: MonomorphicLIRValueID,
+        callable: MonomorphicLIRForeignFunctionID,
+        arguments: &[LLVMForeignCallArgument<'ctx>],
+    ) -> LoweredRuntimeValue<'ctx> {
+        let callable = self
+            .callables
+            .get(&callable)
+            .expect("a sealed foreign call resolves its logical callable identity");
+        self.lower_prepared_call(
+            builder,
+            result,
+            callable.logical_result_type,
+            callable,
+            arguments,
+        )
+    }
+
+    /// Projects one complete logical sequence into the canonical native ABI.
+    fn lower_prepared_call(
+        &self,
+        builder: &Builder<'ctx>,
+        result: MonomorphicLIRValueID,
+        logical_result_type: MonomorphicLIRType,
+        callable: &LLVMForeignCallable<'ctx>,
+        arguments: &[LLVMForeignCallArgument<'ctx>],
+    ) -> LoweredRuntimeValue<'ctx> {
+        assert_eq!(
+            arguments.len(),
+            callable.logical_parameter_count,
+            "a sealed foreign call supplies every logical argument",
+        );
+        assert_eq!(
+            logical_result_type, callable.logical_result_type,
+            "a prepared foreign call preserves its logical result type",
+        );
+
         let mut llvm_arguments = Vec::with_capacity(callable.parameters.len());
-        for (logical_ordinal, argument) in logical_arguments.into_iter().enumerate() {
-            match parameters.next_if(|parameter| parameter.logical_ordinal == logical_ordinal) {
-                Some(parameter) => {
-                    let LoweredRuntimeValue::Materialized(value) = argument else {
-                        panic!("a sealed ABI slot selects a materialized logical argument")
-                    };
-                    assert_eq!(
-                        value.get_type(),
-                        parameter.llvm_type,
-                        "a projected foreign argument has its retained ABI type",
-                    );
-                    llvm_arguments.push(BasicMetadataValueEnum::from(value));
-                }
-                None => assert!(
-                    matches!(argument, LoweredRuntimeValue::ErasedUnit),
-                    "only an erased logical Unit argument can lack a foreign ABI slot",
+        let mut parameters = callable.parameters.iter().peekable();
+        for (logical_ordinal, argument) in arguments.iter().copied().enumerate() {
+            let mut projected = 0_usize;
+            while let Some(parameter) =
+                parameters.next_if(|parameter| parameter.logical_ordinal == logical_ordinal)
+            {
+                let value = match (parameter.projection, argument) {
+                    (
+                        LIRForeignABIParameterProjection::Direct,
+                        LLVMForeignCallArgument::Value(LoweredRuntimeValue::Materialized(value)),
+                    ) => value,
+                    (
+                        LIRForeignABIParameterProjection::ByteRegionAddress,
+                        LLVMForeignCallArgument::ByteRegion { address, .. },
+                    ) => address.as_basic_value_enum(),
+                    (
+                        LIRForeignABIParameterProjection::ByteRegionCount,
+                        LLVMForeignCallArgument::ByteRegion { count, .. },
+                    ) => count.as_basic_value_enum(),
+                    _ => panic!("a sealed foreign ABI projection matches its logical operand"),
+                };
+                assert_eq!(
+                    value.get_type(),
+                    parameter.llvm_type,
+                    "a projected foreign argument has its retained ABI type",
+                );
+                llvm_arguments.push(BasicMetadataValueEnum::from(value));
+                projected += 1;
+            }
+            match argument {
+                LLVMForeignCallArgument::Value(LoweredRuntimeValue::ErasedUnit) => assert_eq!(
+                    projected, 0,
+                    "only erased Unit contributes no direct foreign ABI slot",
+                ),
+                LLVMForeignCallArgument::Value(LoweredRuntimeValue::Materialized(_)) => assert_eq!(
+                    projected, 1,
+                    "one materialized ordinary argument contributes one direct ABI slot",
+                ),
+                LLVMForeignCallArgument::ByteRegion { .. } => assert_eq!(
+                    projected, 2,
+                    "one byte region contributes address and count ABI slots",
                 ),
             }
         }
@@ -257,9 +348,7 @@ impl<'ctx> LLVMForeignFunctions<'ctx> {
 
         let result_name = match callable.result {
             LLVMForeignResult::Void => String::new(),
-            LLVMForeignResult::Direct(_) => {
-                format!("lace.value.{}", instruction.result().index())
-            }
+            LLVMForeignResult::Direct(_) => format!("lace.foreign.result.{}", result.index()),
         };
         let call = expect_llvm_builder_result(
             "foreign call",
@@ -270,7 +359,7 @@ impl<'ctx> LLVMForeignFunctions<'ctx> {
         match callable.result {
             LLVMForeignResult::Void => {
                 assert_eq!(
-                    instruction.result_type(),
+                    logical_result_type,
                     MonomorphicLIRType::Unit,
                     "a sealed void ABI result restores logical Unit",
                 );
@@ -282,7 +371,7 @@ impl<'ctx> LLVMForeignFunctions<'ctx> {
             }
             LLVMForeignResult::Direct(expected_type) => {
                 assert_ne!(
-                    instruction.result_type(),
+                    logical_result_type,
                     MonomorphicLIRType::Unit,
                     "a sealed direct ABI result has a materialized logical carrier",
                 );

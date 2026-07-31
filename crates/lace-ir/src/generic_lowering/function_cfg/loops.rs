@@ -331,6 +331,19 @@ fn collect_expression_mutations(
                         collect_place_preparation_mutations(argument.place(), mutated);
                         mutated.insert(argument.place().root_identity());
                     }
+                    HIRCallArgument::ForeignByteRegion(argument) => {
+                        match argument.source() {
+                            lace_sema::HIRForeignByteRegionSource::ReadOnlyArray(source) => {
+                                collect_expression_mutations(source, mutated);
+                            }
+                            lace_sema::HIRForeignByteRegionSource::MutableArray(source) => {
+                                collect_place_preparation_mutations(source.place(), mutated);
+                                mutated.insert(source.place().root_identity());
+                            }
+                        }
+                        collect_expression_mutations(argument.start(), mutated);
+                        collect_expression_mutations(argument.count(), mutated);
+                    }
                 }
             }
         }

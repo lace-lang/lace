@@ -128,6 +128,91 @@ impl StandardCoreModule {
     }
 }
 
+/// One ordinary module checked with the standard Core and C environments.
+///
+/// Region-bearing foreign calls are impossible to construct honestly from an
+/// isolated LIR record: semantic authority comes from the activated C
+/// component and exact Core Array/Byte identities. Corruption tests therefore
+/// begin with this complete source-to-LIR path, then mutate only the one sealed
+/// fact whose rejection they intend to exercise.
+#[cfg(test)]
+pub(crate) struct StandardCoreAndCModule {
+    _sources: SourceManager,
+    kernel: ModuleSyntax,
+    prelude: ModuleSyntax,
+    core: ModuleSyntax,
+    c: ModuleSyntax,
+    module: ModuleSyntax,
+}
+
+#[cfg(test)]
+impl StandardCoreAndCModule {
+    const CORE_SOURCE: &'static str = include_str!("../../../stdlib/core.lace");
+    const C_SOURCE: &'static str = include_str!("../../../stdlib/c.lace");
+
+    /// Parses each authority-bearing component before the ordinary module.
+    pub(crate) fn parse(source_name: &str, text: &str) -> Self {
+        let mut sources = SourceManager::new();
+        let kernel = parse_plain_module(
+            &mut sources,
+            EMBEDDED_KERNEL_SOURCE_NAME,
+            EMBEDDED_KERNEL_SOURCE,
+        );
+        let prelude = parse_plain_module(
+            &mut sources,
+            EMBEDDED_PRELUDE_SOURCE_NAME,
+            EMBEDDED_PRELUDE_SOURCE,
+        );
+        let core = parse_plain_module(&mut sources, "<lace-core>", Self::CORE_SOURCE);
+        let c = parse_plain_module(&mut sources, "<lace-c>", Self::C_SOURCE);
+        let module = parse_plain_module(&mut sources, source_name, text);
+
+        Self {
+            _sources: sources,
+            kernel,
+            prelude,
+            core,
+            c,
+            module,
+        }
+    }
+
+    /// Checks the module for the host with Core automatic and C explicit.
+    pub(crate) fn check(&self) -> Result<CheckedProgram, SemanticProgramCheckError> {
+        let core_chunks = [ModuleSyntaxInput::new(0, &self.core)];
+        let c_chunks = [ModuleSyntaxInput::new(0, &self.c)];
+        let primary_chunks = [ModuleSyntaxInput::new(0, &self.module)];
+        let environment_modules = [
+            EnvironmentModuleSyntaxInput::new(
+                EnvironmentModuleRole::Core,
+                LogicalModuleSyntaxInput::new("Core", &core_chunks),
+            ),
+            EnvironmentModuleSyntaxInput::new(
+                EnvironmentModuleRole::C,
+                LogicalModuleSyntaxInput::new("C", &c_chunks),
+            ),
+        ];
+        let known = [
+            KnownEnvironmentModule::new(EnvironmentModuleRole::Core, "Core"),
+            KnownEnvironmentModule::new(EnvironmentModuleRole::C, "C"),
+        ];
+        let available = [EnvironmentModuleRole::Core, EnvironmentModuleRole::C];
+        check_semantic_program(
+            KernelSyntaxInput::new(&self.kernel),
+            SemanticProgramInput::new_for_target(
+                lace_target::resolve_target(lace_target::Target::Host),
+                Some(PreludeSyntaxInput::new(&self.prelude)),
+                &environment_modules,
+                LogicalModuleSyntaxInput::new("application", &primary_chunks),
+                ParsedScrapSyntaxInput::empty(),
+            )
+            .with_known_environment_modules(&known)
+            .with_available_environment_modules(&available)
+            .with_automatic_environment_imports(&[EnvironmentModuleRole::Core]),
+        )
+    }
+}
+
 /// Registers and parses one plain module in a caller-owned source domain.
 ///
 pub(crate) fn parse_plain_module(

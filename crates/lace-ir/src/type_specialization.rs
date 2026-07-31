@@ -47,6 +47,15 @@
 //! update then reuse that checked SSA value instead of duplicating the bounds
 //! decision.
 //!
+//! Foreign byte regions follow the same evidence-preserving translation while
+//! remaining outside the ordinary value/type vocabulary. Materialization
+//! rehomes each closed Array source, start/count operand, proof result, and
+//! region-bearing foreign-call edge under draft-owned SSA identities. It copies
+//! the planner's known-or-runtime bounds decision mechanically and retains
+//! mutable regions as hidden whole-Array call outcomes. Native pointer/count
+//! expansion and contiguous scratch storage remain strictly later backend
+//! responsibilities.
+//!
 //! Direct-`inout` state threading is equally mechanical here. Each specialized
 //! parameter retains its transfer mode, while a function carries both its
 //! source-visible logical result and its closed internal outcome. Because the
@@ -56,6 +65,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lace_sema::ForeignByteRegionKind;
 use lace_source::Span;
 use lace_target::TargetDescription;
 
@@ -75,11 +85,11 @@ use crate::{
     LIRForeignSymbolContract, LIRParameterPassingMode, MonomorphizationPlan,
     PlannedAggregateOperation, PlannedArrayBoundsEvidence, PlannedBlockClosure, PlannedCallable,
     PlannedCompilerOperationID, PlannedEnumInstanceID, PlannedEnumSwitchCaseGroup,
-    PlannedExternalCallable, PlannedExternalCallableOrigin, PlannedForeignFunctionID,
-    PlannedForeignSymbolContractID, PlannedFunctionClosure, PlannedFunctionInstance,
-    PlannedFunctionInstanceID, PlannedFunctionOrigin, PlannedIncomingOperand,
-    PlannedInstructionClosure, PlannedRuntimeMaterialization, PlannedStructInstanceID,
-    PlannedTerminatorClosure,
+    PlannedExternalCallable, PlannedExternalCallableOrigin, PlannedForeignByteRegionBoundsEvidence,
+    PlannedForeignFunctionID, PlannedForeignParameterType, PlannedForeignSymbolContractID,
+    PlannedFunctionClosure, PlannedFunctionInstance, PlannedFunctionInstanceID,
+    PlannedFunctionOrigin, PlannedIncomingOperand, PlannedInstructionClosure,
+    PlannedRuntimeMaterialization, PlannedStructInstanceID, PlannedTerminatorClosure,
 };
 
 #[cfg(test)]
@@ -489,6 +499,20 @@ pub(crate) struct TypeSpecializedCallableParameter {
     pub(crate) type_: TypeSpecializedType,
 }
 
+/// Closed logical category of one specialized foreign parameter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TypeSpecializedForeignParameterType {
+    Value(TypeSpecializedType),
+    ByteRegion(ForeignByteRegionKind),
+}
+
+/// One logical parameter in a specialized foreign signature.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TypeSpecializedForeignCallableParameter {
+    pub(crate) external_label: Option<String>,
+    pub(crate) type_: TypeSpecializedForeignParameterType,
+}
+
 /// One reachable foreign declaration with closed logical and ABI contracts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TypeSpecializedForeignFunction {
@@ -498,7 +522,7 @@ pub(crate) struct TypeSpecializedForeignFunction {
     pub(crate) origin: TypeSpecializedExternalCallableOrigin,
     pub(crate) display_name: String,
     pub(crate) declaration_span: Span,
-    pub(crate) parameters: Vec<TypeSpecializedCallableParameter>,
+    pub(crate) parameters: Vec<TypeSpecializedForeignCallableParameter>,
     pub(crate) effects: LIRCallableEffects,
     pub(crate) return_type: TypeSpecializedType,
     pub(crate) linkage: TypeSpecializedForeignLinkage,
@@ -728,6 +752,50 @@ pub(crate) struct TypeSpecializedArrayElementUpdate {
     pub(crate) value: TypeSpecializedValueID,
 }
 
+/// Executable bounds evidence for one specialized foreign byte region.
+///
+/// Planning has eliminated the generic deferred state. The draft either
+/// carries both exact proven bounds or an obligation for native lowering to
+/// execute the complete runtime check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TypeSpecializedForeignByteRegionBoundsEvidence {
+    /// Both literal operands lie within the closed source Array.
+    KnownInBounds { start: i128, count: i128 },
+    /// At least one runtime operand requires an executable guard.
+    RuntimeGuardRequired,
+}
+
+/// One specialized non-first-class byte-region call operand.
+///
+/// Every identity has been rehomed into this private draft, but no region value
+/// exists: the record remains nested directly in the consuming foreign call.
+/// `bounds_check` ties the source and both bounds to their sole dominating
+/// authorization proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TypeSpecializedForeignByteRegionArgument {
+    /// Read-only or mutable native-access contract.
+    pub(crate) kind: ForeignByteRegionKind,
+    /// Closed structural `Array<N, Byte>` source type.
+    pub(crate) array_type: TypeSpecializedType,
+    /// Already-evaluated complete source Array.
+    pub(crate) source: TypeSpecializedValueID,
+    /// Already-evaluated starting-offset operand.
+    pub(crate) start: TypeSpecializedValueID,
+    /// Already-evaluated selected-extent operand.
+    pub(crate) count: TypeSpecializedValueID,
+    /// Sole dominating same-source bounds proof.
+    pub(crate) bounds_check: TypeSpecializedValueID,
+}
+
+/// One logical operand of a draft-local region-bearing foreign call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TypeSpecializedForeignCallArgument {
+    /// One ordinary runtime value operand.
+    Value(TypeSpecializedValueID),
+    /// One compiler-owned immediate byte-region adapter operand.
+    ByteRegion(TypeSpecializedForeignByteRegionArgument),
+}
+
 /// One runtime operation with all compile-time types and values resolved.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum TypeSpecializedInstructionKind {
@@ -760,6 +828,19 @@ pub(crate) enum TypeSpecializedInstructionKind {
         array_type: TypeSpecializedType,
         index: TypeSpecializedValueID,
         bounds_evidence: TypeSpecializedArrayBoundsEvidence,
+    },
+    /// Checks one complete byte interval before a region-bearing foreign call.
+    CheckForeignByteRegionBounds {
+        /// Closed structural source `Array<N, Byte>` type.
+        array_type: TypeSpecializedType,
+        /// Complete source Array whose logical elements will back the region.
+        source: TypeSpecializedValueID,
+        /// Already-evaluated starting-offset operand.
+        start: TypeSpecializedValueID,
+        /// Already-evaluated selected-extent operand.
+        count: TypeSpecializedValueID,
+        /// Planning-complete proof or executable-guard obligation.
+        bounds_evidence: TypeSpecializedForeignByteRegionBoundsEvidence,
     },
     /// Selects one Array element through a same-Array checked index.
     SelectArrayElement {
@@ -809,6 +890,15 @@ pub(crate) enum TypeSpecializedInstructionKind {
     Call {
         callable: TypeSpecializedCallable,
         arguments: Vec<TypeSpecializedValueID>,
+        authorization: LIRCallAuthorization,
+    },
+    /// Invokes one exact foreign declaration with at least one byte region.
+    ForeignCall {
+        /// Exact bodyless foreign declaration selected by semantic checking.
+        callable: TypeSpecializedCallable,
+        /// Ordered ordinary values and non-first-class region adapters.
+        arguments: Vec<TypeSpecializedForeignCallArgument>,
+        /// Checked authority for the foreign and potentially unsafe effect.
         authorization: LIRCallAuthorization,
     },
 }
@@ -1231,10 +1321,21 @@ fn materialize_foreign_functions(
                     .parameters()
                     .iter()
                     .zip(planned.parameter_types())
-                    .map(|(parameter, type_)| TypeSpecializedCallableParameter {
-                        external_label: parameter.external_label().map(str::to_owned),
-                        type_: TypeSpecializedType(*type_),
-                    })
+                    .map(
+                        |(parameter, type_)| TypeSpecializedForeignCallableParameter {
+                            external_label: parameter.external_label().map(str::to_owned),
+                            type_: match type_ {
+                                PlannedForeignParameterType::Value(type_) => {
+                                    TypeSpecializedForeignParameterType::Value(TypeSpecializedType(
+                                        *type_,
+                                    ))
+                                }
+                                PlannedForeignParameterType::ByteRegion(kind) => {
+                                    TypeSpecializedForeignParameterType::ByteRegion(*kind)
+                                }
+                            },
+                        },
+                    )
                     .collect(),
                 effects: declaration.signature().effects(),
                 return_type: TypeSpecializedType(planned.return_type()),
@@ -1623,6 +1724,33 @@ fn materialize_instruction(
                 bounds_evidence,
             }
         }
+        GenericLIRInstructionKind::CheckForeignByteRegionBounds {
+            source,
+            start,
+            count,
+            ..
+        } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            let check = closed
+                .foreign_byte_region_check
+                .expect("planned byte-region check retains closed bounds evidence");
+            let bounds_evidence = match check.bounds_evidence {
+                PlannedForeignByteRegionBoundsEvidence::KnownInBounds { start, count } => {
+                    TypeSpecializedForeignByteRegionBoundsEvidence::KnownInBounds { start, count }
+                }
+                PlannedForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {
+                    TypeSpecializedForeignByteRegionBoundsEvidence::RuntimeGuardRequired
+                }
+            };
+            TypeSpecializedInstructionKind::CheckForeignByteRegionBounds {
+                array_type: TypeSpecializedType::new(check.array_type),
+                source: identities.get_value(*source),
+                start: identities.get_value(*start),
+                count: identities.get_value(*count),
+                bounds_evidence,
+            }
+        }
         GenericLIRInstructionKind::SelectArrayElement {
             base,
             checked_index,
@@ -1840,6 +1968,71 @@ fn materialize_instruction(
                     .iter()
                     .map(|argument| identities.get_value(*argument))
                     .collect(),
+                authorization: *authorization,
+            }
+        }
+        GenericLIRInstructionKind::ForeignCall {
+            callable,
+            arguments,
+            authorization,
+        } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            let planned = *planned_calls
+                .get(&instruction.result())
+                .expect("every source foreign call has one exact planned edge");
+            let (
+                GenericLIRCallableReference::ForeignFunction(source),
+                PlannedCallable::ForeignFunction(target),
+            ) = (callable, planned)
+            else {
+                panic!("region-bearing ForeignCall targets one planned foreign declaration")
+            };
+            assert_eq!(
+                *source,
+                materialization
+                    .plan
+                    .foreign_function(target)
+                    .expect("a planned region-bearing call belongs to its plan")
+                    .source(),
+            );
+            let callable = materialization.external_identities.callable(
+                materialization.plan,
+                planned,
+                materialization.function_ids,
+            );
+            let mut region_types = closed.foreign_byte_region_argument_types.iter();
+            let arguments = arguments
+                .iter()
+                .map(|argument| match argument {
+                    crate::GenericLIRForeignCallArgument::Value(value) => {
+                        TypeSpecializedForeignCallArgument::Value(identities.get_value(*value))
+                    }
+                    crate::GenericLIRForeignCallArgument::ByteRegion(region) => {
+                        TypeSpecializedForeignCallArgument::ByteRegion(
+                            TypeSpecializedForeignByteRegionArgument {
+                                kind: region.kind(),
+                                array_type: TypeSpecializedType(
+                                    *region_types
+                                        .next()
+                                        .expect("each region operand has one closed Array type"),
+                                ),
+                                source: identities.get_value(region.source()),
+                                start: identities.get_value(region.start()),
+                                count: identities.get_value(region.count()),
+                                bounds_check: identities.get_value(region.bounds_check()),
+                            },
+                        )
+                    }
+                })
+                .collect();
+            assert!(
+                region_types.next().is_none(),
+                "closed region Array types correspond one-for-one with operands",
+            );
+            TypeSpecializedInstructionKind::ForeignCall {
+                callable,
+                arguments,
                 authorization: *authorization,
             }
         }
@@ -2087,7 +2280,13 @@ fn get_planned_calls_by_instruction(
                 .expect("a planned reachable block belongs to its source function")
         })
         .flat_map(GenericLIRBlock::instructions)
-        .filter(|instruction| matches!(instruction.kind(), GenericLIRInstructionKind::Call { .. }))
+        .filter(|instruction| {
+            matches!(
+                instruction.kind(),
+                GenericLIRInstructionKind::Call { .. }
+                    | GenericLIRInstructionKind::ForeignCall { .. }
+            )
+        })
         .count();
     assert_eq!(
         calls.len(),
@@ -2362,9 +2561,22 @@ impl TypeSpecializationDraft<'_> {
                                 target.planned, planned_target,
                                 "a type-specialized external call retains its planned source declaration"
                             );
+                            let value_parameters = target
+                                .parameters
+                                .iter()
+                                .map(|parameter| TypeSpecializedCallableParameter {
+                                    external_label: parameter.external_label.clone(),
+                                    type_: match parameter.type_ {
+                                        TypeSpecializedForeignParameterType::Value(type_) => type_,
+                                        TypeSpecializedForeignParameterType::ByteRegion(_) => panic!(
+                                            "ordinary Call cannot target a region-bearing foreign signature"
+                                        ),
+                                    },
+                                })
+                                .collect::<Vec<_>>();
                             self.assert_external_signature(
                                 TypeSpecializedExternalSignature {
-                                    parameters: &target.parameters,
+                                    parameters: &value_parameters,
                                     effects: target.effects,
                                     result_type: target.return_type,
                                 },
@@ -2509,7 +2721,14 @@ impl TypeSpecializationDraft<'_> {
                 foreign
                     .parameters
                     .iter()
-                    .map(|parameter| parameter.type_.term())
+                    .map(|parameter| match parameter.type_ {
+                        TypeSpecializedForeignParameterType::Value(type_) => {
+                            PlannedForeignParameterType::Value(type_.term())
+                        }
+                        TypeSpecializedForeignParameterType::ByteRegion(kind) => {
+                            PlannedForeignParameterType::ByteRegion(kind)
+                        }
+                    })
                     .collect::<Vec<_>>(),
                 planned.parameter_types()
             );
@@ -3013,6 +3232,45 @@ impl TypeSpecializationDraft<'_> {
                                 assert!((0..*count).contains(index));
                             }
                         }
+                        TypeSpecializedInstructionKind::CheckForeignByteRegionBounds {
+                            array_type,
+                            source,
+                            start,
+                            count,
+                            bounds_evidence,
+                        } => {
+                            let GenericLIRInstructionKind::CheckForeignByteRegionBounds {
+                                source: source_array,
+                                start: source_start,
+                                count: source_count,
+                                ..
+                            } = source_instruction.kind()
+                            else {
+                                panic!("a specialized region check retains its source operation")
+                            };
+                            let check = closed_instruction
+                                .foreign_byte_region_check
+                                .expect("a specialized region check has planned evidence");
+                            assert_eq!(array_type.term(), check.array_type);
+                            assert_eq!(*source, identities.get_value(*source_array));
+                            assert_eq!(*start, identities.get_value(*source_start));
+                            assert_eq!(*count, identities.get_value(*source_count));
+                            assert_eq!(
+                                *bounds_evidence,
+                                match check.bounds_evidence {
+                                    PlannedForeignByteRegionBoundsEvidence::KnownInBounds {
+                                        start,
+                                        count,
+                                    } => TypeSpecializedForeignByteRegionBoundsEvidence::KnownInBounds {
+                                        start,
+                                        count,
+                                    },
+                                    PlannedForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {
+                                        TypeSpecializedForeignByteRegionBoundsEvidence::RuntimeGuardRequired
+                                    }
+                                },
+                            );
+                        }
                         TypeSpecializedInstructionKind::SelectArrayElement {
                             array_type,
                             base,
@@ -3252,6 +3510,49 @@ impl TypeSpecializationDraft<'_> {
                             assert!(arguments
                                 .iter()
                                 .all(|argument| argument.function == function.id))
+                        }
+                        TypeSpecializedInstructionKind::ForeignCall { arguments, .. } => {
+                            let GenericLIRInstructionKind::ForeignCall {
+                                arguments: source_arguments,
+                                ..
+                            } = source_instruction.kind()
+                            else {
+                                panic!("a specialized ForeignCall retains its source operation")
+                            };
+                            assert_eq!(arguments.len(), source_arguments.len());
+                            for (argument, source) in arguments.iter().zip(source_arguments) {
+                                match (argument, source) {
+                                    (
+                                        TypeSpecializedForeignCallArgument::Value(value),
+                                        crate::GenericLIRForeignCallArgument::Value(source),
+                                    ) => assert_eq!(*value, identities.get_value(*source)),
+                                    (
+                                        TypeSpecializedForeignCallArgument::ByteRegion(region),
+                                        crate::GenericLIRForeignCallArgument::ByteRegion(source),
+                                    ) => {
+                                        assert_eq!(region.kind, source.kind());
+                                        assert_eq!(
+                                            region.source,
+                                            identities.get_value(source.source())
+                                        );
+                                        assert_eq!(
+                                            region.start,
+                                            identities.get_value(source.start())
+                                        );
+                                        assert_eq!(
+                                            region.count,
+                                            identities.get_value(source.count())
+                                        );
+                                        assert_eq!(
+                                            region.bounds_check,
+                                            identities.get_value(source.bounds_check()),
+                                        );
+                                    }
+                                    _ => panic!(
+                                        "specialized ForeignCall preserves operand categories"
+                                    ),
+                                }
+                            }
                         }
                         TypeSpecializedInstructionKind::UnitConstant
                         | TypeSpecializedInstructionKind::BooleanConstant(_)
@@ -3788,7 +4089,13 @@ impl LinkageEncoder<'_> {
                     || "unlabeled".to_owned(),
                     |label| fields("labeled", [identifier_bytes(&label)]),
                 );
-                fields("parameter", [label, self.term(parameter_type)])
+                let type_ = match parameter_type {
+                    PlannedForeignParameterType::Value(type_) => self.term(type_),
+                    PlannedForeignParameterType::ByteRegion(kind) => {
+                        fields("byte_region", [format!("{kind:?}")])
+                    }
+                };
+                fields("parameter", [label, type_])
             },
         ));
         fields(

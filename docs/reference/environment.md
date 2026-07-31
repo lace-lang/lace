@@ -257,12 +257,17 @@ closed expected role, provenance, and signature together. Copying the
 declaration, role prefix, or `builtin(Int)` spelling into user source grants no
 compiler authority.
 
-The active epoch's remaining component contract adds the immutable and mutable
-call-scoped regions under later implementation steps, checked advancement under later implementation, raw
-provider operations and outcomes under later implementation, and the explicitly unsafe
-stronger `read_into` and `write_all` families under later implementation. Those future source
-APIs remain inert without reachable calls and do not cause their private
-provider symbols or native inputs to be selected merely by import.
+The compiler-owned C source also declares the immutable and mutable
+fixed-`Array<N, Byte>` region capabilities under later implementation. Their constructors are
+authenticated only after imports against the exact `Core.Array`, `Core.Byte`,
+ordinary Lace `Int`, and region-result identities; they do not enter ordinary
+callable lookup or produce values. The active epoch's remaining component
+contract adds the immutable static-String source under later implementation, checked
+advancement under later implementation, raw provider operations and outcomes under later implementation, and
+the explicitly unsafe stronger `read_into` and `write_all` families under
+later implementation. Those future source APIs remain inert without reachable calls and do not
+cause their private provider symbols or native inputs to be selected merely by
+import.
 
 The initial buffered POSIX proof uses a repository-owned C shim, but that shim
 is not a hidden part of `POSIX` availability or `hosted-native-test`. Each

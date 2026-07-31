@@ -227,7 +227,9 @@ fn generic_function_calls(function: &GenericLIRFunction) -> Vec<GenericLIRFuncti
                     GenericLIRCallableReference::ForeignFunction(_)
                     | GenericLIRCallableReference::CompilerOperation(_),
                 ..
-            } => panic!(
+            }
+            | GenericLIRInstructionKind::CheckForeignByteRegionBounds { .. }
+            | GenericLIRInstructionKind::ForeignCall { .. } => panic!(
                 "ordinary `{}` source must not contain an external call",
                 function.linkage_stem()
             ),
@@ -277,7 +279,9 @@ fn monomorphic_function_calls(function: &MonomorphicLIRFunction) -> Vec<Monomorp
                     MonomorphicLIRCallable::ForeignFunction(_)
                     | MonomorphicLIRCallable::CompilerOperation(_),
                 ..
-            } => panic!(
+            }
+            | MonomorphicLIRInstructionKind::CheckForeignByteRegionBounds { .. }
+            | MonomorphicLIRInstructionKind::ForeignCall { .. } => panic!(
                 "ordinary `{}` source must not contain an external call",
                 function.display_name()
             ),

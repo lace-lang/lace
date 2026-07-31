@@ -35,7 +35,7 @@ use crate::identity::{
     ArrayTypeID, EnumID, FunctionTypeID, ProtocolPropositionID, SemanticProgramID, StructID,
     TupleTypeID, TypeAddress, TypeID,
 };
-use crate::target_facilities::{TargetCarrier, TargetPointerConstructorID};
+use crate::target_facilities::{ForeignByteRegionKind, TargetCarrier, TargetPointerConstructorID};
 use crate::type_presentation::CanonicalTypeName;
 
 /// One compiler-known type in the bootstrap declaration graph.
@@ -156,6 +156,12 @@ pub enum TypeData {
     /// Both identities are canonical and program-owned. Physical pointer layout
     /// remains target evidence rather than semantic type data.
     TargetPointer(TargetPointerTypeData),
+    /// One non-first-class byte-region capability authenticated from `C`.
+    ///
+    /// Region types describe a temporary foreign-call operand, not a Lace
+    /// value with a representation. They are therefore deliberately excluded
+    /// from the ordinary data-type and foreign-object classifications.
+    ForeignByteRegion(ForeignByteRegionKind),
     /// The type denoted by a rigid generic parameter.
     ///
     /// This case exists only after checking has proven that the parameter's
@@ -1658,6 +1664,7 @@ impl TypeStore {
             TypeData::Enum(_) => Ok(self.type_classifier()),
             TypeData::TargetCarrier(_) => Ok(self.type_classifier()),
             TypeData::TargetPointer(_) => Ok(self.type_classifier()),
+            TypeData::ForeignByteRegion(_) => Ok(self.type_classifier()),
             TypeData::RigidParameterType(_) => Ok(self.type_classifier()),
         }
     }
@@ -1824,6 +1831,86 @@ impl TypeStore {
         self.checked_type(type_id)
     }
 
+    /// Interns one authenticated non-first-class C byte-region capability.
+    pub(crate) fn intern_foreign_byte_region_type(
+        &self,
+        kind: ForeignByteRegionKind,
+    ) -> CheckedTypeTerm {
+        let type_id = self.intern(TypeData::ForeignByteRegion(kind));
+        self.checked_type(type_id)
+    }
+
+    /// Returns the capability kind when this is an authenticated region type.
+    pub fn foreign_byte_region_kind(
+        &self,
+        checked_type: CheckedTypeTerm,
+    ) -> Option<ForeignByteRegionKind> {
+        self.validate_checked_type(checked_type).ok()?;
+        match self.data(checked_type.type_id())? {
+            TypeData::ForeignByteRegion(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// Finds the first byte-region capability in one structural type tree.
+    ///
+    /// A region is never a first-class value, so wrapping one in a function,
+    /// tuple, Array, or target pointer cannot make it storable or callable.
+    /// Nominal applications are intentionally opaque here: source generic
+    /// argument checking rejects capability-bearing arguments before such an
+    /// application can be interned, while field and payload checking owns the
+    /// nominal declaration graph. Structural descriptors are acyclic and
+    /// finite, so this query can recurse without a visited set.
+    pub(crate) fn structurally_contained_foreign_byte_region_kind(
+        &self,
+        checked_type: CheckedTypeTerm,
+    ) -> Option<ForeignByteRegionKind> {
+        self.validate_checked_type(checked_type).ok()?;
+        self.structurally_contained_foreign_byte_region_type(checked_type.type_id())
+    }
+
+    fn structurally_contained_foreign_byte_region_type(
+        &self,
+        type_id: TypeID,
+    ) -> Option<ForeignByteRegionKind> {
+        match self.data(type_id)? {
+            TypeData::ForeignByteRegion(kind) => Some(kind),
+            TypeData::Function(function) => {
+                let function = self.function_type(function)?;
+                function
+                    .parameters()
+                    .iter()
+                    .find_map(|parameter| {
+                        self.structurally_contained_foreign_byte_region_kind(
+                            parameter.checked_type(),
+                        )
+                    })
+                    .or_else(|| {
+                        self.structurally_contained_foreign_byte_region_kind(function.result_type())
+                    })
+            }
+            TypeData::Tuple(tuple) => self
+                .tuple_type(tuple)?
+                .elements()
+                .iter()
+                .find_map(|element| self.structurally_contained_foreign_byte_region_kind(*element)),
+            TypeData::Array(array) => self
+                .structurally_contained_foreign_byte_region_kind(self.array_type(array)?.element()),
+            TypeData::TargetPointer(pointer) => {
+                self.structurally_contained_foreign_byte_region_type(pointer.pointee())
+            }
+            TypeData::Error
+            | TypeData::Builtin(_)
+            | TypeData::Universe(_)
+            | TypeData::ProtocolProposition(_)
+            | TypeData::CoreByte
+            | TypeData::Struct(_)
+            | TypeData::Enum(_)
+            | TypeData::TargetCarrier(_)
+            | TypeData::RigidParameterType(_) => None,
+        }
+    }
+
     /// Interns Byte after exact Core source authentication.
     pub(crate) fn intern_core_byte_type(&self) -> CheckedTypeTerm {
         let type_id = self.intern(TypeData::CoreByte);
@@ -1853,6 +1940,9 @@ impl TypeStore {
         {
             TypeData::TargetCarrier(carrier) => ForeignObjectRepresentation::TargetCarrier(carrier),
             TypeData::TargetPointer(pointer) => ForeignObjectRepresentation::TargetPointer(pointer),
+            TypeData::ForeignByteRegion(_) => {
+                return Ok(ForeignObjectTypeClassification::NotRepresentable);
+            }
             TypeData::RigidParameterType(declaration) => {
                 return Ok(ForeignObjectTypeClassification::UnprovenRigidParameter { declaration });
             }
@@ -2198,6 +2288,7 @@ impl DiagnosticDisplay for TypeDisplay<'_> {
                     .fmt_diagnostic(formatter)?;
                 formatter.write_str(">")
             }
+            Some(TypeData::ForeignByteRegion(kind)) => formatter.write_str(kind.qualified_name()),
             Some(TypeData::RigidParameterType(declaration)) => formatter.write_str(
                 self.store
                     .rigid_parameter_names
@@ -2254,6 +2345,7 @@ impl fmt::Display for TypeDisplay<'_> {
                 self.store
                     .display(self.store.checked_type(pointer.pointee())),
             ),
+            Some(TypeData::ForeignByteRegion(kind)) => formatter.write_str(kind.qualified_name()),
             Some(TypeData::RigidParameterType(declaration)) => formatter.write_str(
                 self.store
                     .rigid_parameter_names

@@ -1,9 +1,10 @@
 //! Concrete-syntax contracts for compiler-bound target-facility declarations.
 //!
 //! Target-owned C and POSIX facilities need inspectable source declarations,
-//! but parser recognition is only a claim. These tests require a distinct,
-//! source-faithful shape for every initial role while keeping the introducer,
-//! kind words, and role spellings contextual and semantically uninterpreted.
+//! but parser recognition is only a claim. These tests require distinct,
+//! source-faithful shapes for scalar, pointer, and generic operation roles
+//! while keeping the introducer, kind words, and role spellings contextual and
+//! semantically uninterpreted.
 
 use lace_literate::TokenRange;
 use lace_source::{BytePosition, SourceManager, Span};
@@ -13,7 +14,7 @@ use lace_syntax::{
 };
 
 #[test]
-fn every_initial_target_role_has_one_source_faithful_claim() {
+fn scalar_and_pointer_target_roles_have_source_faithful_claims() {
     let source = "target(c_int) type Int;\n\
                   target(c_size) type Size;\n\
                   target(c_raw_pointer) type RawPtr;\n\
@@ -99,6 +100,53 @@ fn every_initial_target_role_has_one_source_faithful_claim() {
     assert_eq!(signature.return_type().arrow().text(), "->");
     assert_identifier(signature.return_type().type_expression(), "Bool");
     assert_eq!(equal.terminator().text(), ";");
+}
+
+#[test]
+fn generic_target_operations_preserve_the_shared_binder_and_parameter_syntax() {
+    let source = "target(c_region) func region<N: Int>(from source: Array<N, Byte>) -> Unit;\n";
+    let module = parse_module(source);
+    let [DeclarationSyntax::TargetFacility(declaration)] = module.declarations() else {
+        panic!("the module should retain one generic target-operation claim");
+    };
+    assert_prefix(declaration, source, "c_region");
+    let TargetFacilityDeclarationKindSyntax::Function(operation) = declaration.kind() else {
+        panic!("the generic operation should retain a target-facility function claim");
+    };
+    let signature = operation.signature();
+    assert_eq!(signature.name().text(), "region");
+    let generic_parameters = signature
+        .generic_parameters()
+        .expect("the target operation should retain its generic binder");
+    let [count] = generic_parameters.parameters() else {
+        panic!("the target operation should retain exactly one generic binder");
+    };
+    assert_eq!(count.name().text(), "N");
+    assert_identifier(
+        count
+            .annotation()
+            .expect("the generic count should retain its classifier")
+            .expression(),
+        "Int",
+    );
+    let [parameter] = signature.parameters().parameters() else {
+        panic!("the target operation should retain exactly one runtime parameter");
+    };
+    assert_eq!(
+        parameter
+            .external_label()
+            .expect("the source parameter should retain its external label")
+            .text(),
+        "from",
+    );
+    assert_eq!(parameter.internal_name().text(), "source");
+    assert!(matches!(
+        parameter.type_expression(),
+        Some(ExpressionSyntax::GenericApplication(_))
+    ));
+    assert_identifier(signature.return_type().type_expression(), "Unit");
+    assert_eq!(operation.terminator().text(), ";");
+    assert_source_span(declaration.span(), source, source.trim_end());
 }
 
 #[test]
@@ -299,11 +347,6 @@ fn malformed_target_facility_heads_and_contracts_fail_at_the_offending_token() {
             "target(role) func operation() -> ;",
             "expected an expression",
             ";",
-        ),
-        (
-            "target(role) func operation<T>() -> T;",
-            "expected opening parameter parenthesis",
-            "<",
         ),
     ] {
         assert_parse_error(source, message, offending);

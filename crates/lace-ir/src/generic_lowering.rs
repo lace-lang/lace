@@ -73,15 +73,16 @@ use lace_sema::{
     CompileTimeIntrinsic, CompileTimeNormalForm, CompilerOperation, CompilerOperationID,
     ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID, DeclContentID,
     DeclContentKind, DeclName, DeclOrigin, DeclRef, EnumCaseID, EnumCasePayloadSlotID,
-    EnumDefinition, EnumID, EnvironmentModuleRole, FieldID, ForeignABIResult, ForeignABIValueType,
-    ForeignFunctionID, GenericConformanceRequirement, GenericParameterSignature, HIRArrayCountBase,
-    HIRBlock, HIRCallArgument, HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion,
-    HIRPlace, HIRPlaceProjection, HIRStatement, ImplementationKind, KernelIntrinsic,
-    NeutralCompileTimeTerm, NormalizationEnvironment, ParameterPassingMode, ProtocolConstructorID,
-    ProtocolPropositionID, ProtocolSignature, ScalarBoundaryOperation, SemanticFact, SemanticQuery,
-    StoredFieldMutability, StructDefinition, StructID, StructRuntimeReadiness, StructSignature,
-    SubstitutionEnvironment, SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier,
-    TargetPointerConstructorID, TypeConvertibilityWitness, TypeData, TypeID,
+    EnumDefinition, EnumID, EnvironmentModuleRole, FieldID, ForeignABIParameterProjection,
+    ForeignABIResult, ForeignABIValueType, ForeignFunctionID, GenericConformanceRequirement,
+    GenericParameterSignature, HIRArrayCountBase, HIRBlock, HIRCallArgument, HIRDeclaration,
+    HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace, HIRPlaceProjection, HIRStatement,
+    ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment,
+    ParameterPassingMode, ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature,
+    ScalarBoundaryOperation, SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition,
+    StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
+    SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier, TargetPointerConstructorID,
+    TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -788,7 +789,7 @@ impl<'program> Lowerer<'program> {
                 .iter()
                 .map(|parameter| GenericLIRForeignFunctionSignatureParameter {
                     external_label: parameter.external_label().map(str::to_owned),
-                    type_: self.lower_closed_checked_type(parameter.checked_type()),
+                    type_: self.lower_foreign_parameter_type(parameter.checked_type()),
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
@@ -803,7 +804,7 @@ impl<'program> Lowerer<'program> {
                     external_label_span: parameter.external_label_span(),
                     internal_name_span: parameter.internal_name_span(),
                     type_span: parameter.type_span(),
-                    type_: self.lower_closed_checked_type(parameter.checked_type()),
+                    type_: self.lower_foreign_parameter_type(parameter.checked_type()),
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
@@ -819,6 +820,7 @@ impl<'program> Lowerer<'program> {
                     .iter()
                     .map(|slot| LIRForeignABIParameterSlot {
                         logical_parameter_ordinal: slot.logical_parameter_ordinal(),
+                        projection: lower_foreign_abi_parameter_projection(slot.projection()),
                         abi_type: lower_foreign_abi_value_type(slot.abi_type()),
                     })
                     .collect::<Vec<_>>()
@@ -1102,6 +1104,13 @@ impl<'program> Lowerer<'program> {
                 "compiler operation {} entered executable generic-LIR reachability",
                 operation.operation().qualified_name(),
             ),
+            DeclContentKind::ForeignByteRegionType(region) => panic!(
+                "foreign byte-region type {:?} entered ordinary generic-LIR reachability",
+                region.region_type().kind(),
+            ),
+            DeclContentKind::ForeignByteRegionOperation(_) => {
+                panic!("foreign byte-region constructors exist only in checked call arguments",)
+            }
             DeclContentKind::Struct(structure) => {
                 self.ensure_struct(structure.struct_id());
             }
@@ -1630,6 +1639,10 @@ impl<'program> Lowerer<'program> {
                 DeclContentKind::CompilerOperation(_) => {
                     unreachable!("compiler-operation declarations are checked-HIR metadata only")
                 }
+                DeclContentKind::ForeignByteRegionType(_)
+                | DeclContentKind::ForeignByteRegionOperation(_) => unreachable!(
+                    "foreign byte-region declarations are checked-HIR capability metadata only"
+                ),
             };
             self.declarations[index] = Some(GenericLIRDeclaration {
                 id: GenericLIRDeclarationID::new(self.owner, index),
@@ -2244,6 +2257,17 @@ impl<'program> Lowerer<'program> {
         self.lower_checked_type(checked, &normalization)
     }
 
+    /// Rehomes one foreign parameter without turning a capability into a value type.
+    fn lower_foreign_parameter_type(
+        &mut self,
+        checked: CheckedTypeTerm,
+    ) -> GenericLIRForeignParameterType {
+        match self.program.types().foreign_byte_region_kind(checked) {
+            Some(kind) => GenericLIRForeignParameterType::ByteRegion(kind),
+            None => GenericLIRForeignParameterType::Value(self.lower_closed_checked_type(checked)),
+        }
+    }
+
     /// Rehomes one concrete semantic type identity under the active context.
     ///
     /// Structural semantic descriptors retain complete checked children.
@@ -2465,6 +2489,9 @@ impl<'program> Lowerer<'program> {
                         GenericLIRConcreteValue::TargetCarrierType(lower_target_carrier(carrier)),
                     ),
                 )
+            }
+            TypeData::ForeignByteRegion(kind) => {
+                panic!("foreign byte-region capability {kind:?} cannot become GenericLIRType",)
             }
         }
     }
@@ -3118,6 +3145,18 @@ impl<'program> Lowerer<'program> {
                     match argument {
                         HIRCallArgument::Value(expression) => self.discover_expression(expression),
                         HIRCallArgument::Inout(argument) => self.discover_place(argument.place()),
+                        HIRCallArgument::ForeignByteRegion(argument) => {
+                            match argument.source() {
+                                lace_sema::HIRForeignByteRegionSource::ReadOnlyArray(source) => {
+                                    self.discover_expression(source);
+                                }
+                                lace_sema::HIRForeignByteRegionSource::MutableArray(source) => {
+                                    self.discover_place(source.place());
+                                }
+                            }
+                            self.discover_expression(argument.start());
+                            self.discover_expression(argument.count());
+                        }
                     }
                 }
             }
@@ -3369,6 +3408,20 @@ fn lower_foreign_abi_value_type(type_: ForeignABIValueType) -> LIRForeignABIValu
     match type_ {
         ForeignABIValueType::Integer(layout) => LIRForeignABIValueType::Integer(layout),
         ForeignABIValueType::Pointer(layout) => LIRForeignABIValueType::Pointer(layout),
+    }
+}
+
+fn lower_foreign_abi_parameter_projection(
+    projection: ForeignABIParameterProjection,
+) -> LIRForeignABIParameterProjection {
+    match projection {
+        ForeignABIParameterProjection::Direct => LIRForeignABIParameterProjection::Direct,
+        ForeignABIParameterProjection::ByteRegionAddress => {
+            LIRForeignABIParameterProjection::ByteRegionAddress
+        }
+        ForeignABIParameterProjection::ByteRegionCount => {
+            LIRForeignABIParameterProjection::ByteRegionCount
+        }
     }
 }
 

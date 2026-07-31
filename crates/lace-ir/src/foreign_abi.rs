@@ -95,10 +95,22 @@ pub enum LIRForeignABIResult {
     Direct(LIRForeignABIValueType),
 }
 
+/// Physical projection contributed by one logical foreign argument.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum LIRForeignABIParameterProjection {
+    /// One complete ordinary logical value.
+    Direct,
+    /// The address of a call-scoped selected byte extent.
+    ByteRegionAddress,
+    /// The selected extent as a target-sized C byte count.
+    ByteRegionCount,
+}
+
 /// One materialized ABI parameter and its logical source position.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct LIRForeignABIParameterSlot {
     pub(crate) logical_parameter_ordinal: usize,
+    pub(crate) projection: LIRForeignABIParameterProjection,
     pub(crate) abi_type: LIRForeignABIValueType,
 }
 
@@ -106,6 +118,11 @@ impl LIRForeignABIParameterSlot {
     /// Returns the corresponding position in the complete logical signature.
     pub const fn logical_parameter_ordinal(self) -> usize {
         self.logical_parameter_ordinal
+    }
+
+    /// Returns the physical projection selected from the logical argument.
+    pub const fn projection(self) -> LIRForeignABIParameterProjection {
+        self.projection
     }
 
     /// Returns the target representation of this materialized ABI slot.

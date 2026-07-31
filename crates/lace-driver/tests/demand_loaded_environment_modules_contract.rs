@@ -128,7 +128,7 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         "<lace-posix>",
     );
     assert_ne!(components[2].source_id(), components[3].source_id());
-    assert_eq!(components[2].module().declarations().len(), 10);
+    assert_eq!(components[2].module().declarations().len(), 14);
     assert_eq!(components[3].module().declarations().len(), 4);
 
     let program = &both.checked_programs()[0];

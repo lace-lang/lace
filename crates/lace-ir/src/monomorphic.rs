@@ -35,6 +35,16 @@
 //! backends complete type structure while leaving physical aggregation and
 //! zero-sized layout open.
 //!
+//! Foreign byte regions remain non-first-class after sealing. One dedicated
+//! bounds instruction carries either a closed literal proof or an explicit
+//! runtime-guard obligation, and one dedicated foreign-call operand ties that
+//! proof to the exact complete `Array<N, Byte>` value, bounds operands, and
+//! region kind. Mutable arguments contribute whole-Array normal-return values
+//! to the call's hidden outcome. No pointer, address, or region-typed SSA value
+//! enters this representation; those are backend adapter concerns. Validation
+//! proves one-to-one proof consumption and rejects overlapping mutable source
+//! identities before this public graph can reach native lowering.
+//!
 //! The authenticated `Core.Byte` scalar crosses as a closed logical runtime
 //! type whose integer constants are sealed to the exact inclusive range
 //! `0...255`. It remains target-independent ordinary Lace identity with no C
@@ -84,7 +94,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
-use lace_sema::EnvironmentModuleRole;
+use lace_sema::{EnvironmentModuleRole, ForeignByteRegionKind};
 use lace_source::Span;
 use lace_target::{ABIIntegerLayout, ABIPointerLayout, TargetDescription};
 
@@ -485,7 +495,7 @@ impl MonomorphicLIRForeignLinkage {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MonomorphicLIRForeignFunctionSignatureParameter {
     external_label: Option<String>,
-    type_: MonomorphicLIRType,
+    type_: MonomorphicLIRForeignParameterType,
 }
 
 impl MonomorphicLIRForeignFunctionSignatureParameter {
@@ -495,8 +505,27 @@ impl MonomorphicLIRForeignFunctionSignatureParameter {
     }
 
     /// Returns the closed logical type; direct Unit has not been erased here.
-    pub const fn type_(&self) -> MonomorphicLIRType {
+    pub const fn type_(&self) -> MonomorphicLIRForeignParameterType {
         self.type_
+    }
+}
+
+/// Closed logical category of one foreign parameter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MonomorphicLIRForeignParameterType {
+    /// One ordinary monomorphic Lace value.
+    Value(MonomorphicLIRType),
+    /// One call-scoped byte-region capability.
+    ByteRegion(ForeignByteRegionKind),
+}
+
+impl MonomorphicLIRForeignParameterType {
+    /// Returns the ordinary runtime type, or `None` for a region capability.
+    pub const fn value_type(self) -> Option<MonomorphicLIRType> {
+        match self {
+            Self::Value(type_) => Some(type_),
+            Self::ByteRegion(_) => None,
+        }
     }
 }
 
@@ -535,7 +564,7 @@ pub struct MonomorphicLIRForeignFunctionParameter {
     external_label_span: Option<Span>,
     internal_name_span: Span,
     type_span: Span,
-    type_: MonomorphicLIRType,
+    type_: MonomorphicLIRForeignParameterType,
 }
 
 impl MonomorphicLIRForeignFunctionParameter {
@@ -575,7 +604,7 @@ impl MonomorphicLIRForeignFunctionParameter {
     }
 
     /// Returns the closed logical parameter type.
-    pub const fn type_(&self) -> MonomorphicLIRType {
+    pub const fn type_(&self) -> MonomorphicLIRForeignParameterType {
         self.type_
     }
 }
@@ -2061,6 +2090,85 @@ pub enum MonomorphicLIRArrayBoundsEvidence {
     RuntimeGuardRequired,
 }
 
+/// Specialization-complete bounds evidence for one foreign byte region.
+///
+/// Deferred generic evidence cannot reach the sealed graph. A backend may
+/// omit the guard only when both exact bounds were proved against the closed
+/// Array count; otherwise it must execute the complete overflow-safe check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MonomorphicLIRForeignByteRegionBoundsEvidence {
+    /// Specialization proved one exact interval lies within the source Array.
+    KnownInBounds {
+        /// Exact nonnegative starting offset.
+        start: i128,
+        /// Exact nonnegative selected extent.
+        count: i128,
+    },
+    /// Native lowering must check both runtime bounds before the foreign call.
+    RuntimeGuardRequired,
+}
+
+/// One sealed call-scoped byte-region operand.
+///
+/// The operand describes a temporary native adapter view without producing a
+/// region-typed SSA value. Its complete Array source remains representation
+/// independent, and `bounds_check` identifies the sole dominating proof that
+/// authorizes this exact direct foreign-call argument.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MonomorphicLIRForeignByteRegionArgument {
+    kind: ForeignByteRegionKind,
+    array: MonomorphicLIRArrayID,
+    source: MonomorphicLIRValueID,
+    start: MonomorphicLIRValueID,
+    count: MonomorphicLIRValueID,
+    bounds_check: MonomorphicLIRValueID,
+}
+
+impl MonomorphicLIRForeignByteRegionArgument {
+    /// Returns whether native access is read-only or mutable.
+    pub const fn kind(self) -> ForeignByteRegionKind {
+        self.kind
+    }
+
+    /// Returns the closed structural Array descriptor for the source.
+    pub const fn array(self) -> MonomorphicLIRArrayID {
+        self.array
+    }
+
+    /// Returns the already-evaluated complete source Array value.
+    pub const fn source(self) -> MonomorphicLIRValueID {
+        self.source
+    }
+
+    /// Returns the target-`Int` starting-offset operand.
+    pub const fn start(self) -> MonomorphicLIRValueID {
+        self.start
+    }
+
+    /// Returns the target-`Int` selected-extent operand.
+    pub const fn count(self) -> MonomorphicLIRValueID {
+        self.count
+    }
+
+    /// Returns the dominating same-source bounds-check result.
+    pub const fn bounds_check(self) -> MonomorphicLIRValueID {
+        self.bounds_check
+    }
+}
+
+/// One logical operand of a region-bearing direct foreign call.
+///
+/// Keeping region operands distinct from ordinary values prevents backend
+/// expansion into pointer/count slots from changing the sealed logical
+/// parameter order or manufacturing a pointer-shaped Lace value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MonomorphicLIRForeignCallArgument {
+    /// One ordinary by-value logical operand.
+    Value(MonomorphicLIRValueID),
+    /// One compiler-owned call-scoped byte-region adapter operand.
+    ByteRegion(MonomorphicLIRForeignByteRegionArgument),
+}
+
 /// One checked index and replacement value in a functional Array update.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MonomorphicLIRArrayElementUpdate {
@@ -2112,6 +2220,19 @@ pub enum MonomorphicLIRInstructionKind {
         array: MonomorphicLIRArrayID,
         index: MonomorphicLIRValueID,
         bounds_evidence: MonomorphicLIRArrayBoundsEvidence,
+    },
+    /// Checks `[start, start + count)` before any later logical argument.
+    CheckForeignByteRegionBounds {
+        /// The closed structural Array descriptor for the source.
+        array: MonomorphicLIRArrayID,
+        /// The already-evaluated complete source Array.
+        source: MonomorphicLIRValueID,
+        /// The already-evaluated target-`Int` starting offset.
+        start: MonomorphicLIRValueID,
+        /// The already-evaluated target-`Int` selected extent.
+        count: MonomorphicLIRValueID,
+        /// The specialization-complete proof or runtime obligation.
+        bounds_evidence: MonomorphicLIRForeignByteRegionBoundsEvidence,
     },
     /// Selects one logical Array element through a same-Array checked index.
     SelectArrayElement {
@@ -2188,6 +2309,18 @@ pub enum MonomorphicLIRInstructionKind {
         /// Function-local SSA operands in parameter order.
         arguments: Vec<MonomorphicLIRValueID>,
         /// Checked source authorization retained outside the runtime operands.
+        authorization: LIRCallAuthorization,
+    },
+    /// Atomically spills regions, calls C, and reloads mutable regions.
+    ///
+    /// Region expansion and writeback are one backend operation so no
+    /// representation-bearing carrier can escape between them.
+    ForeignCall {
+        /// The exact direct foreign declaration selected before sealing.
+        callable: MonomorphicLIRCallable,
+        /// Logical value and region operands in source parameter order.
+        arguments: Vec<MonomorphicLIRForeignCallArgument>,
+        /// Checked source authorization retained outside runtime operands.
         authorization: LIRCallAuthorization,
     },
 }
@@ -2566,7 +2699,15 @@ fn seal_foreign_function(
     let logical_types = foreign
         .parameters
         .iter()
-        .map(|parameter| seal_type(draft, type_identities, parameter.type_, span))
+        .map(|parameter| match parameter.type_ {
+            crate::type_specialization::TypeSpecializedForeignParameterType::Value(type_) => {
+                seal_type(draft, type_identities, type_, span)
+                    .map(MonomorphicLIRForeignParameterType::Value)
+            }
+            crate::type_specialization::TypeSpecializedForeignParameterType::ByteRegion(kind) => {
+                Ok(MonomorphicLIRForeignParameterType::ByteRegion(kind))
+            }
+        })
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
     let parameters = source
         .parameters()
@@ -3213,6 +3354,30 @@ fn seal_instruction(
                 }
             },
         },
+        TypeSpecializedInstructionKind::CheckForeignByteRegionBounds {
+            array_type,
+            source,
+            start,
+            count,
+            bounds_evidence,
+        } => MonomorphicLIRInstructionKind::CheckForeignByteRegionBounds {
+            array: body_sealing.type_identities.get_array(array_type.term()),
+            source: identities.get_value(*source),
+            start: identities.get_value(*start),
+            count: identities.get_value(*count),
+            bounds_evidence: match bounds_evidence {
+                crate::type_specialization::TypeSpecializedForeignByteRegionBoundsEvidence::KnownInBounds {
+                    start,
+                    count,
+                } => MonomorphicLIRForeignByteRegionBoundsEvidence::KnownInBounds {
+                    start: *start,
+                    count: *count,
+                },
+                crate::type_specialization::TypeSpecializedForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {
+                    MonomorphicLIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired
+                }
+            },
+        },
         TypeSpecializedInstructionKind::SelectArrayElement {
             array_type,
             base,
@@ -3317,6 +3482,44 @@ fn seal_instruction(
             arguments: arguments
                 .iter()
                 .map(|argument| identities.get_value(*argument))
+                .collect(),
+            authorization: *authorization,
+        },
+        TypeSpecializedInstructionKind::ForeignCall {
+            callable,
+            arguments,
+            authorization,
+        } => MonomorphicLIRInstructionKind::ForeignCall {
+            callable: seal_specialized_callable(
+                body_sealing.draft,
+                *callable,
+                body_sealing.function_ids,
+                body_sealing.foreign_ids,
+                body_sealing.compiler_operation_ids,
+            ),
+            arguments: arguments
+                .iter()
+                .map(|argument| match argument {
+                    crate::type_specialization::TypeSpecializedForeignCallArgument::Value(
+                        value,
+                    ) => MonomorphicLIRForeignCallArgument::Value(
+                        identities.get_value(*value),
+                    ),
+                    crate::type_specialization::TypeSpecializedForeignCallArgument::ByteRegion(
+                        region,
+                    ) => MonomorphicLIRForeignCallArgument::ByteRegion(
+                        MonomorphicLIRForeignByteRegionArgument {
+                            kind: region.kind,
+                            array: body_sealing
+                                .type_identities
+                                .get_array(region.array_type.term()),
+                            source: identities.get_value(region.source),
+                            start: identities.get_value(region.start),
+                            count: identities.get_value(region.count),
+                            bounds_check: identities.get_value(region.bounds_check),
+                        },
+                    ),
+                })
                 .collect(),
             authorization: *authorization,
         },

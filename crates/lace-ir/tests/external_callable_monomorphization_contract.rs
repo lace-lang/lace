@@ -78,7 +78,10 @@ fn reachable_foreign_metadata_seals_losslessly_with_a_closed_logical_signature()
                 parameter.logical_ordinal(),
                 parameter.external_label(),
                 parameter.internal_name(),
-                parameter.type_(),
+                parameter
+                    .type_()
+                    .value_type()
+                    .expect("the scalar fixture has only ordinary value parameters"),
             ))
             .collect::<Vec<_>>(),
         [
@@ -92,7 +95,15 @@ fn reachable_foreign_metadata_seals_losslessly_with_a_closed_logical_signature()
         logical
             .parameters()
             .iter()
-            .map(|parameter| (parameter.external_label(), parameter.type_()))
+            .map(|parameter| {
+                (
+                    parameter.external_label(),
+                    parameter
+                        .type_()
+                        .value_type()
+                        .expect("the scalar fixture has only ordinary value parameters"),
+                )
+            })
             .collect::<Vec<_>>(),
         [
             (Some("first"), unit),
@@ -331,14 +342,20 @@ fn reachable_pointer_foreign_calls_publish_distinct_logical_and_shared_abi_shape
         panic!("the sealed program should retain three pointer callables")
     };
 
-    let raw_type = raw.signature().parameters()[0].type_();
+    let raw_type = raw.signature().parameters()[0]
+        .type_()
+        .value_type()
+        .expect("the pointer fixture has an ordinary value parameter");
     assert_eq!(
         raw_type,
         MonomorphicLIRType::TargetPointer(MonomorphicLIRTargetPointerType::CRawPointer),
     );
     assert_pointer_foreign_contract(&sealed, raw, raw_type);
 
-    let raw_pointee_type = raw_pointee.signature().parameters()[0].type_();
+    let raw_pointee_type = raw_pointee.signature().parameters()[0]
+        .type_()
+        .value_type()
+        .expect("the pointer fixture has an ordinary value parameter");
     assert_c_pointer_type(
         raw_pointee_type,
         1,
@@ -347,7 +364,10 @@ fn reachable_pointer_foreign_calls_publish_distinct_logical_and_shared_abi_shape
     );
     assert_pointer_foreign_contract(&sealed, raw_pointee, raw_pointee_type);
 
-    let nested_type = nested.signature().parameters()[0].type_();
+    let nested_type = nested.signature().parameters()[0]
+        .type_()
+        .value_type()
+        .expect("the pointer fixture has an ordinary value parameter");
     assert_c_pointer_type(
         nested_type,
         2,
@@ -372,7 +392,13 @@ fn assert_pointer_foreign_contract(
     let [parameter] = foreign.signature().parameters() else {
         panic!("a pointer round trip should have one logical parameter")
     };
-    assert_eq!(parameter.type_(), expected_logical_type);
+    assert_eq!(
+        parameter
+            .type_()
+            .value_type()
+            .expect("the pointer fixture has an ordinary value parameter"),
+        expected_logical_type,
+    );
     assert_eq!(foreign.signature().result_type(), expected_logical_type);
 
     let pointer_layout = program

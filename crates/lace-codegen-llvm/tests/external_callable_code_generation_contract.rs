@@ -390,7 +390,15 @@ fn pointer_shaped_external_witness_emits_an_evidence_only_declaration() {
     let [parameter] = foreign.signature().parameters() else {
         panic!("the pointer provider should retain one logical parameter")
     };
-    assert_eq!(pointer_name_or_unit(parameter.type_()), "C.RawPtr");
+    assert_eq!(
+        pointer_name_or_unit(
+            parameter
+                .type_()
+                .value_type()
+                .expect("the pointer provider parameter is an ordinary value"),
+        ),
+        "C.RawPtr",
+    );
     assert_eq!(
         pointer_name_or_unit(foreign.signature().result_type()),
         "C.RawPtr",
@@ -630,7 +638,14 @@ fn opaque_pointers_cross_ordinary_cfg_nominal_and_exact_foreign_boundaries() {
         .signature()
         .parameters()
         .iter()
-        .map(|parameter| pointer_name_or_unit(parameter.type_()))
+        .map(|parameter| {
+            pointer_name_or_unit(
+                parameter
+                    .type_()
+                    .value_type()
+                    .expect("the pointer fixture has only ordinary value parameters"),
+            )
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         logical_parameter_names,

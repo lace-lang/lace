@@ -185,7 +185,13 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     || parameter.internal_name().to_owned(),
                     |label| format!("{label} {}", parameter.internal_name()),
                 );
-                format!("{names}: {}", self.render_type(parameter.type_()))
+                let type_ = match parameter.type_() {
+                    crate::GenericLIRForeignParameterType::Value(type_) => self.render_type(type_),
+                    crate::GenericLIRForeignParameterType::ByteRegion(kind) => {
+                        format!("region<{kind:?}>")
+                    }
+                };
+                format!("{names}: {type_}")
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -709,6 +715,34 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     value_name(*index),
                 ));
             }
+            GenericLIRInstructionKind::CheckForeignByteRegionBounds {
+                array_type,
+                source,
+                start,
+                count,
+                bounds_evidence,
+            } => {
+                let bounds = match bounds_evidence {
+                    crate::GenericLIRForeignByteRegionBoundsEvidence::KnownInBounds {
+                        start,
+                        count,
+                    } => format!("known({start}, {count})"),
+                    crate::GenericLIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {
+                        "runtime".to_owned()
+                    }
+                    crate::GenericLIRForeignByteRegionBoundsEvidence::DeferredToSpecialization {
+                        start,
+                        count,
+                    } => format!("deferred({start:?}, {count:?})"),
+                };
+                self.line(format_args!(
+                    "{result} = check foreign byte region {} as {}[{} + {}] [{bounds}] : {result_type}",
+                    value_name(*source),
+                    self.render_type(*array_type),
+                    value_name(*start),
+                    value_name(*count),
+                ));
+            }
             GenericLIRInstructionKind::SelectArrayElement {
                 base,
                 checked_index,
@@ -872,6 +906,37 @@ impl<'program> GenericLIRTreeDumper<'program> {
                 };
                 self.line(format_args!(
                     "{result} = {authorization}call {callable}({arguments}){environment} : {result_type}"
+                ));
+            }
+            GenericLIRInstructionKind::ForeignCall {
+                callable,
+                arguments,
+                authorization,
+            } => {
+                let arguments = arguments
+                    .iter()
+                    .map(|argument| match argument {
+                        crate::GenericLIRForeignCallArgument::Value(value) => value_name(*value),
+                        crate::GenericLIRForeignCallArgument::ByteRegion(region) => format!(
+                            "region<{:?}>({}, {}, {}; checked {})",
+                            region.kind(),
+                            value_name(region.source()),
+                            value_name(region.start()),
+                            value_name(region.count()),
+                            value_name(region.bounds_check()),
+                        ),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let (callable, environment) = self.render_callable(*callable);
+                assert!(environment.is_none());
+                let authorization = if authorization.is_explicit() {
+                    "unsafe "
+                } else {
+                    ""
+                };
+                self.line(format_args!(
+                    "{result} = {authorization}foreign call {callable}({arguments}) : {result_type}"
                 ));
             }
         }

@@ -12,10 +12,11 @@
 //! target. It records the concrete target configuration, Lace's target-selected
 //! data layout, and only the foreign-ABI facts early compiler stages have a
 //! present need to inspect. The initial description covers Lace `Int`, C and
-//! POSIX scalar carriers, opaque pointers, and the C calling convention on the
-//! audited x86-64 GNU/Linux LP64 host configuration. Absence of one of those
-//! descriptions is an explicit capability result, not permission for a client
-//! to substitute Rust layouts or LLVM types.
+//! POSIX scalar carriers, opaque pointers, call-scoped C byte regions, and the
+//! C calling convention on the audited x86-64 GNU/Linux LP64 host
+//! configuration. Absence of one of those descriptions is an explicit
+//! capability result, not permission for a client to substitute Rust layouts
+//! or LLVM types.
 //!
 //! # Backend boundary
 //!
@@ -411,6 +412,35 @@ impl ABIPointerLayout {
     }
 }
 
+/// Target evidence required to expose call-scoped C byte regions.
+///
+/// A C implementation's addressable byte need not be eight bits merely
+/// because LLVM and Rust commonly use that representation. Lace's `Byte`
+/// contract, however, contains exactly 256 values. The region adapter can
+/// therefore expose an `Array<N, Byte>` as C storage only when the selected
+/// target explicitly records an eight-bit C addressable byte.
+///
+/// This capability is deliberately separate from [`CABI`]'s scalar and
+/// pointer facts. A target may support ordinary C calls without having been
+/// audited for representation-preserving Lace byte-region transport.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CByteRegionABI {
+    addressable_byte_bit_width: u16,
+}
+
+impl CByteRegionABI {
+    const fn new(addressable_byte_bit_width: u16) -> Self {
+        Self {
+            addressable_byte_bit_width,
+        }
+    }
+
+    /// Returns the width of one C addressable byte in bits.
+    pub const fn addressable_byte_bit_width(self) -> u16 {
+        self.addressable_byte_bit_width
+    }
+}
+
 /// Target-owned facts required by the initial C interoperability surface.
 ///
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -419,6 +449,7 @@ pub struct CABI {
     int: ABIIntegerLayout,
     size: ABIIntegerLayout,
     pointer: ABIPointerLayout,
+    byte_regions: Option<CByteRegionABI>,
 }
 
 impl CABI {
@@ -444,6 +475,15 @@ impl CABI {
     ///
     pub const fn pointer(self) -> ABIPointerLayout {
         self.pointer
+    }
+
+    /// Returns audited call-scoped byte-region evidence, when available.
+    ///
+    /// `None` leaves ordinary scalar and opaque-pointer C facilities intact
+    /// while withholding all `C.ReadOnlyByteRegion` and
+    /// `C.MutableByteRegion` source authority.
+    pub const fn byte_regions(self) -> Option<CByteRegionABI> {
+        self.byte_regions
     }
 }
 
@@ -545,6 +585,7 @@ const X86_64_LINUX_GNU_C_ABI: CABI = CABI {
     int: ABIIntegerLayout::new(IntegerSignedness::Signed, 32, 4),
     size: ABIIntegerLayout::new(IntegerSignedness::Unsigned, 64, 8),
     pointer: ABIPointerLayout::new(64, 8),
+    byte_regions: Some(CByteRegionABI::new(8)),
 };
 
 const X86_64_LINUX_GNU_POSIX_ABI: POSIXABI = POSIXABI {
@@ -680,7 +721,27 @@ mod tests {
             X86_64_LINUX_GNU_LACE_DATA_LAYOUT.int(),
         );
         assert!(description.c_abi().is_some());
+        assert_eq!(
+            description
+                .c_abi()
+                .and_then(CABI::byte_regions)
+                .map(CByteRegionABI::addressable_byte_bit_width),
+            Some(8),
+        );
         assert!(description.posix_abi().is_some());
+    }
+
+    #[test]
+    fn scalar_c_evidence_does_not_imply_byte_region_support() {
+        let scalar_only = CABI {
+            byte_regions: None,
+            ..X86_64_LINUX_GNU_C_ABI
+        };
+
+        assert_eq!(scalar_only.int(), X86_64_LINUX_GNU_C_ABI.int());
+        assert_eq!(scalar_only.size(), X86_64_LINUX_GNU_C_ABI.size());
+        assert_eq!(scalar_only.pointer(), X86_64_LINUX_GNU_C_ABI.pointer());
+        assert_eq!(scalar_only.byte_regions(), None);
     }
 
     #[test]

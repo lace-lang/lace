@@ -1,0 +1,40 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// RUN: trap -- %{artifact}
+
+// A dynamic negative start traps at the explicit region-check instruction.
+// The following source argument calls a C helper that exits the process with
+// status 77. An ordinary exit does not satisfy the fixture harness's
+// abort-or-signal trap expectation, so success proves that the bounds check
+// executes before any later logical argument is evaluated.
+
+import C
+
+foreign("C", symbol: "lace_fixture_consume_unreachable")
+unsafe func consume(
+    from bytes: C.ReadOnlyByteRegion,
+    marker marker_value: C.Int);
+
+foreign("C", symbol: "lace_fixture_later_argument_must_not_run")
+unsafe func later_argument_must_not_run() -> C.Int;
+
+func invoke_with(start: Int)
+{
+    let bytes: Array<2, Byte> = [1, 2]
+    unsafe consume(
+        from: C.read_only_byte_region(
+            from: bytes,
+            starting_at: start,
+            count: 1),
+        marker: unsafe later_argument_must_not_run())
+}
+
+func main() -> Int32
+{
+    invoke_with(-1)
+    return 0
+}

@@ -21,3 +21,21 @@ target(c_size_from_lace_int) func size(value: builtin(Int))
     -> Core.Result<Size, Core.IntegerConversionError>;
 target(lace_int_from_c_size) func lace_int(value: Size)
     -> Core.Result<builtin(Int), Core.IntegerConversionError>;
+
+// Byte-region capabilities exist only while an immediate foreign call is
+// executing. Their constructors remain non-first-class compiler contracts:
+// ordinary Lace code cannot name a resulting value, retain one, or observe an
+// address. The mutable Array form grants one exclusive whole-Array access and
+// republishes the complete value only after the native call returns.
+target(c_read_only_byte_region) type ReadOnlyByteRegion;
+target(c_mutable_byte_region) type MutableByteRegion;
+target(c_read_only_array_byte_region)
+func read_only_byte_region<N: builtin(Int)>(
+    from source: Core.Array<N, Core.Byte>,
+    starting_at start: builtin(Int),
+    count selected_count: builtin(Int)) -> ReadOnlyByteRegion;
+target(c_mutable_array_byte_region)
+func mutable_byte_region<N: builtin(Int)>(
+    into destination: inout Core.Array<N, Core.Byte>,
+    starting_at start: builtin(Int),
+    count selected_count: builtin(Int)) -> MutableByteRegion;

@@ -87,7 +87,8 @@ use lace_sema::{
     HIRArrayCountExpression, HIRArrayElementSelection, HIRArrayExpression, HIRArrayIndexExpression,
     HIRAssignmentStatement, HIRBindingPattern, HIRBindingStatement, HIRBlock,
     HIRBooleanLiteralExpression, HIRCallArgument, HIRCallAuthorization, HIRCoercionExpression,
-    HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression, HIRFunctionCompletion,
+    HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression,
+    HIRForeignByteRegionBoundsEvidence, HIRForeignByteRegionSource, HIRFunctionCompletion,
     HIRIntegerLiteralExpression, HIRLocalBinding, HIRMatchDecisionPlan, HIRMatchExpression,
     HIRMatchPattern, HIRMatchStatement, HIRParameterReferenceExpression, HIRPlace,
     HIRPlaceProjection, HIRPlaceReadExpression, HIRPlaceRootIdentity, HIRRepeatedArrayExpression,
@@ -101,9 +102,11 @@ use crate::generic_cfg_builder::{GenericLIRCFGConstructionError, GenericLIRFunct
 use crate::{
     GenericLIRArrayBoundsEvidence, GenericLIRArrayElementUpdate, GenericLIRBlockID,
     GenericLIRBranchDestination, GenericLIRCallableReference, GenericLIREnumPayloadInitializer,
-    GenericLIREnumSwitchCaseGroup, GenericLIRFunction, GenericLIRFunctionID,
-    GenericLIRIncomingOperand, GenericLIRInstructionKind, GenericLIRStructFieldInitializer,
-    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID, LIRCallAuthorization,
+    GenericLIREnumSwitchCaseGroup, GenericLIRForeignByteRegionArgument,
+    GenericLIRForeignByteRegionBoundsEvidence, GenericLIRForeignCallArgument, GenericLIRFunction,
+    GenericLIRFunctionID, GenericLIRIncomingOperand, GenericLIRInstructionKind,
+    GenericLIRStructFieldInitializer, GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
+    LIRCallAuthorization,
 };
 
 use super::Lowerer;
@@ -1427,6 +1430,8 @@ impl CheckedFunctionCFGLowerer {
                     "HIR call evidence equals its selected substitution-frame evidence"
                 );
                 let mut arguments = Vec::with_capacity(call.arguments().len());
+                let mut foreign_arguments = Vec::with_capacity(call.arguments().len());
+                let mut has_byte_region = false;
                 let mut writebacks = Vec::new();
                 for argument in call.arguments() {
                     match argument {
@@ -1437,6 +1442,7 @@ impl CheckedFunctionCFGLowerer {
                                 return LoweredExpression::DoesNotContinue;
                             };
                             arguments.push(value);
+                            foreign_arguments.push(GenericLIRForeignCallArgument::Value(value));
                         }
                         HIRCallArgument::Inout(argument) => {
                             let place = argument.place();
@@ -1447,11 +1453,107 @@ impl CheckedFunctionCFGLowerer {
                             arguments.push(value);
                             writebacks.push(PreparedInoutWriteback { prepared_place });
                         }
+                        HIRCallArgument::ForeignByteRegion(argument) => {
+                            has_byte_region = true;
+                            let (source, writeback) = match argument.source() {
+                                HIRForeignByteRegionSource::ReadOnlyArray(source) => {
+                                    let LoweredExpression::Continues(source) =
+                                        self.lower_expression(source, lowerer)
+                                    else {
+                                        return LoweredExpression::DoesNotContinue;
+                                    };
+                                    (source, None)
+                                }
+                                HIRForeignByteRegionSource::MutableArray(source) => {
+                                    let Some(prepared_place) =
+                                        self.prepare_place(source.place(), lowerer)
+                                    else {
+                                        return LoweredExpression::DoesNotContinue;
+                                    };
+                                    let value = self.read_prepared_place(&prepared_place, lowerer);
+                                    (value, Some(PreparedInoutWriteback { prepared_place }))
+                                }
+                            };
+                            let LoweredExpression::Continues(start) =
+                                self.lower_expression(argument.start(), lowerer)
+                            else {
+                                return LoweredExpression::DoesNotContinue;
+                            };
+                            let LoweredExpression::Continues(count) =
+                                self.lower_expression(argument.count(), lowerer)
+                            else {
+                                return LoweredExpression::DoesNotContinue;
+                            };
+                            let array_type = lowerer
+                                .lower_checked_type(argument.array_type(), &self.normalization);
+                            let bounds_evidence = match argument.bounds_evidence() {
+                                HIRForeignByteRegionBoundsEvidence::KnownInBounds {
+                                    start,
+                                    count,
+                                } => GenericLIRForeignByteRegionBoundsEvidence::KnownInBounds {
+                                    start,
+                                    count,
+                                },
+                                HIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired => {
+                                    GenericLIRForeignByteRegionBoundsEvidence::RuntimeGuardRequired
+                                }
+                                HIRForeignByteRegionBoundsEvidence::DeferredToSpecialization {
+                                    start,
+                                    count,
+                                } => GenericLIRForeignByteRegionBoundsEvidence::DeferredToSpecialization {
+                                    start,
+                                    count,
+                                },
+                            };
+                            let bounds_check = self.emit_instruction(
+                                lowerer.lower_checked_type(
+                                    lowerer.program.types().unit(),
+                                    &self.normalization,
+                                ),
+                                Some(argument.span()),
+                                GenericLIRInstructionKind::CheckForeignByteRegionBounds {
+                                    array_type,
+                                    source,
+                                    start,
+                                    count,
+                                    bounds_evidence,
+                                },
+                            );
+                            foreign_arguments.push(GenericLIRForeignCallArgument::ByteRegion(
+                                GenericLIRForeignByteRegionArgument {
+                                    kind: argument.operation().operation().result_kind(),
+                                    array_type,
+                                    source,
+                                    start,
+                                    count,
+                                    bounds_check,
+                                },
+                            ));
+                            writebacks.extend(writeback);
+                        }
                     }
                 }
                 let callable = lowerer.lower_callable(call.callee());
                 let authorization = lower_call_authorization(call.authorization());
-                if writebacks.is_empty() {
+                if has_byte_region {
+                    assert!(
+                        arguments.len() < foreign_arguments.len(),
+                        "a region-bearing call has a dedicated logical operand",
+                    );
+                    assert!(
+                        !matches!(callable, GenericLIRCallableReference::Function(_)),
+                        "checked byte regions are direct foreign-call operands",
+                    );
+                    LoweredExpression::Continues(self.emit_foreign_call_and_writeback(
+                        callable,
+                        foreign_arguments,
+                        authorization,
+                        call.checked_type(),
+                        call.span(),
+                        writebacks,
+                        lowerer,
+                    ))
+                } else if writebacks.is_empty() {
                     LoweredExpression::Continues(self.emit_call(
                         callable,
                         arguments,
@@ -2133,6 +2235,89 @@ impl CheckedFunctionCFGLowerer {
                 authorization,
             },
         );
+        self.complete_call_writebacks(outcome, logical_result_type, span, writebacks, lowerer)
+    }
+
+    /// Emits the atomic spill/call/reload operation for foreign byte regions.
+    ///
+    /// A mutable region contributes one hidden Array result in logical operand
+    /// order. The `ForeignCall` instruction owns contiguous spilling, the
+    /// stable call-duration address, the C invocation, and reload on normal
+    /// return. Publishing caller places remains a separate functional rebuild
+    /// after that instruction, so a trap or nonreturning callee exposes no
+    /// partial mutation to Lace.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the helper states the complete foreign-call boundary contract"
+    )]
+    fn emit_foreign_call_and_writeback(
+        &mut self,
+        callable: GenericLIRCallableReference,
+        arguments: Vec<GenericLIRForeignCallArgument>,
+        authorization: LIRCallAuthorization,
+        logical_result_type: CheckedTypeTerm,
+        span: Span,
+        writebacks: Vec<PreparedInoutWriteback<'_>>,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        assert!(
+            matches!(callable, GenericLIRCallableReference::ForeignFunction(_)),
+            "a region-bearing call targets one exact foreign declaration",
+        );
+        let region_count = arguments
+            .iter()
+            .filter(|argument| matches!(argument, GenericLIRForeignCallArgument::ByteRegion(_)))
+            .count();
+        assert!(
+            region_count != 0,
+            "dedicated foreign call retains one region"
+        );
+        let mutable_count = arguments
+            .iter()
+            .filter(|argument| {
+                matches!(
+                    argument,
+                    GenericLIRForeignCallArgument::ByteRegion(region)
+                        if region.kind().is_mutable()
+                )
+            })
+            .count();
+        assert_eq!(
+            mutable_count,
+            writebacks.len(),
+            "each mutable region produces one normal-return Array writeback",
+        );
+
+        let mut outcome_elements = Vec::with_capacity(writebacks.len() + 1);
+        outcome_elements.push(lowerer.lower_checked_type(logical_result_type, &self.normalization));
+        outcome_elements.extend(writebacks.iter().map(|writeback| {
+            lowerer.lower_checked_type(
+                writeback.prepared_place.place.stored_type(),
+                &self.normalization,
+            )
+        }));
+        let outcome_type = lowerer.intern_structural_tuple_type(outcome_elements);
+        let outcome = self.emit_instruction(
+            outcome_type,
+            Some(span),
+            GenericLIRInstructionKind::ForeignCall {
+                callable,
+                arguments,
+                authorization,
+            },
+        );
+        self.complete_call_writebacks(outcome, logical_result_type, span, writebacks, lowerer)
+    }
+
+    /// Projects one call outcome and republishes all mutable caller places.
+    fn complete_call_writebacks(
+        &mut self,
+        outcome: GenericLIRValueID,
+        logical_result_type: CheckedTypeTerm,
+        span: Span,
+        writebacks: Vec<PreparedInoutWriteback<'_>>,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
         let logical_result =
             self.emit_tuple_element_projection(outcome, 0, logical_result_type, span, lowerer);
         let mut returned = Vec::with_capacity(writebacks.len());

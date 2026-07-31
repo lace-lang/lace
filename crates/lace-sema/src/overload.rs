@@ -1575,7 +1575,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetCarrier(_)
-            | DeclContentKind::TargetPointerConstructor(_) => {
+            | DeclContentKind::TargetPointerConstructor(_)
+            | DeclContentKind::ForeignByteRegionType(_)
+            | DeclContentKind::ForeignByteRegionOperation(_) => {
                 CandidateShape::NonCallable { declaration }
             }
         }

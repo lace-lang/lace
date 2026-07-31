@@ -128,7 +128,13 @@ fn a_unit_foreign_call_seals_its_logical_shape_and_phase_owned_identity() {
     let [logical_parameter] = foreign.signature().parameters() else {
         panic!("tick should retain its one logical Unit parameter");
     };
-    assert_unit_type(&lowered, logical_parameter.type_());
+    assert_unit_type(
+        &lowered,
+        logical_parameter
+            .type_()
+            .value_type()
+            .expect("the fixture has an ordinary Unit parameter"),
+    );
     assert_unit_type(&lowered, foreign.signature().result_type());
     assert_eq!(foreign.signature().effects(), LIRCallableEffects::UNSAFE);
     assert!(matches!(

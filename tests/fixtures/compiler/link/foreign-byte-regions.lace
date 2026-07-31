@@ -1,0 +1,117 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// This fixture observes the complete logical region contract without relying
+// on Array's private representation. C mutates only the selected middle
+// extent; Lace republishes the whole Array after normal return and passes it
+// through a fresh read-only adapter for verification. A second call mutates
+// two distinct Arrays around an ordinary scalar parameter, exercising both
+// expanded ABI ordinals and independent whole-Array writebacks. Empty mutable
+// and read-only extents additionally prove that count zero crosses the ABI
+// without requiring C to inspect or dereference the implementation-chosen
+// address.
+
+import C
+
+foreign("C", symbol: "lace_fixture_mutate_middle")
+unsafe func mutate_middle(into bytes: C.MutableByteRegion) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_verify_complete")
+unsafe func verify_complete(from bytes: C.ReadOnlyByteRegion) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_mutate_distinct")
+unsafe func mutate_distinct(
+    first first_bytes: C.MutableByteRegion,
+    marker marker_value: C.Int,
+    second second_bytes: C.MutableByteRegion) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_verify_distinct")
+unsafe func verify_distinct(
+    first first_bytes: C.ReadOnlyByteRegion,
+    second second_bytes: C.ReadOnlyByteRegion) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_accept_empty_mutable")
+unsafe func accept_empty_mutable(into bytes: C.MutableByteRegion) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_accept_empty_read_only")
+unsafe func accept_empty_read_only(from bytes: C.ReadOnlyByteRegion) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_accept_empty_at_end")
+unsafe func accept_empty_at_end(from bytes: C.ReadOnlyByteRegion) -> C.Int;
+
+func main() -> Int32
+{
+    var bytes: Array<4, Byte> = [10, 20, 30, 40]
+    let mutation_succeeded = unsafe mutate_middle(
+        into: C.mutable_byte_region(
+            into: inout bytes,
+            starting_at: 1,
+            count: 2))
+    if C.equal(left: mutation_succeeded, right: 1) {} else { return 1 }
+
+    let writeback_succeeded = unsafe verify_complete(
+        from: C.read_only_byte_region(
+            from: bytes,
+            starting_at: 0,
+            count: 4))
+    if C.equal(left: writeback_succeeded, right: 1) {} else { return 2 }
+
+    var first: Array<4, Byte> = [1, 2, 3, 4]
+    var second: Array<4, Byte> = [5, 6, 7, 8]
+    let distinct_mutation_succeeded = unsafe mutate_distinct(
+        first: C.mutable_byte_region(
+            into: inout first,
+            starting_at: 1,
+            count: 2),
+        marker: 99,
+        second: C.mutable_byte_region(
+            into: inout second,
+            starting_at: 0,
+            count: 2))
+    if C.equal(left: distinct_mutation_succeeded, right: 1) {} else { return 3 }
+
+    let distinct_writeback_succeeded = unsafe verify_distinct(
+        first: C.read_only_byte_region(
+            from: first,
+            starting_at: 0,
+            count: 4),
+        second: C.read_only_byte_region(
+            from: second,
+            starting_at: 0,
+            count: 4))
+    if C.equal(left: distinct_writeback_succeeded, right: 1) {} else { return 4 }
+
+    var empty: Array<0, Byte> = []
+    let empty_mutable_succeeded = unsafe accept_empty_mutable(
+        into: C.mutable_byte_region(
+            into: inout empty,
+            starting_at: 0,
+            count: 0))
+    if C.equal(left: empty_mutable_succeeded, right: 1) {} else { return 5 }
+
+    let empty_read_only_succeeded = unsafe accept_empty_read_only(
+        from: C.read_only_byte_region(
+            from: empty,
+            starting_at: 0,
+            count: 0))
+    if C.equal(left: empty_read_only_succeeded, right: 1) {} else { return 6 }
+
+    let empty_at_end_succeeded = unsafe accept_empty_at_end(
+        from: C.read_only_byte_region(
+            from: bytes,
+            starting_at: 4,
+            count: 0))
+    if C.equal(left: empty_at_end_succeeded, right: 1) {} else { return 7 }
+    return 0
+}

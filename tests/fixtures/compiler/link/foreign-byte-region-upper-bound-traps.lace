@@ -1,0 +1,33 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// RUN: trap -- %{artifact}
+
+// The extent check uses `count <= available - start` rather than constructing
+// `start + count`. The C implementation exits normally with status 78, which
+// cannot satisfy the harness's abort-or-signal trap expectation. This dynamic
+// upper-bound violation must therefore trap without invoking C.
+
+import C
+
+foreign("C", symbol: "lace_fixture_mutate_unreachable")
+unsafe func mutate(into bytes: C.MutableByteRegion);
+
+func invoke_with(start: Int, count: Int)
+{
+    var bytes: Array<4, Byte> = [1, 2, 3, 4]
+    unsafe mutate(
+        into: C.mutable_byte_region(
+            into: inout bytes,
+            starting_at: start,
+            count: count))
+}
+
+func main() -> Int32
+{
+    invoke_with(3, 2)
+    return 0
+}

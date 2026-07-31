@@ -288,6 +288,7 @@ impl<'program> InhabitationAnalysis<'program> {
                 | TypeData::Function(_)
                 | TypeData::TargetCarrier(_)
                 | TypeData::TargetPointer(_)
+                | TypeData::ForeignByteRegion(_)
                 | TypeData::RigidParameterType(_),
             )
             | None => InhabitationRule::ConservativePossibility,
