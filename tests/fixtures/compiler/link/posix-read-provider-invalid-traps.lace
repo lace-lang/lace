@@ -1,0 +1,25 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -c %{c-source} -o %{aux-object}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// RUN: trap -- %{artifact}
+
+// The exact repository shim maps a failed primitive with invalid zero errno to
+// -2. The adversarial primitive first dirties every byte of the supplied read
+// scratch. The ordinary Lace wrapper must reject the reserved encoding before
+// publishing any of that scratch into the caller's Array.
+
+import POSIX
+
+func main() -> Int32
+{
+    var bytes: Array<4, Byte> = [1, 2, 3, 4]
+    let _ = unsafe POSIX.read_once<4>(
+        from: 301,
+        into: inout bytes,
+        starting_at: 0,
+        count: 4)
+    return 78
+}

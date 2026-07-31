@@ -11586,9 +11586,14 @@ impl<'syntax> SemanticChecker<'syntax> {
             .expect("callable-signature queries must target indexed function content");
 
         let Some(generic_content) = indexed.generic_content else {
+            // The syntax alone cannot recover which logical module indexed a
+            // declaration. That distinction matters when one environment
+            // module is assembled from public and private physical parts: a
+            // nongeneric signature must resolve through its recorded owning
+            // scope just as its body and every generic signature already do.
             return match indexed.placement {
                 IndexedFunctionPlacement::Prelude | IndexedFunctionPlacement::Module(_) => {
-                    self.check_function_signature(inference_root, indexed.syntax)
+                    self.check_function_signature(inference_root, indexed)
                 }
                 IndexedFunctionPlacement::Implementation(implementation) => {
                     let implementation = self
@@ -11755,14 +11760,14 @@ impl<'syntax> SemanticChecker<'syntax> {
     fn check_function_signature(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        function: &FunctionDeclarationSyntax,
+        indexed: IndexedFunction<'syntax>,
     ) -> CallableSignature {
         self.check_callable_signature_syntax(
             inference_root,
-            function.signature(),
+            indexed.syntax.signature(),
             CallableSignatureCheckingContext {
                 inout_surface: CallableInoutSurface::DirectFunction,
-                signature_scope: self.declarations.module_scope(),
+                signature_scope: indexed.signature_scope,
                 generic_parameters: &[],
                 contextual_this_type: None,
                 opaque_parameter_types: &[],

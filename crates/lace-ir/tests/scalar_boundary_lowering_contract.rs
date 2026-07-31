@@ -1,9 +1,12 @@
 //! Generic-LIR contracts for independently activated compiler-operation families.
 //!
 //! Core, C, and POSIX scalar boundaries share one phase-owned callable
-//! representation, but they do not share activation authority. These fixtures
-//! vary the authenticated components independently so a representation-wide
-//! nonempty check cannot accidentally demand C metadata for Core or POSIX.
+//! representation without collapsing their component ownership. Core remains
+//! independently activatable; C builds on Core; the complete production POSIX
+//! component imports C for its descriptor-bearing public wrappers and composes
+//! a private implementation part. These fixtures preserve that dependency
+//! graph while ensuring representation-wide checks do not manufacture an
+//! unrelated activation edge.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -25,6 +28,7 @@ use lace_target::{resolve_target, Target};
 const CORE_SOURCE: &str = include_str!("../../../stdlib/core.lace");
 const C_SOURCE: &str = include_str!("../../../stdlib/c.lace");
 const POSIX_SOURCE: &str = include_str!("../../../stdlib/posix.lace");
+const POSIX_IMPLEMENTATION_SOURCE: &str = include_str!("../../../stdlib/posix-implementation.lace");
 
 #[test]
 fn core_scalar_family_does_not_activate_c_target_metadata() {
@@ -68,10 +72,10 @@ fn c_scalar_family_coexists_with_its_required_core_outcome_family() {
 }
 
 #[test]
-fn posix_scalar_family_and_core_outcomes_do_not_activate_c() {
+fn posix_scalar_family_retains_its_required_c_component_vocabulary() {
     let program = lower(
         CORE_SOURCE,
-        None,
+        Some(C_SOURCE),
         Some(POSIX_SOURCE),
         "import POSIX\nfunc convert(value: Int) { let _ = POSIX.ssize(value) }\n",
     );
@@ -81,13 +85,17 @@ fn posix_scalar_family_and_core_outcomes_do_not_activate_c() {
         &[
             GenericLIRScalarBoundaryOperation::CoreInt32FromByte,
             GenericLIRScalarBoundaryOperation::CoreByteFromInt32,
+            GenericLIRScalarBoundaryOperation::CIntFromLaceInt,
+            GenericLIRScalarBoundaryOperation::CLaceIntFromCInt,
+            GenericLIRScalarBoundaryOperation::CSizeFromLaceInt,
+            GenericLIRScalarBoundaryOperation::CLaceIntFromCSize,
             GenericLIRScalarBoundaryOperation::POSIXSSizeFromLaceInt,
             GenericLIRScalarBoundaryOperation::POSIXLaceIntFromSSize,
         ],
-        false,
+        true,
     );
-    assert_eq!(program.target_carrier_declarations().len(), 1);
-    assert!(program.target_pointer_constructor_declarations().is_empty());
+    assert_eq!(program.target_carrier_declarations().len(), 4);
+    assert_eq!(program.target_pointer_constructor_declarations().len(), 1);
 }
 
 #[test]
@@ -179,6 +187,14 @@ fn lower(
         parse_plain_module(&mut sources, "<lace-posix>", source)
             .expect("the POSIX fixture should parse")
     });
+    let posix_implementation = posix_source.map(|_| {
+        parse_plain_module(
+            &mut sources,
+            "<lace-posix-implementation>",
+            POSIX_IMPLEMENTATION_SOURCE,
+        )
+        .expect("the private POSIX fixture should parse")
+    });
     let primary = parse_plain_module(&mut sources, "primary.lace", primary_source)
         .expect("the primary fixture should parse");
 
@@ -189,6 +205,9 @@ fn lower(
     let posix_chunks = posix
         .as_ref()
         .map(|module| [ModuleSyntaxInput::new(3, module.module())]);
+    let posix_implementation_chunks = posix_implementation
+        .as_ref()
+        .map(|module| [ModuleSyntaxInput::new(4, module.module())]);
     let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];
     let mut environments = vec![EnvironmentModuleSyntaxInput::new(
         EnvironmentModuleRole::Core,
@@ -201,10 +220,14 @@ fn lower(
         ));
     }
     if let Some(chunks) = &posix_chunks {
-        environments.push(EnvironmentModuleSyntaxInput::new(
+        let mut environment = EnvironmentModuleSyntaxInput::new(
             EnvironmentModuleRole::POSIX,
             LogicalModuleSyntaxInput::new("POSIX", chunks),
-        ));
+        );
+        if let Some(implementation_chunks) = &posix_implementation_chunks {
+            environment = environment.with_private_implementation_chunks(implementation_chunks);
+        }
+        environments.push(environment);
     }
 
     let mut catalog = vec![KnownEnvironmentModule::new(

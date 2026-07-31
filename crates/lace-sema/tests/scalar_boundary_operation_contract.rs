@@ -1,11 +1,14 @@
 //! Black-box contracts for the eight explicit integer scalar boundaries.
 //!
-//! The standard Core, C, and POSIX components spell ordinary bodyless
-//! functions, but those declarations acquire compiler behavior only after
-//! provenance, role, exact signature, and outcome-enum authentication. These
-//! tests observe the resulting closed registry and ordinary HIR call surface,
-//! then attack the component-only `builtin(Int)` term and copied claims to
-//! ensure source spelling alone cannot mint conversion authority.
+//! The standard Core, C, and POSIX components spell the scalar boundaries as
+//! ordinary bodyless functions, but those declarations acquire compiler
+//! behavior only after provenance, role, exact signature, and outcome-enum
+//! authentication. POSIX also owns ordinary public wrapper bodies backed by a
+//! private implementation part, so tests using its complete production source
+//! compose both physical parts. The contracts observe the resulting closed
+//! registry and ordinary HIR call surface, then attack the component-only
+//! `builtin(Int)` term and copied claims to ensure source spelling alone cannot
+//! mint conversion authority.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -24,6 +27,7 @@ use lace_source::SourceManager;
 const CORE_SOURCE: &str = include_str!("../../../stdlib/core.lace");
 const C_SOURCE: &str = include_str!("../../../stdlib/c.lace");
 const POSIX_SOURCE: &str = include_str!("../../../stdlib/posix.lace");
+const POSIX_IMPLEMENTATION_SOURCE: &str = include_str!("../../../stdlib/posix-implementation.lace");
 
 #[test]
 fn standard_components_publish_all_boundaries_with_exact_outcome_evidence() {
@@ -293,11 +297,18 @@ fn check(
         parse_plain_module(&mut sources, "<lace-c>", c_source).expect("the C fixture should parse");
     let posix = parse_plain_module(&mut sources, "<lace-posix>", posix_source)
         .expect("the POSIX fixture should parse");
+    let posix_implementation = parse_plain_module(
+        &mut sources,
+        "<lace-posix-implementation>",
+        POSIX_IMPLEMENTATION_SOURCE,
+    )
+    .expect("the private POSIX fixture should parse");
     let primary = parse_plain_module(&mut sources, "primary.lace", primary_source)
         .expect("the primary fixture should parse");
     let core_chunks = [ModuleSyntaxInput::new(1, core.module())];
     let c_chunks = [ModuleSyntaxInput::new(2, c.module())];
     let posix_chunks = [ModuleSyntaxInput::new(3, posix.module())];
+    let posix_implementation_chunks = [ModuleSyntaxInput::new(4, posix_implementation.module())];
     let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];
     let environments = [
         EnvironmentModuleSyntaxInput::new(
@@ -311,7 +322,8 @@ fn check(
         EnvironmentModuleSyntaxInput::new(
             EnvironmentModuleRole::POSIX,
             LogicalModuleSyntaxInput::new("POSIX", &posix_chunks),
-        ),
+        )
+        .with_private_implementation_chunks(&posix_implementation_chunks),
     ];
     let catalog = [
         KnownEnvironmentModule::new(EnvironmentModuleRole::Core, "Core"),

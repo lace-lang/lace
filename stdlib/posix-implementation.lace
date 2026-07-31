@@ -1,6 +1,108 @@
 // Private implementation support for the compiler-distributed POSIX module.
 //
-// This source is intentionally empty until POSIX wrappers require declarations
-// that clients must not name. Its explicit catalog role, rather than this
-// filename, makes future declarations private while checking them in the same
-// logical module and namespace as `posix.lace`.
+// These exact foreign declarations are implementation vocabulary shared with
+// the ordinary wrappers in `posix.lace`; clients of POSIX cannot name them.
+// Their byte-region parameters normalize to pointer/count pairs at the C ABI,
+// while the logical signatures retain the capability that authenticated each
+// pair. Reachability, not component activation, decides whether the external
+// symbols enter a native artifact, and the artifact must still supply the
+// repository provider source and libc as explicit native inputs.
+
+import C
+
+foreign("C", symbol: "lace_posix_read_once")
+unsafe func provider_read_once(
+    from descriptor: C.Int,
+    into destination: C.MutableByteRegion
+) -> SSize;
+
+foreign("C", symbol: "lace_posix_write_once")
+unsafe func provider_write_once(
+    to descriptor: C.Int,
+    from source: C.ReadOnlyByteRegion
+) -> SSize;
+
+// Provider decoding remains ordinary Lace. The sole irreducible failure is the
+// prelude's ordinary precondition operation; no provider-specific compiler
+// role or IR instruction is needed. A false precondition never returns, while
+// the following values keep these total helper signatures honest to the
+// current source control-flow model.
+func reject_provider_result()
+{
+    precondition(false)
+}
+
+func decoded_lace_int(encoded: SSize) -> Int
+{
+    match lace_int(encoded)
+    {
+    case .Success(let value):
+        return value
+    case .Failure(_):
+        reject_provider_result()
+        return 0
+    }
+}
+
+func decoded_c_int(value: Int) -> C.Int
+{
+    match C.int(value)
+    {
+    case .Success(let converted):
+        return converted
+    case .Failure(_):
+        reject_provider_result()
+        return 0
+    }
+}
+
+// Validate the scalar protocol completely before a public read wrapper copies
+// any scratch prefix back to the caller. Negative codes are partitioned before
+// arithmetic. For the errno range at or below -3, adding two cannot overflow;
+// subtracting from zero then produces the exact positive value whose C.Int
+// conversion proves that the encoding denotes a target errno.
+func validated_provider_value(
+    encoded: SSize,
+    requested_count: Int
+) -> Int
+{
+    let value = decoded_lace_int(encoded)
+    if value < -2
+    {
+        let shifted = value + 2
+        let zero: Int = 0
+        let error = zero - shifted
+        let _ = decoded_c_int(error)
+        return value
+    }
+    if value < -1
+    {
+        reject_provider_result()
+        return 0
+    }
+    if requested_count < value
+    {
+        reject_provider_result()
+        return 0
+    }
+    return value
+}
+
+// Publish only the provider-confirmed prefix from read scratch. Checked Int
+// addition and Array indexing retain the already validated region bounds; the
+// loop never touches the scratch suffix or any caller element outside it.
+func publish_read_prefix<N: Int>(
+    from source: Core.Array<N, Core.Byte>,
+    into destination: inout Core.Array<N, Core.Byte>,
+    starting_at start: Int,
+    count published_count: Int
+)
+{
+    var offset: Int = 0
+    while offset < published_count
+    {
+        let index = start + offset
+        destination[index] = source[index]
+        offset = offset + 1
+    }
+}

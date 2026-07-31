@@ -4,6 +4,7 @@
 // widths, alignments, and signedness remain facts of the resolved target
 // description. Importing POSIX executes no operation and adds no native
 // dependency.
+import C
 import Core
 
 target(posix_ssize) type SSize;
@@ -11,3 +12,115 @@ target(posix_ssize_from_lace_int) func ssize(value: builtin(Int))
     -> Core.Result<SSize, Core.IntegerConversionError>;
 target(lace_int_from_posix_ssize) func lace_int(value: SSize)
     -> Core.Result<builtin(Int), Core.IntegerConversionError>;
+
+// A one-shot read distinguishes confirmed byte publication from every ordinary
+// form of non-progress. The provider's explicit -2 sentinel, malformed
+// encodings, and impossible over-counts violate the wrapper's precondition and
+// trap instead of becoming recoverable outcomes.
+enum RawReadOutcome
+{
+    case Progress(Int)
+    case EndOfInput
+    case Interrupted
+    case Error(C.Int)
+}
+
+// A one-shot write retains zero progress as an observable successful provider
+// result. Higher-level retry and completion policy belongs to later wrappers,
+// not to this exact one-call boundary.
+enum RawWriteOutcome
+{
+    case Progress(Int)
+    case ZeroProgress
+    case Interrupted
+    case Error(C.Int)
+}
+
+// One-shot writes borrow no caller storage at the language level: the
+// authenticated read-only region is formed only as the immediate foreign-call
+// argument. Array and String remain distinct overloads even though both lower
+// to the same private pointer/count ABI.
+unsafe func write_once(
+    to descriptor: C.Int,
+    from text: Core.String,
+    starting_at start: Int,
+    count requested_count: Int
+) -> RawWriteOutcome
+{
+    let encoded = unsafe provider_write_once(
+        to: descriptor,
+        from: C.read_only_byte_region(
+            from: text,
+            starting_at: start,
+            count: requested_count))
+    let value = validated_provider_value(encoded, requested_count)
+    if value < -2
+    {
+        let shifted = value + 2
+        let zero: Int = 0
+        return RawWriteOutcome.Error(decoded_c_int(zero - shifted))
+    }
+    if value < 0 { return RawWriteOutcome.Interrupted() }
+    if value < 1 { return RawWriteOutcome.ZeroProgress() }
+    return RawWriteOutcome.Progress(value)
+}
+
+// Read through private scratch so an unsafe provider can publish no more than
+// its validated transfer count. The byte-region constructor checks the caller's
+// start/count extent before the provider is reached. Every non-progress result
+// returns before `publish_read_prefix`, leaving the caller's Array unchanged.
+unsafe func read_once<N: Int>(
+    from descriptor: C.Int,
+    into buffer: inout Core.Array<N, Core.Byte>,
+    starting_at start: Int,
+    count requested_count: Int
+) -> RawReadOutcome
+{
+    var scratch: Core.Array<N, Core.Byte> = buffer
+    let encoded = unsafe provider_read_once(
+        from: descriptor,
+        into: C.mutable_byte_region(
+            into: inout scratch,
+            starting_at: start,
+            count: requested_count))
+    let value = validated_provider_value(encoded, requested_count)
+    if value < -2
+    {
+        let shifted = value + 2
+        let zero: Int = 0
+        return RawReadOutcome.Error(decoded_c_int(zero - shifted))
+    }
+    if value < 0 { return RawReadOutcome.Interrupted() }
+    if value < 1 { return RawReadOutcome.EndOfInput() }
+    publish_read_prefix<N>(
+        from: scratch,
+        into: inout buffer,
+        starting_at: start,
+        count: value)
+    return RawReadOutcome.Progress(value)
+}
+
+unsafe func write_once<N: Int>(
+    to descriptor: C.Int,
+    from buffer: Core.Array<N, Core.Byte>,
+    starting_at start: Int,
+    count requested_count: Int
+) -> RawWriteOutcome
+{
+    let encoded = unsafe provider_write_once(
+        to: descriptor,
+        from: C.read_only_byte_region(
+            from: buffer,
+            starting_at: start,
+            count: requested_count))
+    let value = validated_provider_value(encoded, requested_count)
+    if value < -2
+    {
+        let shifted = value + 2
+        let zero: Int = 0
+        return RawWriteOutcome.Error(decoded_c_int(zero - shifted))
+    }
+    if value < 0 { return RawWriteOutcome.Interrupted() }
+    if value < 1 { return RawWriteOutcome.ZeroProgress() }
+    return RawWriteOutcome.Progress(value)
+}

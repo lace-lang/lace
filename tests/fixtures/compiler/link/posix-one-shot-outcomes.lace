@@ -1,0 +1,238 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// This fixture drives every ordinary one-shot outcome through the exact
+// repository provider. The deterministic C primitive overwrites the complete
+// read scratch region before returning partial progress, EOF, interruption, or
+// an error. Only the reported partial prefix may reach the caller; all three
+// non-progress buffers and the unreported suffix must retain their original
+// values. Descriptor-specific C observations also prove one call per wrapper,
+// including empty regions, plus Array and static-String write selection.
+
+import C
+import POSIX
+
+foreign("C", symbol: "lace_fixture_eio")
+unsafe func fixture_eio() -> C.Int;
+
+foreign("C", symbol: "lace_fixture_provider_status")
+unsafe func fixture_provider_status() -> C.Int;
+
+func ints_are_equal(left: Int, right: Int) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func bytes_are_equal(left: Byte, right: Int32) -> Bool
+{
+    let value = Core.int32(left)
+    if value < right { return false }
+    if right < value { return false }
+    return true
+}
+
+func is_read_progress(outcome: POSIX.RawReadOutcome, count: Int) -> Bool
+{
+    return match outcome
+    {
+    case .Progress(let actual): ints_are_equal(actual, count)
+    case .EndOfInput: false
+    case .Interrupted: false
+    case .Error(_): false
+    }
+}
+
+func is_read_end(outcome: POSIX.RawReadOutcome) -> Bool
+{
+    return match outcome
+    {
+    case .Progress(_): false
+    case .EndOfInput: true
+    case .Interrupted: false
+    case .Error(_): false
+    }
+}
+
+func is_read_interruption(outcome: POSIX.RawReadOutcome) -> Bool
+{
+    return match outcome
+    {
+    case .Progress(_): false
+    case .EndOfInput: false
+    case .Interrupted: true
+    case .Error(_): false
+    }
+}
+
+func is_read_eio(outcome: POSIX.RawReadOutcome) -> Bool
+{
+    return match outcome
+    {
+    case .Progress(_): false
+    case .EndOfInput: false
+    case .Interrupted: false
+    case .Error(let code):
+        C.equal(left: code, right: unsafe fixture_eio())
+    }
+}
+
+func is_write_progress(outcome: POSIX.RawWriteOutcome, count: Int) -> Bool
+{
+    return match outcome
+    {
+    case .Progress(let actual): ints_are_equal(actual, count)
+    case .ZeroProgress: false
+    case .Interrupted: false
+    case .Error(_): false
+    }
+}
+
+func is_write_zero(outcome: POSIX.RawWriteOutcome) -> Bool
+{
+    return match outcome
+    {
+    case .Progress(_): false
+    case .ZeroProgress: true
+    case .Interrupted: false
+    case .Error(_): false
+    }
+}
+
+func is_write_interruption(outcome: POSIX.RawWriteOutcome) -> Bool
+{
+    return match outcome
+    {
+    case .Progress(_): false
+    case .ZeroProgress: false
+    case .Interrupted: true
+    case .Error(_): false
+    }
+}
+
+func is_write_eio(outcome: POSIX.RawWriteOutcome) -> Bool
+{
+    return match outcome
+    {
+    case .Progress(_): false
+    case .ZeroProgress: false
+    case .Interrupted: false
+    case .Error(let code):
+        C.equal(left: code, right: unsafe fixture_eio())
+    }
+}
+
+func buffer_is_unchanged(buffer: Array<4, Byte>) -> Bool
+{
+    if bytes_are_equal(buffer[0], 10) {} else { return false }
+    if bytes_are_equal(buffer[1], 20) {} else { return false }
+    if bytes_are_equal(buffer[2], 30) {} else { return false }
+    return bytes_are_equal(buffer[3], 40)
+}
+
+func main() -> Int32
+{
+    var partial: Array<6, Byte> = [10, 20, 30, 40, 50, 60]
+    let partial_result = unsafe POSIX.read_once<6>(
+        from: 101,
+        into: inout partial,
+        starting_at: 1,
+        count: 4)
+    if is_read_progress(partial_result, 2) {} else { return 1 }
+    if bytes_are_equal(partial[0], 10) {} else { return 2 }
+    if bytes_are_equal(partial[1], 101) {} else { return 3 }
+    if bytes_are_equal(partial[2], 102) {} else { return 4 }
+    if bytes_are_equal(partial[3], 40) {} else { return 5 }
+    if bytes_are_equal(partial[4], 50) {} else { return 6 }
+    if bytes_are_equal(partial[5], 60) {} else { return 7 }
+
+    var ended: Array<4, Byte> = [10, 20, 30, 40]
+    let end_result = unsafe POSIX.read_once<4>(
+        from: 102,
+        into: inout ended,
+        starting_at: 0,
+        count: 4)
+    if is_read_end(end_result) {} else { return 8 }
+    if buffer_is_unchanged(ended) {} else { return 9 }
+
+    var interrupted: Array<4, Byte> = [10, 20, 30, 40]
+    let interrupted_result = unsafe POSIX.read_once<4>(
+        from: 103,
+        into: inout interrupted,
+        starting_at: 0,
+        count: 4)
+    if is_read_interruption(interrupted_result) {} else { return 10 }
+    if buffer_is_unchanged(interrupted) {} else { return 11 }
+
+    var failed: Array<4, Byte> = [10, 20, 30, 40]
+    let failure_result = unsafe POSIX.read_once<4>(
+        from: 104,
+        into: inout failed,
+        starting_at: 0,
+        count: 4)
+    if is_read_eio(failure_result) {} else { return 12 }
+    if buffer_is_unchanged(failed) {} else { return 13 }
+
+    var empty_region: Array<4, Byte> = [10, 20, 30, 40]
+    let empty_read = unsafe POSIX.read_once<4>(
+        from: 105,
+        into: inout empty_region,
+        starting_at: 4,
+        count: 0)
+    if is_read_end(empty_read) {} else { return 14 }
+    if buffer_is_unchanged(empty_region) {} else { return 15 }
+
+    let bytes: Array<4, Byte> = [1, 2, 3, 4]
+    let partial_write = unsafe POSIX.write_once<4>(
+        to: 201,
+        from: bytes,
+        starting_at: 1,
+        count: 2)
+    if is_write_progress(partial_write, 1) {} else { return 16 }
+    let zero_write = unsafe POSIX.write_once<4>(
+        to: 202,
+        from: bytes,
+        starting_at: 0,
+        count: 2)
+    if is_write_zero(zero_write) {} else { return 17 }
+    let interrupted_write = unsafe POSIX.write_once<4>(
+        to: 203,
+        from: bytes,
+        starting_at: 0,
+        count: 2)
+    if is_write_interruption(interrupted_write) {} else { return 18 }
+    let failed_write = unsafe POSIX.write_once<4>(
+        to: 204,
+        from: bytes,
+        starting_at: 0,
+        count: 2)
+    if is_write_eio(failed_write) {} else { return 19 }
+
+    let string_write = unsafe POSIX.write_once(
+        to: 205,
+        from: "Lace",
+        starting_at: 1,
+        count: 2)
+    if is_write_progress(string_write, 2) {} else { return 20 }
+    let empty_write = unsafe POSIX.write_once<4>(
+        to: 206,
+        from: empty_region,
+        starting_at: 4,
+        count: 0)
+    if is_write_zero(empty_write) {} else { return 21 }
+
+    if C.equal(left: unsafe fixture_provider_status(), right: 0) { return 0 }
+    return 22
+}

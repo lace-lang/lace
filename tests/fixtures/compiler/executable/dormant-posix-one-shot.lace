@@ -1,0 +1,19 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// Importing the public one-shot POSIX vocabulary activates its ordinary source
+// and private declarations, but does not make the provider reachable. This
+// executable intentionally supplies neither `posix-provider.c` nor libc as a
+// native input and therefore guards the source/native-dependency boundary.
+
+import POSIX
+
+func main() -> Int32
+{
+    return 0
+}

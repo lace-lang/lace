@@ -1,11 +1,12 @@
 //! Public driver contracts for demand-loaded C and POSIX target facilities.
 //!
-//! The physical modules declare authenticated carrier types and compiler-owned
-//! scalar operations, but no source-defined functions or foreign symbols.
-//! These tests therefore concentrate on the environment boundary:
+//! The physical modules declare authenticated carriers and operations. POSIX
+//! also publishes ordinary one-shot wrappers backed by private foreign
+//! declarations, but those declarations remain dormant until a wrapper call is
+//! reachable. These tests therefore concentrate on the environment boundary:
 //! catalog knowledge, profile availability, activation, source and semantic
 //! identity, checked import provenance, and the absence of runtime or native
-//! effects when the metadata remains unused.
+//! effects when the facilities remain unused.
 
 use std::fs;
 use std::path::Path;
@@ -85,14 +86,54 @@ fn hosted_activation_follows_only_explicit_first_demand() {
             EnvironmentModuleRole::Core,
             EnvironmentModuleRole::UTF8,
             EnvironmentModuleRole::POSIX,
+            EnvironmentModuleRole::C,
         ],
     );
     let posix_program = &posix.checked_programs()[0];
-    assert_eq!(posix_program.target_facilities().carriers().count(), 1);
+    assert_eq!(posix_program.target_facilities().carriers().count(), 4);
     assert!(posix_program
         .target_facilities()
         .carrier(TargetCarrier::CInt)
-        .is_none());
+        .is_some());
+    let posix_module = posix_program
+        .environment_module(EnvironmentModuleRole::POSIX)
+        .expect("the explicit import activates POSIX");
+    let c_module = posix_program
+        .environment_module(EnvironmentModuleRole::C)
+        .expect("the public POSIX interface imports its C vocabulary");
+    let posix_to_c = posix_program
+        .module_inventory()
+        .module_imports()
+        .edge(posix_module.id(), c_module.id())
+        .expect("POSIX should retain one exact component-to-component import");
+    let import_source_ids = posix_to_c
+        .provenances()
+        .iter()
+        .map(|provenance| match provenance {
+            CheckedModuleImportProvenance::Explicit {
+                module_name_span, ..
+            } => module_name_span.source_id(),
+            CheckedModuleImportProvenance::Automatic { .. } => {
+                panic!("POSIX-to-C imports must retain only written provenance")
+            }
+        })
+        .collect::<Vec<_>>();
+    let posix_component = posix
+        .embedded_environment_modules()
+        .iter()
+        .find(|component| component.role() == EnvironmentModuleRole::POSIX)
+        .expect("the POSIX component remains embedded");
+    assert_eq!(
+        import_source_ids,
+        [
+            posix_component.public_interface_source_id(),
+            posix_component
+                .private_implementation()
+                .expect("POSIX retains its private implementation")
+                .source_id(),
+        ],
+        "public and private POSIX parts retain both written C-import origins",
+    );
 
     let both = compile_hir(
         sandbox.path(),
@@ -137,7 +178,7 @@ fn hosted_activation_follows_only_explicit_first_demand() {
     );
     assert_eq!(
         components[3].public_interface_module().declarations().len(),
-        4,
+        10,
     );
 
     let program = &both.checked_programs()[0];

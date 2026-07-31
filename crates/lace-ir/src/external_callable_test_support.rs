@@ -28,6 +28,8 @@ const C_SOURCE: &str = "target(c_int) type Int;\n\
 const STANDARD_CORE_SOURCE: &str = include_str!("../../../stdlib/core.lace");
 const STANDARD_C_SOURCE: &str = include_str!("../../../stdlib/c.lace");
 const STANDARD_POSIX_SOURCE: &str = include_str!("../../../stdlib/posix.lace");
+const STANDARD_POSIX_IMPLEMENTATION_SOURCE: &str =
+    include_str!("../../../stdlib/posix-implementation.lace");
 
 /// Checks and lowers one primary module with the standard C component active.
 pub(super) fn lower_external_program(primary_source: &str) -> GenericLIRProgram {
@@ -78,8 +80,10 @@ pub(super) fn lower_external_program(primary_source: &str) -> GenericLIRProgram 
 /// corrupt one private relationship at a time. Keeping environment assembly in
 /// one place ensures generic and monomorphic adversarial tests begin from the
 /// same production declarations. Core is ordinary Lace source and may compose
-/// prelude operations, so this fixture preserves the production bootstrap
-/// context instead of treating Core as a bodyless declaration catalog.
+/// prelude operations. POSIX likewise has public wrappers whose bodies depend
+/// on its private implementation part. This fixture therefore preserves both
+/// complete production components instead of treating either as a bodyless
+/// declaration catalog.
 pub(super) fn lower_scalar_program(primary_source: &str) -> GenericLIRProgram {
     let mut sources = SourceManager::new();
     let kernel = parse_plain_module(
@@ -108,12 +112,19 @@ pub(super) fn lower_scalar_program(primary_source: &str) -> GenericLIRProgram {
         STANDARD_POSIX_SOURCE,
     )
     .expect("the standard POSIX scalar component should parse");
+    let posix_implementation = parse_plain_module(
+        &mut sources,
+        "scalar-contract-posix-implementation.lace",
+        STANDARD_POSIX_IMPLEMENTATION_SOURCE,
+    )
+    .expect("the standard private POSIX component should parse");
     let primary = parse_plain_module(&mut sources, "scalar-contract-primary.lace", primary_source)
         .expect("the scalar-boundary primary fixture should parse");
     let core_chunks = [ModuleSyntaxInput::new(0, core.module())];
     let c_chunks = [ModuleSyntaxInput::new(1, c.module())];
     let posix_chunks = [ModuleSyntaxInput::new(2, posix.module())];
-    let primary_chunks = [ModuleSyntaxInput::new(3, primary.module())];
+    let posix_implementation_chunks = [ModuleSyntaxInput::new(3, posix_implementation.module())];
+    let primary_chunks = [ModuleSyntaxInput::new(4, primary.module())];
     let environment_modules = [
         EnvironmentModuleSyntaxInput::new(
             EnvironmentModuleRole::Core,
@@ -126,7 +137,8 @@ pub(super) fn lower_scalar_program(primary_source: &str) -> GenericLIRProgram {
         EnvironmentModuleSyntaxInput::new(
             EnvironmentModuleRole::POSIX,
             LogicalModuleSyntaxInput::new("POSIX", &posix_chunks),
-        ),
+        )
+        .with_private_implementation_chunks(&posix_implementation_chunks),
     ];
     let known_modules = [
         KnownEnvironmentModule::new(EnvironmentModuleRole::Core, "Core"),

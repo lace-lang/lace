@@ -398,10 +398,12 @@ The shim calls `read` or `write` exactly once. On failure it snapshots `errno`
 before any other call and returns one encoded `POSIX.SSize`: non-negative
 values are provider transfer counts, `-1` means interruption, `-2` means an
 invalid provider state, and values at most `-3` encode an exact positive errno
-`e` as `-(e + 2)`. The implementation proves that every supported target errno
-fits this encoding. Decoding rejects a count larger than the requested region,
-an invalid errno, or a malformed encoding as a provider violation. Lace never
-reads ambient thread-local `errno`.
+`e` as `-(e + 2)`. The provider first proves that a captured positive errno
+fits this encoding; an invalid or unrepresentable value becomes `-2` instead.
+A count larger than the requested region, the explicit `-2` provider-invalid
+state, an invalid errno, or another malformed encoding violates the ordinary
+Lace wrapper's provider precondition and traps. These states are not
+recoverable public outcomes. Lace never reads ambient thread-local `errno`.
 
 The unsafe one-shot operations decode that boundary into these logical
 outcomes:
@@ -413,7 +415,6 @@ enum RawReadOutcome
     case EndOfInput
     case Interrupted
     case Error(C.Int)
-    case ProviderViolation
 }
 
 enum RawWriteOutcome
@@ -422,7 +423,6 @@ enum RawWriteOutcome
     case ZeroProgress
     case Interrupted
     case Error(C.Int)
-    case ProviderViolation
 }
 
 enum ReadOutcome
@@ -434,14 +434,12 @@ enum ReadOutcome
 enum ReadFailure
 {
     case System(C.Int)
-    case ProviderViolation
 }
 
 enum WriteFailure
 {
     case ZeroProgress(after: Int)
     case System(after: Int, code: C.Int)
-    case ProviderViolation(after: Int)
 }
 ```
 
@@ -514,29 +512,28 @@ before the call.
 validating the encoded result. On `Progress(n)`, exactly the first `n` selected
 elements receive the bytes read; the rest of the selected region and every
 element outside it retain their pre-call values. `EndOfInput`, `Interrupted`,
-`Error`, and `ProviderViolation` preserve the entire caller buffer. This
-sanitization also discards writes that a provider made within the scratch
-region beyond its reported progress. A native access outside the supplied
-scratch region or after return still violates the unsafe provider obligation
-and cannot be repaired by Lace.
+and `Error` preserve the entire caller buffer; provider-invalid and malformed
+results also preserve it before trapping. This sanitization discards writes
+that a provider made within the scratch region beyond its reported progress. A
+native access outside the supplied scratch region or after return still
+violates the unsafe provider obligation and cannot be repaired by Lace.
 
 The stronger unsafe `read_into` operation retries `Interrupted` and otherwise
 returns after its first positive transfer rather than trying to fill the
-buffer. An empty request performs no provider call and reports
-`Read(0)`, not end of input. Its successful outcome distinguishes `Read(Int)`
-from `EndOfInput`; its error is exactly `ReadFailure.System` or
-`ReadFailure.ProviderViolation`. The `read_once` preservation rules apply
-across every retry.
+buffer. An empty request performs no provider call and reports `Read(0)`, not
+end of input. Its successful outcome distinguishes `Read(Int)` from
+`EndOfInput`; its only typed error is `ReadFailure.System`. The `read_once`
+preservation and provider-precondition rules apply across every retry.
 
 The stronger unsafe `write_all` operation also retries `Interrupted`, then
 uses checked remaining regions until all bytes have transferred. An empty
 request succeeds without a provider call. Zero progress on a nonempty request
 is an error rather than a busy loop. A failure after partial progress reports
-both the completed prefix count and the exact
-`WriteFailure.ZeroProgress`, `WriteFailure.System`, or
-`WriteFailure.ProviderViolation` cause. Repeated interruption may wait
-indefinitely, as is normal for a synchronous retrying API; callers that need
-interruption exposed use the one-shot operation.
+both the completed prefix count and the exact `WriteFailure.ZeroProgress` or
+`WriteFailure.System` cause. A provider-precondition violation traps rather
+than becoming a typed failure. Repeated interruption may wait indefinitely, as
+is normal for a synchronous retrying API; callers that need interruption
+exposed use the one-shot operation.
 
 Unit And C `void`
 -----------------

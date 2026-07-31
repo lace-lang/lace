@@ -1,0 +1,25 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -c %{c-source} -o %{aux-object}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// RUN: trap -- %{artifact}
+
+// This intentionally malformed provider dirties the complete read scratch and
+// returns an encoding whose decoded positive errno cannot inhabit C.Int. The
+// wrapper validates that scalar crossing before constructing Error or publishing
+// a byte, then rejects the provider contract through the ordinary precondition.
+
+import POSIX
+
+func main() -> Int32
+{
+    var bytes: Array<4, Byte> = [1, 2, 3, 4]
+    let _ = unsafe POSIX.read_once<4>(
+        from: 303,
+        into: inout bytes,
+        starting_at: 0,
+        count: 4)
+    return 78
+}

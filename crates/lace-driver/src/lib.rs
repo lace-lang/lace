@@ -3872,8 +3872,15 @@ mod tests {
         "}\n",
     );
 
-    /// Private source whose foreign name must never enter client vocabulary.
+    /// Production private POSIX source extended by one test-only foreign name.
+    ///
+    /// The real public POSIX wrappers depend on their private helpers, so this
+    /// provenance fixture must extend that implementation rather than replace
+    /// it with an unrelated fragment. Only the appended provider is reachable
+    /// through the fixture's appended public wrapper.
     const PRIVATE_COMPONENT_POSIX_IMPLEMENTATION_SOURCE: &str = concat!(
+        include_str!("../../../stdlib/posix-implementation.lace"),
+        "\n",
         "foreign(\"C\", symbol: \"lace_private_environment_provider\")\n",
         "unsafe func hidden_provider_call();\n",
     );
@@ -7078,10 +7085,19 @@ mod tests {
                      target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n\
                      import POSIX\n",
                 ),
-                EnvironmentModuleRole::POSIX => component.with_test_public_interface_source(
-                    "target(posix_ssize) type SSize;\n\
-                     import C\n",
-                ),
+                // This graph fixture substitutes a deliberately minimal public
+                // POSIX vocabulary. Its matching private half must therefore
+                // also be minimal; retaining the production implementation
+                // would introduce dependencies outside the graph under test.
+                EnvironmentModuleRole::POSIX => component
+                    .with_test_public_interface_source(
+                        "target(posix_ssize) type SSize;\n\
+                         import C\n",
+                    )
+                    .with_test_private_implementation_source(
+                        "<empty-posix-implementation-cycle-contract>",
+                        "",
+                    ),
                 EnvironmentModuleRole::Core | EnvironmentModuleRole::UTF8 => component,
             })
             .collect::<Vec<_>>();
@@ -7495,7 +7511,20 @@ mod tests {
                 .copied()
                 .map(|component| {
                     if component.role() == role {
-                        component.with_test_public_interface_source(source)
+                        let component = component.with_test_public_interface_source(source);
+                        if role == EnvironmentModuleRole::POSIX {
+                            // Replacing the public POSIX vocabulary makes the
+                            // production private implementation incompatible
+                            // by construction. Keep this failure contract
+                            // focused on the deliberately malformed public
+                            // part rather than accumulating dependent errors.
+                            component.with_test_private_implementation_source(
+                                "<empty-posix-implementation-failure-contract>",
+                                "",
+                            )
+                        } else {
+                            component
+                        }
                     } else {
                         component
                     }
