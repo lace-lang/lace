@@ -343,19 +343,36 @@ impl FixtureResources {
 }
 
 /// Resolves the conventional C sibling without following a sidecar symlink.
+///
+/// Both Lace source forms share one human-facing basename: `example.lace` and
+/// `example.lace.md` therefore resolve `example.c`. Removing the optional
+/// Markdown suffix before replacing the Lace suffix keeps the sidecar beside
+/// the program it supports without inventing the surprising
+/// `example.lace.c` compound extension.
 fn resolve_c_sidecar(fixture_path: &Path) -> Result<PathBuf, String> {
-    if fixture_path
+    let lace_source_path = match fixture_path
         .extension()
         .and_then(|extension| extension.to_str())
-        != Some("lace")
     {
-        return Err(format!(
-            "C sidecars require a plain .lace fixture, but got {}",
-            fixture_path.display()
-        ));
-    }
+        Some("lace") => fixture_path.to_path_buf(),
+        Some("md")
+            if fixture_path
+                .file_stem()
+                .and_then(|stem| Path::new(stem).extension())
+                .and_then(|extension| extension.to_str())
+                == Some("lace") =>
+        {
+            fixture_path.with_extension("")
+        }
+        _ => {
+            return Err(format!(
+                "C sidecars require a .lace or .lace.md fixture, but got {}",
+                fixture_path.display()
+            ));
+        }
+    };
 
-    let c_source = fixture_path.with_extension("c");
+    let c_source = lace_source_path.with_extension("c");
     let metadata = fs::symlink_metadata(&c_source).map_err(|error| {
         format!(
             "failed to inspect required C sidecar {}: {error}",

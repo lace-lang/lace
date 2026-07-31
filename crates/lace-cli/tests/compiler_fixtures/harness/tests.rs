@@ -251,6 +251,32 @@ fn native_materialization_preserves_programs_paths_and_input_order() {
 }
 
 #[test]
+fn plain_lace_fixture_resolves_its_natural_c_sibling() {
+    let repository = tempfile::tempdir().expect("plain sidecar repository sandbox");
+    let fixture_path = repository.path().join("native-program.lace");
+    let c_source = repository.path().join("native-program.c");
+    fs::write(&c_source, "int marker(void) { return 0; }\n").expect("write C sidecar");
+
+    assert_eq!(
+        resolve_c_sidecar(&fixture_path).expect("plain Lace sidecar"),
+        c_source
+    );
+}
+
+#[test]
+fn literate_lace_fixture_resolves_its_natural_c_sibling() {
+    let repository = tempfile::tempdir().expect("literate sidecar repository sandbox");
+    let fixture_path = repository.path().join("native-program.lace.md");
+    let c_source = repository.path().join("native-program.c");
+    fs::write(&c_source, "int marker(void) { return 0; }\n").expect("write C sidecar");
+
+    assert_eq!(
+        resolve_c_sidecar(&fixture_path).expect("literate Lace sidecar"),
+        c_source
+    );
+}
+
+#[test]
 fn sidecar_validation_precedes_command_execution() {
     let repository = tempfile::tempdir().expect("missing-sidecar repository sandbox");
     let fixture_path = repository.path().join("missing-sidecar.lace");

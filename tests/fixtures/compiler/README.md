@@ -215,12 +215,14 @@ implicit `CC`, `CFLAGS`, or `LDFLAGS` values are not interpreted. If the
 selected program is unavailable, its `RUN` fails with contextual spawn
 evidence; the fixture is never silently skipped.
 
-`%{c-source}` is available to plain `.lace` fixtures and resolves by replacing
-that extension with `.c`. The harness requires the sibling to be a
-repository-owned regular file before executing the scenario. `%{aux-object}`
-and both native-input substitutions refer only to reserved paths below the
-fixture sandbox. A fixture compiles the sidecar without a shell and can pass the
-resulting object through the public ordered native-input CLI:
+`%{c-source}` is available to `.lace` and literate `.lace.md` fixtures. Both
+forms resolve a natural sibling with the same program basename: `sample.lace`
+and `sample.lace.md` each select `sample.c`, never `sample.lace.c`. The harness
+requires that sibling to be a repository-owned regular file before executing
+the scenario. `%{aux-object}` and both native-input substitutions refer only to
+reserved paths below the fixture sandbox. A fixture compiles the sidecar
+without a shell and can pass the resulting object through the public ordered
+native-input CLI:
 
 ```text
 // RUN: %{c-compiler} -c %{c-source} -o %{aux-object}
