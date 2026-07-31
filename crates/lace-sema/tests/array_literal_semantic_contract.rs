@@ -14,12 +14,12 @@ mod kernel_environment;
 use kernel_environment::{parse_standard_kernel, StandardKernelModule};
 use lace_frontend_test_support::parse_plain_module;
 use lace_sema::{
-    check_module, check_semantic_program, CheckedProgram, CompileTimeNormalForm,
-    EnvironmentModuleRole, EnvironmentModuleSyntaxInput, HIRArrayBoundsEvidence, HIRDeclaration,
-    HIRExpression, HIRFunction, HIRPlaceProjection, HIRStatement, KnownEnvironmentModule,
-    LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput, PreludeSyntaxInput,
-    SemanticError, SemanticProgramCheckError, SemanticProgramInput, TypeConvertibilityWitness,
-    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+    check_module, check_semantic_program, CheckedProgram, CheckedTypeTerm, CompileTimeNormalForm,
+    EnvironmentModuleRole, EnvironmentModuleSyntaxInput, HIRArrayBoundsEvidence, HIRCallExpression,
+    HIRDeclaration, HIRExpression, HIRFunction, HIRPlaceProjection, HIRStatement,
+    KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput,
+    PreludeSyntaxInput, SemanticError, SemanticProgramCheckError, SemanticProgramInput,
+    TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::SourceManager;
 
@@ -73,6 +73,140 @@ fn nested_literals_preserve_source_order_and_recursive_array_identity() {
     assert_eq!(first.checked_type(), second.checked_type());
     assert_array_type(&checked, first.checked_type(), 2, checked.types().int());
     assert_array_type(&checked, outer.checked_type(), 2, first.checked_type());
+}
+
+#[test]
+fn a_context_free_array_literal_infers_one_compound_generic_argument() {
+    let checked = check(
+        "func identity<T>(value: T) -> T { return value }\n\
+         func caller() -> Unit {\n\
+             let _ = identity([1, 2])\n\
+             return\n\
+         }\n",
+    );
+    let call = expression_as_call(binding_initializer(function_named(&checked, "caller"), 0));
+    let inferred = only_inferred_type_argument(&checked, call);
+    let [argument] = call.arguments() else {
+        panic!("identity should retain its one selected argument");
+    };
+    let HIRExpression::Array(argument) = argument.value() else {
+        panic!("selected contextual materialization should retain Array HIR");
+    };
+
+    assert_array_type(&checked, inferred, 2, checked.types().int());
+    assert_eq!(argument.checked_type(), inferred);
+    assert_eq!(call.checked_type(), inferred);
+}
+
+#[test]
+fn expected_result_evidence_precedes_default_derived_array_inference() {
+    let checked = check(
+        "func identity<T>(value: T) -> T { return value }\n\
+         func caller() -> Array<1, Int32> { return identity([1]) }\n",
+    );
+    let call = expression_as_call(returned_expression(function_named(&checked, "caller")));
+    let inferred = only_inferred_type_argument(&checked, call);
+    let [argument] = call.arguments() else {
+        panic!("identity should retain its one selected argument");
+    };
+    let HIRExpression::Array(argument) = strip_identity_coercions(argument.value()) else {
+        panic!("result-guided materialization should retain Array HIR");
+    };
+
+    assert_array_type(&checked, inferred, 1, checked.types().int32());
+    assert_eq!(argument.checked_type(), inferred);
+    assert_eq!(
+        argument.elements()[0].checked_type(),
+        checked.types().int32()
+    );
+    assert_eq!(call.checked_type(), inferred);
+}
+
+#[test]
+fn nondefault_structural_evidence_precedes_default_fallback_in_either_argument_order() {
+    for arguments in ["[narrow_value], [1]", "[1], [narrow_value]"] {
+        let checked = check(&format!(
+            "func combine<T>(left: T, right: T) -> Int32 {{ return 0 }}\n\
+             func caller(narrow_value: Int32) -> Unit {{\n\
+                 let _ = combine({arguments})\n\
+                 return\n\
+             }}\n",
+        ));
+        let call = expression_as_call(binding_initializer(function_named(&checked, "caller"), 0));
+        let inferred = only_inferred_type_argument(&checked, call);
+        let [left, right] = call.arguments() else {
+            panic!("combine should retain both selected arguments");
+        };
+
+        assert_array_type(&checked, inferred, 1, checked.types().int32());
+        for argument in [left, right] {
+            let HIRExpression::Array(array) = strip_identity_coercions(argument.value()) else {
+                panic!("both selected arguments should retain Array HIR");
+            };
+            assert_eq!(array.checked_type(), inferred);
+            assert_eq!(array.elements()[0].checked_type(), checked.types().int32());
+        }
+        assert_eq!(call.checked_type(), checked.types().int32());
+    }
+}
+
+#[test]
+fn default_derived_array_evidence_remains_the_fixed_result_fallback() {
+    let checked = check(
+        "func consume<T>(value: T) -> Int32 { return 0 }\n\
+         func caller() -> Int32 { return consume([1]) }\n",
+    );
+    let call = expression_as_call(returned_expression(function_named(&checked, "caller")));
+    let inferred = only_inferred_type_argument(&checked, call);
+    let [argument] = call.arguments() else {
+        panic!("consume should retain its one selected argument");
+    };
+    let HIRExpression::Array(argument) = strip_identity_coercions(argument.value()) else {
+        panic!("fallback materialization should retain Array HIR");
+    };
+
+    assert_array_type(&checked, inferred, 1, checked.types().int());
+    assert_eq!(argument.checked_type(), inferred);
+    assert_eq!(argument.elements()[0].checked_type(), checked.types().int());
+    assert_eq!(call.checked_type(), checked.types().int32());
+}
+
+#[test]
+fn nested_structural_literals_infer_one_recursive_generic_identity() {
+    let checked = check(
+        "func identity<T>(value: T) -> T { return value }\n\
+         func caller() -> Unit {\n\
+             let _ = identity([(1, true), (2, false)])\n\
+             return\n\
+         }\n",
+    );
+    let call = expression_as_call(binding_initializer(function_named(&checked, "caller"), 0));
+    let inferred = only_inferred_type_argument(&checked, call);
+    let outer = checked
+        .types()
+        .array_type_data(inferred)
+        .expect("the inferred generic argument should retain outer Array identity");
+    let element = checked
+        .types()
+        .tuple_type_data(outer.element())
+        .expect("the inferred Array element should retain nested tuple identity");
+    let [argument] = call.arguments() else {
+        panic!("identity should retain its one selected argument");
+    };
+    let HIRExpression::Array(argument) = argument.value() else {
+        panic!("selected contextual materialization should retain outer Array HIR");
+    };
+
+    assert_eq!(normal_count(outer.count()), 2);
+    assert_eq!(
+        element.elements(),
+        &[checked.types().int(), checked.types().bool_type()],
+    );
+    assert_eq!(argument.checked_type(), inferred);
+    assert!(argument
+        .elements()
+        .iter()
+        .all(|element| matches!(element, HIRExpression::Tuple(_))));
 }
 
 #[test]
@@ -495,6 +629,136 @@ fn a_call_candidate_converts_its_compound_array_result() {
 }
 
 #[test]
+fn overload_candidates_synthesize_then_convert_array_and_tuple_arguments() {
+    let overloads = [
+        "func adapt<T>(anchor: T, array: T, tuple: T) -> Int32 { return 0 }\n\
+         func adapt(anchor: Bool, array: Bool, tuple: Bool) -> Int32 { return 0 }\n",
+        "func adapt(anchor: Bool, array: Bool, tuple: Bool) -> Int32 { return 0 }\n\
+         func adapt<T>(anchor: T, array: T, tuple: T) -> Int32 { return 0 }\n",
+    ];
+
+    for declarations in overloads {
+        let checked = check(&format!(
+            "implement ImplicitlyConvertibleTo<Unit> for Array<1, Int> {{\n\
+                 func convert_implicitly(this) -> Unit {{}}\n\
+             }}\n\
+             implement ImplicitlyConvertibleTo<Unit> for Tuple<Int, Bool> {{\n\
+                 func convert_implicitly(this) -> Unit {{}}\n\
+             }}\n\
+             {declarations}\
+             func caller() -> Int32 {{ return adapt((), [1], (1, true)) }}\n",
+        ));
+        let call = expression_as_call(returned_expression(function_named(&checked, "caller")));
+        let inferred = only_inferred_type_argument(&checked, call);
+        let [_, array, tuple] = call.arguments() else {
+            panic!("the selected adapt call should retain all three arguments");
+        };
+        let array = user_defined_conversion_operand(
+            array.value(),
+            checked.types().unit(),
+            "the Array argument should synthesize before whole-value conversion",
+        );
+        let tuple = user_defined_conversion_operand(
+            tuple.value(),
+            checked.types().unit(),
+            "the tuple argument should synthesize before whole-value conversion",
+        );
+        let HIRExpression::Array(array) = strip_identity_coercions(array) else {
+            panic!("the Array conversion should wrap the synthesized Array value");
+        };
+        let HIRExpression::Tuple(tuple) = strip_identity_coercions(tuple) else {
+            panic!("the tuple conversion should wrap the synthesized tuple value");
+        };
+
+        assert_eq!(inferred, checked.types().unit());
+        assert_array_type(&checked, array.checked_type(), 1, checked.types().int());
+        assert_eq!(
+            checked
+                .types()
+                .tuple_type_data(tuple.checked_type())
+                .expect("the converted tuple should retain structural identity")
+                .elements(),
+            &[checked.types().int(), checked.types().bool_type()],
+        );
+        assert_eq!(
+            checked.protocols().witness_count(),
+            2,
+            "only the two conversions selected into checked HIR should publish witnesses",
+        );
+    }
+}
+
+#[test]
+fn a_structural_argument_before_its_generic_anchor_still_synthesizes_then_converts() {
+    let checked = check(
+        "implement ImplicitlyConvertibleTo<Unit> for Array<1, Int> {\n\
+             func convert_implicitly(this) -> Unit {}\n\
+         }\n\
+         func adapt<T>(array: T, anchor: T) -> Int32 { return 0 }\n\
+         func adapt(array: Bool, anchor: Bool) -> Int32 { return 0 }\n\
+         func caller() -> Int32 { return adapt([1], ()) }\n",
+    );
+    let call = expression_as_call(returned_expression(function_named(&checked, "caller")));
+    let inferred = only_inferred_type_argument(&checked, call);
+    let [array, anchor] = call.arguments() else {
+        panic!("the selected adapt call should retain both arguments");
+    };
+    let array = user_defined_conversion_operand(
+        array.value(),
+        checked.types().unit(),
+        "the leading Array should synthesize before whole-value conversion",
+    );
+    let HIRExpression::Array(array) = strip_identity_coercions(array) else {
+        panic!("the conversion should wrap the independently synthesized Array");
+    };
+
+    assert_eq!(inferred, checked.types().unit());
+    assert_array_type(&checked, array.checked_type(), 1, checked.types().int());
+    assert_eq!(anchor.checked_type(), checked.types().unit());
+    assert_eq!(
+        checked.protocols().witness_count(),
+        1,
+        "only the selected Array conversion should publish a witness",
+    );
+}
+
+#[test]
+fn exact_array_identity_beats_a_conversion_candidate_without_publishing_the_loser() {
+    let overloads = [
+        "func choose(value: Array<1, Int>) -> Int32 { return 1 }\n\
+         func choose(value: Unit) -> Int32 { return 0 }\n",
+        "func choose(value: Unit) -> Int32 { return 0 }\n\
+         func choose(value: Array<1, Int>) -> Int32 { return 1 }\n",
+    ];
+
+    for declarations in overloads {
+        let checked = check(&format!(
+            "implement ImplicitlyConvertibleTo<Unit> for Array<1, Int> {{\n\
+                 func convert_implicitly(this) -> Unit {{}}\n\
+             }}\n\
+             {declarations}\
+             func caller() -> Int32 {{ return choose([1]) }}\n",
+        ));
+        let call = expression_as_call(returned_expression(function_named(&checked, "caller")));
+        let [argument] = call.arguments() else {
+            panic!("the selected choose call should retain one argument");
+        };
+        let HIRExpression::Array(array) = argument.value() else {
+            panic!("identity should select contextual Array materialization");
+        };
+        let selected = function_with_array_parameter(&checked, "choose");
+
+        assert_eq!(call.callee(), selected.declaration());
+        assert_array_type(&checked, array.checked_type(), 1, checked.types().int());
+        assert_eq!(
+            checked.protocols().witness_count(),
+            0,
+            "the rejected conversion candidate must not publish its prepared witness",
+        );
+    }
+}
+
+#[test]
 fn non_array_destinations_follow_context_free_synthesis_and_recover_once() {
     let mismatch = check_error("func bad() -> Unit { return [1] }\n");
     let [diagnostic] = mismatch.diagnostics() else {
@@ -560,6 +824,50 @@ fn context_free_elements_are_synthesized_independently() {
         .message()
         .contains("synthesizes as `Bool`, not `Int`"));
     assert_eq!(diagnostic.secondary_labels().len(), 1);
+}
+
+#[test]
+fn an_empty_literal_supplies_no_generic_argument_and_adds_no_array_cascade() {
+    let source = "func identity<T>(value: T) -> T { return value }\n\
+                  func caller() -> Unit {\n\
+                      let _ = identity([])\n\
+                      return\n\
+                  }\n";
+    let error = check_error(source);
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one context-free empty argument should produce one inference diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "cannot infer generic argument `T` for `identity`",
+    );
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this call provides no evidence that determines `T`",
+    );
+}
+
+#[test]
+fn heterogeneous_candidate_synthesis_never_uses_the_first_peer_as_context() {
+    for literal in ["[narrow_value, 0]", "[0, narrow_value]"] {
+        let error = check_error(&format!(
+            "func identity<T>(value: T) -> T {{ return value }}\n\
+             func caller(narrow_value: Int32) -> Unit {{\n\
+                 let _ = identity({literal})\n\
+                 return\n\
+             }}\n",
+        ));
+        let [diagnostic] = error.diagnostics() else {
+            panic!("one heterogeneous candidate argument should produce one diagnostic");
+        };
+
+        assert_eq!(
+            diagnostic.message(),
+            "cannot infer one element type for this array literal",
+        );
+        assert_eq!(diagnostic.secondary_labels().len(), 1);
+    }
 }
 
 #[test]
@@ -700,6 +1008,87 @@ fn binding_initializer(function: &HIRFunction, index: usize) -> &HIRExpression {
         panic!("the fixture should contain binding statement {index}");
     };
     binding.initializer()
+}
+
+fn expression_as_call(expression: &HIRExpression) -> &HIRCallExpression {
+    let HIRExpression::Call(call) = strip_identity_coercions(expression) else {
+        panic!("the checked expression should contain the selected call");
+    };
+    call
+}
+
+fn selected_frame<'program>(
+    program: &'program CheckedProgram,
+    call: &HIRCallExpression,
+) -> &'program lace_sema::SubstitutionEnvironment {
+    program
+        .declarations()
+        .substitution_environment(call.callee().substitutions())
+        .expect("the selected callee should retain a valid environment")
+}
+
+fn only_inferred_type_argument(
+    program: &CheckedProgram,
+    call: &HIRCallExpression,
+) -> CheckedTypeTerm {
+    let frame = selected_frame(program, call);
+    assert!(
+        frame.generic().is_some(),
+        "the selected structural-literal candidate should be generic",
+    );
+    let [argument] = frame.arguments() else {
+        panic!("the selected generic should infer one type argument");
+    };
+
+    program
+        .types()
+        .project_type_normal_form(argument)
+        .expect("the inferred normal form should denote one canonical type")
+}
+
+fn user_defined_conversion_operand<'expression>(
+    expression: &'expression HIRExpression,
+    expected_destination: CheckedTypeTerm,
+    failure: &str,
+) -> &'expression HIRExpression {
+    let HIRExpression::Coercion(conversion) = expression else {
+        panic!("{failure}");
+    };
+    let TypeConvertibilityWitness::UserDefined(witness) = conversion.witness() else {
+        panic!("{failure}");
+    };
+
+    assert_eq!(witness.source_type(), conversion.operand().checked_type());
+    assert_eq!(witness.destination_type(), expected_destination);
+    assert_eq!(conversion.checked_type(), expected_destination);
+    conversion.operand()
+}
+
+fn function_with_array_parameter<'program>(
+    program: &'program CheckedProgram,
+    name: &str,
+) -> &'program HIRFunction {
+    program
+        .primary_hir_module()
+        .declarations()
+        .iter()
+        .find_map(|declaration| match declaration {
+            HIRDeclaration::Function(function)
+                if function.name() == name
+                    && matches!(
+                        function.parameters(),
+                        [parameter]
+                            if program
+                                .types()
+                                .array_type_data(parameter.checked_type())
+                                .is_some()
+                    ) =>
+            {
+                Some(function)
+            }
+            HIRDeclaration::Function(_) | HIRDeclaration::Generic(_) => None,
+        })
+        .unwrap_or_else(|| panic!("`{name}` should have one Array-parameter overload"))
 }
 
 fn strip_identity_coercions(mut expression: &HIRExpression) -> &HIRExpression {

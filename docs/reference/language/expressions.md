@@ -147,6 +147,12 @@ infers its key and value types from its entries. The resulting array type is
 `Array<N, T>`, where `N` is the literal's element count; the resulting
 dictionary type is `Dictionary<K, V>`.
 
+Array element inference synthesizes every element independently; no element
+supplies an expected type to any peer. A context-free array type exists only
+when all synthesized elements have the same canonical data type. Lace does not
+search for a common type or apply element conversions merely to make an
+otherwise heterogeneous literal homogeneous.
+
 An empty collection literal is written as `[]` for an array or `[:]` for a
 dictionary. It contains no element or entry from which to infer `T`, or `K` and
 `V`, and those types have no context-free default. An empty collection literal
@@ -194,6 +200,24 @@ Tuple expressions use the authenticated structural `Tuple` facility rather
 than an ordinary variadic generic or function call. Their element initializers
 evaluate exactly once from left to right, and the tuple value exists only after
 all elements continue normally.
+
+A non-empty array or tuple literal that synthesizes successfully without an
+expected type contributes its resulting canonical structural type to generic
+argument inference for a call candidate. If a candidate instead requires a
+different type, the literal may first materialize at that synthesized
+structural type and then use an ordinary whole-value conversion. These probes
+are candidate-isolated: rejected candidates publish neither inferred generic
+arguments nor conversion evidence. An empty array has no context-free element
+type and therefore contributes no such inference evidence.
+
+If any leaf of a synthesized structural type uses a language default, the
+complete structural type is default-derived inference evidence. Checked values,
+places, and structural values whose leaves all have independently known types
+constrain a directly used generic parameter before an expected result does; an
+expected result in turn constrains it before default-derived evidence is used
+as a fallback. Equal-strength structural sources never gain priority from
+written argument order. If they offer unequal canonical types for the same
+direct generic parameter, neither silently determines the other.
 
 The compiler-owned `Tuple` construction operation accepts any arity:
 `Tuple()` is the Unit value, `Tuple(some_value)` is the one-element form, and

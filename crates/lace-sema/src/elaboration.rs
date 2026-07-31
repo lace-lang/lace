@@ -340,6 +340,113 @@ pub(super) enum PrecheckedExpression {
     Deferred(DeferredExpression),
 }
 
+/// Candidate-independent source evidence prepared once for a call argument.
+///
+/// This deliberately contains only canonical type identity or a source-owned
+/// synthesis outcome. Preparing it may intern a structural type, but it never
+/// creates HIR, emits a diagnostic, or touches solver state, so every
+/// candidate fork observes the same immutable fact.
+#[derive(Clone, Copy)]
+pub(super) enum ContextFreeSynthesis {
+    /// The expression already determines one canonical source type.
+    Known(ContextFreeSourceType),
+    /// The expression needs an expected type before it can determine meaning.
+    NoEvidence,
+    /// Independent synthesis found a source error owned outside every candidate.
+    Rejected(ContextFreeSynthesisRejection),
+    /// Earlier checking already diagnosed an error in this expression.
+    Poisoned,
+}
+
+/// One canonical source type together with the strength of its evidence.
+#[derive(Clone, Copy)]
+pub(super) struct ContextFreeSourceType {
+    checked_type: CheckedTypeTerm,
+    provenance: ContextFreeSourceTypeProvenance,
+}
+
+/// Whether context-free source identity depends on a language default.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum ContextFreeSourceTypeProvenance {
+    /// Every leaf already had an independently known type.
+    NonDefault,
+    /// At least one leaf acquired its type from a context-free default.
+    DefaultDerived,
+}
+
+impl ContextFreeSourceType {
+    /// Records a source type whose complete structure is independently typed.
+    pub(super) const fn nondefault(checked_type: CheckedTypeTerm) -> Self {
+        Self {
+            checked_type,
+            provenance: ContextFreeSourceTypeProvenance::NonDefault,
+        }
+    }
+
+    /// Records a source type containing at least one default-selected leaf.
+    pub(super) const fn default_derived(checked_type: CheckedTypeTerm) -> Self {
+        Self {
+            checked_type,
+            provenance: ContextFreeSourceTypeProvenance::DefaultDerived,
+        }
+    }
+
+    /// Returns the canonical type synthesized for the complete expression.
+    pub(super) const fn checked_type(self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+
+    /// Returns the weakest evidence that contributed to the complete type.
+    pub(super) const fn provenance(self) -> ContextFreeSourceTypeProvenance {
+        self.provenance
+    }
+}
+
+impl ContextFreeSynthesis {
+    /// Returns the canonical value type available to candidate coercion.
+    pub(super) fn source_type(self) -> Option<CheckedTypeTerm> {
+        match self {
+            Self::Known(source) => Some(source.checked_type()),
+            Self::NoEvidence | Self::Rejected(_) | Self::Poisoned => None,
+        }
+    }
+
+    /// Returns the typed evidence used by staged generic inference.
+    pub(super) fn known_source(self) -> Option<ContextFreeSourceType> {
+        match self {
+            Self::Known(source) => Some(source),
+            Self::NoEvidence | Self::Rejected(_) | Self::Poisoned => None,
+        }
+    }
+}
+
+/// A context-free structural failure that retains ownership of its diagnostic.
+#[derive(Clone, Copy)]
+pub(super) enum ContextFreeSynthesisRejection {
+    /// One structural child denotes a type rather than a runtime data value.
+    NonDataElement {
+        /// Human-readable name of the structural value being formed.
+        collection: &'static str,
+        /// Source extent of the child that cannot inhabit the value.
+        span: Span,
+        /// Canonical non-data type synthesized for that child.
+        checked_type: CheckedTypeTerm,
+    },
+    /// Independently synthesized Array elements have unequal canonical types.
+    HeterogeneousArray {
+        /// Source extent establishing the first candidate element type.
+        first_span: Span,
+        /// Canonical type synthesized for the first element.
+        first_type: CheckedTypeTerm,
+        /// Source extent of the first element with a different type.
+        different_span: Span,
+        /// Canonical type synthesized for the different element.
+        different_type: CheckedTypeTerm,
+        /// Zero-based source ordinal of the different element.
+        different_ordinal: usize,
+    },
+}
+
 impl PrecheckedExpression {
     /// Returns the source span carried by any elaboration state.
     pub(super) fn span(&self) -> Span {
@@ -466,6 +573,14 @@ pub(super) enum PreparedCoercion {
         checked_type: CheckedTypeTerm,
         elements: Vec<PreparedCoercion>,
     },
+    /// Materialize context-free structural meaning, then adapt the whole value.
+    ///
+    /// Keeping the final conversion separate makes both ranking and witness
+    /// publication agree with an ordinary checked source value.
+    SynthesizedThenConverted {
+        materialization: Box<PreparedCoercion>,
+        conversion: Box<PreparedCoercion>,
+    },
     /// Contextually checks every value-producing match arm against one type.
     Match {
         checked_type: CheckedTypeTerm,
@@ -485,6 +600,152 @@ pub(super) enum CoercionPreparation {
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
+    /// Prepares one diagnostic-free, context-free value type for call probing.
+    ///
+    /// Deferred calls, overload sets, strings, matches, and empty arrays still
+    /// require context. Integer literals use the language default, while
+    /// structural literals recurse without letting one child contextualize a
+    /// peer.
+    pub(super) fn prepare_context_free_synthesis(
+        &mut self,
+        expression: &PrecheckedExpression,
+    ) -> ContextFreeSynthesis {
+        match expression {
+            PrecheckedExpression::Checked(expression) => {
+                if expression.contains_error() {
+                    ContextFreeSynthesis::Poisoned
+                } else {
+                    ContextFreeSynthesis::Known(ContextFreeSourceType::nondefault(
+                        expression.checked_type(),
+                    ))
+                }
+            }
+            PrecheckedExpression::Place(place) => {
+                if place.stored_type().contains_error() {
+                    ContextFreeSynthesis::Poisoned
+                } else {
+                    ContextFreeSynthesis::Known(ContextFreeSourceType::nondefault(
+                        place.stored_type(),
+                    ))
+                }
+            }
+            PrecheckedExpression::Deferred(DeferredExpression::Integer { .. }) => {
+                ContextFreeSynthesis::Known(ContextFreeSourceType::default_derived(
+                    self.types.int(),
+                ))
+            }
+            PrecheckedExpression::Deferred(DeferredExpression::Array { elements, .. }) => {
+                self.prepare_context_free_array_synthesis(elements)
+            }
+            PrecheckedExpression::Deferred(DeferredExpression::Tuple { elements, .. }) => {
+                let mut element_types = Vec::with_capacity(elements.len());
+                let mut provenance = ContextFreeSourceTypeProvenance::NonDefault;
+                for element in elements {
+                    match self.prepare_context_free_synthesis(element) {
+                        ContextFreeSynthesis::Known(source) => {
+                            let checked_type = source.checked_type();
+                            if !self.types.is_data_type(checked_type) {
+                                return ContextFreeSynthesis::Rejected(
+                                    ContextFreeSynthesisRejection::NonDataElement {
+                                        collection: "tuple values",
+                                        span: element.span(),
+                                        checked_type,
+                                    },
+                                );
+                            }
+                            if source.provenance()
+                                == ContextFreeSourceTypeProvenance::DefaultDerived
+                            {
+                                provenance = ContextFreeSourceTypeProvenance::DefaultDerived;
+                            }
+                            element_types.push(checked_type);
+                        }
+                        outcome => return outcome,
+                    }
+                }
+                let checked_type = self
+                    .types
+                    .intern_tuple_type(element_types)
+                    .expect("preflight tuple children share one semantic type store");
+                ContextFreeSynthesis::Known(match provenance {
+                    ContextFreeSourceTypeProvenance::NonDefault => {
+                        ContextFreeSourceType::nondefault(checked_type)
+                    }
+                    ContextFreeSourceTypeProvenance::DefaultDerived => {
+                        ContextFreeSourceType::default_derived(checked_type)
+                    }
+                })
+            }
+            PrecheckedExpression::Deferred(
+                DeferredExpression::String { .. }
+                | DeferredExpression::OverloadSet(_)
+                | DeferredExpression::Call(_)
+                | DeferredExpression::Match(_),
+            ) => ContextFreeSynthesis::NoEvidence,
+        }
+    }
+
+    /// Emits the first source-owned preflight rejection after candidate failure.
+    pub(super) fn diagnose_context_free_synthesis_rejection(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        syntheses: &[ContextFreeSynthesis],
+    ) -> bool {
+        let Some(rejection) = syntheses.iter().find_map(|synthesis| match synthesis {
+            ContextFreeSynthesis::Rejected(rejection) => Some(*rejection),
+            ContextFreeSynthesis::Known(_)
+            | ContextFreeSynthesis::NoEvidence
+            | ContextFreeSynthesis::Poisoned => None,
+        }) else {
+            return false;
+        };
+
+        let diagnostic = match rejection {
+            ContextFreeSynthesisRejection::NonDataElement {
+                collection,
+                span,
+                checked_type,
+            } => {
+                let name = format_diagnostic_display(&self.types.display(checked_type));
+                Diagnostic::new(
+                    Severity::Error,
+                    format!("{collection} require data-valued elements"),
+                    Label::new(span, format!("this element denotes non-data type `{name}`")),
+                )
+            }
+            ContextFreeSynthesisRejection::HeterogeneousArray {
+                first_span,
+                first_type,
+                different_span,
+                different_type,
+                different_ordinal,
+            } => {
+                let first_name = format_diagnostic_display(&self.types.display(first_type));
+                let different_name = format_diagnostic_display(&self.types.display(different_type));
+                Diagnostic::new(
+                    Severity::Error,
+                    "cannot infer one element type for this array literal",
+                    Label::new(
+                        different_span,
+                        format!(
+                            "element {} synthesizes as `{different_name}`, not `{first_name}`",
+                            different_ordinal + 1
+                        ),
+                    ),
+                )
+                .with_secondary_label(Label::new(
+                    first_span,
+                    format!("the first element independently synthesizes as `{first_name}`"),
+                ))
+                .with_note(
+                    "add an Array type annotation to select one element type and its contextual conversions",
+                )
+            }
+        };
+        self.emit_inference_diagnostic(inference_root, diagnostic);
+        true
+    }
+
     /// Creates the checked source meaning shared by written and synthesized Unit values.
     ///
     /// Callers decide whether to synthesize the result without context or send
@@ -1123,6 +1384,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         candidate: &GroundCandidateInferenceWorld,
         expression: &PrecheckedExpression,
+        context_free_source: Option<CheckedTypeTerm>,
         expected_type: CheckedTypeTerm,
         visibility: ProviderVisibilityContext,
     ) -> Result<CoercionPreparation, SolverError> {
@@ -1133,6 +1395,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 inference_root,
                 candidate,
                 elements,
+                context_free_source,
                 expected_type,
                 visibility,
             );
@@ -1140,12 +1403,31 @@ impl<'syntax> SemanticChecker<'syntax> {
         if let PrecheckedExpression::Deferred(DeferredExpression::Tuple { elements, .. }) =
             expression
         {
-            let Some(tuple) = self.types.tuple_type_data(expected_type) else {
-                return Ok(CoercionPreparation::Refuted);
-            };
+            let (materialized_type, tuple, conversion) =
+                if let Some(tuple) = self.types.tuple_type_data(expected_type) {
+                    (expected_type, tuple, None)
+                } else {
+                    let Some(source_type) = context_free_source else {
+                        return Ok(CoercionPreparation::Refuted);
+                    };
+                    let Some(tuple) = self.types.tuple_type_data(source_type) else {
+                        return Ok(CoercionPreparation::Refuted);
+                    };
+                    let conversion = self.prepare_candidate_context_free_source_coercion(
+                        inference_root,
+                        candidate,
+                        source_type,
+                        expected_type,
+                        visibility,
+                    )?;
+                    let CoercionPreparation::Ready(conversion) = conversion else {
+                        return Ok(conversion);
+                    };
+                    (source_type, tuple, Some(conversion))
+                };
             if tuple.elements().len() != elements.len() {
                 return Ok(CoercionPreparation::Refuted);
-            }
+            };
             let expected_elements = tuple.elements().to_vec();
             let mut plans = Vec::with_capacity(elements.len());
             for (element, expected_element) in elements.iter().zip(expected_elements) {
@@ -1153,6 +1435,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     inference_root,
                     candidate,
                     element,
+                    None,
                     expected_element,
                     visibility,
                 )? {
@@ -1160,9 +1443,33 @@ impl<'syntax> SemanticChecker<'syntax> {
                     failure => return Ok(failure),
                 }
             }
-            return Ok(CoercionPreparation::Ready(PreparedCoercion::Tuple {
-                checked_type: expected_type,
+            let materialization = PreparedCoercion::Tuple {
+                checked_type: materialized_type,
                 elements: plans,
+            };
+            let conversion = if let Some(conversion) = conversion {
+                Some(conversion)
+            } else if context_free_source == Some(expected_type) {
+                let conversion = self.prepare_candidate_context_free_source_coercion(
+                    inference_root,
+                    candidate,
+                    expected_type,
+                    expected_type,
+                    visibility,
+                )?;
+                let CoercionPreparation::Ready(conversion) = conversion else {
+                    return Ok(conversion);
+                };
+                Some(conversion)
+            } else {
+                None
+            };
+            return Ok(CoercionPreparation::Ready(match conversion {
+                Some(conversion) => PreparedCoercion::SynthesizedThenConverted {
+                    materialization: Box::new(materialization),
+                    conversion: Box::new(conversion),
+                },
+                None => materialization,
             }));
         }
         if let PrecheckedExpression::Deferred(DeferredExpression::Match(expression)) = expression {
@@ -1172,6 +1479,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     inference_root,
                     candidate,
                     arm.expression(),
+                    None,
                     expected_type,
                     visibility,
                 )? {
@@ -1229,6 +1537,49 @@ impl<'syntax> SemanticChecker<'syntax> {
             expected_type,
             preparation,
         ))
+    }
+
+    /// Prepares the final conversion of a completely synthesized source value.
+    ///
+    /// The general candidate solver may conservatively classify a compound
+    /// checked source as indeterminate because it does not import structural
+    /// normal forms. Context-free preflight has already established a
+    /// canonical ground source here, so exact direct-conversion resolution is
+    /// authoritative: a missing edge refutes this candidate instead of
+    /// contaminating the entire overload set with solver indeterminacy.
+    pub(super) fn prepare_candidate_context_free_source_coercion(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        candidate: &GroundCandidateInferenceWorld,
+        source_type: CheckedTypeTerm,
+        expected_type: CheckedTypeTerm,
+        visibility: ProviderVisibilityContext,
+    ) -> Result<CoercionPreparation, SolverError> {
+        match candidate.prepare_checked_type_convertibility(
+            &self.types,
+            source_type,
+            expected_type,
+        )? {
+            CandidateTypeConvertibility::Proven(witness) => Ok(CoercionPreparation::Ready(
+                PreparedCoercion::Checked(witness),
+            )),
+            CandidateTypeConvertibility::Refuted => Ok(self
+                .prepare_user_defined_checked_type_fallback(
+                    Some(inference_root),
+                    visibility,
+                    source_type,
+                    expected_type,
+                    CoercionPreparation::Refuted,
+                )),
+            CandidateTypeConvertibility::Indeterminate => Ok(self
+                .prepare_user_defined_checked_types(
+                    Some(inference_root),
+                    visibility,
+                    source_type,
+                    expected_type,
+                )),
+            CandidateTypeConvertibility::Poisoned => Ok(CoercionPreparation::Poisoned),
+        }
     }
 
     /// Extends a non-proven built-in relation with one exact prelude query.
@@ -1452,6 +1803,29 @@ impl<'syntax> SemanticChecker<'syntax> {
             expression => expression,
         };
         let expression = match (expression, plan) {
+            (
+                expression,
+                PreparedCoercion::SynthesizedThenConverted {
+                    materialization,
+                    conversion,
+                },
+            ) => {
+                let materialized = self
+                    .apply_prepared_coercion(inference_root, expression, *materialization)
+                    .into_subexpression(self, inference_root);
+                match *conversion {
+                    PreparedCoercion::Checked(TypeConvertibilityWitness::Identity(_)) => {
+                        materialized
+                    }
+                    conversion => self
+                        .apply_prepared_coercion(
+                            inference_root,
+                            PrecheckedExpression::Checked(materialized),
+                            conversion,
+                        )
+                        .into_subexpression(self, inference_root),
+                }
+            }
             (PrecheckedExpression::Checked(expression), PreparedCoercion::Checked(witness)) => {
                 apply_type_convertibility_witness(expression, witness)
             }

@@ -28,8 +28,9 @@ use lace_syntax::{
 
 use super::{
     elaboration::{
-        CheckedExpressionDraft, CoercionPreparation, DeferredExpression, PrecheckedExpression,
-        PreparedCoercion,
+        CheckedExpressionDraft, CoercionPreparation, ContextFreeSourceType,
+        ContextFreeSourceTypeProvenance, ContextFreeSynthesis, ContextFreeSynthesisRejection,
+        DeferredExpression, PrecheckedExpression, PreparedCoercion,
     },
     solver::{
         ActiveInferenceRoot, GroundCandidateInferenceWorld, InferenceConstraintOutcome,
@@ -467,6 +468,87 @@ impl HIRArrayCountExpression {
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
+    /// Prepares one canonical nonempty Array type without candidate-local work.
+    ///
+    /// Each child synthesizes independently, including use of the ordinary
+    /// integer default, and every resulting type must be the same canonical
+    /// data type. Failure remains inert until the call boundary knows that no
+    /// contextual candidate succeeded. Empty literals and an unavailable Core
+    /// Array authority provide no evidence rather than inventing a type.
+    pub(super) fn prepare_context_free_array_synthesis(
+        &mut self,
+        elements: &[PrecheckedExpression],
+    ) -> ContextFreeSynthesis {
+        let Some(first) = elements.first() else {
+            return ContextFreeSynthesis::NoEvidence;
+        };
+        let mut element_types = Vec::with_capacity(elements.len());
+        let mut provenance = ContextFreeSourceTypeProvenance::NonDefault;
+        for element in elements {
+            match self.prepare_context_free_synthesis(element) {
+                ContextFreeSynthesis::Known(source) => {
+                    if source.provenance() == ContextFreeSourceTypeProvenance::DefaultDerived {
+                        provenance = ContextFreeSourceTypeProvenance::DefaultDerived;
+                    }
+                    element_types.push(source.checked_type());
+                }
+                outcome => return outcome,
+            }
+        }
+        let element_type = element_types[0];
+        if !self.types.is_data_type(element_type) {
+            return ContextFreeSynthesis::Rejected(ContextFreeSynthesisRejection::NonDataElement {
+                collection: "array literals",
+                span: first.span(),
+                checked_type: element_type,
+            });
+        }
+        if let Some((ordinal, different)) = element_types
+            .iter()
+            .copied()
+            .enumerate()
+            .skip(1)
+            .find(|(_, checked_type)| *checked_type != element_type)
+        {
+            return ContextFreeSynthesis::Rejected(
+                ContextFreeSynthesisRejection::HeterogeneousArray {
+                    first_span: first.span(),
+                    first_type: element_type,
+                    different_span: elements[ordinal].span(),
+                    different_type: different,
+                    different_ordinal: ordinal,
+                },
+            );
+        }
+        let Some(count) = self.context_free_literal_count_normal_form(elements.len()) else {
+            return ContextFreeSynthesis::NoEvidence;
+        };
+        if self.checked_core.array_constructor().is_none() {
+            return ContextFreeSynthesis::NoEvidence;
+        }
+        let checked_type = self.intern_authenticated_array_type(count, element_type);
+        ContextFreeSynthesis::Known(match provenance {
+            ContextFreeSourceTypeProvenance::NonDefault => {
+                ContextFreeSourceType::nondefault(checked_type)
+            }
+            ContextFreeSourceTypeProvenance::DefaultDerived => {
+                ContextFreeSourceType::default_derived(checked_type)
+            }
+        })
+    }
+
+    /// Converts a source arity without emitting or consulting an inference root.
+    fn context_free_literal_count_normal_form(
+        &self,
+        count: usize,
+    ) -> Option<CompileTimeNormalForm> {
+        let count = i128::try_from(count).ok()?;
+        let layout = self.target_description.lace_data_layout()?;
+        self.types
+            .int_value(count, layout.int())
+            .map(CompileTimeNormalForm::Concrete)
+    }
+
     /// Claims a named `count` projection only when its base is an Array.
     ///
     /// The named-member dispatcher calls this before nominal field lookup.
@@ -1118,18 +1200,49 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         candidate: &GroundCandidateInferenceWorld,
         elements: &[PrecheckedExpression],
+        context_free_source: Option<CheckedTypeTerm>,
         expected_type: CheckedTypeTerm,
         visibility: ProviderVisibilityContext,
     ) -> Result<CoercionPreparation, super::solver::SolverError> {
         let Some(expected_array) = self.types.array_type_data(expected_type) else {
-            // A nonempty literal can synthesize an Array and then use ordinary
-            // conversion. Candidate-local structural synthesis is not yet
-            // available, so later implementation owns this honest indeterminate result rather
-            // than silently refuting a potentially viable candidate.
-            return Ok(if elements.is_empty() {
-                CoercionPreparation::Refuted
-            } else {
-                CoercionPreparation::Indeterminate
+            let Some(source_type) = context_free_source else {
+                return Ok(CoercionPreparation::Refuted);
+            };
+            let Some(source_array) = self.types.array_type_data(source_type) else {
+                return Ok(CoercionPreparation::Refuted);
+            };
+            let mut plans = Vec::with_capacity(elements.len());
+            for element in elements {
+                match self.prepare_candidate_coercion(
+                    inference_root,
+                    candidate,
+                    element,
+                    None,
+                    source_array.element(),
+                    visibility,
+                )? {
+                    CoercionPreparation::Ready(plan) => plans.push(plan),
+                    failure => return Ok(failure),
+                }
+            }
+            let conversion = self.prepare_candidate_context_free_source_coercion(
+                inference_root,
+                candidate,
+                source_type,
+                expected_type,
+                visibility,
+            )?;
+            return Ok(match conversion {
+                CoercionPreparation::Ready(conversion) => {
+                    CoercionPreparation::Ready(PreparedCoercion::SynthesizedThenConverted {
+                        materialization: Box::new(PreparedCoercion::Array {
+                            checked_type: source_type,
+                            elements: plans,
+                        }),
+                        conversion: Box::new(conversion),
+                    })
+                }
+                failure => failure,
             });
         };
         if concrete_array_count(&self.types, expected_array.count()) != Some(elements.len()) {
@@ -1142,6 +1255,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 inference_root,
                 candidate,
                 element,
+                None,
                 expected_array.element(),
                 visibility,
             )? {
@@ -1149,10 +1263,29 @@ impl<'syntax> SemanticChecker<'syntax> {
                 failure => return Ok(failure),
             }
         }
-        Ok(CoercionPreparation::Ready(PreparedCoercion::Array {
+        let materialization = PreparedCoercion::Array {
             checked_type: expected_type,
             elements: plans,
-        }))
+        };
+        if context_free_source == Some(expected_type) {
+            let conversion = self.prepare_candidate_context_free_source_coercion(
+                inference_root,
+                candidate,
+                expected_type,
+                expected_type,
+                visibility,
+            )?;
+            let CoercionPreparation::Ready(conversion) = conversion else {
+                return Ok(conversion);
+            };
+            return Ok(CoercionPreparation::Ready(
+                PreparedCoercion::SynthesizedThenConverted {
+                    materialization: Box::new(materialization),
+                    conversion: Box::new(conversion),
+                },
+            ));
+        }
+        Ok(CoercionPreparation::Ready(materialization))
     }
 
     /// Applies one selected contextual plan and publishes exact Array HIR.

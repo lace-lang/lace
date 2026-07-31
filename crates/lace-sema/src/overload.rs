@@ -62,13 +62,16 @@ use super::{
         PreparedGroundConformanceResolution, PreparedGroundConformanceWitness,
         StructuralProtocolProposition,
     },
-    elaboration::{CoercionPreparation, PrecheckedExpression, PreparedCoercion},
+    elaboration::{
+        CoercionPreparation, ContextFreeSourceTypeProvenance, ContextFreeSynthesis,
+        PrecheckedExpression, PreparedCoercion,
+    },
     implicit_conversions::KnownImplicitConversionPath,
     solver::{
         ActiveInferenceRoot, CandidateConstraintOutcome, CandidateImportedTypeValue,
-        CandidateInferenceClosure, CandidateInferenceTransaction, CandidateInferenceWorld,
-        CandidateLocalInferenceClosure, CandidateTypeImportFailure, GroundCandidateInferenceWorld,
-        InferenceOrigin, SolutionPreference,
+        CandidateInferenceClosure, CandidateInferenceTerm, CandidateInferenceTransaction,
+        CandidateInferenceWorld, CandidateLocalInferenceClosure, CandidateTypeImportFailure,
+        GroundCandidateInferenceWorld, InferenceOrigin, SolutionPreference,
     },
     specialization::{
         GenericSpecializationError, PreparedGenericArgumentPrefix, SourceSpecializationArgument,
@@ -614,6 +617,9 @@ impl ConversionQuality {
             }
             PreparedCoercion::Checked(TypeConvertibilityWitness::UserDefined(_))
             | PreparedCoercion::UserDefined(_) => Self::UserDefined,
+            PreparedCoercion::SynthesizedThenConverted { conversion, .. } => {
+                Self::from_prepared_coercion(conversion)
+            }
             PreparedCoercion::IntegerLiteral { .. }
             | PreparedCoercion::Tuple { .. }
             | PreparedCoercion::Array { .. }
@@ -787,6 +793,7 @@ struct CandidateCallContext<'call> {
     call_span: Span,
     explicit_generic_arguments: Option<&'call DeferredExplicitGenericArguments>,
     arguments: &'call [PrecheckedExpression],
+    argument_syntheses: &'call [ContextFreeSynthesis],
     expected_result: Option<CheckedTypeTerm>,
     visibility: ProviderVisibilityContext,
     available_requirements: &'call [GenericConformanceRequirement],
@@ -802,6 +809,7 @@ struct InferredGenericCandidateContext<'call> {
     generic_signature: &'call GenericSignature,
     callable_signature: &'call CallableSignature,
     arguments: &'call [PrecheckedExpression],
+    argument_syntheses: &'call [ContextFreeSynthesis],
     argument_match: &'call ArgumentMatch,
     expected_result: Option<CheckedTypeTerm>,
     prepared_written_prefix: Option<&'call PreparedGenericArgumentPrefix>,
@@ -1232,11 +1240,17 @@ impl<'syntax> SemanticChecker<'syntax> {
                 panic!("an overload call formed an invalid implicit-conversion preflight: {error}")
             });
         }
+        let argument_syntheses = arguments
+            .expressions()
+            .iter()
+            .map(|argument| self.prepare_context_free_synthesis(argument))
+            .collect::<Vec<_>>();
         let candidate_context = CandidateCallContext {
             inference_root,
             call_span: span,
             explicit_generic_arguments: explicit_generic_arguments.as_ref(),
             arguments: arguments.expressions(),
+            argument_syntheses: &argument_syntheses,
             expected_result,
             visibility,
             available_requirements: &available_requirements,
@@ -1303,6 +1317,15 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .pop()
                 .expect("one viable candidate remains after cardinality checking"),
             0 => {
+                if self
+                    .diagnose_context_free_synthesis_rejection(inference_root, &argument_syntheses)
+                {
+                    self.recover_deferred_argument_questions(
+                        inference_root,
+                        arguments.expressions(),
+                    );
+                    return HIRExpression::Error(HIRErrorExpression::new(span, self.types.error()));
+                }
                 if let [CandidateRejection {
                     reason: reason @ CandidateRejectionReason::AmbiguousUserConversion(_),
                     ..
@@ -1574,6 +1597,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             call_span,
             explicit_generic_arguments,
             arguments,
+            argument_syntheses,
             expected_result,
             visibility,
             available_requirements,
@@ -1587,6 +1611,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             argument_match.parameter_ordinals().len(),
             arguments.len(),
             "candidate preflight maps every source argument exactly once",
+        );
+        assert_eq!(
+            argument_syntheses.len(),
+            arguments.len(),
+            "call-owned synthesis facts parallel source arguments",
         );
 
         // Argument matching occurred before this candidate owns solver state.
@@ -1772,6 +1801,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                         generic_signature: &generic_signature,
                         callable_signature: &callable_signature,
                         arguments,
+                        argument_syntheses,
                         argument_match: &argument_match,
                         expected_result,
                         prepared_written_prefix: prepared_written_prefix.as_ref(),
@@ -1921,6 +1951,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     inference_root,
                     &candidate,
                     argument,
+                    argument_syntheses[argument_ordinal].source_type(),
                     parameter_type,
                     visibility,
                 )
@@ -1936,6 +1967,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 CoercionPreparation::AmbiguousUserConversion { implementations } => {
                     let source = argument
                         .value_source_type()
+                        .or_else(|| argument_syntheses[argument_ordinal].source_type())
                         .expect("ambiguous conversion evidence requires a ground value source");
                     self.close_unselected_ground_candidate(candidate);
                     return CandidateDisposition::Refuted(Box::new(CandidateRejection {
@@ -1954,6 +1986,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 CoercionPreparation::MissingDirectUserConversion(path) => {
                     let source = argument
                         .value_source_type()
+                        .or_else(|| argument_syntheses[argument_ordinal].source_type())
                         .expect("an indirect conversion path requires a ground value source");
                     self.close_unselected_ground_candidate(candidate);
                     return CandidateDisposition::Refuted(Box::new(CandidateRejection {
@@ -1972,6 +2005,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 CoercionPreparation::RecursiveUserConversion { provider } => {
                     let source = argument
                         .value_source_type()
+                        .or_else(|| argument_syntheses[argument_ordinal].source_type())
                         .expect("recursive conversion evidence requires a ground value source");
                     self.close_unselected_ground_candidate(candidate);
                     return CandidateDisposition::Refuted(Box::new(CandidateRejection {
@@ -1994,7 +2028,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                         reason: CandidateRejectionReason::Argument {
                             ordinal: argument_ordinal,
                             expected: parameter_type,
-                            source: self.overload_argument_description(argument),
+                            source: self.overload_argument_description(
+                                argument,
+                                argument_syntheses[argument_ordinal].source_type(),
+                            ),
                         },
                     }));
                 }
@@ -2246,6 +2283,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             generic_signature,
             callable_signature,
             arguments,
+            argument_syntheses,
             argument_match,
             expected_result,
             prepared_written_prefix,
@@ -2417,16 +2455,22 @@ impl<'syntax> SemanticChecker<'syntax> {
             return_type,
         };
 
-        for (argument_ordinal, (argument, parameter_ordinal)) in arguments
+        // Validate source-owned facts before candidate inference is divided
+        // into evidence tiers. In particular, a deferred value cannot become
+        // acceptable for an `inout` parameter merely because another site
+        // solves its generic type first.
+        for (argument_ordinal, parameter_ordinal) in argument_match
+            .parameter_ordinals()
             .iter()
-            .zip(argument_match.parameter_ordinals())
+            .copied()
             .enumerate()
         {
+            let argument = &arguments[argument_ordinal];
             if argument.contains_error() {
                 self.close_unselected_candidate(candidate);
                 return InferredGenericPreparation::Poisoned;
             }
-            let parameter = &callable_signature.parameters()[*parameter_ordinal];
+            let parameter = &callable_signature.parameters()[parameter_ordinal];
             if parameter.passing_mode() == ParameterPassingMode::Inout {
                 let place = match argument {
                     PrecheckedExpression::Place(place) => place,
@@ -2452,7 +2496,26 @@ impl<'syntax> SemanticChecker<'syntax> {
                     );
                 }
             }
-            let Some(parameter_type) = &pattern.parameter_types[*parameter_ordinal] else {
+        }
+
+        // Generic evidence has an explicit strength order. Checked values and
+        // places constrain every direct occurrence, while synthesized source
+        // types only choose a still-unevidenced direct generic. HIR evaluation
+        // order is unaffected: this phase only changes the isolated candidate
+        // solver, and selected arguments still materialize in source order.
+        let mut evidenced_terms = Vec::new();
+        for (argument_ordinal, parameter_ordinal) in argument_match
+            .parameter_ordinals()
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            let argument = &arguments[argument_ordinal];
+            let Some(argument_type) = argument.value_source_type() else {
+                continue;
+            };
+            let parameter = &callable_signature.parameters()[parameter_ordinal];
+            let Some(parameter_type) = &pattern.parameter_types[parameter_ordinal] else {
                 // Compound nominal patterns do not decompose to infer their
                 // arguments. Another direct site may still solve the generic;
                 // the ground pass then checks this complete parameter type.
@@ -2461,13 +2524,6 @@ impl<'syntax> SemanticChecker<'syntax> {
             if !parameter_type.flexible {
                 continue;
             }
-            let Some(argument_type) = argument.value_source_type() else {
-                // A deferred literal has no source type to invent. Another
-                // site may still solve the telescope before the ground pass
-                // contextually materializes it.
-                //
-                continue;
-            };
             if argument_type.contains_error() {
                 self.close_unselected_candidate(candidate);
                 return InferredGenericPreparation::Poisoned;
@@ -2491,7 +2547,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 )
             };
             match outcome.expect("candidate argument constraints preserve solver ownership") {
-                CandidateConstraintOutcome::Accepted => {}
+                CandidateConstraintOutcome::Accepted => {
+                    if !evidenced_terms.contains(&parameter_type.term) {
+                        evidenced_terms.push(parameter_type.term);
+                    }
+                }
                 CandidateConstraintOutcome::Refuted => {
                     self.close_unselected_candidate(candidate);
                     return InferredGenericPreparation::Refuted(
@@ -2509,6 +2569,96 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         }
 
+        // Non-default structural synthesis is the next evidence tier. Collect
+        // every source for one direct generic before applying any constraint:
+        // unequal sources have no principled winner, so they contradict
+        // symmetrically instead of letting written argument order choose one.
+        let mut nondefault_structural_groups: Vec<(
+            CandidateInferenceTerm,
+            CheckedTypeTerm,
+            usize,
+        )> = Vec::new();
+        for (argument_ordinal, parameter_ordinal) in argument_match
+            .parameter_ordinals()
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            if arguments[argument_ordinal].value_source_type().is_some() {
+                continue;
+            }
+            let Some(source) = argument_syntheses[argument_ordinal].known_source() else {
+                continue;
+            };
+            if source.provenance() != ContextFreeSourceTypeProvenance::NonDefault {
+                continue;
+            }
+            let Some(parameter_type) = &pattern.parameter_types[parameter_ordinal] else {
+                continue;
+            };
+            if !parameter_type.flexible || evidenced_terms.contains(&parameter_type.term) {
+                continue;
+            }
+            if source.checked_type().contains_error() {
+                self.close_unselected_candidate(candidate);
+                return InferredGenericPreparation::Poisoned;
+            }
+            if let Some((_, previous_source, _)) = nondefault_structural_groups
+                .iter()
+                .find(|(term, _, _)| *term == parameter_type.term)
+            {
+                if *previous_source != source.checked_type() {
+                    self.close_unselected_candidate(candidate);
+                    return InferredGenericPreparation::Refuted(
+                        CandidateRejectionReason::ContradictoryRequirements,
+                    );
+                }
+                continue;
+            }
+            nondefault_structural_groups.push((
+                parameter_type.term,
+                source.checked_type(),
+                argument_ordinal,
+            ));
+        }
+        for (term, source_type, argument_ordinal) in nondefault_structural_groups {
+            let source = candidate
+                .import_type_value(&self.types, source_type)
+                .expect("a synthesized argument type belongs to this semantic program");
+            match candidate
+                .enforce_type_convertibility(
+                    &self.types,
+                    source,
+                    term,
+                    InferenceOrigin::candidate(Some(arguments[argument_ordinal].span())),
+                )
+                .expect("candidate argument constraints preserve solver ownership")
+            {
+                CandidateConstraintOutcome::Accepted => {
+                    if !evidenced_terms.contains(&term) {
+                        evidenced_terms.push(term);
+                    }
+                }
+                CandidateConstraintOutcome::Refuted => {
+                    self.close_unselected_candidate(candidate);
+                    return InferredGenericPreparation::Refuted(
+                        CandidateRejectionReason::ContradictoryRequirements,
+                    );
+                }
+                CandidateConstraintOutcome::Indeterminate => {
+                    self.close_unselected_candidate(candidate);
+                    return InferredGenericPreparation::Indeterminate;
+                }
+                CandidateConstraintOutcome::Poisoned => {
+                    self.close_unselected_candidate(candidate);
+                    return InferredGenericPreparation::Poisoned;
+                }
+            }
+        }
+
+        // An expected result outranks every default-derived source. It still
+        // participates after non-default argument evidence, so disagreement
+        // between two genuinely contextual facts remains a contradiction.
         if let Some(return_type) = &pattern.return_type {
             if return_type.flexible {
                 if let Some(expected_result) = expected_result {
@@ -2524,7 +2674,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                         )
                         .expect("candidate result constraints preserve solver ownership")
                     {
-                        CandidateConstraintOutcome::Accepted => {}
+                        CandidateConstraintOutcome::Accepted => {
+                            if !evidenced_terms.contains(&return_type.term) {
+                                evidenced_terms.push(return_type.term);
+                            }
+                        }
                         CandidateConstraintOutcome::Refuted => {
                             self.close_unselected_candidate(candidate);
                             return InferredGenericPreparation::Refuted(
@@ -2540,6 +2694,84 @@ impl<'syntax> SemanticChecker<'syntax> {
                             return InferredGenericPreparation::Poisoned;
                         }
                     }
+                }
+            }
+        }
+
+        // Default-derived structural and scalar sources are a final fallback.
+        // As above, equal evidence is deduplicated and unequal evidence is
+        // rejected before the candidate solver can privilege one source site.
+        let mut default_groups: Vec<(CandidateInferenceTerm, CheckedTypeTerm, usize)> = Vec::new();
+        for (argument_ordinal, parameter_ordinal) in argument_match
+            .parameter_ordinals()
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            if arguments[argument_ordinal].value_source_type().is_some() {
+                continue;
+            }
+            let Some(source) = argument_syntheses[argument_ordinal].known_source() else {
+                continue;
+            };
+            if source.provenance() != ContextFreeSourceTypeProvenance::DefaultDerived {
+                continue;
+            }
+            let Some(parameter_type) = &pattern.parameter_types[parameter_ordinal] else {
+                continue;
+            };
+            if !parameter_type.flexible || evidenced_terms.contains(&parameter_type.term) {
+                continue;
+            }
+            if source.checked_type().contains_error() {
+                self.close_unselected_candidate(candidate);
+                return InferredGenericPreparation::Poisoned;
+            }
+            if let Some((_, previous_source, _)) = default_groups
+                .iter()
+                .find(|(term, _, _)| *term == parameter_type.term)
+            {
+                if *previous_source != source.checked_type() {
+                    self.close_unselected_candidate(candidate);
+                    return InferredGenericPreparation::Refuted(
+                        CandidateRejectionReason::ContradictoryRequirements,
+                    );
+                }
+                continue;
+            }
+            default_groups.push((parameter_type.term, source.checked_type(), argument_ordinal));
+        }
+        for (term, source_type, argument_ordinal) in default_groups {
+            let source = candidate
+                .import_type_value(&self.types, source_type)
+                .expect("a synthesized argument type belongs to this semantic program");
+            match candidate
+                .enforce_type_convertibility(
+                    &self.types,
+                    source,
+                    term,
+                    InferenceOrigin::candidate(Some(arguments[argument_ordinal].span())),
+                )
+                .expect("candidate argument constraints preserve solver ownership")
+            {
+                CandidateConstraintOutcome::Accepted => {
+                    if !evidenced_terms.contains(&term) {
+                        evidenced_terms.push(term);
+                    }
+                }
+                CandidateConstraintOutcome::Refuted => {
+                    self.close_unselected_candidate(candidate);
+                    return InferredGenericPreparation::Refuted(
+                        CandidateRejectionReason::ContradictoryRequirements,
+                    );
+                }
+                CandidateConstraintOutcome::Indeterminate => {
+                    self.close_unselected_candidate(candidate);
+                    return InferredGenericPreparation::Indeterminate;
+                }
+                CandidateConstraintOutcome::Poisoned => {
+                    self.close_unselected_candidate(candidate);
+                    return InferredGenericPreparation::Poisoned;
                 }
             }
         }
@@ -2840,7 +3072,16 @@ impl<'syntax> SemanticChecker<'syntax> {
         .into_subexpression(self, inference_root)
     }
 
-    fn overload_argument_description(&self, argument: &PrecheckedExpression) -> String {
+    fn overload_argument_description(
+        &self,
+        argument: &PrecheckedExpression,
+        effective_source: Option<CheckedTypeTerm>,
+    ) -> String {
+        if argument.value_source_type().is_none() {
+            if let Some(source) = effective_source {
+                return format_diagnostic_display(&self.types.display(source));
+            }
+        }
         match argument {
             PrecheckedExpression::Checked(expression) => {
                 format_diagnostic_display(&self.types.display(expression.checked_type()))

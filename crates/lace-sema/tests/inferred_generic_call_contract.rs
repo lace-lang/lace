@@ -40,6 +40,36 @@ fn checked_argument_alone_infers_a_unique_generic_type_argument() {
 }
 
 #[test]
+fn a_context_free_tuple_literal_infers_one_compound_generic_argument() {
+    let checked = check(
+        "func identity<T>(value: T) -> T { return value }\n\
+         func caller() -> Unit {\n\
+             let _ = identity((1, true))\n\
+             return\n\
+         }\n",
+    );
+    let call = discarded_call(function_named(&checked, "caller"));
+    let inferred = only_inferred_type_argument(&checked, call);
+    let tuple = checked
+        .types()
+        .tuple_type_data(inferred)
+        .expect("the inferred generic argument should retain tuple identity");
+    let [argument] = call.arguments() else {
+        panic!("identity should retain its one selected argument");
+    };
+    let HIRExpression::Tuple(argument) = argument.value() else {
+        panic!("selected contextual materialization should retain tuple HIR");
+    };
+
+    assert_eq!(
+        tuple.elements(),
+        &[checked.types().int(), checked.types().bool_type()],
+    );
+    assert_eq!(argument.checked_type(), inferred);
+    assert_eq!(call.checked_type(), inferred);
+}
+
+#[test]
 fn an_enclosing_rigid_type_parameter_is_a_ground_inferred_argument() {
     let checked = check(
         "func identity<T>(value: T) -> T { return value }\n\
@@ -321,6 +351,20 @@ fn selected_frame<'program>(
         .declarations()
         .substitution_environment(call.callee().substitutions())
         .expect("the selected callee should retain a valid environment")
+}
+
+fn only_inferred_type_argument(
+    program: &CheckedProgram,
+    call: &HIRCallExpression,
+) -> lace_sema::CheckedTypeTerm {
+    let [argument] = selected_frame(program, call).arguments() else {
+        panic!("the selected generic should infer one type argument");
+    };
+
+    program
+        .types()
+        .project_type_normal_form(argument)
+        .expect("the inferred normal form should denote one canonical type")
 }
 
 fn assert_identity_argument(call: &HIRCallExpression, expected_type: lace_sema::CheckedTypeTerm) {
