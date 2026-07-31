@@ -75,7 +75,8 @@ fn a_compiler_component_display_name_does_not_authenticate_a_copied_claim() {
 #[test]
 fn compiler_distribution_under_a_non_target_module_role_grants_no_authority() {
     let source = "target(c_int) type Int;\n";
-    let core_source = format!("{source}core(array_type) type Array<N: Int, T>;\n");
+    let core_source =
+        format!("{source}core(array_type) type Array<N: Int, T>;\ncore(byte_type) type Byte;\n");
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
     let core = parse_plain_module(&mut sources, "<lace-core>", core_source)

@@ -14,21 +14,21 @@
 //! uniqueness, and payload erasure are backend behavior that an executable
 //! result alone cannot distinguish.
 
-#[path = "support/array_program.rs"]
-mod array_program;
+#[path = "support/core_program.rs"]
+mod core_program;
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
 
 use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
 use lace_ir::{MonomorphicLIRFunction, MonomorphicLIRProgram};
 
-use array_program::monomorphic_array_program;
+use core_program::monomorphic_core_program;
 
 // ## Proven Indices Stay In SSA
 
 #[test]
 fn known_assignment_and_grouped_swap_use_functional_insertions() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "known-array-update-code-generation-contract.lace",
         "func replace_known(\n\
              values: Array<3, Int32>, replacement: Int32) -> Array<3, Int32> {\n\
@@ -93,7 +93,7 @@ fn known_assignment_and_grouped_swap_use_functional_insertions() {
 
 #[test]
 fn dynamic_assignment_checks_before_rhs_and_uses_one_update_scratch() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "dynamic-array-update-code-generation-contract.lace",
         "func replacement(value: Int32) -> Int32 { return value }\n\
          func replace_dynamic(\n\
@@ -158,7 +158,7 @@ fn dynamic_assignment_checks_before_rhs_and_uses_one_update_scratch() {
 
 #[test]
 fn dynamic_inout_reuses_one_guard_for_read_call_and_writeback() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "dynamic-array-inout-code-generation-contract.lace",
         "func replacement(value: Int32) -> Int32 { return value }\n\
          func replace(destination: inout Int32, value: Int32) -> Unit {\n\
@@ -208,7 +208,7 @@ fn dynamic_inout_reuses_one_guard_for_read_call_and_writeback() {
 
 #[test]
 fn runtime_update_inside_a_loop_allocates_before_the_backedge() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "loop-array-update-code-generation-contract.lace",
         "func repeat(\n\
              values: Array<2, Int32>, index: Int, replacement: Int32,\n\
@@ -247,7 +247,7 @@ fn runtime_update_inside_a_loop_allocates_before_the_backedge() {
 
 #[test]
 fn unit_update_keeps_its_guard_without_manufacturing_payload_work() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "unit-array-update-code-generation-contract.lace",
         "func replace_unit(\n\
              values: Array<3, Unit>, index: Int) -> Array<3, Unit> {\n\

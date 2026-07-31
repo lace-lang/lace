@@ -1,0 +1,24 @@
+// PROFILE: minimal-host-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
+
+// Byte literal checking is contextual. The signed token sequence `-0` denotes
+// the same byte value as `0`, while the retained source text still lets HIR
+// explain exactly which expression was checked.
+
+func boundary_values() -> Array<4, Byte>
+{
+    return [0, -0, 127, 255]
+}
+
+func qualified_identity(value: Core.Byte) -> Byte
+{
+    return value
+}
+
+// CHECK-LABEL: function boundary_values -> Core.Array<4, Core.Byte>
+// CHECK: integer 0 : Core.Byte
+// CHECK: integer -0 : Core.Byte
+// CHECK: integer 127 : Core.Byte
+// CHECK: integer 255 : Core.Byte
+// CHECK-LABEL: function qualified_identity(value: Core.Byte) -> Core.Byte
+// CHECK: parameter value : Core.Byte

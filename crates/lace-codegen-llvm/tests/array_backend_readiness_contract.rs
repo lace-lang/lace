@@ -6,19 +6,19 @@
 //! LLVM state is allocated. A descriptor retained only as metadata remains
 //! inert and must not block an otherwise scalar program.
 
-#[path = "support/array_program.rs"]
-mod array_program;
+#[path = "support/core_program.rs"]
+mod core_program;
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
 
-use array_program::monomorphic_array_program;
+use core_program::monomorphic_core_program;
 use lace_codegen_llvm::{
     generate_target_artifact_with_llvm, LLVMCodeGenerationErrorKind, TargetArtifactFormat,
 };
 
 #[test]
 fn counts_beyond_the_current_adapter_capacity_fail_at_one_structured_preflight() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "oversized-array-backend-readiness.lace",
         "func relay(value: Array<4294967296, Unit>) -> Array<4294967296, Unit> {\n\
              return value\n\
@@ -35,7 +35,7 @@ fn counts_beyond_the_current_adapter_capacity_fail_at_one_structured_preflight()
 
 #[test]
 fn a_valid_known_index_does_not_preempt_the_backend_count_boundary() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "oversized-known-index-backend-readiness.lace",
         "func first(value: Array<4294967296, Unit>) -> Unit {\n\
              return value[0]\n\
@@ -53,7 +53,7 @@ fn a_valid_known_index_does_not_preempt_the_backend_count_boundary() {
 
 #[test]
 fn a_zero_array_does_not_realize_an_oversized_array_element() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "zero-outer-array-backend-readiness.lace",
         "func empty() -> Array<0, Array<4294967296, Unit>> { return [] }\n",
     );
@@ -79,7 +79,7 @@ fn a_zero_array_does_not_realize_an_oversized_array_element() {
 
 #[test]
 fn metadata_only_array_descriptors_do_not_claim_runtime_layout() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "metadata-only-array-backend-readiness.lace",
         "enum Never {}\n\
          enum Choice { case None; case Impossible(Array<2, Never>) }\n\

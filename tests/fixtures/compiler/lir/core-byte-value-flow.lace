@@ -1,0 +1,36 @@
+// PROFILE: minimal-host-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
+
+struct Packet
+{
+    let bytes: Array<4, Byte>
+}
+
+func identity<T>(value: T) -> T
+{
+    return value
+}
+
+func make_packet() -> Packet
+{
+    return Packet(bytes: [0, -0, 127, 255])
+}
+
+func relay(
+    value: Core.Result<Packet, Byte>
+) -> Core.Result<Packet, Core.Byte>
+{
+    return identity<Core.Result<Packet, Byte>>(value)
+}
+
+// CHECK: struct Packet
+// CHECK: let bytes: Array<4, Core.Byte>
+// CHECK-LABEL: function make_packet -> Packet
+// CHECK: integer 0 : Core.Byte
+// CHECK: integer 0 : Core.Byte
+// CHECK: integer 127 : Core.Byte
+// CHECK: integer 255 : Core.Byte
+// CHECK: array({{.*}}) : Array<4, Core.Byte>
+// CHECK: construct Packet(bytes: {{.*}}) : Packet
+// CHECK-LABEL: function relay(value: Result<Packet, Core.Byte>) -> Result<Packet, Core.Byte>
+// CHECK: call identity({{.*}}) [substitutions: frame identity<Result<Packet, Core.Byte>>]

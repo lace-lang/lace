@@ -583,6 +583,7 @@ fn format_destination(
 fn format_type(program: &MonomorphicLIRProgram, type_: MonomorphicLIRType) -> String {
     match type_ {
         MonomorphicLIRType::Bool => "Bool".to_owned(),
+        MonomorphicLIRType::Byte => "Core.Byte".to_owned(),
         MonomorphicLIRType::Unit => "Unit".to_owned(),
         MonomorphicLIRType::Int => "Int".to_owned(),
         MonomorphicLIRType::Int32 => "Int32".to_owned(),

@@ -67,6 +67,13 @@ const CORE: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
     source: include_str!("../../../stdlib/core.lace"),
 };
 
+const UTF8: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
+    role: EnvironmentModuleRole::UTF8,
+    module_name: "UTF8",
+    virtual_source_name: "<lace-utf8>",
+    source: include_str!("../../../stdlib/utf8.lace"),
+};
+
 const C: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
     role: EnvironmentModuleRole::C,
     module_name: "C",
@@ -81,7 +88,7 @@ const POSIX: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
     source: include_str!("../../../stdlib/posix.lace"),
 };
 
-const COMPONENT_CATALOG: &[CompilerEnvironmentModuleSource] = &[CORE, C, POSIX];
+const COMPONENT_CATALOG: &[CompilerEnvironmentModuleSource] = &[CORE, UTF8, C, POSIX];
 
 /// Returns the physical component catalog in stable role order.
 pub(crate) const fn compiler_environment_component_catalog(
@@ -133,12 +140,16 @@ mod tests {
             .expect("the minimal test profile should admit the host target");
         assert_eq!(
             resolved.available_module_roles(),
-            &[EnvironmentModuleRole::Core],
+            &[EnvironmentModuleRole::Core, EnvironmentModuleRole::UTF8],
             "the component is independently available before activation demand",
         );
         assert_eq!(
             component_for_role(COMPONENT_CATALOG, EnvironmentModuleRole::Core),
             CORE,
+        );
+        assert_eq!(
+            component_for_role(COMPONENT_CATALOG, EnvironmentModuleRole::UTF8),
+            UTF8,
         );
         assert_eq!(
             component_for_role(COMPONENT_CATALOG, EnvironmentModuleRole::C),

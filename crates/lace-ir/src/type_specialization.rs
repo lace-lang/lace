@@ -3489,6 +3489,9 @@ impl LinkageEncoder<'_> {
                 CanonicalSpecializationValue::BuiltinType(type_) => {
                     fields("b", [builtin_type_code(*type_).to_owned()])
                 }
+                CanonicalSpecializationValue::CoreScalarType(crate::GenericLIRCoreScalar::Byte) => {
+                    fields("core_scalar", ["byte".to_owned()])
+                }
                 CanonicalSpecializationValue::TargetCarrierType(carrier) => {
                     fields("t", [target_carrier_code(*carrier).to_owned()])
                 }

@@ -5,8 +5,9 @@
 //! meaning to each [`TypeID`]. Builtin types and universes use
 //! structural addresses because their identity is already determined by a
 //! small value. Interned indexes give nominal struct applications, nominal
-//! enums, symbolic generic-parameter types, and recursively structural
-//! function, tuple, and authenticated fixed-array types canonical identities.
+//! enums, symbolic generic-parameter types, the authenticated `Core.Byte`
+//! scalar, and recursively structural function, tuple, and authenticated
+//! fixed-array types canonical identities.
 //!
 //! This module deliberately separates three questions that superficially look
 //! similar. A checked type term *denotes* a type. Projecting the most specific
@@ -125,6 +126,12 @@ pub enum TypeData {
     /// not an additional equality axis: one checked program has exactly one
     /// admitted array family.
     Array(ArrayTypeID),
+    /// The authenticated target-independent `Core.Byte` scalar.
+    ///
+    /// This is ordinary Lace value identity, not a target carrier. Its exact
+    /// 256-value range is enforced during contextual literal checking, while
+    /// physical octet storage remains a private backend choice.
+    CoreByte,
     /// One nominal struct application in this semantic program.
     ///
     /// The compact descriptor retains both the source definition and the exact
@@ -781,6 +788,16 @@ impl TypeStore {
     /// Returns the built-in `Int32` type as a checked type term.
     pub fn int32(&self) -> CheckedTypeTerm {
         self.checked_builtin_type(BuiltinType::Int32)
+    }
+
+    /// Returns the canonical authenticated `Core.Byte` type, when interned.
+    ///
+    /// Only Core-role binding may create this identity. Later consumers use
+    /// this read-only projection instead of inferring Byte from a spelling.
+    pub fn core_byte(&self) -> Option<CheckedTypeTerm> {
+        let interner = self.interner.borrow();
+        let index = *interner.addresses.get(&TypeData::CoreByte)?;
+        Some(self.checked_type(self.type_id(TypeAddress::Interned(index))))
     }
 
     /// Returns one concrete signed 32-bit integer owned by this program.
@@ -1588,6 +1605,7 @@ impl TypeStore {
                     BuiltinType::Unit | BuiltinType::Bool | BuiltinType::Int | BuiltinType::Int32
                 ) | TypeData::Tuple(_)
                     | TypeData::Array(_)
+                    | TypeData::CoreByte
                     | TypeData::Struct(_)
                     | TypeData::Enum(_)
                     | TypeData::TargetCarrier(_)
@@ -1635,6 +1653,7 @@ impl TypeStore {
             TypeData::Function(_) => Ok(self.type_classifier()),
             TypeData::Tuple(_) => Ok(self.type_classifier()),
             TypeData::Array(_) => Ok(self.type_classifier()),
+            TypeData::CoreByte => Ok(self.type_classifier()),
             TypeData::Struct(_) => Ok(self.type_classifier()),
             TypeData::Enum(_) => Ok(self.type_classifier()),
             TypeData::TargetCarrier(_) => Ok(self.type_classifier()),
@@ -1805,6 +1824,12 @@ impl TypeStore {
         self.checked_type(type_id)
     }
 
+    /// Interns Byte after exact Core source authentication.
+    pub(crate) fn intern_core_byte_type(&self) -> CheckedTypeTerm {
+        let type_id = self.intern(TypeData::CoreByte);
+        self.checked_type(type_id)
+    }
+
     /// Classifies whether a canonical type may occupy one C object slot.
     ///
     /// This judgment deliberately excludes ordinary Lace data types. A target
@@ -1838,6 +1863,7 @@ impl TypeStore {
             | TypeData::Function(_)
             | TypeData::Tuple(_)
             | TypeData::Array(_)
+            | TypeData::CoreByte
             | TypeData::Struct(_)
             | TypeData::Enum(_) => {
                 return Ok(ForeignObjectTypeClassification::NotRepresentable);
@@ -2163,6 +2189,7 @@ impl DiagnosticDisplay for TypeDisplay<'_> {
                     .unwrap_or("<enum>"),
             ),
             Some(TypeData::TargetCarrier(carrier)) => formatter.write_str(carrier.qualified_name()),
+            Some(TypeData::CoreByte) => formatter.write_str("Core.Byte"),
             Some(TypeData::TargetPointer(pointer)) => {
                 formatter.write_str(pointer.constructor().qualified_name())?;
                 formatter.write_str("<")?;
@@ -2219,6 +2246,7 @@ impl fmt::Display for TypeDisplay<'_> {
                     .unwrap_or("<enum>"),
             ),
             Some(TypeData::TargetCarrier(carrier)) => formatter.write_str(carrier.qualified_name()),
+            Some(TypeData::CoreByte) => formatter.write_str("Core.Byte"),
             Some(TypeData::TargetPointer(pointer)) => write!(
                 formatter,
                 "{}<{}>",

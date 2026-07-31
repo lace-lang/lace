@@ -1,18 +1,18 @@
-//! Authentication and checked identity for compiler-known Core type families.
+//! Authentication and checked identity for compiler-known Core types.
 //!
 //! Core remains ordinary Lace source, but a small number of its declarations
-//! need structural semantics that cannot be derived from ordinary source
+//! need compiler-known meaning that cannot be derived from ordinary source
 //! declarations. A parsed `core(role)` prefix is deliberately insufficient:
 //! any source can copy those tokens. This module combines the exact claim with
 //! the compiler-selected [`EnvironmentModuleRole::Core`] component and that
 //! component's preallocated [`ModuleID`] before declaration indexing may mint a
 //! privileged identity.
 //!
-//! The initial registry contains only the fixed-array constructor. Its identity
-//! denotes a structural type family, not a nominal struct or a physical
-//! representation. Later type elaboration may consume that identity without
-//! consulting the `Array` spelling, while this checkpoint keeps representation
-//! and lowering outside the Core-source authentication boundary.
+//! The registry distinguishes the fixed-array constructor from the ordinary
+//! Byte scalar. `Array` receives structural-family meaning, while `Byte`
+//! receives one target-independent scalar identity. Neither role chooses a
+//! physical representation here: later compiler stages preserve the logical
+//! identity and the native backend may privately represent Byte as an octet.
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
@@ -31,6 +31,33 @@ use crate::{DeclRef, KernelPrimitiveTypeRole, ModuleID, SemanticProgramID};
 pub enum CoreStructuralType {
     /// The `Core.Array<N, T>` fixed-array family.
     Array,
+}
+
+/// Closed compiler meaning of an authenticated ordinary Core scalar.
+///
+/// A scalar role is distinct from a target carrier: it supplies language value
+/// identity without C ABI evidence, target-selected width, or foreign-object
+/// admission.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CoreScalarType {
+    /// The target-independent `Core.Byte` octet.
+    Byte,
+}
+
+impl CoreScalarType {
+    /// Returns the exact role spelling admitted in compiler-distributed Core source.
+    pub const fn role_name(self) -> &'static str {
+        match self {
+            Self::Byte => "byte_type",
+        }
+    }
+
+    /// Returns the declaration name required by this role.
+    pub const fn declaration_name(self) -> &'static str {
+        match self {
+            Self::Byte => "Byte",
+        }
+    }
 }
 
 impl CoreStructuralType {
@@ -91,6 +118,54 @@ pub struct CheckedCoreArrayConstructor {
     count_annotation_span: Span,
     element_parameter_name: Box<str>,
     element_parameter_span: Span,
+}
+
+/// Checked source and canonical type evidence for `Core.Byte`.
+///
+/// The declaration reference authenticates qualified and bare lookup. The
+/// checked term is the single program-owned semantic identity those spellings
+/// denote; it deliberately carries no target or foreign representation fact.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckedCoreByteType {
+    declaration: DeclRef,
+    checked_type: crate::CheckedTypeTerm,
+    module: ModuleID,
+    name_span: Span,
+}
+
+impl CheckedCoreByteType {
+    pub(crate) fn from_validated(
+        declaration: DeclRef,
+        checked_type: crate::CheckedTypeTerm,
+        claim: AuthenticatedCoreByteClaim<'_>,
+    ) -> Self {
+        Self {
+            declaration,
+            checked_type,
+            module: claim.module(),
+            name_span: claim.declaration().type_claim().name().span(),
+        }
+    }
+
+    /// Returns the exact authenticated declaration selected by lookup.
+    pub fn declaration(&self) -> DeclRef {
+        self.declaration
+    }
+
+    /// Returns the canonical ordinary Byte type.
+    pub fn checked_type(&self) -> crate::CheckedTypeTerm {
+        self.checked_type
+    }
+
+    /// Returns the exact compiler-selected Core module that owns the claim.
+    pub fn module(&self) -> ModuleID {
+        self.module
+    }
+
+    /// Returns the source span of the required `Byte` name.
+    pub fn name_span(&self) -> Span {
+        self.name_span
+    }
 }
 
 impl CheckedCoreArrayConstructor {
@@ -165,20 +240,22 @@ impl CheckedCoreArrayConstructor {
     }
 }
 
-/// Complete authenticated Core structural-type knowledge for one program.
+/// Complete authenticated compiler-known Core type knowledge for one program.
 ///
 /// Absence is valid only when the Core component is not activated. An activated
-/// Core component must contribute exactly one valid array role before a
-/// [`crate::CheckedProgram`] can publish this registry.
+/// Core component must contribute exactly one valid Array role and one valid
+/// Byte role before a [`crate::CheckedProgram`] can publish this registry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckedCoreRegistry {
     array_constructor: Option<CheckedCoreArrayConstructor>,
+    byte_type: Option<CheckedCoreByteType>,
 }
 
 impl CheckedCoreRegistry {
     pub(crate) fn empty() -> Self {
         Self {
             array_constructor: None,
+            byte_type: None,
         }
     }
 
@@ -186,6 +263,13 @@ impl CheckedCoreRegistry {
         assert!(
             self.array_constructor.replace(constructor).is_none(),
             "one authenticated Core array constructor is published once",
+        );
+    }
+
+    pub(crate) fn insert_byte(&mut self, byte_type: CheckedCoreByteType) {
+        assert!(
+            self.byte_type.replace(byte_type).is_none(),
+            "one authenticated Core Byte type is published once",
         );
     }
 
@@ -201,17 +285,47 @@ impl CheckedCoreRegistry {
             core_is_activated,
             "the checked Core registry must be complete exactly when Core is activated",
         );
+        assert_eq!(
+            self.byte_type.is_some(),
+            core_is_activated,
+            "the checked Core Byte registry must be complete exactly when Core is activated",
+        );
     }
 
     /// Returns the authenticated array constructor when Core is activated.
     pub fn array_constructor(&self) -> Option<&CheckedCoreArrayConstructor> {
         self.array_constructor.as_ref()
     }
+
+    /// Returns the authenticated Byte type when Core is activated.
+    pub fn byte_type(&self) -> Option<&CheckedCoreByteType> {
+        self.byte_type.as_ref()
+    }
+}
+
+/// Structurally valid Core claims reserved before ordinary indexing.
+///
+/// Both roles are optional only when Core itself is absent. Validation emits a
+/// missing-role diagnostic before this bundle can be published for an
+/// activated component.
+pub(crate) struct StructurallyValidatedCoreClaims<'syntax> {
+    array: StructurallyValidatedCoreArrayClaim<'syntax>,
+    byte: StructurallyValidatedCoreByteClaim<'syntax>,
+}
+
+impl<'syntax> StructurallyValidatedCoreClaims<'syntax> {
+    pub(crate) fn array(&self) -> StructurallyValidatedCoreArrayClaim<'syntax> {
+        self.array
+    }
+
+    pub(crate) fn byte(&self) -> StructurallyValidatedCoreByteClaim<'syntax> {
+        self.byte
+    }
 }
 
 /// A source claim authorized for the dedicated declaration-binding seam.
 ///
-/// Construction is private to [`validate_core_structural_type_claims`], which
+/// Construction is private to [`validate_core_type_claims`], which
 /// proves exact component identity, role, name, arity, binder names, and
 /// classifier presence before returning this provisional capability. Exact
 /// classifier identity still requires ordinary lookup against the checked
@@ -221,6 +335,32 @@ pub(crate) struct StructurallyValidatedCoreArrayClaim<'syntax> {
     module: ModuleID,
     code_block_index: usize,
     declaration: &'syntax CoreTypeDeclarationSyntax,
+}
+
+/// A source-shaped Byte claim whose role, name, shape, and Core provenance hold.
+#[derive(Clone, Copy)]
+pub(crate) struct StructurallyValidatedCoreByteClaim<'syntax> {
+    module: ModuleID,
+    code_block_index: usize,
+    declaration: &'syntax CoreTypeDeclarationSyntax,
+}
+
+impl<'syntax> StructurallyValidatedCoreByteClaim<'syntax> {
+    pub(crate) fn module(self) -> ModuleID {
+        self.module
+    }
+
+    pub(crate) fn code_block_index(self) -> usize {
+        self.code_block_index
+    }
+
+    pub(crate) fn declaration(self) -> &'syntax CoreTypeDeclarationSyntax {
+        self.declaration
+    }
+
+    pub(crate) fn authenticate(self) -> AuthenticatedCoreByteClaim<'syntax> {
+        AuthenticatedCoreByteClaim { validated: self }
+    }
 }
 
 impl<'syntax> StructurallyValidatedCoreArrayClaim<'syntax> {
@@ -279,6 +419,26 @@ pub(crate) struct AuthenticatedCoreArrayClaim<'syntax> {
     validated: StructurallyValidatedCoreArrayClaim<'syntax>,
 }
 
+/// A complete Core Byte claim authorized for declaration binding.
+#[derive(Clone, Copy)]
+pub(crate) struct AuthenticatedCoreByteClaim<'syntax> {
+    validated: StructurallyValidatedCoreByteClaim<'syntax>,
+}
+
+impl<'syntax> AuthenticatedCoreByteClaim<'syntax> {
+    pub(crate) fn module(self) -> ModuleID {
+        self.validated.module()
+    }
+
+    pub(crate) fn code_block_index(self) -> usize {
+        self.validated.code_block_index()
+    }
+
+    pub(crate) fn declaration(self) -> &'syntax CoreTypeDeclarationSyntax {
+        self.validated.declaration()
+    }
+}
+
 impl<'syntax> AuthenticatedCoreArrayClaim<'syntax> {
     pub(crate) fn module(self) -> ModuleID {
         self.validated.module()
@@ -293,16 +453,16 @@ impl<'syntax> AuthenticatedCoreArrayClaim<'syntax> {
     }
 }
 
-/// Validates the complete Core structural-type inventory without binding it.
+/// Validates the complete compiler-known Core type inventory without binding it.
 ///
 /// A recognized malformed claim occupies the required role for completeness
 /// accounting, avoiding a secondary missing-role cascade. Unknown roles remain
 /// errors and do not satisfy `array_type`. The operation is non-publishing:
 /// only a wholly diagnostic-free result may cross into declaration indexing.
-pub(crate) fn validate_core_structural_type_claims<'syntax>(
+pub(crate) fn validate_core_type_claims<'syntax>(
     environment_modules: &'syntax [EnvironmentModuleSyntaxInput<'syntax>],
     module_layout: &SemanticModuleLayout,
-) -> Result<Option<StructurallyValidatedCoreArrayClaim<'syntax>>, Vec<Diagnostic>> {
+) -> Result<Option<StructurallyValidatedCoreClaims<'syntax>>, Vec<Diagnostic>> {
     let Some(environment) = environment_modules
         .iter()
         .find(|module| module.role() == EnvironmentModuleRole::Core)
@@ -312,8 +472,10 @@ pub(crate) fn validate_core_structural_type_claims<'syntax>(
     let module = module_layout
         .environment_id(EnvironmentModuleRole::Core)
         .expect("an activated Core component has one preallocated module identity");
-    let mut first_claim_span = None;
-    let mut validated = None;
+    let mut first_array_claim_span = None;
+    let mut first_byte_claim_span = None;
+    let mut validated_array = None;
+    let mut validated_byte = None;
     let mut diagnostics = Vec::new();
 
     for chunk in environment.module().chunks() {
@@ -322,64 +484,123 @@ pub(crate) fn validate_core_structural_type_claims<'syntax>(
                 continue;
             };
             let role_name = declaration.prefix().role().text();
-            if role_name != CoreStructuralType::Array.role_name() {
+            if role_name == CoreStructuralType::Array.role_name() {
+                if let Some(first) = first_array_claim_span {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            Severity::Error,
+                            "duplicate Core structural type role `array_type`",
+                            Label::new(declaration.span(), "this role was already claimed"),
+                        )
+                        .with_secondary_label(Label::new(first, "the first claim is here")),
+                    );
+                    continue;
+                }
+                first_array_claim_span = Some(declaration.span());
+                if validate_array_claim_shape(declaration, &mut diagnostics) {
+                    validated_array = Some(StructurallyValidatedCoreArrayClaim {
+                        module,
+                        code_block_index: chunk.code_block_index(),
+                        declaration,
+                    });
+                }
+            } else if role_name == CoreScalarType::Byte.role_name() {
+                if let Some(first) = first_byte_claim_span {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            Severity::Error,
+                            "duplicate Core scalar type role `byte_type`",
+                            Label::new(declaration.span(), "this role was already claimed"),
+                        )
+                        .with_secondary_label(Label::new(first, "the first claim is here")),
+                    );
+                    continue;
+                }
+                first_byte_claim_span = Some(declaration.span());
+                if validate_byte_claim_shape(declaration, &mut diagnostics) {
+                    validated_byte = Some(StructurallyValidatedCoreByteClaim {
+                        module,
+                        code_block_index: chunk.code_block_index(),
+                        declaration,
+                    });
+                }
+            } else {
                 diagnostics.push(Diagnostic::new(
                     Severity::Error,
-                    format!("unknown Core structural type role `{role_name}`"),
+                    format!("unknown Core type role `{role_name}`"),
                     Label::new(
                         declaration.prefix().role().span(),
-                        "the initial Core vocabulary admits only `array_type`",
+                        "the Core vocabulary admits `array_type` and `byte_type`",
                     ),
                 ));
-                continue;
-            }
-
-            if let Some(first) = first_claim_span {
-                diagnostics.push(
-                    Diagnostic::new(
-                        Severity::Error,
-                        "duplicate Core structural type role `array_type`",
-                        Label::new(declaration.span(), "this role was already claimed"),
-                    )
-                    .with_secondary_label(Label::new(first, "the first claim is here")),
-                );
-                continue;
-            }
-            first_claim_span = Some(declaration.span());
-
-            if validate_array_claim_shape(declaration, &mut diagnostics) {
-                validated = Some(StructurallyValidatedCoreArrayClaim {
-                    module,
-                    code_block_index: chunk.code_block_index(),
-                    declaration,
-                });
             }
         }
     }
 
-    if first_claim_span.is_none() {
-        let component_span = environment
+    let component_span = || {
+        environment
             .module()
             .chunks()
             .first()
             .expect("an activated environment module has source syntax")
             .module()
-            .span();
+            .span()
+    };
+    if first_array_claim_span.is_none() {
         diagnostics.push(Diagnostic::new(
             Severity::Error,
             "compiler Core component is missing structural type role `array_type`",
             Label::new(
-                component_span,
+                component_span(),
                 "this component must declare `core(array_type) type Array<N: Int, T>;`",
+            ),
+        ));
+    }
+    if first_byte_claim_span.is_none() {
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "compiler Core component is missing scalar type role `byte_type`",
+            Label::new(
+                component_span(),
+                "this component must declare `core(byte_type) type Byte;`",
             ),
         ));
     }
 
     if diagnostics.is_empty() {
-        Ok(validated)
+        Ok(Some(StructurallyValidatedCoreClaims {
+            array: validated_array.expect("a diagnostic-free Core has a valid Array claim"),
+            byte: validated_byte.expect("a diagnostic-free Core has a valid Byte claim"),
+        }))
     } else {
         Err(diagnostics)
     }
+}
+
+/// Validates the source-exact contract owned by the Byte scalar role.
+fn validate_byte_claim_shape(
+    declaration: &CoreTypeDeclarationSyntax,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let mut valid = true;
+    let type_claim = declaration.type_claim();
+    if type_claim.name().text() != CoreScalarType::Byte.declaration_name() {
+        valid = false;
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "Core scalar type role `byte_type` must declare `Byte`",
+            Label::new(type_claim.name().span(), "expected `Byte` for this role"),
+        ));
+    }
+    if let Some(parameters) = type_claim.generic_parameters() {
+        valid = false;
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "Core.Byte cannot declare generic parameters",
+            Label::new(parameters.span(), "remove this generic binder"),
+        ));
+    }
+    valid
 }
 
 /// Validates the source-exact contract owned by the array role.

@@ -1,10 +1,10 @@
-//! Black-box contracts for authenticated Core structural type-family claims.
+//! Black-box authentication contracts for compiler-known Core type claims.
 //!
-//! `core(array_type)` is parsed source evidence, not authority. The semantic
+//! A `core(...)` prefix is parsed source evidence, not authority. The semantic
 //! seam below proves that only the exact compiler-selected Core component can
-//! publish the structural `Array` constructor, and that automatic Core policy
-//! projects that one existing declaration into the primary root without
-//! flattening adjacent Core vocabulary.
+//! publish the structural `Array` constructor and scalar `Byte` identity. It
+//! also proves that automatic Core policy projects those existing declarations
+//! into the primary root without flattening adjacent Core vocabulary.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -20,6 +20,9 @@ use lace_sema::{
 use lace_source::SourceManager;
 
 const VALID_ARRAY_CLAIM: &str = "core(array_type) type Array<N: Int, T>;\n";
+const VALID_BYTE_CLAIM: &str = "core(byte_type) type Byte;\n";
+const VALID_CORE_CLAIMS: &str =
+    "core(array_type) type Array<N: Int, T>;\ncore(byte_type) type Byte;\n";
 
 #[test]
 fn activated_core_requires_a_parsed_source_chunk() {
@@ -52,9 +55,9 @@ fn activated_core_requires_a_parsed_source_chunk() {
 }
 
 #[test]
-fn automatic_core_projects_the_authenticated_array_binding_without_flattening_neighbors() {
+fn automatic_core_projects_authenticated_array_and_byte_bindings_without_flattening_neighbors() {
     let checked = check(
-        VALID_ARRAY_CLAIM,
+        VALID_CORE_CLAIMS,
         "enum Result { case Success }\n",
         "",
         true,
@@ -67,10 +70,19 @@ fn automatic_core_projects_the_authenticated_array_binding_without_flattening_ne
         .core()
         .array_constructor()
         .expect("activated Core should publish its required array constructor");
+    let byte = checked
+        .core()
+        .byte_type()
+        .expect("activated Core should publish its required Byte type");
 
     assert_eq!(array.structural_type(), CoreStructuralType::Array);
     assert_eq!(array.module(), core.id());
     assert_eq!(array.parameter_names(), ["N", "T"]);
+    assert_eq!(byte.module(), core.id());
+    assert_eq!(
+        checked.types().display(byte.checked_type()).to_string(),
+        "Core.Byte",
+    );
 
     let NameLookup::Unique(qualified) = checked
         .declarations()
@@ -86,19 +98,33 @@ fn automatic_core_projects_the_authenticated_array_binding_without_flattening_ne
     };
     assert_eq!(qualified.declaration(), array.declaration());
     assert_eq!(bare.declaration(), array.declaration());
+    let NameLookup::Unique(qualified_byte) = checked
+        .declarations()
+        .lookup_direct(core.declaration_scope(), "Byte")
+    else {
+        panic!("Core should retain one exact qualified Byte binding");
+    };
+    let NameLookup::Unique(bare_byte) = checked
+        .declarations()
+        .lookup_direct(checked.module_scope(), "Byte")
+    else {
+        panic!("automatic Core policy should project one bare Byte binding");
+    };
+    assert_eq!(qualified_byte.declaration(), byte.declaration());
+    assert_eq!(bare_byte.declaration(), byte.declaration());
     assert_eq!(
         checked
             .declarations()
             .lookup_direct(checked.module_scope(), "Result"),
         NameLookup::NotFound,
-        "the narrow Array projection must not flatten adjacent Core declarations",
+        "the narrow Core type projections must not flatten adjacent declarations",
     );
 }
 
 #[test]
 fn bracket_and_generic_spellings_have_one_canonical_array_identity() {
     let checked = check(
-        VALID_ARRAY_CLAIM,
+        VALID_CORE_CLAIMS,
         "",
         "func compare(\n\
          bracket: Array [2] Int32,\n\
@@ -132,7 +158,7 @@ fn bracket_and_generic_spellings_have_one_canonical_array_identity() {
 #[test]
 fn aliases_admit_bracket_array_types_through_the_shared_type_resolver() {
     let checked = check(
-        VALID_ARRAY_CLAIM,
+        VALID_CORE_CLAIMS,
         "",
         "alias Pair = Array [2] Int32\n\
          func preserve(value: Pair) -> Array<2, Int32> { return value }\n",
@@ -154,7 +180,7 @@ fn aliases_admit_bracket_array_types_through_the_shared_type_resolver() {
 #[test]
 fn bracket_syntax_preserves_rigid_count_parameters() {
     let checked = check(
-        VALID_ARRAY_CLAIM,
+        VALID_CORE_CLAIMS,
         "",
         "func preserve<N: Int>(value: Array [N] Int32) -> Array<N, Int32> {\n\
              return value\n\
@@ -176,7 +202,7 @@ fn bracket_syntax_preserves_rigid_count_parameters() {
 #[test]
 fn unknown_count_brackets_are_reserved_but_not_valid_array_types() {
     let error = check(
-        VALID_ARRAY_CLAIM,
+        VALID_CORE_CLAIMS,
         "",
         "func deferred(value: Array [] Int32) -> Unit { return }\n",
         true,
@@ -205,7 +231,7 @@ fn bracket_syntax_reuses_fixed_count_and_element_validation() {
             "requires a runtime data type",
         ),
     ] {
-        let error = check(VALID_ARRAY_CLAIM, "", source, true)
+        let error = check(VALID_CORE_CLAIMS, "", source, true)
             .expect_err("bracket syntax must share the canonical Array argument rules");
         let SemanticProgramCheckError::Semantic(error) = error else {
             panic!("the component inventory is structurally valid");
@@ -224,7 +250,7 @@ fn bracket_syntax_reuses_fixed_count_and_element_validation() {
 #[test]
 fn a_core_claim_copied_into_primary_source_has_no_authority() {
     let error = check(
-        VALID_ARRAY_CLAIM,
+        VALID_CORE_CLAIMS,
         "",
         "core(array_type) type Array<N: Int, T>;\n",
         true,
@@ -242,14 +268,80 @@ fn a_core_claim_copied_into_primary_source_has_no_authority() {
 }
 
 #[test]
+fn a_byte_claim_copied_into_primary_source_has_no_authority() {
+    let error = check(VALID_CORE_CLAIMS, "", "core(byte_type) type Byte;\n", true)
+        .expect_err("ordinary source cannot copy Core scalar authority");
+    let SemanticProgramCheckError::Semantic(error) = error else {
+        panic!("the component inventory is structurally valid");
+    };
+
+    assert!(error.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message().contains("`core`")
+            && diagnostic.message().contains("Core")
+            && diagnostic.message().contains("component")
+    }));
+}
+
+#[test]
 fn the_element_classifier_may_use_implicit_sugar_or_exact_kernel_type() {
     check(
-        "core(array_type) type Array<N: Int, T: Type>;\n",
+        "core(array_type) type Array<N: Int, T: Type>;\ncore(byte_type) type Byte;\n",
         "",
         "",
         false,
     )
     .expect("an explicit exact kernel Type classifier should authenticate");
+}
+
+#[test]
+fn malformed_missing_and_duplicate_byte_roles_receive_focused_diagnostics() {
+    for (byte_claim, expected_message) in [
+        ("core(byte_type) type Octet;\n", "must declare `Byte`"),
+        (
+            "core(byte_type) type Byte<T>;\n",
+            "cannot declare generic parameters",
+        ),
+    ] {
+        let core_source = format!("{VALID_ARRAY_CLAIM}{byte_claim}");
+        let error = check(&core_source, "", "", false)
+            .expect_err("a malformed authenticated Core Byte claim must fail");
+        let SemanticProgramCheckError::Semantic(error) = error else {
+            panic!("the component inventory is structurally valid");
+        };
+        assert!(
+            error
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.message().contains(expected_message)),
+            "expected `{expected_message}` in {:#?}",
+            error.diagnostics(),
+        );
+    }
+
+    let missing =
+        check(VALID_ARRAY_CLAIM, "", "", false).expect_err("Core must declare its Byte role");
+    let SemanticProgramCheckError::Semantic(missing) = missing else {
+        panic!("the component inventory is structurally valid");
+    };
+    assert!(missing.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message().contains("missing") && diagnostic.message().contains("byte_type")
+    }));
+
+    let duplicate = check(
+        &format!("{VALID_ARRAY_CLAIM}{VALID_BYTE_CLAIM}{VALID_BYTE_CLAIM}"),
+        "",
+        "",
+        false,
+    )
+    .expect_err("Core cannot claim the Byte role twice");
+    let SemanticProgramCheckError::Semantic(duplicate) = duplicate else {
+        panic!("the component inventory is structurally valid");
+    };
+    assert!(duplicate.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message().contains("duplicate")
+            && diagnostic.message().contains("byte_type")
+            && diagnostic.secondary_labels().len() == 1
+    }));
 }
 
 #[test]
@@ -284,7 +376,8 @@ fn malformed_missing_and_duplicate_array_roles_receive_focused_diagnostics() {
             "second parameter must be named `T`",
         ),
     ] {
-        let error = check(core_prefix, "", "", false)
+        let core_source = format!("{core_prefix}{VALID_BYTE_CLAIM}");
+        let error = check(&core_source, "", "", false)
             .expect_err("a malformed authenticated Core claim must fail");
         let SemanticProgramCheckError::Semantic(error) = error else {
             panic!("the component inventory is structurally valid");
@@ -308,7 +401,7 @@ fn malformed_missing_and_duplicate_array_roles_receive_focused_diagnostics() {
     }));
 
     let duplicate = check(
-        &format!("{VALID_ARRAY_CLAIM}{VALID_ARRAY_CLAIM}"),
+        &format!("{VALID_ARRAY_CLAIM}{VALID_ARRAY_CLAIM}{VALID_BYTE_CLAIM}"),
         "",
         "",
         false,
@@ -327,7 +420,7 @@ fn malformed_missing_and_duplicate_array_roles_receive_focused_diagnostics() {
 #[test]
 fn automatic_array_projection_diagnoses_a_primary_root_collision() {
     let error = check(
-        VALID_ARRAY_CLAIM,
+        VALID_CORE_CLAIMS,
         "",
         "struct Array {}\n\
          func use(value: Array [1] Int32) -> Unit { return }\n",
@@ -346,9 +439,30 @@ fn automatic_array_projection_diagnoses_a_primary_root_collision() {
 }
 
 #[test]
+fn automatic_byte_projection_diagnoses_a_primary_root_collision() {
+    let error = check(
+        VALID_CORE_CLAIMS,
+        "",
+        "struct Byte {}\n\
+         func use(value: Byte) -> Unit { return }\n",
+        true,
+    )
+    .expect_err("automatic Byte projection must not shadow a primary declaration");
+    let SemanticProgramCheckError::Semantic(error) = error else {
+        panic!("the component inventory is structurally valid");
+    };
+
+    assert!(error.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message().contains("Byte")
+            && diagnostic.message().contains("Core")
+            && diagnostic.secondary_labels().len() == 1
+    }));
+}
+
+#[test]
 fn bracket_syntax_cannot_promote_a_same_spelled_visible_declaration() {
     let error = check(
-        VALID_ARRAY_CLAIM,
+        VALID_CORE_CLAIMS,
         "",
         "struct Array<N: Int, T> {}\n\
          func use(value: Array [1] Int32) -> Unit { return }\n",
@@ -371,7 +485,7 @@ fn bracket_syntax_cannot_promote_a_same_spelled_visible_declaration() {
 
 #[test]
 fn the_authenticated_family_name_must_be_unique_inside_core() {
-    let error = check(VALID_ARRAY_CLAIM, "struct Array {}\n", "", false)
+    let error = check(VALID_CORE_CLAIMS, "struct Array {}\n", "", false)
         .expect_err("an ordinary Core declaration must not compete with the structural family");
     let SemanticProgramCheckError::Semantic(error) = error else {
         panic!("the component inventory is structurally valid");

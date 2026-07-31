@@ -16,12 +16,13 @@
 //! Kernel bootstrap, ordinary prelude loading, module availability, automatic
 //! imports, runtime contracts, provider selections, executable linking, and
 //! profile native inputs do not imply one another. Both test profiles know,
-//! make available, and automatically import one `Core` namespace. Its generic
-//! `Result` declaration remains source metadata until a reachable use demands
-//! a closed application. The authenticated `core(array_type)` declaration is
-//! the one narrow exception to ordinary namespace-only visibility: automatic
-//! Core policy projects that exact existing binding as bare `Array` without
-//! flattening any adjacent declaration.
+//! make available, and automatically import the `Core` and `UTF8` namespaces.
+//! Core's generic `Result` declaration remains source metadata until a reachable
+//! use demands a closed application. Authenticated `Core.Array` and `Core.Byte`
+//! are the narrow exceptions to ordinary namespace-only visibility: automatic
+//! Core policy projects those exact existing bindings as bare `Array` and
+//! `Byte` without flattening any adjacent declaration. `UTF8.CodeUnit` is an
+//! ordinary source alias for that same Byte identity.
 //! When the target description publishes their ABI capabilities, the hosted
 //! profile additionally makes the C and POSIX source shells available. It also
 //! selects an executable-link provider; neither difference makes those optional
@@ -141,7 +142,10 @@ impl EnvironmentProfile {
             prelude_component: PreludeEnvironmentComponent::OrdinaryLacePrelude,
             known_environment_modules: known_environment_modules(),
             available_module_roles,
-            automatically_imported_module_roles: vec![EnvironmentModuleRole::Core],
+            automatically_imported_module_roles: vec![
+                EnvironmentModuleRole::Core,
+                EnvironmentModuleRole::UTF8,
+            ],
             required_runtime_contracts: Vec::new(),
             runtime_provider_selections: Vec::new(),
             executable_link_provider_selection,
@@ -152,15 +156,15 @@ impl EnvironmentProfile {
 
     /// Gets source-module availability from profile and target policy.
     ///
-    /// Core vocabulary is target-independent. The hosted profile permits C
-    /// and POSIX modules only when the target description supplies the facts
-    /// that semantic checking will later use for their declarations.
+    /// Core and UTF8 vocabulary is target-independent. The hosted profile
+    /// permits C and POSIX modules only when the target description supplies
+    /// the facts that semantic checking will later use for their declarations.
     fn get_available_module_roles_for_capabilities(
         self,
         has_c_abi: bool,
         has_posix_abi: bool,
     ) -> Vec<EnvironmentModuleRole> {
-        let mut available = vec![EnvironmentModuleRole::Core];
+        let mut available = vec![EnvironmentModuleRole::Core, EnvironmentModuleRole::UTF8];
         if self != Self::HostedNativeTest {
             return available;
         }
@@ -531,17 +535,25 @@ mod tests {
         assert_eq!(
             EnvironmentProfile::HostedNativeTest
                 .get_available_module_roles_for_capabilities(false, false),
-            [EnvironmentModuleRole::Core]
+            [EnvironmentModuleRole::Core, EnvironmentModuleRole::UTF8]
         );
         assert_eq!(
             EnvironmentProfile::HostedNativeTest
                 .get_available_module_roles_for_capabilities(true, false),
-            [EnvironmentModuleRole::Core, EnvironmentModuleRole::C]
+            [
+                EnvironmentModuleRole::Core,
+                EnvironmentModuleRole::UTF8,
+                EnvironmentModuleRole::C,
+            ]
         );
         assert_eq!(
             EnvironmentProfile::HostedNativeTest
                 .get_available_module_roles_for_capabilities(false, true),
-            [EnvironmentModuleRole::Core, EnvironmentModuleRole::POSIX]
+            [
+                EnvironmentModuleRole::Core,
+                EnvironmentModuleRole::UTF8,
+                EnvironmentModuleRole::POSIX,
+            ]
         );
     }
 

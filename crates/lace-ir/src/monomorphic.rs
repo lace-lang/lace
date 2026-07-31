@@ -35,6 +35,12 @@
 //! backends complete type structure while leaving physical aggregation and
 //! zero-sized layout open.
 //!
+//! The authenticated `Core.Byte` scalar crosses as a closed logical runtime
+//! type whose integer constants are sealed to the exact inclusive range
+//! `0...255`. It remains target-independent ordinary Lace identity with no C
+//! carrier or foreign ABI admission; choosing its physical representation is a
+//! backend-private decision.
+//!
 //! Reachable enums cross as complete nominal definitions with owner-qualified
 //! case and payload-slot identities. The complete source inventory remains
 //! distinct from the cases that can occur at runtime. Case construction
@@ -1517,6 +1523,8 @@ impl MonomorphicLIRParameter {
 pub enum MonomorphicLIRType {
     /// One of the two values of the built-in Bool type.
     Bool,
+    /// The target-independent ordinary `Core.Byte` scalar.
+    Byte,
     /// The singleton value of the built-in Unit type.
     Unit,
     /// The selected target's ordinary Lace signed integer.
@@ -3598,6 +3606,9 @@ fn seal_type_with_runtime_capability(
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
             GenericLIRBuiltinType::Bool,
         )) => Ok(MonomorphicLIRType::Bool),
+        CanonicalSpecializationTermKind::Concrete(
+            CanonicalSpecializationValue::CoreScalarType(crate::GenericLIRCoreScalar::Byte),
+        ) => Ok(MonomorphicLIRType::Byte),
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
             GenericLIRBuiltinType::Int,
         )) => {

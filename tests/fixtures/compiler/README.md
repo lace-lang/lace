@@ -230,8 +230,8 @@ A fixture that emits or executes a host-native executable instead declares:
 
 This selects the audited compiler-driver executable provider and its host
 startup and system-library defaults. Both profiles automatically import the
-ordinary Core namespace and contribute no runtime contracts, runtime providers,
-or typed native inputs. Its ordinary `Core.Result<Value, Error>` declaration is
+ordinary Core and UTF8 namespaces and contribute no runtime contracts, runtime
+providers, or typed native inputs. Core's ordinary `Core.Result<Value, Error>` declaration is
 available for qualified source lookup but creates no native root while unused.
 `hosted-native-test` additionally makes the C and POSIX
 modules available for explicit import. Those modules declare authenticated

@@ -1088,6 +1088,9 @@ impl<'program> GenericLIRTreeDumper<'program> {
         match value {
             GenericLIRConcreteValue::SignedInteger { value, .. } => value.to_string(),
             GenericLIRConcreteValue::BuiltinType(type_) => builtin_type_name(*type_).to_owned(),
+            GenericLIRConcreteValue::CoreScalarType(crate::GenericLIRCoreScalar::Byte) => {
+                "Core.Byte".to_owned()
+            }
             GenericLIRConcreteValue::TargetCarrierType(carrier) => {
                 carrier.qualified_name().to_owned()
             }

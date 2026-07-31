@@ -473,7 +473,7 @@ impl TargetEnvironmentCapabilities {
 
     const fn provides(self, role: EnvironmentModuleRole) -> bool {
         match role {
-            EnvironmentModuleRole::Core => true,
+            EnvironmentModuleRole::Core | EnvironmentModuleRole::UTF8 => true,
             EnvironmentModuleRole::C => self.c_abi,
             EnvironmentModuleRole::POSIX => self.posix_abi,
         }
@@ -527,7 +527,7 @@ fn find_missing_target_capability_diagnostic_for_capabilities(
     let required_abi = match known.role() {
         EnvironmentModuleRole::C => "C ABI",
         EnvironmentModuleRole::POSIX => "POSIX ABI",
-        EnvironmentModuleRole::Core => return None,
+        EnvironmentModuleRole::Core | EnvironmentModuleRole::UTF8 => return None,
     };
 
     Some(MissingTargetCapabilityDiagnostic {
@@ -1254,8 +1254,8 @@ impl ModuleName {
 
 /// Compiler-selected role of an environment module.
 ///
-/// `Core` identifies target-independent ordinary language vocabulary and is
-/// automatic in both compiler test profiles. C and POSIX identify
+/// `Core` and `UTF8` identify target-independent ordinary language vocabulary
+/// and are automatic in both compiler test profiles. C and POSIX identify
 /// explicit-import component shells made conditionally available by the hosted
 /// test profile when its selected target supplies the corresponding ABI facts.
 /// Their source declarations remain ordinary except where a separately
@@ -1265,6 +1265,8 @@ impl ModuleName {
 pub enum EnvironmentModuleRole {
     /// Exact role of the compiler-distributed ordinary Core module.
     Core,
+    /// Exact role of the compiler-distributed UTF8 namespace.
+    UTF8,
     /// Exact role of the compiler-distributed C interoperability module.
     C,
     /// Exact role of the compiler-distributed POSIX platform module.
@@ -1280,6 +1282,7 @@ impl EnvironmentModuleRole {
     pub const fn stable_name(self) -> &'static str {
         match self {
             Self::Core => "core",
+            Self::UTF8 => "utf8",
             Self::C => "c",
             Self::POSIX => "posix",
         }
@@ -1289,6 +1292,7 @@ impl EnvironmentModuleRole {
     pub const fn kind(self) -> EnvironmentModuleKind {
         match self {
             Self::Core => EnvironmentModuleKind::Core,
+            Self::UTF8 => EnvironmentModuleKind::Core,
             Self::C => EnvironmentModuleKind::Foreign,
             Self::POSIX => EnvironmentModuleKind::Platform,
         }

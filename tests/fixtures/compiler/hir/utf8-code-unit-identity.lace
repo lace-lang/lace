@@ -1,0 +1,21 @@
+// PROFILE: minimal-host-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit hir | %{filecheck} %s
+
+// UTF8.CodeUnit is a namespace alias for the ordinary Core scalar. Passing
+// values in both directions proves type identity without requiring any UTF-8
+// encoding, decoding, collection, or text operations.
+
+func as_core(value: UTF8.CodeUnit) -> Core.Byte
+{
+    return value
+}
+
+func as_code_unit(value: Core.Byte) -> UTF8.CodeUnit
+{
+    return value
+}
+
+// CHECK-LABEL: function as_core(value: Core.Byte) -> Core.Byte
+// CHECK: parameter value : Core.Byte
+// CHECK-LABEL: function as_code_unit(value: Core.Byte) -> Core.Byte
+// CHECK: parameter value : Core.Byte

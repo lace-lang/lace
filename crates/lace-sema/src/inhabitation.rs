@@ -274,13 +274,15 @@ impl<'program> InhabitationAnalysis<'program> {
                 .map_or(InhabitationRule::ConservativePossibility, |cases| {
                     InhabitationRule::Sum(cases)
                 }),
-            // Every currently admitted built-in data type, function type, and
-            // authenticated target carrier has potential values. Meta-level
-            // or poisoned forms do not occur as healthy payload types; treating
-            // them conservatively here prevents recovery from deleting cases.
+            // Every currently admitted built-in data type, authenticated Core
+            // scalar, function type, and authenticated target carrier has
+            // potential values. Meta-level or poisoned forms do not occur as
+            // healthy payload types; treating them conservatively here prevents
+            // recovery from deleting cases.
             Some(
                 TypeData::Error
                 | TypeData::Builtin(_)
+                | TypeData::CoreByte
                 | TypeData::Universe(_)
                 | TypeData::ProtocolProposition(_)
                 | TypeData::Function(_)

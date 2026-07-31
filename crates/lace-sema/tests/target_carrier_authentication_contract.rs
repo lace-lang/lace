@@ -274,6 +274,7 @@ fn check_target_component(
         EnvironmentModuleRole::C => "C",
         EnvironmentModuleRole::POSIX => "POSIX",
         EnvironmentModuleRole::Core => "Core",
+        EnvironmentModuleRole::UTF8 => "UTF8",
     };
     let environment_modules = [EnvironmentModuleSyntaxInput::new(
         role,

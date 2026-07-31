@@ -1,0 +1,59 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// This fixture deliberately observes structure rather than adding arithmetic
+// or comparison meaning to Byte. Byte values cross calls, copies, fixed
+// arrays, a nominal product, and both payload alternatives of Core.Result.
+
+struct Packet
+{
+    let bytes: Array<4, Byte>
+}
+
+func make_packet() -> Packet
+{
+    return Packet(bytes: [0, -0, 127, 255])
+}
+
+func relay_byte(value: Byte) -> Core.Byte
+{
+    return value
+}
+
+func relay_packet(packet: Packet) -> Packet
+{
+    return packet
+}
+
+func observe_packet(packet: Packet) -> Int32
+{
+    if packet.bytes.count < 5 { return 0 }
+    return 1
+}
+
+func observe_byte(byte: Byte) -> Int32
+{
+    let copied: Byte = relay_byte(byte)
+    return 0
+}
+
+func observe(result: Core.Result<Packet, Byte>) -> Int32
+{
+    return match result
+    {
+    case .Success(let packet): observe_packet(packet)
+    case .Failure(let byte): observe_byte(byte)
+    }
+}
+
+func main() -> Int32
+{
+    let original = make_packet()
+    let copied = relay_packet(original)
+    let success = Core.Result<Packet, Byte>.Success(copied)
+    let failure = Core.Result<Packet, Core.Byte>.Failure(255)
+    if observe(success) < 1 {} else { return 1 }
+    if observe(failure) < 1 {} else { return 2 }
+    return 0
+}

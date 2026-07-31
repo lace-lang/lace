@@ -62,6 +62,7 @@ use super::{
 /// owns the first diagnostic even on a target whose Lace layout is unavailable.
 #[derive(Clone, Copy)]
 enum IntegerLiteralRangeContext {
+    CoreByte,
     Int32,
     Int { layout: Option<LaceIntegerLayout> },
     Target(TargetIntegerLiteralContract),
@@ -70,15 +71,17 @@ enum IntegerLiteralRangeContext {
 impl IntegerLiteralRangeContext {
     /// Explains why the source magnitude cannot enter the compiler carrier.
     ///
-    /// Current `Int32`, Lace `Int`, and target-carrier widths fit inside
-    /// `i128`, so an overflow is also outside their contextual ranges. A future
-    /// wider carrier instead receives an honest compiler-capability diagnostic.
+    /// Current `Core.Byte`, `Int32`, Lace `Int`, and target-carrier widths fit
+    /// inside `i128`, so an overflow is also outside their contextual ranges.
+    /// A future wider carrier instead receives an honest compiler-capability
+    /// diagnostic.
     fn carrier_overflow_failure(
         self,
         target: TargetDescription,
         is_negative: bool,
     ) -> IntegerLiteralFailure {
         match self {
+            Self::CoreByte => IntegerLiteralFailure::outside_core_byte_range(),
             Self::Int32 => IntegerLiteralFailure::outside_int32_range(),
             Self::Int {
                 layout: Some(layout),
@@ -98,6 +101,8 @@ impl IntegerLiteralRangeContext {
         is_negative: bool,
     ) -> Result<i128, IntegerLiteralFailure> {
         match self {
+            Self::CoreByte if (0..=255).contains(&value) => Ok(value),
+            Self::CoreByte => Err(IntegerLiteralFailure::outside_core_byte_range()),
             Self::Int32 => i32::try_from(value)
                 .map(i128::from)
                 .map_err(|_| IntegerLiteralFailure::outside_int32_range()),
@@ -161,6 +166,14 @@ impl IntegerLiteralFailure {
             message: "integer literal is outside the `Int32` range".to_owned(),
             label: "this literal cannot be represented as `Int32`".to_owned(),
             note: None,
+        }
+    }
+
+    fn outside_core_byte_range() -> Self {
+        Self {
+            message: "integer literal is outside the `Core.Byte` range".to_owned(),
+            label: "this literal cannot be represented as `Core.Byte`".to_owned(),
+            note: Some("Core.Byte contains exactly the integer values 0 through 255".to_owned()),
         }
     }
 
@@ -1910,6 +1923,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .integer_literal_contract(expected_type, self.target_description);
                 if self.types.is_builtin(expected_type, BuiltinType::Int)
                     || self.types.is_builtin(expected_type, BuiltinType::Int32)
+                    || self.types.core_byte() == Some(expected_type)
                     || target_contract.is_some()
                 {
                     CoercionPreparation::Ready(PreparedCoercion::IntegerLiteral {
@@ -2543,6 +2557,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         // Phase 1: select range authority from already-authenticated meaning.
         let range_context = if let Some(contract) = target_contract {
             IntegerLiteralRangeContext::Target(contract)
+        } else if self.types.core_byte() == Some(checked_type) {
+            IntegerLiteralRangeContext::CoreByte
         } else if self.types.is_builtin(checked_type, BuiltinType::Int32) {
             IntegerLiteralRangeContext::Int32
         } else {

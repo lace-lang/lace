@@ -1,0 +1,15 @@
+// PROFILE: hosted-native-test
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
+
+import C
+
+foreign("C", symbol: "lace_byte_parameter_is_not_a_c_carrier")
+unsafe func invalid_parameter(value: Byte);
+
+foreign("C", symbol: "lace_byte_result_is_not_a_c_carrier")
+unsafe func invalid_result() -> Core.Byte;
+
+// CHECK: error: type `Core.Byte` is not admissible in a foreign function signature
+// CHECK: use exact Unit or an authenticated C/POSIX object carrier
+// CHECK: error: type `Core.Byte` is not admissible in a foreign function signature
+// CHECK: use exact Unit or an authenticated C/POSIX object carrier

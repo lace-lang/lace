@@ -36,6 +36,10 @@
 //! no physical product layout: a symbolic Array count remains available for
 //! specialization, and later phases decide whether a closed shape needs
 //! storage at all.
+//! Authenticated Core scalar identity follows the same logical-only rule:
+//! `Core.Byte` crosses as one closed target-independent compile-time value,
+//! without acquiring a target carrier identity, C ABI meaning, or physical
+//! layout at this boundary.
 //! Target-owned type identities follow the same metadata/runtime split.
 //! Generic LIR preserves carriers and recursive `C.Ptr<T>` applications as
 //! structural compile-time terms, while the authenticated declarations that
@@ -1569,6 +1573,7 @@ impl GenericLIRProgram {
                         .expect("nominal enum types belong to their generic LIR program");
                 }
                 GenericLIRConcreteValue::BuiltinType(_)
+                | GenericLIRConcreteValue::CoreScalarType(_)
                 | GenericLIRConcreteValue::TargetCarrierType(_)
                 | GenericLIRConcreteValue::Universe(_) => {}
             },
@@ -2731,6 +2736,8 @@ pub enum GenericLIRConcreteValue {
         value: i128,
     },
     BuiltinType(GenericLIRBuiltinType),
+    /// One authenticated ordinary scalar from the Core environment.
+    CoreScalarType(GenericLIRCoreScalar),
     /// The compile-time type value for one target-owned carrier identity.
     ///
     /// This logical identity deliberately contains no physical ABI layout.
@@ -2757,6 +2764,12 @@ pub enum GenericLIRBuiltinType {
     Protocol,
     Type,
     Unit,
+}
+
+/// Closed ordinary scalar identities supplied by authenticated Core source.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRCoreScalar {
+    Byte,
 }
 
 /// Target-carrier identities preserved without semantic-arena ownership.

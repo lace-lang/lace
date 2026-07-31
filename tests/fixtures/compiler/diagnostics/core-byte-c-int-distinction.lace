@@ -1,0 +1,17 @@
+// PROFILE: hosted-native-test
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
+
+import C
+
+func require_byte(value: Byte) -> Byte
+{
+    return value
+}
+
+func invalid(value: C.Int) -> Byte
+{
+    return require_byte(value)
+}
+
+// CHECK: error: expected `Core.Byte`, found `C.Int`
+// CHECK: expression has the wrong type

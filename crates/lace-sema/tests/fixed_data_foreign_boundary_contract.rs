@@ -1,12 +1,12 @@
 //! Black-box foreign-boundary contracts for the fixed data core.
 //!
-//! A private native representation makes tuples, enums, Results, and fixed
-//! Arrays executable inside Lace; it does not prove that the same type has a C
-//! object representation or aggregate calling convention. Two source paths
+//! A private native representation makes `Core.Byte`, tuples, enums, Results,
+//! and fixed Arrays executable inside Lace; it does not prove that the same
+//! type has a C object representation or calling convention. Two source paths
 //! must preserve that boundary. A direct foreign parameter or result asks
 //! whether the value itself is ABI-admissible, while `C.Ptr<T>` asks whether
 //! `T` has authenticated foreign-object evidence. Both paths must reject the
-//! same ordinary Lace aggregates before lowering.
+//! same ordinary Lace data types before lowering.
 //!
 //! A third path begins after both types are independently valid: passing a
 //! checked Array value to an admitted `C.Ptr<C.Int>` parameter must still fail
@@ -38,12 +38,20 @@ const C_SOURCE: &str = "target(c_int) type Int;\n\
                        target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n";
 
 #[test]
-fn fixed_arrays_and_core_results_are_rejected_in_each_direct_foreign_slot() {
+fn fixed_core_data_is_rejected_in_each_direct_foreign_slot() {
     if !host_supports_c_foreign_calls() {
         return;
     }
 
     for (source, source_type, canonical_type) in [
+        (
+            "import C\n\
+             foreign(\"C\", symbol: \"consume_byte\") unsafe func consumeByte(\
+                 value: Byte\
+             );\n",
+            "Byte",
+            "Core.Byte",
+        ),
         (
             "import C\n\
              foreign(\"C\", symbol: \"consume_array\") unsafe func consumeArray(\
@@ -80,12 +88,18 @@ fn fixed_arrays_and_core_results_are_rejected_in_each_direct_foreign_slot() {
 }
 
 #[test]
-fn fixed_data_aggregates_cannot_become_c_pointees() {
+fn fixed_core_data_types_cannot_become_c_pointees() {
     if !host_supports_c_foreign_calls() {
         return;
     }
 
     for (source, source_type, canonical_type) in [
+        (
+            "import C\n\
+             func reject(value: C.Ptr<Byte>) -> Unit { return }\n",
+            "Byte",
+            "Core.Byte",
+        ),
         (
             "import C\n\
              func reject(value: C.Ptr<Array<2, Int32>>) -> Unit { return }\n",

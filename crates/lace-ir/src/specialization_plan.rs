@@ -891,6 +891,8 @@ pub enum CanonicalSpecializationValue {
         value: i128,
     },
     BuiltinType(GenericLIRBuiltinType),
+    /// One authenticated ordinary Core scalar type identity.
+    CoreScalarType(crate::GenericLIRCoreScalar),
     /// One closed target-carrier type identity with no copied ABI layout.
     TargetCarrierType(crate::GenericLIRTargetCarrier),
     /// A closed enum type retaining its nominal generic-LIR identity.
@@ -2701,6 +2703,7 @@ impl<'program> Planner<'program> {
                     | GenericLIRBuiltinType::Int
                     | GenericLIRBuiltinType::Int32,
                 )
+                | CanonicalSpecializationValue::CoreScalarType(_)
                 | CanonicalSpecializationValue::TargetCarrierType(_),
             )
             | CanonicalSpecializationTermKind::TargetPointerType { .. } => Ok(()),
@@ -3773,6 +3776,9 @@ impl<'program> Planner<'program> {
                         },
                         GenericLIRConcreteValue::BuiltinType(type_) => {
                             CanonicalSpecializationValue::BuiltinType(*type_)
+                        }
+                        GenericLIRConcreteValue::CoreScalarType(scalar) => {
+                            CanonicalSpecializationValue::CoreScalarType(*scalar)
                         }
                         GenericLIRConcreteValue::TargetCarrierType(carrier) => {
                             CanonicalSpecializationValue::TargetCarrierType(*carrier)

@@ -546,6 +546,7 @@ fn assert_return(block: &lace_ir::MonomorphicLIRBlock, expected: lace_ir::Monomo
 fn assert_runtime_type(type_: MonomorphicLIRType) {
     match type_ {
         MonomorphicLIRType::Bool => {}
+        MonomorphicLIRType::Byte => {}
         MonomorphicLIRType::Unit => {}
         MonomorphicLIRType::Int => {}
         MonomorphicLIRType::Int32 => {}

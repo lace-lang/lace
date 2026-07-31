@@ -4047,8 +4047,8 @@ mod tests {
             .source_manager()
             .source(embedded_prelude.source_id())
             .expect("the compile-owned source manager should retain the embedded prelude");
-        let [embedded_environment] = compiled.embedded_environment_modules() else {
-            panic!("the hosted profile should activate exactly one environment module");
+        let [embedded_environment, embedded_utf8] = compiled.embedded_environment_modules() else {
+            panic!("the hosted profile should activate Core and UTF8 modules");
         };
         let environment_source = compiled
             .source_manager()
@@ -4067,7 +4067,10 @@ mod tests {
         assert_eq!(embedded_environment.name().as_str(), "Core");
         assert_eq!(environment_source.name(), "<lace-core>");
         assert_eq!(embedded_environment.source_id().index(), 2);
-        assert_eq!(compiled.inputs()[0].source_id().index(), 3);
+        assert_eq!(embedded_utf8.role(), EnvironmentModuleRole::UTF8);
+        assert_eq!(embedded_utf8.name().as_str(), "UTF8");
+        assert_eq!(embedded_utf8.source_id().index(), 3);
+        assert_eq!(compiled.inputs()[0].source_id().index(), 4);
         assert!(kernel_source
             .text()
             .as_str()
@@ -4216,7 +4219,7 @@ mod tests {
             diagnostic.message(),
             "`kernel` declarations require the authenticated kernel input"
         );
-        assert_eq!(diagnostic.primary().span().source_id().index(), 3);
+        assert_eq!(diagnostic.primary().span().source_id().index(), 4);
         assert_eq!(
             failure
                 .source_manager()
@@ -4284,16 +4287,22 @@ mod tests {
     fn a_kernel_claim_in_an_environment_component_is_internal_but_unprivileged() {
         let copied_claim =
             "kernel(checked_add_int32) func __lace_checked_add_int32(left: Int32, right: Int32) -> Int32;\n";
-        let core = format!("core(array_type) type Array<N: Int, T>;\n{copied_claim}");
+        let core = format!(
+            "core(array_type) type Array<N: Int, T>;\n\
+             core(byte_type) type Byte;\n\
+             {copied_claim}"
+        );
         let (failure, compiler_sources) = compile_hir_with_environment_source(
             EMBEDDED_KERNEL_SOURCE.to_owned(),
             EMBEDDED_PRELUDE_SOURCE.to_owned(),
             core,
             "func main() -> Int32 { return 0 }\n",
         );
-        let [environment_source] = compiler_sources.environment.as_slice() else {
-            panic!("the substituted profile should activate exactly one environment source");
-        };
+        let environment_source = compiler_sources
+            .environment
+            .iter()
+            .find(|source| source.descriptor.role() == EnvironmentModuleRole::Core)
+            .expect("the substituted profile should retain its Core source");
 
         assert_compiler_semantic_failure(&failure, environment_source.source_id, "<lace-core>");
         let [diagnostic] = failure.diagnostics() else {
@@ -6899,7 +6908,7 @@ mod tests {
                     "target(posix_ssize) type SSize;\n\
                      import C\n",
                 ),
-                EnvironmentModuleRole::Core => component,
+                EnvironmentModuleRole::Core | EnvironmentModuleRole::UTF8 => component,
             })
             .collect::<Vec<_>>();
         let compiled = compile_hir_with_component_catalog(
@@ -6916,6 +6925,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 EnvironmentModuleRole::Core,
+                EnvironmentModuleRole::UTF8,
                 EnvironmentModuleRole::C,
                 EnvironmentModuleRole::POSIX,
             ],
@@ -6942,6 +6952,10 @@ mod tests {
                 program
                     .environment_module(EnvironmentModuleRole::Core)
                     .expect("automatic core")
+                    .id(),
+                program
+                    .environment_module(EnvironmentModuleRole::UTF8)
+                    .expect("automatic UTF8")
                     .id(),
                 c.id(),
                 posix.id(),

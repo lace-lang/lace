@@ -573,6 +573,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::FunctionRequirementParameter(_)
             | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::CoreScalarType(_)
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetCarrier(_)

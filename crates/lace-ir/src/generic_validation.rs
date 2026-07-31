@@ -1958,6 +1958,8 @@ impl RuntimeType {
             self,
             Self(TermShape::Concrete(ConcreteShape::BuiltinType(
                 GenericLIRBuiltinType::Int | GenericLIRBuiltinType::Int32
+            ))) | Self(TermShape::Concrete(ConcreteShape::CoreScalarType(
+                crate::GenericLIRCoreScalar::Byte
             ))) | Self(TermShape::Concrete(ConcreteShape::TargetCarrierType(
                 crate::GenericLIRTargetCarrier::CInt
                     | crate::GenericLIRTargetCarrier::CSize
@@ -2037,6 +2039,7 @@ enum ConcreteShape {
         value: i128,
     },
     BuiltinType(GenericLIRBuiltinType),
+    CoreScalarType(crate::GenericLIRCoreScalar),
     TargetCarrierType(crate::GenericLIRTargetCarrier),
     NominalEnumType(crate::GenericLIREnumID),
     NominalStructType(crate::GenericLIRStructID),
@@ -2627,6 +2630,9 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
                 value: *value,
             },
             GenericLIRConcreteValue::BuiltinType(type_) => ConcreteShape::BuiltinType(*type_),
+            GenericLIRConcreteValue::CoreScalarType(scalar) => {
+                ConcreteShape::CoreScalarType(*scalar)
+            }
             GenericLIRConcreteValue::TargetCarrierType(carrier) => {
                 ConcreteShape::TargetCarrierType(*carrier)
             }

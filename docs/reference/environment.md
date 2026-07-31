@@ -161,29 +161,29 @@ Prototype Test Profiles
 -----------------------
 
 The prototype represents two deliberately test-scoped profiles.
-Both admit only the compiler-neutral `host` target, supply the compiler-owned Lace kernel source for later semantic authentication, supply the ordinary Lace prelude, and make one compiler-distributed `Core` module available and automatically imported.
+Both admit only the compiler-neutral `host` target, supply the compiler-owned Lace kernel source for later semantic authentication, supply the ordinary Lace prelude, and make the compiler-distributed `Core` and `UTF8` modules available and automatically imported.
 `Core` is Lace source containing target-independent language vocabulary.
 Most Core declarations remain ordinary declarations. A declaration headed by
 `core(role)` is instead a compiler claim whose authority requires both a
 recognized role and exact activated Core-component provenance; copying the same
-text into another module grants no structural-type meaning.
+text into another module grants no compiler-known meaning.
 Its automatic import is ordinarily a checked namespace edge: source may write qualified names such as `Core.Result`, but automatic policy does not make `Result` visible without qualification or grant the module kernel authority or prelude membership.
-The implemented fixed-array family is one narrow exception: automatic Core
-policy projects the exact authenticated `Core.Array` binding into the primary
-module under the bare name `Array`. This projection creates no second
-declaration and flattens no other Core vocabulary. The buffered-I/O epoch
-extends the same policy to its exact `Core.Byte` and `Core.String` identities;
-until those declarations and projections land, attempting to use that planned
-surface is diagnosed as unsupported rather than resolved to an invented
-binding.
+The implemented fixed-array family and Byte scalar are narrow exceptions:
+automatic Core policy projects the exact authenticated `Core.Array` and
+`Core.Byte` bindings into the primary module under the bare names `Array` and
+`Byte`. These projections create no second declarations and flatten no other
+Core vocabulary. The buffered-I/O epoch will extend the same policy to the
+future exact `Core.String` identity; until that declaration and projection
+land, attempting to use that planned surface is diagnosed as unsupported
+rather than resolved to an invented binding.
 Both profiles leave their runtime-contract, runtime-provider, profile-prefix-native-input, and profile-suffix-native-input inventories empty.
 
 | Axis | `minimal-host-test` | `hosted-native-test` |
 |---|---|---|
-| Known module catalog | `Core`, `C`, `POSIX` | `Core`, `C`, `POSIX` |
-| Available modules | `Core` | `Core`, plus `C` and `POSIX` when the selected target publishes their ABI capabilities |
-| Automatic imports | `Core` | `Core` |
-| Initial activation without written imports | `Core` | `Core` |
+| Known module catalog | `Core`, `UTF8`, `C`, `POSIX` | `Core`, `UTF8`, `C`, `POSIX` |
+| Available modules | `Core`, `UTF8` | `Core`, `UTF8`, plus `C` and `POSIX` when the selected target publishes their ABI capabilities |
+| Automatic imports | `Core`, `UTF8` | `Core`, `UTF8` |
+| Initial activation without written imports | `Core`, `UTF8` | `Core`, `UTF8` |
 | Runtime contracts and providers | none | none |
 | Profile native inputs | none | none |
 | Executable-link provider | none | hosted compiler driver |
@@ -202,23 +202,33 @@ The provider may use the toolchain's ordinary startup and system-library default
 
 The initial `Core` source is `stdlib/core.lace`.
 It declares the generic enum `Result<Value, Error>` with the positional cases `Success(Value)` and `Failure(Error)`, and claims the structural family
-`core(array_type) type Array<N: Int, T>;`.
+`core(array_type) type Array<N: Int, T>;` and ordinary scalar identity
+`core(byte_type) type Byte;`.
 The `Result` cases use ordinary enum construction and matching; that declaration
 receives no compiler-only checking or lowering behavior. Semantic checking
-authenticates the array claim's exact declaration against Core provenance and
-makes applications denote the fixed-array type described under
-[Array](./language/types.md#array). The claim declares no value constructor,
-fields, allocation behavior, or runtime provider. A same-spelled user
-declaration remains unrelated and cannot acquire this meaning.
+authenticates both claims' exact declarations against Core provenance. Array
+applications denote the fixed-array type described under
+[Array](./language/types.md#array), while Byte denotes the target-independent
+unsigned octet described under [Byte](./language/types.md#byte). Neither claim
+declares allocation behavior or a runtime provider. A same-spelled user
+declaration remains unrelated and cannot acquire either meaning.
 It adds no runtime contract or provider, native input, foreign symbol, executable-link capability, or source-level libc dependency.
 The driver loads it because automatic-import policy places its role in the initial activation set, not merely because the compiler knows its catalog name or the profile makes it available.
-Primary source may consequently qualify `Core` declarations without writing an import, while the checked import graph still records the exact automatic edge.
+Primary source may consequently qualify `Core` declarations without writing an
+import, while the checked import graph still records the exact automatic Core
+edge.
 It may additionally write either `Array<N, T>` or `Core.Array<N, T>` for the
-same canonical structural type. No comparable implemented bare binding is
-introduced for `Result` or other Core declarations. later implementation steps add
-the normative `Core.Byte` and `Core.String` identities specified by this
-reference, and extend automatic policy with their corresponding bare
-projections.
+same canonical structural type, and either `Byte` or `Core.Byte` for the same
+scalar identity. No comparable implemented bare binding is introduced for
+`Result` or other Core declarations. later implementation adds the normative
+`Core.String` identity specified by this reference and extends automatic policy
+with its corresponding bare projection.
+
+The initial `UTF8` source is `stdlib/utf8.lace`. It is an ordinary,
+target-independent Core-kind namespace imported automatically by both profiles.
+Its transparent `alias CodeUnit = Core.Byte` makes `UTF8.CodeUnit` exactly the
+same semantic identity as `Core.Byte`; it introduces no decoder, text runtime,
+integer operations, C identity, or foreign-boundary admission.
 Checking an unused `Core.Result` template may retain ordinary semantic or Generic-LIR metadata, but availability alone does not make any closed application, monomorphic definition, LLVM type, runtime dependency, foreign symbol, or native input reachable.
 
 `C` is an ordinary foreign module and `POSIX` is an ordinary platform module.

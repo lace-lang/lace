@@ -69,7 +69,11 @@ fn dormant_pointer_metadata_adds_no_native_dependency() {
             .iter()
             .map(|component| component.role())
             .collect::<Vec<_>>(),
-        [EnvironmentModuleRole::Core, EnvironmentModuleRole::C],
+        [
+            EnvironmentModuleRole::Core,
+            EnvironmentModuleRole::UTF8,
+            EnvironmentModuleRole::C,
+        ],
     );
 }
 
@@ -120,7 +124,7 @@ fn compatible_same_symbol_metadata_leaves_activation_dependencies_and_llvm_uncha
             .iter()
             .map(|component| component.role())
             .collect::<Vec<_>>(),
-        [EnvironmentModuleRole::Core],
+        [EnvironmentModuleRole::Core, EnvironmentModuleRole::UTF8],
         "foreign linkage must not demand-load the C source component",
     );
 

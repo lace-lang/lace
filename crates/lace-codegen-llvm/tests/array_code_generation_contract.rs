@@ -12,8 +12,8 @@
 //! `T`. Unit elements likewise retain `N` logical slots and runtime bounds
 //! checks even when every slot has zero store size.
 
-#[path = "support/array_program.rs"]
-mod array_program;
+#[path = "support/core_program.rs"]
+mod core_program;
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
 
@@ -25,11 +25,11 @@ use inkwell::types::BasicMetadataTypeEnum;
 use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
 use lace_ir::{MonomorphicLIRFunction, MonomorphicLIRProgram};
 
-use array_program::monomorphic_array_program;
+use core_program::monomorphic_core_program;
 
 #[test]
 fn positive_arrays_cross_construction_call_return_and_count_boundaries() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "array-code-generation-contract.lace",
         "func make(first: Int32, last: Int32) -> Array<3, Int32> {\n\
              return [first, 7, last]\n\
@@ -100,7 +100,7 @@ fn positive_arrays_cross_construction_call_return_and_count_boundaries() {
 
 #[test]
 fn zero_count_and_unit_element_arrays_retain_values_without_payload_storage() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "zero-array-code-generation-contract.lace",
         "enum Never {}\n\
          func empty_int() -> Array<0, Int32> { return [] }\n\
@@ -171,7 +171,7 @@ fn zero_count_and_unit_element_arrays_retain_values_without_payload_storage() {
 
 #[test]
 fn mixed_tuple_and_array_nesting_uses_the_sealed_cross_kind_order() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "nested-array-code-generation-contract.lace",
         "func rows(left: Int32, right: Int32) -> Array<2, Tuple<Int32, Unit>> {\n\
              return [(left, ()), (right, ())]\n\
@@ -206,7 +206,7 @@ fn mixed_tuple_and_array_nesting_uses_the_sealed_cross_kind_order() {
 
 #[test]
 fn array_control_flow_joins_use_materialized_aggregate_phis() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "array-phi-code-generation-contract.lace",
         "func choose(\n\
              condition: Bool,\n\
@@ -231,7 +231,7 @@ fn array_control_flow_joins_use_materialized_aggregate_phis() {
 
 #[test]
 fn count_results_use_target_int_phis() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "array-count-phi-code-generation-contract.lace",
         "func choose_count(\n\
              condition: Bool,\n\
@@ -258,7 +258,7 @@ fn count_results_use_target_int_phis() {
 
 #[test]
 fn known_and_runtime_indices_choose_direct_extraction_or_a_guarded_payload_access() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "array-selection-code-generation-contract.lace",
         "func known(values: Array<3, Int32>) -> Int32 {\n\
              return values[1]\n\
@@ -322,7 +322,7 @@ fn known_and_runtime_indices_choose_direct_extraction_or_a_guarded_payload_acces
 
 #[test]
 fn unit_selection_preserves_runtime_bounds_without_manufacturing_payload_access() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "unit-array-selection-code-generation-contract.lace",
         "func known(values: Array<3, Unit>) -> Unit {\n\
              return values[1]\n\
@@ -376,7 +376,7 @@ fn unit_selection_preserves_runtime_bounds_without_manufacturing_payload_access(
 
 #[test]
 fn runtime_selection_consumes_current_call_phi_and_nested_array_values() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "array-selection-ssa-code-generation-contract.lace",
         "func make(first: Int32, second: Int32) -> Array<2, Int32> {\n\
              return [first, second]\n\
@@ -457,7 +457,7 @@ fn runtime_selection_consumes_current_call_phi_and_nested_array_values() {
 
 #[test]
 fn runtime_selection_inside_a_loop_uses_entry_allocations_and_a_physical_backedge() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "loop-array-selection-code-generation-contract.lace",
         "func repeat(\n\
              values: Array<2, Int32>,\n\
@@ -500,7 +500,7 @@ fn runtime_selection_inside_a_loop_uses_entry_allocations_and_a_physical_backedg
 
 #[test]
 fn arrays_nest_inside_nominal_products_and_sums() {
-    let program = monomorphic_array_program(
+    let program = monomorphic_core_program(
         "nominal-array-code-generation-contract.lace",
         "enum Never {}\n\
          struct Box { let values: Array<2, Int32> }\n\

@@ -900,7 +900,7 @@ fn classify_runtime_type(
     }
 
     match types.data(checked_type.type_id()) {
-        Some(TypeData::Enum(_)) => RuntimeTypeReadiness::Ready,
+        Some(TypeData::CoreByte | TypeData::Enum(_)) => RuntimeTypeReadiness::Ready,
         Some(TypeData::TargetCarrier(_) | TypeData::TargetPointer(_)) => {
             // A pointer value is a ready carrier; its pointee is type evidence,
             // not by-value storage nested inside this aggregate.
@@ -1122,7 +1122,7 @@ fn classify_copyable_type(
     }
 
     match types.data(checked_type.type_id()) {
-        Some(TypeData::Enum(_)) => CopyableTypeMembership::Member,
+        Some(TypeData::CoreByte | TypeData::Enum(_)) => CopyableTypeMembership::Member,
         Some(TypeData::TargetCarrier(_) | TypeData::TargetPointer(_)) => {
             // Copying the pointer carrier copies no pointee storage and grants
             // no ownership of the foreign object.

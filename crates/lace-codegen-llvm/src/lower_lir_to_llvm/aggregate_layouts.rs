@@ -33,7 +33,9 @@
 //! work for the slot without erasing the surrounding aggregate shape. Target
 //! pointers instead use the same opaque carrier as direct values; their pointee
 //! relationships do not create by-value containment edges or alter aggregate
-//! layout completion.
+//! layout completion. Stored `Core.Byte` values use LLVM `i8`, matching direct
+//! Byte transport while remaining a backend-private layout choice rather than
+//! a C or stable ABI rule.
 //!
 //! A positive-count `Array<N, T>` uses LLVM's literal `[N x stored(T)]`
 //! carrier. A zero-count Array instead uses an element-independent empty struct:
@@ -638,6 +640,7 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
         match type_ {
             MonomorphicLIRType::Unit => self.unit_storage_type.into(),
             MonomorphicLIRType::Bool => context.bool_type().into(),
+            MonomorphicLIRType::Byte => context.i8_type().into(),
             MonomorphicLIRType::Int => backend_target.lace_int_type().into(),
             MonomorphicLIRType::Int32 => context.i32_type().into(),
             MonomorphicLIRType::TargetInteger(type_) => backend_target.integer_type(type_).into(),

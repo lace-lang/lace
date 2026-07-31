@@ -1,0 +1,17 @@
+// PROFILE: minimal-host-test
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
+
+func negative() -> Byte
+{
+    return -1
+}
+
+func oversized() -> Core.Byte
+{
+    return 256
+}
+
+// CHECK: error: integer literal is outside the `Core.Byte` range
+// CHECK: {{.*}}core-byte-literal-range.lace:6:12: this literal cannot be represented as `Core.Byte`
+// CHECK: error: integer literal is outside the `Core.Byte` range
+// CHECK: {{.*}}core-byte-literal-range.lace:11:12: this literal cannot be represented as `Core.Byte`

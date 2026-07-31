@@ -1,9 +1,10 @@
 // The Core module publishes target-independent language vocabulary as Lace
 // source. Ordinary declarations retain ordinary module behavior. A
-// `core(role)` claim instead acquires structural-family authority only when the
-// compiler authenticates this exact activated Core component; copying its text
-// into another module grants no privilege.
+// `core(role)` claim instead acquires its closed compiler-known meaning only
+// when the compiler authenticates this exact activated Core component; copying
+// its text into another module grants no privilege.
 core(array_type) type Array<N: Int, T>;
+core(byte_type) type Byte;
 
 enum Result<Value, Error>
 {

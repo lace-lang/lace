@@ -1,10 +1,11 @@
 //! Driver contracts for the compiler-distributed automatic Core module.
 //!
 //! These tests observe the complete public pipeline rather than constructing
-//! semantic input by hand. They prove that profile policy activates one
-//! ordinary source component, qualified `Result` uses reach checked HIR and
-//! Generic LIR through that module's exact declaration identities, and an
-//! unused core vocabulary creates no native or environment dependency root.
+//! semantic input by hand. They prove that profile policy activates the
+//! ordinary Core and UTF8 components with exact automatic edges, qualified
+//! `Result` uses reach checked HIR and Generic LIR through Core's declaration
+//! identities, and unused Core vocabulary creates no native or environment
+//! dependency root.
 
 use std::fs;
 
@@ -32,7 +33,7 @@ const QUALIFIED_RESULT_SOURCE: &str = "func success() -> Core.Result<Int32, Bool
 const INERT_PRIMARY_SOURCE: &str = "func main() -> Int32\n{\n    return 0\n}\n";
 
 #[test]
-fn driver_retains_the_activated_component_and_exact_automatic_edge() {
+fn driver_retains_activated_core_and_utf8_components_with_exact_automatic_edges() {
     let sandbox = tempfile::tempdir().expect("automatic-core driver sandbox");
     let source_path = sandbox.path().join("main.lace");
     fs::write(&source_path, QUALIFIED_RESULT_SOURCE).expect("write no-import Lace source");
@@ -47,8 +48,8 @@ fn driver_retains_the_activated_component_and_exact_automatic_edge() {
     )
     .expect("the minimal profile should activate and check its automatic core");
 
-    let [component] = compiled.embedded_environment_modules() else {
-        panic!("the profile should activate exactly one environment component");
+    let [component, utf8_component] = compiled.embedded_environment_modules() else {
+        panic!("the profile should activate Core and UTF8 environment components");
     };
     assert_eq!(component.role(), EnvironmentModuleRole::Core);
     assert_eq!(component.name().as_str(), "Core");
@@ -63,7 +64,10 @@ fn driver_retains_the_activated_component_and_exact_automatic_edge() {
         .contains("enum Result<Value, Error>"));
     assert!(!component_source.text().as_str().contains("func answer"));
     assert_eq!(component.source_id().index(), 2);
-    assert_eq!(compiled.inputs()[0].source_id().index(), 3);
+    assert_eq!(utf8_component.role(), EnvironmentModuleRole::UTF8);
+    assert_eq!(utf8_component.name().as_str(), "UTF8");
+    assert_eq!(utf8_component.source_id().index(), 3);
+    assert_eq!(compiled.inputs()[0].source_id().index(), 4);
 
     let [checked] = compiled.checked_programs() else {
         panic!("one input should produce one semantic program");
@@ -71,6 +75,9 @@ fn driver_retains_the_activated_component_and_exact_automatic_edge() {
     let core = checked
         .environment_module(EnvironmentModuleRole::Core)
         .expect("the activated component should have one exact module identity");
+    let utf8 = checked
+        .environment_module(EnvironmentModuleRole::UTF8)
+        .expect("the UTF8 alias namespace should have one exact module identity");
     assert_eq!(
         core.provenance(),
         CheckedModuleProvenance::Environment(EnvironmentModuleRole::Core)
@@ -86,6 +93,18 @@ fn driver_retains_the_activated_component_and_exact_automatic_edge() {
         edge.provenances(),
         &[CheckedModuleImportProvenance::Automatic {
             role: EnvironmentModuleRole::Core,
+        }]
+    );
+    let utf8_edge = checked
+        .module_inventory()
+        .module_imports()
+        .edge(primary.id(), utf8.id())
+        .expect("automatic policy should import UTF8 directly");
+    assert_eq!(utf8_edge.module_name().as_str(), "UTF8");
+    assert_eq!(
+        utf8_edge.provenances(),
+        &[CheckedModuleImportProvenance::Automatic {
+            role: EnvironmentModuleRole::UTF8,
         }]
     );
 
@@ -114,6 +133,7 @@ fn driver_retains_the_activated_component_and_exact_automatic_edge() {
                 .expect("the profile supplies a prelude")
                 .id(),
             core.id(),
+            utf8.id(),
             primary.id(),
         ]
     );
@@ -240,7 +260,7 @@ fn unused_result_is_inert_through_planning_native_lowering_and_profile_inventori
             "object emission should produce native bytes",
         );
         assert!(compiled.reachable_foreign_symbols().is_empty());
-        assert_eq!(compiled.embedded_environment_modules().len(), 1);
+        assert_eq!(compiled.embedded_environment_modules().len(), 2);
 
         let environment = compiled.resolved_environment();
         assert!(environment.required_runtime_contracts().is_empty());

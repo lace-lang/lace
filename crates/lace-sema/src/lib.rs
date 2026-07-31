@@ -162,22 +162,23 @@ pub use convertibility::{
     TypeConvertibilityClassification, TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
 };
 pub use core::{
-    CheckedCoreArrayConstructor, CheckedCoreRegistry, CoreArrayConstructorID, CoreStructuralType,
+    CheckedCoreArrayConstructor, CheckedCoreByteType, CheckedCoreRegistry, CoreArrayConstructorID,
+    CoreScalarType, CoreStructuralType,
 };
 pub use declaration_visibility::DeclarationVisibility;
 pub use declarations::{
-    AliasDeclContent, BuiltinTypeDeclContent, CoreStructuralTypeDeclContent, DeclBinding,
-    DeclContent, DeclContentKind, DeclName, DeclOrigin, DeclRef, DeclarationIndex,
-    DeclarationSelectionError, EnumDeclContent, ForeignFunctionDeclContent, FunctionDeclContent,
-    FunctionParameterDeclContent, FunctionRequirementDeclContent,
-    FunctionRequirementParameterDeclContent, GenericDeclContent, GenericParameterDeclContent,
-    ImplementationDeclContent, ImplementationKind, ImplementationMemberError, IndexedSyntax,
-    IndexedSyntaxKind, KernelIntrinsicDeclContent, KernelStructuralTypeDeclContent,
-    LookupCandidate, NameLookup, NamedDeclName, OverloadSet, ProtocolDeclContent,
-    ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin, StructDeclContent,
-    SubstitutionEnvironment, SubstitutionEnvironmentError, SynthesizedDeclOrigin,
-    SynthesizedDeclRole, TargetCarrierDeclContent, TargetOperationDeclContent,
-    TargetPointerConstructorDeclContent,
+    AliasDeclContent, BuiltinTypeDeclContent, CoreScalarTypeDeclContent,
+    CoreStructuralTypeDeclContent, DeclBinding, DeclContent, DeclContentKind, DeclName, DeclOrigin,
+    DeclRef, DeclarationIndex, DeclarationSelectionError, EnumDeclContent,
+    ForeignFunctionDeclContent, FunctionDeclContent, FunctionParameterDeclContent,
+    FunctionRequirementDeclContent, FunctionRequirementParameterDeclContent, GenericDeclContent,
+    GenericParameterDeclContent, ImplementationDeclContent, ImplementationKind,
+    ImplementationMemberError, IndexedSyntax, IndexedSyntaxKind, KernelIntrinsicDeclContent,
+    KernelStructuralTypeDeclContent, LookupCandidate, NameLookup, NamedDeclName, OverloadSet,
+    ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
+    StructDeclContent, SubstitutionEnvironment, SubstitutionEnvironmentError,
+    SynthesizedDeclOrigin, SynthesizedDeclRole, TargetCarrierDeclContent,
+    TargetOperationDeclContent, TargetPointerConstructorDeclContent,
 };
 pub use enum_checking::{EnumCasePayloadSlot, EnumCaseSignature, EnumSignature};
 pub use enum_construction::{HIREnumCaseConstructionExpression, HIREnumCasePayloadInitializer};
@@ -4909,7 +4910,7 @@ struct SemanticChecker<'syntax> {
     compile_time_terms: CompileTimeTermStore,
     /// Complete source-backed kernel knowledge established before indexing.
     checked_kernel: Option<CheckedKernel>,
-    /// Authenticated Core structural families bound before ordinary type use.
+    /// Complete authenticated Core type knowledge bound before ordinary type use.
     checked_core: CheckedCoreRegistry,
     /// Complete target-type knowledge published only after component authentication.
     target_facilities: CheckedTargetFacilityRegistry,
@@ -6480,47 +6481,51 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
     }
 
-    /// Reserves the one structurally valid Core claim before ordinary indexing.
+    /// Reserves source-valid compiler-known Core claims before ordinary indexing.
     ///
-    /// Reservation prevents the source-shaped claim from also entering the
-    /// ordinary declaration path. It grants no structural meaning yet:
-    /// classifier authentication must wait until the Core and kernel
-    /// declaration scopes are both complete.
-    fn reserve_core_structural_type_claim(
+    /// Reservation prevents these source-shaped claims from also entering the
+    /// ordinary declaration path. It grants no compiler-known meaning yet. The
+    /// Array classifier contract still requires the completed Core and kernel
+    /// declaration scopes, and Byte is published beside it only after that
+    /// shared authentication boundary succeeds.
+    fn reserve_core_type_claims(
         &mut self,
         environment_modules: &'syntax [EnvironmentModuleSyntaxInput<'syntax>],
-    ) -> Result<Option<core::StructurallyValidatedCoreArrayClaim<'syntax>>, SemanticError> {
-        let claim = match core::validate_core_structural_type_claims(
-            environment_modules,
-            &self.module_layout,
-        ) {
-            Ok(claim) => claim,
+    ) -> Result<Option<core::StructurallyValidatedCoreClaims<'syntax>>, SemanticError> {
+        let claims = match core::validate_core_type_claims(environment_modules, &self.module_layout)
+        {
+            Ok(claims) => claims,
             Err(diagnostics) => return Err(SemanticError { diagnostics }),
         };
-        if let Some(claim) = claim {
-            let inserted = self
-                .claimed_declaration_spans
-                .insert((claim.module(), claim.declaration().span()));
-            assert!(
-                inserted,
-                "one structurally valid Core claim is reserved once"
-            );
+        if let Some(claims) = &claims {
+            for (module, span) in [
+                (claims.array().module(), claims.array().declaration().span()),
+                (claims.byte().module(), claims.byte().declaration().span()),
+            ] {
+                let inserted = self.claimed_declaration_spans.insert((module, span));
+                assert!(
+                    inserted,
+                    "each source-valid Core type claim is reserved once"
+                );
+            }
         }
-        Ok(claim)
+        Ok(claims)
     }
 
-    /// Authenticates Core classifiers and publishes the exact structural identity.
+    /// Authenticates and publishes the complete compiler-known Core type registry.
     ///
     /// Ordinary declaration indexing has made kernel `Int` and `Type` available
     /// by exact identity at this point. Only that evidence can turn the
-    /// provenance-and-shape-validated source claim into the checked Array
-    /// registry entry consumed by type elaboration.
-    fn authenticate_and_bind_core_structural_types(
+    /// provenance-and-shape-validated Array claim into its structural identity.
+    /// The exact Byte claim then receives its ordinary scalar term at the same
+    /// all-or-nothing registry boundary.
+    fn authenticate_and_bind_core_types(
         &mut self,
-        claim: Option<core::StructurallyValidatedCoreArrayClaim<'syntax>>,
+        claims: Option<core::StructurallyValidatedCoreClaims<'syntax>>,
         environment_modules: &[EnvironmentModuleSyntaxInput<'_>],
     ) -> Result<(), SemanticError> {
-        if let Some(claim) = claim {
+        if let Some(claims) = claims {
+            let claim = claims.array();
             let core_scope = self
                 .declarations
                 .module_scope_for(claim.module())
@@ -6612,6 +6617,49 @@ impl<'syntax> SemanticChecker<'syntax> {
                     constructor,
                     authenticated,
                 ));
+
+            let byte_claim = claims.byte().authenticate();
+            let byte_type = self.types.intern_core_byte_type();
+            let byte_declaration = self.declarations.bind_core_byte_type(byte_claim, byte_type);
+            match self.declarations.lookup_direct(core_scope, "Byte") {
+                NameLookup::Unique(candidate) if candidate.declaration() == byte_declaration => {}
+                NameLookup::Overloaded(overloads) => {
+                    let conflicting = overloads
+                        .candidates()
+                        .iter()
+                        .find(|candidate| candidate.declaration() != byte_declaration)
+                        .expect("an overloaded Core.Byte bucket contains another declaration");
+                    let conflict_span = self
+                        .diagnostic_name_span_for_declaration(conflicting.declaration())
+                        .expect("a conflicting Core declaration retains its name span");
+                    self.emit_diagnostic(
+                        Diagnostic::new(
+                            Severity::Error,
+                            "authenticated `Core.Byte` conflicts with another Core declaration",
+                            Label::new(
+                                conflict_span,
+                                "no other declaration may use this scalar-type name",
+                            ),
+                        )
+                        .with_secondary_label(Label::new(
+                            byte_claim.declaration().type_claim().name().span(),
+                            "the authenticated scalar claim is here",
+                        )),
+                    );
+                    return Err(SemanticError {
+                        diagnostics: std::mem::take(&mut self.diagnostics),
+                    });
+                }
+                NameLookup::NotFound | NameLookup::Unique(_) => {
+                    unreachable!("binding authenticated Core.Byte publishes its exact declaration")
+                }
+            }
+            self.checked_core
+                .insert_byte(CheckedCoreByteType::from_validated(
+                    byte_declaration,
+                    byte_type,
+                    byte_claim,
+                ));
         }
 
         self.checked_core.assert_complete_for_activated_roles(
@@ -6620,12 +6668,12 @@ impl<'syntax> SemanticChecker<'syntax> {
         Ok(())
     }
 
-    /// Projects the authenticated Array binding under automatic Core policy.
+    /// Projects authenticated bare Core bindings under automatic policy.
     ///
     /// The projection reuses the Core binding in the primary root. A local
     /// collision is rejected before insertion, and no adjacent Core vocabulary
-    /// is flattened through this deliberately family-specific seam.
-    fn project_automatic_core_array(
+    /// is flattened through this deliberately closed type-projection seam.
+    fn project_automatic_core_types(
         &mut self,
         primary_scope: ScopeID,
         automatic_environment_imports: &[EnvironmentModuleRole],
@@ -6634,64 +6682,78 @@ impl<'syntax> SemanticChecker<'syntax> {
             return Ok(());
         }
 
-        let constructor = self
+        let array = self
             .checked_core
             .array_constructor()
             .expect("automatic Core policy follows complete Core authentication");
-        let constructor_declaration = constructor.declaration();
-        let constructor_name_span = constructor.name_span();
-        let mut has_array_collision = false;
-        match self.declarations.lookup_direct(primary_scope, "Array") {
-            NameLookup::NotFound => {}
-            NameLookup::Unique(existing) => {
-                has_array_collision = true;
+        let byte = self
+            .checked_core
+            .byte_type()
+            .expect("automatic Core policy follows complete Core authentication");
+        let projections = [
+            (
+                "Array",
+                "Core.Array",
+                array.declaration(),
+                array.name_span(),
+                "structural family",
+            ),
+            (
+                "Byte",
+                "Core.Byte",
+                byte.declaration(),
+                byte.name_span(),
+                "scalar type",
+            ),
+        ];
+        let mut has_collision = false;
+        for &(name, qualified_name, _, role_span, role_description) in &projections {
+            let existing = match self.declarations.lookup_direct(primary_scope, name) {
+                NameLookup::NotFound => None,
+                NameLookup::Unique(existing) => Some(existing.declaration()),
+                NameLookup::Overloaded(overloads) => overloads
+                    .candidates()
+                    .first()
+                    .map(|candidate| candidate.declaration()),
+            };
+            if let Some(existing) = existing {
+                has_collision = true;
                 let existing_span = self
-                    .diagnostic_name_span_for_declaration(existing.declaration())
+                    .diagnostic_name_span_for_declaration(existing)
                     .expect("a primary source declaration retains a name span");
                 self.emit_diagnostic(
                     Diagnostic::new(
                         Severity::Error,
-                        "primary declaration `Array` conflicts with automatic `Core.Array`",
-                        Label::new(existing_span, "this declaration would hide Core.Array"),
+                        format!(
+                            "primary declaration `{name}` conflicts with automatic `{qualified_name}`"
+                        ),
+                        Label::new(
+                            existing_span,
+                            format!("this declaration would hide {qualified_name}"),
+                        ),
                     )
                     .with_secondary_label(Label::new(
-                        constructor_name_span,
-                        "the authenticated structural family is declared here",
+                        role_span,
+                        format!("the authenticated {role_description} is declared here"),
                     )),
                 );
             }
-            NameLookup::Overloaded(overloads) => {
-                has_array_collision = true;
-                let existing_span = overloads
-                    .candidates()
-                    .first()
-                    .and_then(|candidate| {
-                        self.diagnostic_name_span_for_declaration(candidate.declaration())
-                    })
-                    .expect("primary source overloads retain a name span");
-                self.emit_diagnostic(Diagnostic::new(
-                    Severity::Error,
-                    "primary declarations named `Array` conflict with automatic `Core.Array`",
-                    Label::new(
-                        existing_span,
-                        "rename the primary declarations before using automatic Core",
-                    ),
-                ));
-            }
         }
-        if has_array_collision {
+        if has_collision {
             return Err(SemanticError {
                 diagnostics: std::mem::take(&mut self.diagnostics),
             });
         }
 
-        let binding = self
-            .declarations
-            .content(constructor_declaration.content())
-            .expect("the Core constructor content resolves")
-            .binding();
-        self.declarations
-            .project_existing_binding(binding, primary_scope);
+        for &(_, _, declaration, _, _) in &projections {
+            let binding = self
+                .declarations
+                .content(declaration.content())
+                .expect("an authenticated Core type content resolves")
+                .binding();
+            self.declarations
+                .project_existing_binding(binding, primary_scope);
+        }
         Ok(())
     }
 
@@ -6703,10 +6765,10 @@ impl<'syntax> SemanticChecker<'syntax> {
     ///    spellings authority;
     /// 2. allocate one HIR owner per logical module and provisionally bind
     ///    authenticated target types needed by later annotations;
-    /// 3. index ordinary declarations, then authenticate Core classifiers and
-    ///    bind the exact structural-family registry entry;
-    /// 4. resolve imports and project the existing Array binding when automatic
-    ///    Core policy requests the narrow unqualified exception;
+    /// 3. index ordinary declarations, then authenticate and bind the complete
+    ///    structural Array and scalar Byte registry;
+    /// 4. resolve imports and project the existing Array and Byte bindings when
+    ///    automatic Core policy requests those narrow unqualified exceptions;
     /// 5. canonically authenticate and bind target operations; and
     /// 6. seal metadata, demand semantic facts, and assemble the checked
     ///    inventory.
@@ -6755,8 +6817,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         self.type_presentation
             .register_module(self.module_layout.primary, primary.name().clone());
 
-        let structurally_validated_core =
-            self.reserve_core_structural_type_claim(environment_modules)?;
+        let validated_core_claims = self.reserve_core_type_claims(environment_modules)?;
 
         let structurally_validated_target_facilities =
             match target_facilities::validate_target_facility_claims(
@@ -6903,10 +6964,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         let primary_scope = self.declarations.module_scope();
         self.index_logical_module_chunks(self.module_layout.primary, primary);
 
-        self.authenticate_and_bind_core_structural_types(
-            structurally_validated_core,
-            environment_modules,
-        )?;
+        self.authenticate_and_bind_core_types(validated_core_claims, environment_modules)?;
 
         self.resolve_module_imports(
             known_environment_modules,
@@ -6914,7 +6972,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             automatic_environment_imports,
         );
 
-        self.project_automatic_core_array(primary_scope, automatic_environment_imports)?;
+        self.project_automatic_core_types(primary_scope, automatic_environment_imports)?;
 
         // Operation annotations now see the completed ordinary declaration
         // graph, including transparent aliases. The target-operation spans
@@ -8461,6 +8519,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::BuiltinType(builtin_type) => {
                 builtin_type.checked_type().as_compile_time_term()
             }
+            DeclContentKind::CoreScalarType(scalar) => scalar.checked_type().as_compile_time_term(),
             DeclContentKind::Struct(structure) => self
                 .types
                 .struct_type_for_declaration(structure.struct_id(), declaration)
@@ -9314,6 +9373,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .kind()
         {
             DeclContentKind::BuiltinType(_)
+            | DeclContentKind::CoreScalarType(_)
             | DeclContentKind::Struct(_)
             | DeclContentKind::Enum(_)
             | DeclContentKind::TargetCarrier(_)
@@ -11271,6 +11331,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .clone();
         match content_kind {
             DeclContentKind::BuiltinType(builtin_type) => Some(builtin_type.checked_type()),
+            DeclContentKind::CoreScalarType(scalar) => Some(scalar.checked_type()),
             DeclContentKind::Struct(structure) => self
                 .types
                 .struct_type_for_declaration(structure.struct_id(), declaration),
@@ -13699,6 +13760,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .is_some_and(|inner| matches!(inner.kind(), DeclContentKind::Function(_))),
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::CoreScalarType(_)
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
@@ -13818,6 +13880,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .map(|parameter| (parameter.declaration, parameter.declared_type)),
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::CoreScalarType(_)
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
@@ -15700,6 +15763,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::BuiltinType(builtin) => Some(SpecializationArgument::CompileTime(
                 builtin.checked_type().as_compile_time_term(),
             )),
+            DeclContentKind::CoreScalarType(scalar) => Some(SpecializationArgument::CompileTime(
+                scalar.checked_type().as_compile_time_term(),
+            )),
             DeclContentKind::Struct(structure) => self
                 .types
                 .struct_type_for_declaration(structure.struct_id(), declaration)
@@ -16233,6 +16299,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::FunctionRequirementParameter(_)
             | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_)
+            | DeclContentKind::CoreScalarType(_)
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)

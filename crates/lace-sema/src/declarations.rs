@@ -38,7 +38,10 @@ use lace_syntax::{
     StoredFieldDeclarationSyntax, StructDeclarationSyntax,
 };
 
-use crate::core::{AuthenticatedCoreArrayClaim, CoreArrayConstructorID, CoreStructuralType};
+use crate::core::{
+    AuthenticatedCoreArrayClaim, AuthenticatedCoreByteClaim, CoreArrayConstructorID,
+    CoreScalarType, CoreStructuralType,
+};
 use crate::foreign_functions::{ForeignFunctionID, ValidatedForeignFunctionDraft};
 use crate::kernel::{
     CheckedKernelIntrinsicClaim, ValidatedKernelPrimitiveTypeClaim,
@@ -96,8 +99,8 @@ pub enum IndexedSyntaxKind {
     KernelStructuralTypeDeclaration,
     /// A trusted compiler-kernel intrinsic callable declaration occurrence.
     KernelFunctionDeclaration,
-    /// An authenticated Core structural type-family declaration occurrence.
-    CoreStructuralTypeDeclaration,
+    /// An authenticated compiler-known Core type declaration occurrence.
+    CoreTypeDeclaration,
     /// An authenticated target-owned carrier type declaration occurrence.
     TargetCarrierDeclaration,
     /// The authenticated target-owned `C.Ptr` constructor occurrence.
@@ -435,6 +438,8 @@ pub enum DeclContentKind {
     KernelStructuralType(KernelStructuralTypeDeclContent),
     /// A structural type family authenticated from compiler-distributed Core source.
     CoreStructuralType(CoreStructuralTypeDeclContent),
+    /// An ordinary scalar type authenticated from compiler-distributed Core source.
+    CoreScalarType(CoreScalarTypeDeclContent),
     /// An irreducible callable supplied by the compiler's semantic kernel.
     KernelIntrinsic(KernelIntrinsicDeclContent),
     /// A target-owned carrier authenticated from an exact environment component.
@@ -1200,6 +1205,29 @@ pub struct KernelStructuralTypeDeclContent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CoreStructuralTypeDeclContent {
     structural_type: CoreStructuralType,
+}
+
+/// Type-denoting content for one authenticated ordinary Core scalar.
+///
+/// Unlike a structural family, this content publishes a closed checked type
+/// term. Unlike a target carrier, it supplies no ABI or foreign-object
+/// representation evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CoreScalarTypeDeclContent {
+    scalar_type: CoreScalarType,
+    checked_type: CheckedTypeTerm,
+}
+
+impl CoreScalarTypeDeclContent {
+    /// Returns the authenticated scalar role.
+    pub fn scalar_type(self) -> CoreScalarType {
+        self.scalar_type
+    }
+
+    /// Returns the canonical checked type introduced by this declaration.
+    pub fn checked_type(self) -> CheckedTypeTerm {
+        self.checked_type
+    }
 }
 
 impl CoreStructuralTypeDeclContent {
@@ -4312,7 +4340,7 @@ impl DeclarationIndex {
                 code_block_index: claim.code_block_index(),
                 span: syntax.span(),
             },
-            kind: IndexedSyntaxKind::CoreStructuralTypeDeclaration,
+            kind: IndexedSyntaxKind::CoreTypeDeclaration,
         });
         let binding_id = DeclBindingID::new(self.program, self.bindings.len());
         let content_id = DeclContentID::new(self.program, self.contents.len());
@@ -4334,11 +4362,57 @@ impl DeclarationIndex {
         CoreArrayConstructorID::new(self.reference_to_content(content_id))
     }
 
+    /// Binds authenticated `Core.Byte` as one ordinary scalar type value.
+    ///
+    /// The canonical checked term is minted only after the Core claim has
+    /// crossed its provenance-and-shape gate. Qualified lookup and later bare
+    /// projection reuse this exact binding rather than constructing aliases.
+    pub(crate) fn bind_core_byte_type(
+        &mut self,
+        claim: AuthenticatedCoreByteClaim<'_>,
+        checked_type: CheckedTypeTerm,
+    ) -> DeclRef {
+        let module = claim.module();
+        let syntax = claim.declaration();
+        let type_claim = syntax.type_claim();
+        let containing_scope = self
+            .module_scope_for(module)
+            .expect("an authenticated Core module retains its root scope");
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: claim.code_block_index(),
+                span: syntax.span(),
+            },
+            kind: IndexedSyntaxKind::CoreTypeDeclaration,
+        });
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::Core(syntax_id),
+            module,
+            name: DeclName::named(type_claim.name().text(), Some(type_claim.name().span())),
+            containing_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::CoreScalarType(CoreScalarTypeDeclContent {
+                scalar_type: CoreScalarType::Byte,
+                checked_type,
+            }),
+        });
+        self.insert_binding_into_scope(binding_id);
+        self.reference_to_content(content_id)
+    }
+
     /// Projects one exact existing binding into another same-program scope.
     ///
     /// This operation deliberately creates no alias and changes no declaration
     /// ownership. It is reserved for the one language-specified automatic
-    /// `Core.Array` projection; callers must diagnose collisions before entry.
+    /// compiler-authorized bare Core projections; callers must diagnose
+    /// collisions before entry.
     pub(crate) fn project_existing_binding(
         &mut self,
         binding: DeclBindingID,

@@ -1,10 +1,11 @@
-//! Shared source-to-monomorphic fixture construction for Array backend tests.
+//! Shared source-to-monomorphic fixture construction for Core backend tests.
 //!
-//! Fixed Arrays belong to the authenticated Core environment rather than the
-//! parser-only kernel used by older aggregate tests. Keeping that environment
-//! assembly here makes each backend contract state only the Array behavior it
-//! intends to prove, while every fixture still crosses parsing, semantic
-//! checking, generic lowering, specialization, and the monomorphic seal.
+//! Compiler-known types such as fixed Array and Byte belong to the authenticated
+//! Core environment rather than the parser-only kernel used by older backend
+//! tests. Keeping that environment assembly here lets each contract state only
+//! the behavior it intends to prove, while every fixture still crosses parsing,
+//! semantic checking, generic lowering, specialization, and the monomorphic
+//! seal.
 
 use lace_frontend_test_support::parse_plain_module;
 use lace_ir::{lower_checked_program, monomorphize_lir, MonomorphicLIRProgram};
@@ -20,8 +21,8 @@ use super::kernel_environment::parse_standard_kernel;
 
 const CORE_SOURCE: &str = include_str!("../../../../stdlib/core.lace");
 
-/// Checks and seals one source program with the standard Core Array authority.
-pub(super) fn monomorphic_array_program(source_name: &str, source: &str) -> MonomorphicLIRProgram {
+/// Checks and seals one source program with standard Core type authority.
+pub(super) fn monomorphic_core_program(source_name: &str, source: &str) -> MonomorphicLIRProgram {
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
     let prelude = parse_plain_module(
@@ -33,7 +34,7 @@ pub(super) fn monomorphic_array_program(source_name: &str, source: &str) -> Mono
     let core = parse_plain_module(&mut sources, "<lace-core>", CORE_SOURCE)
         .expect("the compiler-distributed Core source should parse");
     let primary = parse_plain_module(&mut sources, source_name, source)
-        .expect("the Array backend fixture should parse");
+        .expect("the Core backend fixture should parse");
     let core_chunks = [ModuleSyntaxInput::new(0, core.module())];
     let primary_chunks = [ModuleSyntaxInput::new(0, primary.module())];
     let environment_modules = [EnvironmentModuleSyntaxInput::new(
@@ -57,12 +58,12 @@ pub(super) fn monomorphic_array_program(source_name: &str, source: &str) -> Mono
         .with_available_environment_modules(&roles)
         .with_automatic_environment_imports(&roles),
     )
-    .expect("the Array backend fixture should pass semantic analysis");
+    .expect("the Core backend fixture should pass semantic analysis");
     let generic =
-        lower_checked_program(&checked).expect("fixed Arrays should lower to generic LIR");
+        lower_checked_program(&checked).expect("compiler-known Core types should lower to LIR");
     monomorphize_lir(&generic).unwrap_or_else(|error| {
         panic!(
-            "fixed Arrays should seal as monomorphic LIR: {:?}",
+            "compiler-known Core types should seal as monomorphic LIR: {:?}",
             error.diagnostics()
         )
     })

@@ -387,6 +387,9 @@ pub(crate) fn format_term(
         CanonicalSpecializationTermKind::Concrete(value) => match value {
             CanonicalSpecializationValue::SignedInteger { value, .. } => value.to_string(),
             CanonicalSpecializationValue::BuiltinType(type_) => format!("{type_:?}"),
+            CanonicalSpecializationValue::CoreScalarType(crate::GenericLIRCoreScalar::Byte) => {
+                "Core.Byte".to_owned()
+            }
             CanonicalSpecializationValue::TargetCarrierType(carrier) => {
                 carrier.qualified_name().to_owned()
             }

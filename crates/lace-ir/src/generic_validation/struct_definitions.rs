@@ -381,6 +381,8 @@ enum TemplateTypeCarrier {
     Int32,
     /// The selected target's ordinary Lace integer.
     Int,
+    /// An authenticated ordinary Core scalar with no containment edge.
+    CoreScalar,
     /// A target-owned logical leaf with no nominal by-value containment edge.
     TargetOwned,
     /// A nominal sum, whose payload and physical layout remain later decisions.
@@ -460,6 +462,9 @@ fn template_type_carrier(
         GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(
             GenericLIRBuiltinType::Int,
         )) => TemplateTypeCarrier::Int,
+        GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::CoreScalarType(
+            crate::GenericLIRCoreScalar::Byte,
+        )) => TemplateTypeCarrier::CoreScalar,
         GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::NominalStructType(
             structure,
         )) => TemplateTypeCarrier::DirectStruct(*structure),
@@ -602,6 +607,7 @@ pub(super) fn assert_aggregate_data_type_is_well_formed(
         | TemplateTypeCarrier::Bool
         | TemplateTypeCarrier::Int
         | TemplateTypeCarrier::Int32
+        | TemplateTypeCarrier::CoreScalar
         | TemplateTypeCarrier::TargetOwned => {}
     }
 }
@@ -808,6 +814,7 @@ fn assert_acyclic_type(
         | TemplateTypeCarrier::Bool
         | TemplateTypeCarrier::Int32
         | TemplateTypeCarrier::Int
+        | TemplateTypeCarrier::CoreScalar
         | TemplateTypeCarrier::DirectEnum(_)
         | TemplateTypeCarrier::TargetOwned
         | TemplateTypeCarrier::Binder

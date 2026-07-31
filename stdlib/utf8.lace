@@ -1,0 +1,6 @@
+// UTF8 currently publishes only the definitionally transparent CodeUnit
+// spelling. It is an ordinary namespace alias to Core.Byte, not a distinct
+// scalar and not an encoding, decoding, text, or collection facility.
+import Core
+
+alias CodeUnit = Core.Byte

@@ -3,8 +3,8 @@
 //! `Core` is compiler-distributed source, but it enters semantic checking
 //! through the same logical-module and checked-import machinery as every other
 //! module. Automatic policy makes the namespace visible and deliberately
-//! projects only the authenticated structural `Core.Array` family as a bare
-//! binding. Qualified `Core.Result` uses therefore retain the environment
+//! projects the authenticated `Core.Array` and `Core.Byte` types as bare
+//! bindings. Qualified `Core.Result` uses therefore retain the environment
 //! module's exact enum, case, and payload identities, while bare `Result`
 //! remains absent from the primary lexical scope.
 
@@ -154,7 +154,7 @@ fn unqualified_result_is_rejected_even_though_core_is_automatic() {
 }
 
 #[test]
-fn automatic_core_projects_only_the_exact_array_family_as_a_bare_binding() {
+fn automatic_core_projects_the_exact_array_family_without_an_alias() {
     let checked = check_with_automatic_core(
         "func bare(value: Array<3, Int32>) -> Core.Array<3, Int32> { return value }\n\
          func qualified(value: Core.Array<3, Int32>) -> Array<3, Int32> { return value }\n",

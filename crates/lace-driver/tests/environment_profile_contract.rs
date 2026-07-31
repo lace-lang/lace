@@ -68,6 +68,11 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
                     "Core",
                 ),
                 (
+                    EnvironmentModuleRole::UTF8,
+                    EnvironmentModuleKind::Core,
+                    "UTF8",
+                ),
+                (
                     EnvironmentModuleRole::C,
                     EnvironmentModuleKind::Foreign,
                     "C",
@@ -81,7 +86,7 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
         );
         assert_eq!(
             resolved.automatically_imported_module_roles(),
-            &[EnvironmentModuleRole::Core]
+            &[EnvironmentModuleRole::Core, EnvironmentModuleRole::UTF8]
         );
         assert!(resolved.required_runtime_contracts().is_empty());
         assert!(resolved.runtime_provider_selections().is_empty());
@@ -91,9 +96,10 @@ fn profiles_resolve_independent_environment_axes_for_the_host_target() {
 
     assert_eq!(
         minimal.available_module_roles(),
-        &[EnvironmentModuleRole::Core],
+        &[EnvironmentModuleRole::Core, EnvironmentModuleRole::UTF8],
     );
-    let mut expected_hosted_modules = vec![EnvironmentModuleRole::Core];
+    let mut expected_hosted_modules =
+        vec![EnvironmentModuleRole::Core, EnvironmentModuleRole::UTF8];
     if target_description.c_abi().is_some() {
         expected_hosted_modules.push(EnvironmentModuleRole::C);
     }

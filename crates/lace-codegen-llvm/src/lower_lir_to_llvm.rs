@@ -63,6 +63,11 @@
 //! this generated module. That backend representation is not a promise about a
 //! stable Lace ABI, C `_Bool`, argument extension attributes, or storage layout.
 //!
+//! Authenticated `Core.Byte` retains its distinct ordinary Lace identity while
+//! mapping privately to LLVM `i8` for constants, signatures, calls, results,
+//! phis, and aggregate members. That uniform transport choice supplies neither
+//! C identity nor a stable foreign ABI contract.
+//!
 //! Ordinary Lace `Int` retains its own monomorphic identity and maps through
 //! the selected target's [`lace_target::LaceDataLayout`]. Equal physical facts
 //! never grant it the identity or invocation contract of a C/POSIX ABI integer.
@@ -798,6 +803,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         match type_ {
             MonomorphicLIRType::Unit => None,
             MonomorphicLIRType::Bool => Some(self.context.bool_type().into()),
+            MonomorphicLIRType::Byte => Some(self.context.i8_type().into()),
             MonomorphicLIRType::Int => Some(self.backend_target.lace_int_type().into()),
             MonomorphicLIRType::Int32 => Some(self.context.i32_type().into()),
             MonomorphicLIRType::TargetInteger(type_) => {
@@ -920,6 +926,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             }
             MonomorphicLIRInstructionKind::IntegerConstant(value) => {
                 let constant = match instruction.result_type() {
+                    MonomorphicLIRType::Byte => {
+                        self.context.i8_type().const_int(*value as u64, false)
+                    }
                     MonomorphicLIRType::Int => self.backend_target.lace_int_constant(*value),
                     MonomorphicLIRType::Int32 => {
                         // Inkwell accepts raw bits plus a signed interpretation
@@ -1066,6 +1075,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 (MonomorphicLIRType::Unit, LoweredRuntimeValue::ErasedUnit) => {}
                 (
                     MonomorphicLIRType::Bool
+                    | MonomorphicLIRType::Byte
                     | MonomorphicLIRType::Int
                     | MonomorphicLIRType::Int32
                     | MonomorphicLIRType::TargetInteger(_)
@@ -1132,6 +1142,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 (MonomorphicLIRType::Unit, LoweredRuntimeValue::ErasedUnit) => {}
                 (
                     MonomorphicLIRType::Bool
+                    | MonomorphicLIRType::Byte
                     | MonomorphicLIRType::Int
                     | MonomorphicLIRType::Int32
                     | MonomorphicLIRType::TargetInteger(_)
@@ -1699,6 +1710,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             ) => materialized_base,
             (
                 MonomorphicLIRType::Bool
+                | MonomorphicLIRType::Byte
                 | MonomorphicLIRType::Int
                 | MonomorphicLIRType::Int32
                 | MonomorphicLIRType::TargetInteger(_)
@@ -1760,6 +1772,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 (MonomorphicLIRType::Unit, LoweredRuntimeValue::ErasedUnit) => {}
                 (
                     MonomorphicLIRType::Bool
+                    | MonomorphicLIRType::Byte
                     | MonomorphicLIRType::Int
                     | MonomorphicLIRType::Int32
                     | MonomorphicLIRType::TargetInteger(_)
@@ -1845,6 +1858,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     (MonomorphicLIRType::Unit, LoweredRuntimeValue::ErasedUnit) => {}
                     (
                         MonomorphicLIRType::Bool
+                        | MonomorphicLIRType::Byte
                         | MonomorphicLIRType::Int
                         | MonomorphicLIRType::Int32
                         | MonomorphicLIRType::TargetInteger(_)
@@ -1964,6 +1978,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             ) => materialized_base,
             (
                 MonomorphicLIRType::Bool
+                | MonomorphicLIRType::Byte
                 | MonomorphicLIRType::Int
                 | MonomorphicLIRType::Int32
                 | MonomorphicLIRType::TargetInteger(_)
@@ -2025,6 +2040,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         let result_name = match instruction.result_type() {
             MonomorphicLIRType::Unit => String::new(),
             MonomorphicLIRType::Bool
+            | MonomorphicLIRType::Byte
             | MonomorphicLIRType::Int
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::TargetInteger(_)
@@ -2050,6 +2066,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 LoweredRuntimeValue::ErasedUnit
             }
             MonomorphicLIRType::Bool
+            | MonomorphicLIRType::Byte
             | MonomorphicLIRType::Int
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::TargetInteger(_)
@@ -2562,6 +2579,11 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     }
                     (
                         MonomorphicLIRType::Bool,
+                        LoweredRuntimeValue::Materialized(_),
+                        LoweredRuntimeValue::Materialized(incoming),
+                    )
+                    | (
+                        MonomorphicLIRType::Byte,
                         LoweredRuntimeValue::Materialized(_),
                         LoweredRuntimeValue::Materialized(incoming),
                     )

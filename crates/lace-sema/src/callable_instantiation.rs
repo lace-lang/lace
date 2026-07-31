@@ -1143,6 +1143,7 @@ fn first_rigid_parameter_in_type(
             .find_map(|argument| first_rigid_parameter_in_type(context, argument, visited)),
         TypeData::Error
         | TypeData::Builtin(_)
+        | TypeData::CoreByte
         | TypeData::Universe(_)
         | TypeData::Function(_)
         | TypeData::Tuple(_)

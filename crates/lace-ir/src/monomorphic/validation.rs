@@ -505,6 +505,7 @@ impl MonomorphicLIRProgram {
                     .expect("a foreign target pointer has selected C ABI facts"),
             )),
             MonomorphicLIRType::Bool
+            | MonomorphicLIRType::Byte
             | MonomorphicLIRType::Int
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::Tuple(_)
@@ -534,6 +535,7 @@ impl MonomorphicLIRProgram {
             | MonomorphicLIRType::TargetPointer(_)
             | MonomorphicLIRType::Int
             | MonomorphicLIRType::Bool
+            | MonomorphicLIRType::Byte
             | MonomorphicLIRType::Unit
             | MonomorphicLIRType::Int32 => {}
             MonomorphicLIRType::Struct(structure) => {
@@ -572,6 +574,7 @@ impl MonomorphicLIRProgram {
                     .expect("a sealed Lace Int has selected-target data layout");
             }
             MonomorphicLIRType::Bool
+            | MonomorphicLIRType::Byte
             | MonomorphicLIRType::Unit
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::Struct(_)
@@ -762,6 +765,7 @@ fn visit_contained_type(
             }
         }
         MonomorphicLIRType::Bool
+        | MonomorphicLIRType::Byte
         | MonomorphicLIRType::Unit
         | MonomorphicLIRType::Int
         | MonomorphicLIRType::Int32
@@ -1232,6 +1236,10 @@ impl<'program> FunctionValidator<'program> {
             ),
             MonomorphicLIRInstructionKind::IntegerConstant(value) => {
                 match instruction.result_type {
+                    MonomorphicLIRType::Byte => assert!(
+                        (0..=255).contains(value),
+                        "a sealed Core.Byte constant fits the exact unsigned octet range"
+                    ),
                     MonomorphicLIRType::Int => assert!(
                         self.program
                             .target_description()
@@ -1986,6 +1994,8 @@ fn visit_branch_destinations(
 
 #[cfg(test)]
 mod array_contract;
+#[cfg(test)]
+mod byte_contract;
 #[cfg(test)]
 mod cfg_contract;
 #[cfg(test)]

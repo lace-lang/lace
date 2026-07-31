@@ -31,11 +31,12 @@
 //! the direct or applied enum type needed to interpret those source identities.
 //! Switch edges distinguish existing SSA values from payload values produced by
 //! selecting one exact case. The specialization planner owns later closed-shape
-//! and physical-readiness judgments. Target carriers and pointers
-//! likewise enter generic LIR losslessly so planning can close them without
-//! consulting semantic arenas. Admitted structs then enter a two-phase
-//! translation: every nominal identity is reserved before any checked field
-//! type is lowered, and complete definitions are populated afterward.
+//! and physical-readiness judgments. The authenticated `Core.Byte` scalar
+//! crosses as a closed target-independent logical term, while target carriers
+//! and pointers likewise enter generic LIR losslessly so planning can close
+//! them without consulting semantic arenas. Admitted structs then enter a
+//! two-phase translation: every nominal identity is reserved before any checked
+//! field type is lowered, and complete definitions are populated afterward.
 //!
 //! Once preflight succeeds, [`Lowerer::lower`] makes inventory and graph
 //! dependencies explicit as an atomic sequence:
@@ -965,16 +966,16 @@ impl<'program> Lowerer<'program> {
 
     /// Recognizes checked declarations whose meaning enters LIR without a body.
     ///
-    /// Semantic lookup gives core and kernel structural families, target
-    /// carriers, target pointer constructors, and target operations ordinary
-    /// HIR declaration wrappers. None is an executable Lace declaration that
-    /// should become a generic template. Structural applications instead lower
-    /// to compact compile-time terms; target carriers and pointer applications
-    /// enter the authenticated target-type inventory; and target operations
-    /// enter the inert external-callable inventory when reachable. Skipping
-    /// their HIR wrappers prevents those representations from also acquiring
-    /// unusable generic declarations with bodies that cannot cross this
-    /// boundary.
+    /// Semantic lookup gives Core scalars, core and kernel structural families,
+    /// target carriers, target pointer constructors, and target operations
+    /// ordinary HIR declaration wrappers. None is an executable Lace
+    /// declaration that should become a generic template. Core scalars and
+    /// structural applications instead lower to compact compile-time terms;
+    /// target carriers and pointer applications enter the authenticated
+    /// target-type inventory; and target operations enter the inert
+    /// external-callable inventory when reachable. Skipping their HIR wrappers
+    /// prevents those representations from also acquiring unusable generic
+    /// declarations with bodies that cannot cross this boundary.
     fn hir_is_checked_metadata_only(&self, declaration: &HIRDeclaration) -> bool {
         match declaration {
             HIRDeclaration::Generic(generic) => {
@@ -982,7 +983,8 @@ impl<'program> Lowerer<'program> {
             }
             HIRDeclaration::Function(function) => matches!(
                 self.content(function.declaration().content()).kind(),
-                DeclContentKind::CoreStructuralType(_)
+                DeclContentKind::CoreScalarType(_)
+                    | DeclContentKind::CoreStructuralType(_)
                     | DeclContentKind::KernelStructuralType(_)
                     | DeclContentKind::TargetCarrier(_)
                     | DeclContentKind::TargetPointerConstructor(_)
@@ -1032,6 +1034,10 @@ impl<'program> Lowerer<'program> {
             DeclContentKind::CoreStructuralType(structural) => panic!(
                 "Core structural type family {:?} entered executable generic-LIR reachability",
                 structural.structural_type(),
+            ),
+            DeclContentKind::CoreScalarType(scalar) => panic!(
+                "Core scalar type {:?} entered executable generic-LIR reachability",
+                scalar.scalar_type(),
             ),
             DeclContentKind::KernelStructuralType(structural) => panic!(
                 "kernel structural type family {:?} entered executable generic-LIR reachability",
@@ -1543,6 +1549,9 @@ impl<'program> Lowerer<'program> {
                 ),
                 DeclContentKind::CoreStructuralType(_) => {
                     unreachable!("Core structural type declarations are checked-HIR metadata only")
+                }
+                DeclContentKind::CoreScalarType(_) => {
+                    unreachable!("Core scalar type declarations are checked-HIR metadata only")
                 }
                 DeclContentKind::ForeignFunction(foreign) => {
                     GenericLIRDeclarationKind::ForeignFunction(
@@ -2306,6 +2315,17 @@ impl<'program> Lowerer<'program> {
                 self.intern_term(
                     descriptor,
                     GenericLIRCompileTimeTermKind::ArrayType { count, element },
+                )
+            }
+            TypeData::CoreByte => {
+                let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
+                    self.builtin_term(GenericLIRBuiltinType::Type),
+                ));
+                self.intern_term(
+                    descriptor,
+                    GenericLIRCompileTimeTermKind::Concrete(
+                        GenericLIRConcreteValue::CoreScalarType(GenericLIRCoreScalar::Byte),
+                    ),
                 )
             }
             TypeData::TargetPointer(pointer) => {

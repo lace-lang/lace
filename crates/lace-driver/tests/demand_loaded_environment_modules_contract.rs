@@ -40,7 +40,10 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         MAIN,
         EnvironmentProfile::HostedNativeTest,
     );
-    assert_activated_roles(&pure, &[EnvironmentModuleRole::Core]);
+    assert_activated_roles(
+        &pure,
+        &[EnvironmentModuleRole::Core, EnvironmentModuleRole::UTF8],
+    );
     let pure_program = &pure.checked_programs()[0];
     assert!(pure_program
         .environment_module(EnvironmentModuleRole::C)
@@ -55,7 +58,14 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         &format!("import C\n{MAIN}"),
         EnvironmentProfile::HostedNativeTest,
     );
-    assert_activated_roles(&c, &[EnvironmentModuleRole::Core, EnvironmentModuleRole::C]);
+    assert_activated_roles(
+        &c,
+        &[
+            EnvironmentModuleRole::Core,
+            EnvironmentModuleRole::UTF8,
+            EnvironmentModuleRole::C,
+        ],
+    );
     let c_program = &c.checked_programs()[0];
     assert_eq!(c_program.target_facilities().carriers().count(), 3);
     assert!(c_program
@@ -71,7 +81,11 @@ fn hosted_activation_follows_only_explicit_first_demand() {
     );
     assert_activated_roles(
         &posix,
-        &[EnvironmentModuleRole::Core, EnvironmentModuleRole::POSIX],
+        &[
+            EnvironmentModuleRole::Core,
+            EnvironmentModuleRole::UTF8,
+            EnvironmentModuleRole::POSIX,
+        ],
     );
     let posix_program = &posix.checked_programs()[0];
     assert_eq!(posix_program.target_facilities().carriers().count(), 1);
@@ -90,31 +104,32 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         &both,
         &[
             EnvironmentModuleRole::Core,
+            EnvironmentModuleRole::UTF8,
             EnvironmentModuleRole::C,
             EnvironmentModuleRole::POSIX,
         ],
     );
 
     let components = both.embedded_environment_modules();
-    assert_eq!(components[1].name().as_str(), "C");
-    assert_eq!(components[2].name().as_str(), "POSIX");
+    assert_eq!(components[2].name().as_str(), "C");
+    assert_eq!(components[3].name().as_str(), "POSIX");
     assert_eq!(
         both.source_manager()
-            .source(components[1].source_id())
+            .source(components[2].source_id())
             .expect("C source should be retained")
             .name(),
         "<lace-c>",
     );
     assert_eq!(
         both.source_manager()
-            .source(components[2].source_id())
+            .source(components[3].source_id())
             .expect("POSIX source should be retained")
             .name(),
         "<lace-posix>",
     );
-    assert_ne!(components[1].source_id(), components[2].source_id());
-    assert_eq!(components[1].module().declarations().len(), 5);
-    assert_eq!(components[2].module().declarations().len(), 1);
+    assert_ne!(components[2].source_id(), components[3].source_id());
+    assert_eq!(components[2].module().declarations().len(), 5);
+    assert_eq!(components[3].module().declarations().len(), 1);
 
     let program = &both.checked_programs()[0];
     let c_module = program
@@ -205,7 +220,11 @@ fn duplicate_imports_load_one_component_and_retain_each_written_origin() {
 
     assert_activated_roles(
         &compiled,
-        &[EnvironmentModuleRole::Core, EnvironmentModuleRole::C],
+        &[
+            EnvironmentModuleRole::Core,
+            EnvironmentModuleRole::UTF8,
+            EnvironmentModuleRole::C,
+        ],
     );
     let program = &compiled.checked_programs()[0];
     let c = program
@@ -320,6 +339,7 @@ fn unused_target_metadata_leaves_llvm_and_native_dependencies_unchanged() {
         &hosted_imported,
         &[
             EnvironmentModuleRole::Core,
+            EnvironmentModuleRole::UTF8,
             EnvironmentModuleRole::C,
             EnvironmentModuleRole::POSIX,
         ],
@@ -400,7 +420,10 @@ fn empty_user_source_remains_primary_and_does_not_activate_optional_modules() {
         EnvironmentProfile::HostedNativeTest,
     );
 
-    assert_activated_roles(&compiled, &[EnvironmentModuleRole::Core]);
+    assert_activated_roles(
+        &compiled,
+        &[EnvironmentModuleRole::Core, EnvironmentModuleRole::UTF8],
+    );
     let program = &compiled.checked_programs()[0];
     assert_eq!(
         program.primary_module().provenance(),
