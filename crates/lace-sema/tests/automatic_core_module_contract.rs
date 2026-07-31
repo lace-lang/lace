@@ -77,12 +77,20 @@ fn automatic_core_exposes_qualified_result_without_flattening_its_vocabulary() {
     );
 
     let core_hir = core.hir().expect("ordinary Core source should retain HIR");
-    let [result] = core_hir.nominal_enums() else {
-        panic!("Core should publish exactly its Result enum");
-    };
+    let result = core_hir
+        .nominal_enums()
+        .iter()
+        .copied()
+        .find(|enumeration| {
+            checked
+                .enums()
+                .definition(*enumeration)
+                .is_ok_and(|definition| definition.name() == "Result")
+        })
+        .expect("Core should publish its Result enum");
     let result_definition = checked
         .enums()
-        .definition(*result)
+        .definition(result)
         .expect("the Core-owned enum identity should resolve");
     let [success_case, failure_case] = result_definition.cases() else {
         panic!("Result should retain Success and Failure in source order");
@@ -92,8 +100,8 @@ fn automatic_core_exposes_qualified_result_without_flattening_its_vocabulary() {
     let failure = returned_construction(function_named(&checked, "failure"));
     assert_eq!(success.case(), success_case.id());
     assert_eq!(failure.case(), failure_case.id());
-    assert_eq!(success.case().owner(), *result);
-    assert_eq!(failure.case().owner(), *result);
+    assert_eq!(success.case().owner(), result);
+    assert_eq!(failure.case().owner(), result);
     assert_eq!(
         checked.types().display(success.checked_type()).to_string(),
         "Core.Result<Int32, Bool>",
@@ -610,10 +618,16 @@ fn core_result(program: &CheckedProgram) -> lace_sema::EnumID {
         .environment_module(EnvironmentModuleRole::Core)
         .and_then(|module| module.hir())
         .expect("Core should retain ordinary HIR");
-    let [result] = core.nominal_enums() else {
-        panic!("Core should publish exactly Result");
-    };
-    *result
+    core.nominal_enums()
+        .iter()
+        .copied()
+        .find(|enumeration| {
+            program
+                .enums()
+                .definition(*enumeration)
+                .is_ok_and(|definition| definition.name() == "Result")
+        })
+        .expect("Core should publish Result")
 }
 
 fn function_named<'program>(

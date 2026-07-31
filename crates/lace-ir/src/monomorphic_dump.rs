@@ -13,7 +13,8 @@ use std::fmt::Write;
 use crate::{
     MonomorphicLIRBlockID, MonomorphicLIRBranchDestination, MonomorphicLIRCallable,
     MonomorphicLIRFunctionOrigin, MonomorphicLIRIncomingOperand, MonomorphicLIRInstructionKind,
-    MonomorphicLIRProgram, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
+    MonomorphicLIRProgram, MonomorphicLIRScalarBoundaryOutcomeEvidence,
+    MonomorphicLIRScalarBoundaryRangeEvidence, MonomorphicLIRTerminatorKind, MonomorphicLIRType,
 };
 
 /// Renders only facts owned by a sealed monomorphic program.
@@ -65,7 +66,7 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
         )
         .expect("writing to a string cannot fail");
     }
-    for operation in program.target_operations() {
+    for operation in program.compiler_operations() {
         let parameters = operation
             .parameters()
             .iter()
@@ -77,9 +78,11 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let scalar_evidence =
+            format_scalar_evidence(operation.scalar_range(), operation.scalar_outcome());
         writeln!(
             output,
-            "{}target {}@target<{}>({parameters}) -> {}",
+            "{}compiler_operation {}@compiler_operation<{}>({parameters}) -> {}{scalar_evidence}",
             if operation.effects().requires_unsafe_authorization() {
                 "unsafe "
             } else {
@@ -689,18 +692,51 @@ fn format_callable(program: &MonomorphicLIRProgram, callable: MonomorphicLIRCall
                 foreign.id().index()
             )
         }
-        MonomorphicLIRCallable::TargetOperation(operation) => {
+        MonomorphicLIRCallable::CompilerOperation(operation) => {
             let operation = program
-                .target_operation(operation)
-                .expect("a rendered target callable belongs to its monomorphic program");
+                .compiler_operation(operation)
+                .expect("a rendered compiler callable belongs to its monomorphic program");
             format!(
-                "target {}@target<{}>",
+                "compiler_operation {}@compiler_operation<{}>",
                 operation.kind().qualified_name(),
                 operation.id().index()
             )
         }
         MonomorphicLIRCallable::KernelIntrinsic(intrinsic) => {
             format!("kernel::{}", intrinsic.stable_code())
+        }
+    }
+}
+
+/// Renders the selected-target range proof and nominal result constructors.
+fn format_scalar_evidence(
+    range: Option<MonomorphicLIRScalarBoundaryRangeEvidence>,
+    outcome: Option<MonomorphicLIRScalarBoundaryOutcomeEvidence>,
+) -> String {
+    match (range, outcome) {
+        (None, None) => String::new(),
+        (Some(range), None) => format!(
+            " [range: {:?} -> {:?}, outcome: total]",
+            range.source(),
+            range.destination(),
+        ),
+        (Some(range), Some(outcome)) => format!(
+            " [range: {:?} -> {:?}, outcome: checked(Result enum<{}> \
+             Success case<{}>.payload<{}> Failure case<{}>.payload<{}>; \
+             IntegerConversionError enum<{}> BelowMinimum case<{}> AboveMaximum case<{}>)]",
+            range.source(),
+            range.destination(),
+            outcome.result_enum().index(),
+            outcome.success_case().ordinal(),
+            outcome.success_payload().ordinal(),
+            outcome.failure_case().ordinal(),
+            outcome.failure_payload().ordinal(),
+            outcome.integer_conversion_error_enum().index(),
+            outcome.below_minimum_case().ordinal(),
+            outcome.above_maximum_case().ordinal(),
+        ),
+        (None, Some(_)) => {
+            unreachable!("checked scalar outcome evidence always accompanies range evidence")
         }
     }
 }

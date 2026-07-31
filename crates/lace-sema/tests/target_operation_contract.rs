@@ -18,7 +18,7 @@ use kernel_environment::parse_standard_kernel;
 use lace_frontend_test_support::parse_plain_module;
 use lace_sema::{
     check_module, check_semantic_program, dump_hir_module, CallableEffects, CallableSignature,
-    CheckedProgram, DeclContentKind, DeclOrigin, EnvironmentModuleRole,
+    CheckedProgram, CompilerOperation, DeclContentKind, DeclOrigin, EnvironmentModuleRole,
     EnvironmentModuleSyntaxInput, HIRCallAuthorization, HIRCallExpression, HIRCallSite,
     HIRDeclaration, HIRExpression, HIRFunction, HIRStatement, IndexedSyntaxKind, KernelSyntaxInput,
     KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput,
@@ -55,7 +55,10 @@ fn complete_c_component_publishes_exact_c_equal_identity_signature_and_hir() {
     let c_int = carrier_type(&checked, TargetCarrier::CInt);
 
     assert_eq!(TargetOperation::ALL, [TargetOperation::CEqual]);
-    assert_eq!(operation_id.operation(), TargetOperation::CEqual);
+    assert_eq!(
+        operation_id.operation(),
+        CompilerOperation::Target(TargetOperation::CEqual)
+    );
     assert_eq!(operation_id.declaration(), operation.declaration());
     assert_eq!(operation_id.qualified_name(), "C.equal");
     assert_eq!(TargetOperation::CEqual.role_name(), "c_equal");
@@ -77,7 +80,7 @@ fn complete_c_component_publishes_exact_c_equal_identity_signature_and_hir() {
         .declarations()
         .content(operation.declaration().content())
         .expect("the operation declaration should resolve");
-    let DeclContentKind::TargetOperation(declaration) = content.kind() else {
+    let DeclContentKind::CompilerOperation(declaration) = content.kind() else {
         panic!("C.equal must not impersonate a function, intrinsic, or foreign declaration");
     };
     assert_eq!(declaration.operation(), operation_id);
@@ -101,13 +104,13 @@ fn complete_c_component_publishes_exact_c_equal_identity_signature_and_hir() {
             .syntax(syntax)
             .expect("the target-operation syntax identity should resolve")
             .kind(),
-        IndexedSyntaxKind::TargetOperationDeclaration,
+        IndexedSyntaxKind::CompilerOperationDeclaration,
     );
 
     let c_hir = c_module
         .hir()
         .expect("the authenticated C module should retain HIR presentation");
-    let [hir_operation] = c_hir.target_operations() else {
+    let [hir_operation] = c_hir.compiler_operations() else {
         panic!("C HIR should contain one kind-local target operation");
     };
     assert_eq!(hir_operation.operation(), operation_id);
@@ -137,7 +140,7 @@ fn complete_c_component_publishes_exact_c_equal_identity_signature_and_hir() {
     assert_eq!(operation.signature().effects(), CallableEffects::SAFE);
     let hir_dump = dump_hir_module(&checked, c_hir);
     assert!(
-        hir_dump.contains("target operation C.equal(left: C.Int, right: C.Int) -> Bool"),
+        hir_dump.contains("compiler operation C.equal(left: C.Int, right: C.Int) -> Bool"),
         "the public HIR dump should expose target-operation identity and signature:\n{hir_dump}",
     );
 }
@@ -173,7 +176,7 @@ fn aliases_and_internal_parameter_names_do_not_change_the_authenticated_contract
 }
 
 #[test]
-fn target_operations_share_ordinary_overload_selection_without_magic_preference() {
+fn compiler_operations_share_ordinary_overload_selection_without_magic_preference() {
     let c_source = format!(
         "{C_TYPES}{C_EQUAL}\
          func equal(value: Bool) -> Bool {{ return value }}\n"

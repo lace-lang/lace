@@ -1,0 +1,136 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// These operations are compiler-provided scalar boundaries, not foreign
+// symbols. Native execution covers both error directions, exact extrema,
+// successful round trips, and equal-width logically distinct carriers without
+// a C or POSIX sidecar dependency.
+
+import C
+import POSIX
+
+func equal_i32(left: Int32, right: Int32) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func equal_int(left: Int, right: Int) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func error_code(error: Core.IntegerConversionError) -> Int32
+{
+    return match error
+    {
+    case .BelowMinimum: -1
+    case .AboveMaximum: -2
+    }
+}
+
+func byte_code(value: Int32) -> Int32
+{
+    return match Core.byte(value)
+    {
+    case .Success(let byte): Core.int32(byte)
+    case .Failure(let error): error_code(error)
+    }
+}
+
+func c_int_code(value: Int) -> Int32
+{
+    return match C.int(value)
+    {
+    case .Success(_): 0
+    case .Failure(let error): error_code(error)
+    }
+}
+
+func lace_result_equals(
+    result: Core.Result<Int, Core.IntegerConversionError>,
+    expected: Int
+) -> Bool
+{
+    return match result
+    {
+    case .Success(let value): equal_int(value, expected)
+    case .Failure(_): false
+    }
+}
+
+func c_int_round_trips(value: Int) -> Bool
+{
+    return match C.int(value)
+    {
+    case .Success(let converted): lace_result_equals(C.lace_int(converted), value)
+    case .Failure(_): false
+    }
+}
+
+func c_size_code(value: Int) -> Int32
+{
+    return match C.size(value)
+    {
+    case .Success(_): 0
+    case .Failure(let error): error_code(error)
+    }
+}
+
+func c_size_round_trips(value: Int) -> Bool
+{
+    return match C.size(value)
+    {
+    case .Success(let converted): lace_result_equals(C.lace_int(converted), value)
+    case .Failure(_): false
+    }
+}
+
+func c_size_to_lace_code(value: C.Size) -> Int32
+{
+    return match C.lace_int(value)
+    {
+    case .Success(_): 0
+    case .Failure(let error): error_code(error)
+    }
+}
+
+func posix_ssize_round_trips(value: Int) -> Bool
+{
+    return match POSIX.ssize(value)
+    {
+    case .Success(let converted): lace_result_equals(POSIX.lace_int(converted), value)
+    case .Failure(_): false
+    }
+}
+
+func main() -> Int32
+{
+    if equal_i32(byte_code(-1), -1) {} else { return 1 }
+    if equal_i32(byte_code(0), 0) {} else { return 2 }
+    if equal_i32(byte_code(255), 255) {} else { return 3 }
+    if equal_i32(byte_code(256), -2) {} else { return 4 }
+
+    if equal_i32(c_int_code(-2147483649), -1) {} else { return 5 }
+    if c_int_round_trips(-2147483648) {} else { return 6 }
+    if c_int_round_trips(2147483647) {} else { return 7 }
+    if equal_i32(c_int_code(2147483648), -2) {} else { return 8 }
+
+    if equal_i32(c_size_code(-1), -1) {} else { return 9 }
+    if c_size_round_trips(0) {} else { return 10 }
+    if c_size_round_trips(9223372036854775807) {} else { return 11 }
+    if equal_i32(c_size_to_lace_code(9223372036854775808), -2) {} else { return 12 }
+    if equal_i32(c_size_to_lace_code(18446744073709551615), -2) {} else { return 13 }
+
+    // POSIX.SSize and Lace Int are both signed 64-bit values on the hosted
+    // target. Their conversions still return Result and preserve distinct
+    // operation/type identity even though no physical cast is needed.
+    if posix_ssize_round_trips(-9223372036854775808) {} else { return 14 }
+    if posix_ssize_round_trips(9223372036854775807) {} else { return 15 }
+
+    return 0
+}

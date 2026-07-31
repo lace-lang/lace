@@ -1,7 +1,7 @@
-//! Inline LLVM expansion of authenticated target-operation identities.
+//! Inline LLVM expansion of authenticated target-family operation identities.
 //!
 //! The enclosing module resolves a program-owned operation ID to its sealed
-//! [`MonomorphicLIRTargetOperationKind`] before entering this module. Expansion
+//! [`MonomorphicLIRCompilerOperationKind`] before entering this module. Expansion
 //! therefore never consults a source name, linkage symbol, or declaration text.
 //! Target operations are compiler/target contracts rather than foreign calls:
 //! they create no LLVM declaration and add no native dependency.
@@ -12,8 +12,9 @@ use inkwell::builder::Builder;
 use inkwell::values::BasicValue;
 use inkwell::IntPredicate;
 use lace_ir::{
-    MonomorphicLIRInstruction, MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetOperationKind,
-    MonomorphicLIRType, MonomorphicLIRValueID,
+    MonomorphicLIRCompilerOperationKind, MonomorphicLIRInstruction,
+    MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetOperationKind, MonomorphicLIRType,
+    MonomorphicLIRValueID,
 };
 
 use super::{expect_llvm_builder_result, LLVMBackendTarget, LoweredRuntimeValue};
@@ -23,18 +24,23 @@ pub(super) fn lower_target_operation_call<'ctx>(
     builder: &Builder<'ctx>,
     backend_target: &LLVMBackendTarget<'ctx>,
     instruction: &MonomorphicLIRInstruction,
-    kind: MonomorphicLIRTargetOperationKind,
+    kind: MonomorphicLIRCompilerOperationKind,
     arguments: &[MonomorphicLIRValueID],
     values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
 ) -> LoweredRuntimeValue<'ctx> {
     match kind {
-        MonomorphicLIRTargetOperationKind::CEqual => lower_c_equal(
-            builder,
-            backend_target,
-            instruction,
-            arguments,
-            values_by_id,
-        ),
+        MonomorphicLIRCompilerOperationKind::Target(MonomorphicLIRTargetOperationKind::CEqual) => {
+            lower_c_equal(
+                builder,
+                backend_target,
+                instruction,
+                arguments,
+                values_by_id,
+            )
+        }
+        MonomorphicLIRCompilerOperationKind::ScalarBoundary(_) => {
+            unreachable!("scalar boundaries lower through the aggregate-aware module context")
+        }
     }
 }
 

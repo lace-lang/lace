@@ -1525,7 +1525,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Function(_)
             | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
-            | DeclContentKind::TargetOperation(_) => {
+            | DeclContentKind::CompilerOperation(_) => {
                 let signature = self.query_callable_signature(Some(inference_root), declaration);
                 if signature.contains_error() {
                     CandidateShape::Poisoned { declaration }

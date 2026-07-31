@@ -19,8 +19,8 @@ use lace_ir::{
     dump_monomorphic_lir, dump_type_specialized_lir, lower_checked_program, monomorphize_lir,
     plan_monomorphic_specializations, GenericLIRProgram, LIRCallAuthorization, LIRForeignABIResult,
     LIRForeignABIValueType, MonomorphicLIRCPointerBaseType, MonomorphicLIRCallable,
-    MonomorphicLIRExternalCallable, MonomorphicLIRInstructionKind, MonomorphicLIRProgram,
-    MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetOperationKind,
+    MonomorphicLIRCompilerOperationKind, MonomorphicLIRExternalCallable,
+    MonomorphicLIRInstructionKind, MonomorphicLIRProgram, MonomorphicLIRTargetIntegerType,
     MonomorphicLIRTargetPointerType, MonomorphicLIRType, PlannedExternalCallable,
 };
 use lace_target::{resolve_target, ForeignCallingConvention, Target};
@@ -249,7 +249,7 @@ fn mixed_external_ledger_preserves_global_first_reachability() {
     let generic = lower(MIXED_EXTERNAL_SOURCE);
     let plan = plan_monomorphic_specializations(&generic)
         .expect("the mixed scalar external calls should form a complete plan");
-    let [PlannedExternalCallable::ForeignFunction(foreign), PlannedExternalCallable::TargetOperation(operation)] =
+    let [PlannedExternalCallable::ForeignFunction(foreign), PlannedExternalCallable::CompilerOperation(operation)] =
         plan.external_callables()
     else {
         panic!("the plan should retain foreign then target first-reachability order")
@@ -261,14 +261,14 @@ fn mixed_external_ledger_preserves_global_first_reachability() {
         "observe",
     );
     assert_eq!(
-        plan.target_operation(*operation)
+        plan.compiler_operation(*operation)
             .expect("the ledger's target identity should resolve")
             .source(),
-        generic.target_operation_declarations()[0].id(),
+        generic.compiler_operation_declarations()[0].id(),
     );
 
     let sealed = monomorphize_lir(&generic).expect("the mixed scalar calls should seal");
-    let [MonomorphicLIRExternalCallable::ForeignFunction(foreign), MonomorphicLIRExternalCallable::TargetOperation(operation)] =
+    let [MonomorphicLIRExternalCallable::ForeignFunction(foreign), MonomorphicLIRExternalCallable::CompilerOperation(operation)] =
         sealed.reachable_external_callables()
     else {
         panic!("the sealed program should retain the planner's global external order")
@@ -282,10 +282,12 @@ fn mixed_external_ledger_preserves_global_first_reachability() {
     );
     assert_eq!(
         sealed
-            .target_operation(*operation)
+            .compiler_operation(*operation)
             .expect("the sealed ledger's target identity should resolve")
             .kind(),
-        MonomorphicLIRTargetOperationKind::CEqual,
+        MonomorphicLIRCompilerOperationKind::Target(
+            lace_ir::MonomorphicLIRTargetOperationKind::CEqual,
+        ),
     );
 }
 

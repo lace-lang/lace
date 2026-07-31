@@ -1,6 +1,13 @@
 // Compiler-owned declarations for the explicit-import POSIX platform module.
 //
-// The carrier's identity is authenticated here, while its width, alignment,
-// and signedness remain facts of the resolved target description. No platform
-// operation or native dependency is introduced merely by importing POSIX.
+// The carrier and conversion identities are authenticated here, while integer
+// widths, alignments, and signedness remain facts of the resolved target
+// description. Importing POSIX executes no operation and adds no native
+// dependency.
+import Core
+
 target(posix_ssize) type SSize;
+target(posix_ssize_from_lace_int) func ssize(value: builtin(Int))
+    -> Core.Result<SSize, Core.IntegerConversionError>;
+target(lace_int_from_posix_ssize) func lace_int(value: SSize)
+    -> Core.Result<builtin(Int), Core.IntegerConversionError>;

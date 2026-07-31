@@ -20,9 +20,9 @@ use std::collections::HashSet;
 use lace_ir::{
     dump_lir_program, dump_monomorphic_lir, dump_type_specialized_lir, lower_checked_program,
     monomorphize_lir, plan_monomorphic_specializations, GenericLIRBuiltinType,
-    GenericLIRCallableReference, GenericLIRCompileTimeTermKind, GenericLIRConcreteValue,
-    GenericLIRFunction, GenericLIRInstructionKind, GenericLIRProgram, GenericLIRTargetCarrier,
-    GenericLIRTargetOperationKind, GenericLIRTargetPointerConstructorKind, GenericLIRType,
+    GenericLIRCallableReference, GenericLIRCompileTimeTermKind, GenericLIRCompilerOperationKind,
+    GenericLIRConcreteValue, GenericLIRFunction, GenericLIRInstructionKind, GenericLIRProgram,
+    GenericLIRTargetCarrier, GenericLIRTargetPointerConstructorKind, GenericLIRType,
     LIRCallAuthorization, LIRCallableEffects, MonomorphicLIRCPointerBaseType,
     MonomorphicLIRCallable, MonomorphicLIRInstructionKind, MonomorphicLIRProgram,
     MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetPointerType, MonomorphicLIRType,
@@ -105,10 +105,20 @@ fn admitted_target_metadata_is_phase_owned_and_never_an_executable_root() {
         GenericLIRBuiltinType::Type,
     );
 
-    let [operation] = lowered.target_operation_declarations() else {
-        panic!("the authenticated C component should contribute exactly C.equal");
-    };
-    assert_eq!(operation.kind(), GenericLIRTargetOperationKind::CEqual);
+    let operation = lowered
+        .compiler_operation_declarations()
+        .iter()
+        .find(|operation| {
+            operation.kind()
+                == GenericLIRCompilerOperationKind::Target(
+                    lace_ir::GenericLIRTargetOperationKind::CEqual,
+                )
+        })
+        .expect("the authenticated C component should contribute C.equal");
+    assert_eq!(
+        operation.kind(),
+        GenericLIRCompilerOperationKind::Target(lace_ir::GenericLIRTargetOperationKind::CEqual),
+    );
     assert_eq!(
         operation.environment_module_role(),
         EnvironmentModuleRole::C,
@@ -150,13 +160,13 @@ fn admitted_target_metadata_is_phase_owned_and_never_an_executable_root() {
         .is_none());
     assert_ne!(
         operation.id(),
-        repeated.target_operation_declarations()[0].id()
+        repeated.compiler_operation_declarations()[0].id()
     );
     assert!(lowered
-        .target_operation_declaration(operation.id())
+        .compiler_operation_declaration(operation.id())
         .is_some());
     assert!(repeated
-        .target_operation_declaration(operation.id())
+        .compiler_operation_declaration(operation.id())
         .is_none());
 
     let plan = plan_monomorphic_specializations(&lowered)
@@ -186,7 +196,7 @@ fn target_metadata_and_recursive_pointer_terms_dump_in_stable_logical_order() {
         "POSIX.SSize",
         "target pointer constructors",
         "C.Ptr<T: Type>",
-        "target operations",
+        "compiler operations",
         "C.equal(left: C.Int, right: C.Int) -> Bool",
         "module",
     ];
@@ -481,7 +491,7 @@ fn reachable_raw_and_recursive_pointer_values_publish_distinct_closed_types() {
 // again from the written `equal` spelling.
 //
 #[test]
-fn a_reachable_target_operation_seals_as_an_authenticated_bodyless_callable() {
+fn a_reachable_compiler_operation_seals_as_an_authenticated_bodyless_callable() {
     let source = "import C\n\
          func main() -> Int32 {\n\
              let _ = C.equal(left: 0, right: 0)\n\
@@ -489,15 +499,22 @@ fn a_reachable_target_operation_seals_as_an_authenticated_bodyless_callable() {
          }\n";
     let lowered = lower_checked_program(&check_target_program(source, TargetModules::C))
         .expect("generic LIR should retain an authenticated target-operation call");
-    let [operation] = lowered.target_operation_declarations() else {
-        panic!("the C environment should contribute exactly C.equal");
-    };
+    let operation = lowered
+        .compiler_operation_declarations()
+        .iter()
+        .find(|operation| {
+            operation.kind()
+                == GenericLIRCompilerOperationKind::Target(
+                    lace_ir::GenericLIRTargetOperationKind::CEqual,
+                )
+        })
+        .expect("the C environment should contribute C.equal");
     let main = function_named(&lowered, "main");
     let [left, right, call, _zero] = main.blocks()[0].instructions() else {
         panic!("main should evaluate two operands before the target-operation call");
     };
     let GenericLIRInstructionKind::Call {
-        callable: GenericLIRCallableReference::TargetOperation(callable),
+        callable: GenericLIRCallableReference::CompilerOperation(callable),
         arguments,
         authorization,
     } = call.kind()
@@ -508,18 +525,18 @@ fn a_reachable_target_operation_seals_as_an_authenticated_bodyless_callable() {
     assert_eq!(*callable, operation.id());
     assert_eq!(
         lowered
-            .target_operation_declaration(*callable)
+            .compiler_operation_declaration(*callable)
             .expect("the call identity should resolve in its owning target inventory"),
         operation,
     );
     assert_eq!(arguments, &[left.result(), right.result()]);
     assert_eq!(*authorization, LIRCallAuthorization::Unmarked);
     assert_builtin_type(&lowered, call.result_type(), GenericLIRBuiltinType::Bool);
-    assert!(dump_lir_program(&lowered).contains("call target C.equal(%0, %1) : Bool"));
+    assert!(dump_lir_program(&lowered).contains("call compiler operation C.equal(%0, %1) : Bool"));
 
     let plan = plan_monomorphic_specializations(&lowered)
         .expect("the authenticated scalar target operation should form a complete plan");
-    let [planned_operation] = plan.target_operations() else {
+    let [planned_operation] = plan.compiler_operations() else {
         panic!("the reachable call should publish exactly one target operation")
     };
     assert!(plan.foreign_functions().is_empty());
@@ -531,17 +548,17 @@ fn a_reachable_target_operation_seals_as_an_authenticated_bodyless_callable() {
     };
     assert!(matches!(
         planned_call.target(),
-        PlannedCallable::TargetOperation(target) if target == planned_operation.id()
+        PlannedCallable::CompilerOperation(target) if target == planned_operation.id()
     ));
 
     let specialized = dump_type_specialized_lir(&lowered, &plan);
-    assert!(specialized.contains("target C.equal"));
-    assert!(specialized.contains("call target"));
+    assert!(specialized.contains("compiler_operation C.equal"));
+    assert!(specialized.contains("call compiler_operation"));
     assert!(!specialized.contains("function equal"));
 
     let sealed = monomorphize_lir(&lowered)
         .expect("the authenticated operation should cross monomorphic publication");
-    let [sealed_operation] = sealed.target_operations() else {
+    let [sealed_operation] = sealed.compiler_operations() else {
         panic!("the sealed program should publish exactly one target operation")
     };
     assert!(sealed.foreign_functions().is_empty());
@@ -570,7 +587,7 @@ fn a_reachable_target_operation_seals_as_an_authenticated_bodyless_callable() {
         panic!("sealed main should retain its two operands, call, and return literal")
     };
     let MonomorphicLIRInstructionKind::Call {
-        callable: MonomorphicLIRCallable::TargetOperation(target),
+        callable: MonomorphicLIRCallable::CompilerOperation(target),
         arguments,
         authorization,
     } = call.kind()
@@ -582,7 +599,7 @@ fn a_reachable_target_operation_seals_as_an_authenticated_bodyless_callable() {
     assert_eq!(*authorization, LIRCallAuthorization::Unmarked);
     assert_eq!(call.result_type(), MonomorphicLIRType::Bool);
     let dump = dump_monomorphic_lir(&sealed);
-    assert!(dump.contains("target C.equal"));
+    assert!(dump.contains("compiler_operation C.equal"));
     assert!(!dump.contains("function equal"));
 }
 

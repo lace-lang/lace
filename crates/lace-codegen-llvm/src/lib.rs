@@ -11,7 +11,7 @@
 //! substitutions, evidence, or compile-time materialization. The physically
 //! supported sealed vocabulary—Bool, Int32, erased direct Unit, tuples, closed
 //! nominal structs and enums, target-owned C/POSIX integers and pointers,
-//! authenticated target operations, and scalar foreign functions—has a
+//! authenticated compiler operations, and explicit scalar boundaries—has a
 //! complete lowering here. Enum tag values, case-product storage, padding,
 //! widths, and invalid physical defaults are backend-private choices rather
 //! than source or foreign-ABI promises.
@@ -57,6 +57,11 @@ pub fn generate_target_artifact_with_llvm(
     // to Inkwell's u32 input without truncation or a backend panic.
     array_readiness::validate_array_readiness(lir_program)?;
 
+    // Scalar conversion semantics admit wider future targets, while the
+    // current comparison-bound adapter is explicitly limited to 64 bits.
+    // Reject unsupported evidence before constructing LLVM state.
+    scalar_boundary_readiness::validate_scalar_boundary_readiness(lir_program)?;
+
     // First join the separately sealed Lace and foreign inventories under
     // LLVM's one global namespace. Failure here is a structured unsupported
     // request, never an assertion inside private declaration lowering.
@@ -93,6 +98,7 @@ mod array_readiness;
 mod backend_target;
 mod llvm_global_namespace;
 mod lower_lir_to_llvm;
+mod scalar_boundary_readiness;
 mod target_artifact;
 pub use target_artifact::{TargetArtifact, TargetArtifactFormat};
 

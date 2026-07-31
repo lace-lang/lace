@@ -5,7 +5,7 @@
 //! may refer to one canonical exact-symbol contract.  These tests begin with
 //! source-derived programs and disturb exactly one relationship at a time, so
 //! the backend-facing validator must prove owner isolation, logical call
-//! identity, symbol canonicalization, ABI ordinals, and authenticated target
+//! identity, symbol canonicalization, ABI ordinals, and authenticated compiler
 //! operation contracts without trusting the earlier phases.
 
 use super::super::*;
@@ -53,20 +53,20 @@ fn sealed_external_ids_resolve_only_in_their_own_program_and_slot() {
     let first = monomorphize(DIRECT_SOURCE);
     let second = monomorphize(DIRECT_SOURCE);
     let foreign = first.foreign_functions()[0].id();
-    let operation = first.target_operations()[0].id();
+    let operation = first.compiler_operations()[0].id();
     let symbol = first.reachable_foreign_symbol_contracts()[0].id();
 
     assert!(first.foreign_function(foreign).is_some());
-    assert!(first.target_operation(operation).is_some());
+    assert!(first.compiler_operation(operation).is_some());
     assert!(first.foreign_symbol_contract(symbol).is_some());
     assert!(second.foreign_function(foreign).is_none());
-    assert!(second.target_operation(operation).is_none());
+    assert!(second.compiler_operation(operation).is_none());
     assert!(second.foreign_symbol_contract(symbol).is_none());
     assert!(first
         .foreign_function(MonomorphicLIRForeignFunctionID::new(first.id, usize::MAX))
         .is_none());
     assert!(first
-        .target_operation(MonomorphicLIRTargetOperationID::new(first.id, usize::MAX))
+        .compiler_operation(MonomorphicLIRCompilerOperationID::new(first.id, usize::MAX,))
         .is_none());
     assert!(first
         .foreign_symbol_contract(MonomorphicLIRForeignSymbolContractID::new(
@@ -151,10 +151,12 @@ fn abi_lowering_rejects_a_unit_parameter_ordinal() {
 }
 
 #[test]
-#[should_panic(expected = "a sealed target operation retains its authenticated callable contract")]
-fn target_operations_reject_a_signature_that_disagrees_with_authentication() {
+#[should_panic(
+    expected = "a sealed compiler operation retains its authenticated callable contract"
+)]
+fn compiler_operations_reject_a_signature_that_disagrees_with_authentication() {
     let mut program = monomorphize(DIRECT_SOURCE);
-    program.target_operations[0].effects = crate::LIRCallableEffects::UNSAFE;
+    program.compiler_operations[0].effects = crate::LIRCallableEffects::UNSAFE;
 
     program.assert_structural_invariants();
 }
@@ -172,6 +174,108 @@ fn external_calls_reject_a_callable_identity_from_an_independent_program() {
     *callable = MonomorphicLIRCallable::ForeignFunction(foreign);
 
     first.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(
+    expected = "a sealed compiler operation retains its authenticated callable contract"
+)]
+fn scalar_boundaries_reject_equal_width_signed_layout_substitution() {
+    let mut program = monomorphize_scalar();
+    let ssize = program
+        .target_description()
+        .posix_abi()
+        .expect("the host scalar fixture has POSIX ABI facts")
+        .ssize();
+    let operation = scalar_operation_mut(
+        &mut program,
+        MonomorphicLIRScalarBoundaryOperation::CSizeFromLaceInt,
+    );
+    let range = operation
+        .scalar_range
+        .as_mut()
+        .expect("C.size retains range evidence");
+    let MonomorphicLIRScalarIntegerDomain::Target { layout, .. } = &mut range.destination else {
+        unreachable!("C.size has a target-owned destination")
+    };
+    *layout = ssize;
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(
+    expected = "a sealed compiler operation retains its authenticated callable contract"
+)]
+fn scalar_boundaries_reject_a_same_width_foreign_endpoint_identity() {
+    let mut program = monomorphize_scalar();
+    scalar_operation_mut(
+        &mut program,
+        MonomorphicLIRScalarBoundaryOperation::CLaceIntFromCSize,
+    )
+    .parameters[0]
+        .type_ = MonomorphicLIRType::TargetInteger(MonomorphicLIRTargetIntegerType::POSIXSSize);
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(
+    expected = "a sealed compiler operation retains its authenticated callable contract"
+)]
+fn scalar_boundaries_reject_a_success_payload_with_the_wrong_type() {
+    let mut program = monomorphize_scalar();
+    let evidence = scalar_operation_mut(
+        &mut program,
+        MonomorphicLIRScalarBoundaryOperation::CSizeFromLaceInt,
+    )
+    .scalar_outcome
+    .expect("C.size retains exact Result constructors");
+    program.enum_definitions[evidence.result_enum().index()].cases
+        [evidence.success_case().ordinal()]
+    .payload[evidence.success_payload().ordinal()]
+    .declared_type = MonomorphicLIRType::Int;
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(
+    expected = "a sealed compiler operation retains its authenticated callable contract"
+)]
+fn scalar_boundaries_reject_swapped_error_case_meanings() {
+    let mut program = monomorphize_scalar();
+    let evidence = scalar_operation_mut(
+        &mut program,
+        MonomorphicLIRScalarBoundaryOperation::CSizeFromLaceInt,
+    )
+    .scalar_outcome
+    .as_mut()
+    .expect("C.size retains sealed error-case evidence");
+    std::mem::swap(
+        &mut evidence.below_minimum_case,
+        &mut evidence.above_maximum_case,
+    );
+
+    program.assert_structural_invariants();
+}
+
+#[test]
+#[should_panic(
+    expected = "a sealed compiler operation retains its authenticated callable contract"
+)]
+fn scalar_boundaries_reject_swapped_result_case_meanings() {
+    let mut program = monomorphize_scalar();
+    let evidence = scalar_operation_mut(
+        &mut program,
+        MonomorphicLIRScalarBoundaryOperation::CSizeFromLaceInt,
+    )
+    .scalar_outcome
+    .as_mut()
+    .expect("C.size retains sealed result-case evidence");
+    std::mem::swap(&mut evidence.success_case, &mut evidence.failure_case);
+
+    program.assert_structural_invariants();
 }
 
 #[test]
@@ -195,6 +299,38 @@ fn external_evidence_rejects_a_callable_identity_from_an_independent_program() {
 fn monomorphize(source: &str) -> MonomorphicLIRProgram {
     monomorphize_lir(&lower_external_program(source))
         .expect("the source-derived external-callable fixture should monomorphize")
+}
+
+fn monomorphize_scalar() -> MonomorphicLIRProgram {
+    monomorphize_lir(
+        &crate::external_callable_test_support::lower_scalar_program(
+            "import C\n\
+         import POSIX\n\
+         func to_size(value: Int) -> Core.Result<C.Size, Core.IntegerConversionError> {\n\
+             return C.size(value)\n\
+         }\n\
+         func from_size(value: C.Size) -> Core.Result<Int, Core.IntegerConversionError> {\n\
+             return C.lace_int(value)\n\
+         }\n\
+         func from_ssize(value: POSIX.SSize) -> Core.Result<Int, Core.IntegerConversionError> {\n\
+             return POSIX.lace_int(value)\n\
+         }\n",
+        ),
+    )
+    .expect("the standard scalar-boundary fixture should monomorphize")
+}
+
+fn scalar_operation_mut(
+    program: &mut MonomorphicLIRProgram,
+    kind: MonomorphicLIRScalarBoundaryOperation,
+) -> &mut MonomorphicLIRCompilerOperation {
+    program
+        .compiler_operations
+        .iter_mut()
+        .find(|operation| {
+            operation.kind == MonomorphicLIRCompilerOperationKind::ScalarBoundary(kind)
+        })
+        .expect("the source fixture should reach the requested scalar boundary")
 }
 
 fn external_call_mut(program: &mut MonomorphicLIRProgram) -> &mut MonomorphicLIRInstruction {

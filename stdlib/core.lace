@@ -6,8 +6,18 @@
 core(array_type) type Array<N: Int, T>;
 core(byte_type) type Byte;
 
+enum IntegerConversionError
+{
+    case BelowMinimum
+    case AboveMaximum
+}
+
 enum Result<Value, Error>
 {
     case Success(Value)
     case Failure(Error)
 }
+
+core(int32_from_byte) func int32(byte: Byte) -> Int32;
+core(byte_from_int32) func byte(value: Int32)
+    -> Result<Byte, IntegerConversionError>;

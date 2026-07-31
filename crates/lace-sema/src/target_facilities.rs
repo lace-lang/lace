@@ -13,7 +13,7 @@
 //! [`crate::CheckedProgram`] is published only after operation authentication
 //! closes every activated facility family.
 //!
-//! [`TargetCarrier`], [`TargetPointerConstructorID`], and [`TargetOperationID`]
+//! [`TargetCarrier`], [`TargetPointerConstructorID`], and [`TargetOperation`]
 //! record semantic identity, not physical representation. Width, alignment,
 //! signedness, and pointer facts remain exclusively in [`TargetDescription`];
 //! later target-aware lowering must query the checked program's retained
@@ -32,7 +32,9 @@ use lace_target::{ABIIntegerLayout, IntegerSignedness, TargetDescription};
 use crate::kernel::KernelPrimitiveTypeDeclarations;
 use crate::modules::{EnvironmentModuleRole, EnvironmentModuleSyntaxInput, SemanticModuleLayout};
 use crate::{
-    CallableSignature, CheckedTypeTerm, DeclRef, KernelPrimitiveTypeRole, ModuleID, TypeStore,
+    CallableSignature, CheckedTypeTerm, CompilerOperation, CompilerOperationID, DeclRef,
+    KernelPrimitiveTypeRole, ModuleID, ScalarBoundaryOperation, ScalarBoundaryOperationID,
+    TypeStore,
 };
 
 /// Closed identity of one compiler-understood operation supplied by a target module.
@@ -48,7 +50,7 @@ pub enum TargetOperation {
 }
 
 impl TargetOperation {
-    /// All target operations in deterministic registry order.
+    /// Target-facility operations in deterministic registry order.
     pub const ALL: [Self; 1] = [Self::CEqual];
 
     const fn index(self) -> usize {
@@ -89,42 +91,6 @@ impl TargetOperation {
         Self::ALL
             .into_iter()
             .find(|operation| operation.role_name() == name)
-    }
-}
-
-/// Exact program-owned identity of an authenticated target operation.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct TargetOperationID {
-    operation: TargetOperation,
-    declaration: DeclRef,
-}
-
-impl TargetOperationID {
-    fn new(operation: TargetOperation, declaration: DeclRef) -> Self {
-        Self {
-            operation,
-            declaration,
-        }
-    }
-
-    /// Returns the closed compiler operation represented by this identity.
-    pub fn operation(self) -> TargetOperation {
-        self.operation
-    }
-
-    /// Returns the exact authenticated declaration behind this operation.
-    pub fn declaration(self) -> DeclRef {
-        self.declaration
-    }
-
-    /// Returns whether this identity belongs to the requested semantic program.
-    pub fn belongs_to_program(self, program: crate::SemanticProgramID) -> bool {
-        self.declaration.belongs_to_program(program)
-    }
-
-    /// Returns the canonical qualified operation spelling.
-    pub const fn qualified_name(self) -> &'static str {
-        self.operation.qualified_name()
     }
 }
 
@@ -337,7 +303,7 @@ pub struct CheckedTargetPointerConstructor {
 /// ordinary call selection all observe the declaration the user actually saw.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckedTargetOperation {
-    id: TargetOperationID,
+    id: CompilerOperationID,
     module: ModuleID,
     declaration_span: Span,
     name_span: Span,
@@ -347,7 +313,7 @@ pub struct CheckedTargetOperation {
 
 impl CheckedTargetOperation {
     pub(crate) fn new(
-        id: TargetOperationID,
+        id: CompilerOperationID,
         module: ModuleID,
         declaration_span: Span,
         name_span: Span,
@@ -365,7 +331,7 @@ impl CheckedTargetOperation {
     }
 
     /// Returns the exact operation identity minted during authentication.
-    pub fn id(&self) -> TargetOperationID {
+    pub fn id(&self) -> CompilerOperationID {
         self.id
     }
 
@@ -504,7 +470,11 @@ impl CheckedTargetFacilityRegistry {
     }
 
     pub(crate) fn insert_operation(&mut self, operation: CheckedTargetOperation) {
-        let slot = &mut self.operations[operation.id().operation().index()];
+        let CompilerOperation::Target(target) = operation.id().operation() else {
+            panic!("the target-facility registry stores only target-authenticated operations")
+        };
+        let index = target.index();
+        let slot = &mut self.operations[index];
         assert!(
             slot.replace(operation).is_none(),
             "one authenticated target operation is published once",
@@ -738,15 +708,13 @@ impl<'syntax> StructurallyValidatedTargetOperationClaim<'syntax> {
         kernel_primitives: KernelPrimitiveTypeDeclarations,
         types: &TypeStore,
     ) -> Option<AuthenticatedTargetOperationClaim<'syntax>> {
-        let (expected_parameter_type, expected_return_type) = match self.operation {
-            TargetOperation::CEqual => (
-                facilities
-                    .carrier(TargetCarrier::CInt)
-                    .expect("C.equal authentication follows provisional C.Int binding")
-                    .checked_type(),
-                kernel_primitives.checked_type(KernelPrimitiveTypeRole::Bool, types),
-            ),
-        };
+        let TargetOperation::CEqual = self.operation;
+        let expected_parameter_type = facilities
+            .carrier(TargetCarrier::CInt)
+            .expect("C.equal authentication follows provisional C.Int binding")
+            .checked_type();
+        let expected_return_type =
+            kernel_primitives.checked_type(KernelPrimitiveTypeRole::Bool, types);
         assert!(
             kernel_primitives.shares_program_with_module(self.module)
                 && expected_parameter_type
@@ -779,6 +747,85 @@ impl<'syntax> StructurallyValidatedTargetOperationClaim<'syntax> {
 pub(crate) struct AuthenticatedTargetOperationClaim<'syntax> {
     validated: StructurallyValidatedTargetOperationClaim<'syntax>,
     checked_signature: CallableSignature,
+}
+
+/// One target-owned scalar claim awaiting canonical boundary-type proof.
+#[derive(Clone, Copy)]
+pub(crate) struct StructurallyValidatedTargetScalarBoundaryClaim<'syntax> {
+    operation: ScalarBoundaryOperation,
+    module: ModuleID,
+    code_block_index: usize,
+    declaration: &'syntax TargetFacilityDeclarationSyntax,
+    function_declaration: &'syntax TargetFacilityFunctionDeclarationSyntax,
+}
+
+impl<'syntax> StructurallyValidatedTargetScalarBoundaryClaim<'syntax> {
+    pub(crate) fn operation(self) -> ScalarBoundaryOperation {
+        self.operation
+    }
+
+    pub(crate) fn module(self) -> ModuleID {
+        self.module
+    }
+
+    pub(crate) fn code_block_index(self) -> usize {
+        self.code_block_index
+    }
+
+    pub(crate) fn declaration(self) -> &'syntax TargetFacilityDeclarationSyntax {
+        self.declaration
+    }
+
+    pub(crate) fn function_declaration(self) -> &'syntax TargetFacilityFunctionDeclarationSyntax {
+        self.function_declaration
+    }
+
+    pub(crate) fn authenticate_signature(
+        self,
+        signature: CallableSignature,
+    ) -> AuthenticatedTargetScalarBoundaryClaim<'syntax> {
+        AuthenticatedTargetScalarBoundaryClaim {
+            validated: self,
+            signature,
+        }
+    }
+}
+
+/// A target scalar declaration authorized to enter the shared bodyless binder.
+#[derive(Clone)]
+pub(crate) struct AuthenticatedTargetScalarBoundaryClaim<'syntax> {
+    validated: StructurallyValidatedTargetScalarBoundaryClaim<'syntax>,
+    signature: CallableSignature,
+}
+
+impl<'syntax> AuthenticatedTargetScalarBoundaryClaim<'syntax> {
+    pub(crate) fn operation(&self) -> ScalarBoundaryOperation {
+        self.validated.operation()
+    }
+
+    pub(crate) fn module(&self) -> ModuleID {
+        self.validated.module()
+    }
+
+    pub(crate) fn code_block_index(&self) -> usize {
+        self.validated.code_block_index()
+    }
+
+    pub(crate) fn declaration(&self) -> &'syntax TargetFacilityDeclarationSyntax {
+        self.validated.declaration()
+    }
+
+    pub(crate) fn function_declaration(&self) -> &'syntax TargetFacilityFunctionDeclarationSyntax {
+        self.validated.function_declaration()
+    }
+
+    pub(crate) fn signature(&self) -> &CallableSignature {
+        &self.signature
+    }
+
+    pub(crate) fn operation_id(&self, declaration: DeclRef) -> ScalarBoundaryOperationID {
+        ScalarBoundaryOperationID::new(self.operation(), declaration)
+    }
 }
 
 impl<'syntax> AuthenticatedTargetOperationClaim<'syntax> {
@@ -822,8 +869,8 @@ impl<'syntax> AuthenticatedTargetOperationClaim<'syntax> {
     }
 
     /// Seals a newly allocated declaration with its compiler operation identity.
-    pub(crate) fn operation_id(&self, declaration: DeclRef) -> TargetOperationID {
-        TargetOperationID::new(self.operation(), declaration)
+    pub(crate) fn operation_id(&self, declaration: DeclRef) -> CompilerOperationID {
+        CompilerOperationID::new(CompilerOperation::Target(self.operation()), declaration)
     }
 }
 
@@ -860,6 +907,7 @@ pub(crate) enum StructurallyValidatedTargetFacilityClaim<'syntax> {
     Carrier(ValidatedTargetCarrierClaim<'syntax>),
     PointerConstructor(StructurallyValidatedTargetPointerConstructorClaim<'syntax>),
     Operation(StructurallyValidatedTargetOperationClaim<'syntax>),
+    ScalarBoundary(StructurallyValidatedTargetScalarBoundaryClaim<'syntax>),
 }
 
 /// One authenticated target-type claim admitted to provisional binding.
@@ -879,6 +927,7 @@ enum TargetFacilityRole {
     Carrier(TargetCarrier),
     CPointer,
     Operation(TargetOperation),
+    ScalarBoundary(ScalarBoundaryOperation),
 }
 
 impl TargetFacilityRole {
@@ -898,6 +947,12 @@ impl TargetFacilityRole {
             TargetCarrier::for_role_name(name)
                 .map(Self::Carrier)
                 .or_else(|| TargetOperation::for_role_name(name).map(Self::Operation))
+                .or_else(|| {
+                    [EnvironmentModuleRole::C, EnvironmentModuleRole::POSIX]
+                        .into_iter()
+                        .find_map(|role| ScalarBoundaryOperation::for_role(role, name))
+                        .map(Self::ScalarBoundary)
+                })
         }
     }
 
@@ -906,6 +961,7 @@ impl TargetFacilityRole {
             Self::Carrier(carrier) => carrier.environment_module_role(),
             Self::CPointer => EnvironmentModuleRole::C,
             Self::Operation(operation) => operation.environment_module_role(),
+            Self::ScalarBoundary(operation) => operation.environment_module_role(),
         }
     }
 
@@ -914,6 +970,7 @@ impl TargetFacilityRole {
             Self::Carrier(carrier) => carrier.role_name(),
             Self::CPointer => "c_pointer",
             Self::Operation(operation) => operation.role_name(),
+            Self::ScalarBoundary(operation) => operation.role_name(),
         }
     }
 }
@@ -986,6 +1043,7 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
                         TargetFacilityRole::Carrier(_) => "target-carrier",
                         TargetFacilityRole::CPointer => "target-pointer",
                         TargetFacilityRole::Operation(_) => "target-operation",
+                        TargetFacilityRole::ScalarBoundary(_) => "scalar-boundary operation",
                     };
                     diagnostics.push(Diagnostic::new(
                         Severity::Error,
@@ -1001,6 +1059,102 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
                                 module_role_name(role),
                             ),
                         ),
+                    ));
+                    continue;
+                }
+
+                if let TargetFacilityRole::ScalarBoundary(operation) = facility {
+                    let TargetFacilityDeclarationKindSyntax::Function(function_declaration) =
+                        declaration.kind()
+                    else {
+                        diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "scalar-boundary role `{}` requires a function declaration",
+                                operation.role_name(),
+                            ),
+                            Label::new(
+                                declaration.kind().span(),
+                                "declare this role with one bodyless `func` signature",
+                            ),
+                        ));
+                        continue;
+                    };
+                    let signature = function_declaration.signature();
+                    if signature.name().text() != operation.declaration_name() {
+                        diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "scalar-boundary role `{}` must declare `{}`",
+                                operation.role_name(),
+                                operation.declaration_name(),
+                            ),
+                            Label::new(
+                                signature.name().span(),
+                                format!(
+                                    "expected `{}` for this role",
+                                    operation.declaration_name()
+                                ),
+                            ),
+                        ));
+                        continue;
+                    }
+                    let parameters = signature.parameters().parameters();
+                    if parameters.len() != 1 {
+                        diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "scalar-boundary operation `{}` requires exactly one parameter",
+                                operation.qualified_name(),
+                            ),
+                            Label::new(
+                                signature.parameters().span(),
+                                "declare one explicitly typed positional parameter",
+                            ),
+                        ));
+                        continue;
+                    }
+                    let parameter = &parameters[0];
+                    if parameter.external_label().is_some() || parameter.type_expression().is_none()
+                    {
+                        diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            format!(
+                                "scalar-boundary operation `{}` requires one explicitly typed positional parameter",
+                                operation.qualified_name(),
+                            ),
+                            Label::new(
+                                parameter.span(),
+                                "remove the external label and retain the type annotation",
+                            ),
+                        ));
+                        continue;
+                    }
+                    if let Some(first_span) = first_claim_span {
+                        diagnostics.push(
+                            Diagnostic::new(
+                                Severity::Error,
+                                format!(
+                                    "duplicate scalar-boundary role `{}`",
+                                    operation.role_name()
+                                ),
+                                Label::new(declaration.span(), "this role was already claimed"),
+                            )
+                            .with_secondary_label(Label::new(
+                                first_span,
+                                "the first claim is here",
+                            )),
+                        );
+                        continue;
+                    }
+                    claims.push(StructurallyValidatedTargetFacilityClaim::ScalarBoundary(
+                        StructurallyValidatedTargetScalarBoundaryClaim {
+                            operation,
+                            module,
+                            code_block_index: chunk.code_block_index(),
+                            declaration,
+                            function_declaration,
+                        },
                     ));
                     continue;
                 }
@@ -1304,12 +1458,46 @@ pub(crate) fn validate_target_facility_claims<'syntax>(
                         ),
                         "this component must declare `target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;`".to_owned(),
                     ),
+                    TargetFacilityRole::ScalarBoundary(_) => {
+                        unreachable!("scalar completeness is checked as its own optional family")
+                    }
                 };
                 diagnostics.push(Diagnostic::new(
                     Severity::Error,
                     message,
                     Label::new(component_span, label),
                 ));
+            }
+        }
+
+        let scalar_family_is_demanded = seen
+            .keys()
+            .any(|facility| matches!(facility, TargetFacilityRole::ScalarBoundary(_)));
+        if scalar_family_is_demanded {
+            for operation in ScalarBoundaryOperation::ALL
+                .into_iter()
+                .filter(|operation| operation.environment_module_role() == role)
+            {
+                let required = TargetFacilityRole::ScalarBoundary(operation);
+                if !seen.contains_key(&required) {
+                    diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        format!(
+                            "compiler {} component is missing scalar-boundary role `{}`",
+                            module_role_name(role),
+                            operation.role_name(),
+                        ),
+                        Label::new(
+                            component_span.expect(
+                                "an activated target component retains a source diagnostic span",
+                            ),
+                            format!(
+                                "declare the authenticated bodyless `{}` operation",
+                                operation.qualified_name()
+                            ),
+                        ),
+                    ));
+                }
             }
         }
     }

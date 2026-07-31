@@ -503,7 +503,7 @@ fn assert_has_no_runtime_or_native_dependency(compiled: &CompileResult) {
     assert!(monomorphic.reachable_external_callables().is_empty());
     assert!(monomorphic.reachable_foreign_symbol_contracts().is_empty());
     assert!(monomorphic.foreign_functions().is_empty());
-    assert!(monomorphic.target_operations().is_empty());
+    assert!(monomorphic.compiler_operations().is_empty());
     assert!(compiled.reachable_foreign_symbols().is_empty());
 
     let environment = compiled.resolved_environment();

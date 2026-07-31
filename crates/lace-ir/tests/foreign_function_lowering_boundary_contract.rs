@@ -70,7 +70,7 @@ fn unused_foreign_metadata_does_not_change_executable_reachability() {
     let foreign_plan = plan_monomorphic_specializations(&foreign_lir)
         .expect("unused foreign metadata must not enter specialization planning");
     assert!(foreign_plan.foreign_functions().is_empty());
-    assert!(foreign_plan.target_operations().is_empty());
+    assert!(foreign_plan.compiler_operations().is_empty());
     assert_eq!(
         dump_monomorphization_plan(&ordinary_lir, &ordinary_plan),
         dump_monomorphization_plan(&foreign_lir, &foreign_plan),
@@ -82,7 +82,7 @@ fn unused_foreign_metadata_does_not_change_executable_reachability() {
     let foreign_monomorphic = monomorphize_lir(&foreign_lir)
         .expect("unused foreign metadata needs no monomorphic representation");
     assert!(foreign_monomorphic.foreign_functions().is_empty());
-    assert!(foreign_monomorphic.target_operations().is_empty());
+    assert!(foreign_monomorphic.compiler_operations().is_empty());
     assert_eq!(
         dump_monomorphic_lir(&ordinary_monomorphic),
         dump_monomorphic_lir(&foreign_monomorphic),
@@ -160,7 +160,7 @@ fn a_unit_foreign_call_seals_its_logical_shape_and_phase_owned_identity() {
     let [planned_foreign] = plan.foreign_functions() else {
         panic!("the reachable call should publish exactly one planned foreign function")
     };
-    assert!(plan.target_operations().is_empty());
+    assert!(plan.compiler_operations().is_empty());
     let planned_main = planned_function_named(&lowered, &plan, "main");
     let [planned_call] = planned_main.calls() else {
         panic!("main should retain its one foreign call edge")

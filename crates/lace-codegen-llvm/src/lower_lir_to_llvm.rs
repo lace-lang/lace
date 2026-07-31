@@ -99,25 +99,30 @@ use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PhiValue,
     PointerValue,
 };
+use inkwell::IntPredicate;
 use lace_ir::{
     LIRKernelValueType, MonomorphicLIRArrayBoundsEvidence, MonomorphicLIRArrayElementUpdate,
     MonomorphicLIRArrayID, MonomorphicLIRBlock, MonomorphicLIRBlockID,
-    MonomorphicLIRBranchDestination, MonomorphicLIRCallable, MonomorphicLIREnumCaseID,
-    MonomorphicLIREnumPayloadInitializer, MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID,
-    MonomorphicLIRFunction, MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand,
-    MonomorphicLIRInstruction, MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic,
-    MonomorphicLIRProgram, MonomorphicLIRStructConstructorID, MonomorphicLIRStructFieldInitializer,
-    MonomorphicLIRTargetOperationID, MonomorphicLIRTargetOperationKind, MonomorphicLIRTerminator,
-    MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
+    MonomorphicLIRBranchDestination, MonomorphicLIRCallable, MonomorphicLIRCompilerOperation,
+    MonomorphicLIRCompilerOperationID, MonomorphicLIRCompilerOperationKind,
+    MonomorphicLIREnumCaseID, MonomorphicLIREnumPayloadInitializer,
+    MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID, MonomorphicLIRFunction,
+    MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction,
+    MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram,
+    MonomorphicLIRScalarBoundaryOperation, MonomorphicLIRScalarBoundaryRangeEvidence,
+    MonomorphicLIRScalarIntegerDomain, MonomorphicLIRStructConstructorID,
+    MonomorphicLIRStructFieldInitializer, MonomorphicLIRTerminator, MonomorphicLIRTerminatorKind,
+    MonomorphicLIRType, MonomorphicLIRValueID,
 };
+use lace_target::IntegerSignedness;
 
 mod aggregate_layouts;
 mod checked_array_index;
 mod checked_int32_arithmetic;
 mod checked_int32_division;
+mod compiler_operations;
 mod foreign_functions;
 mod signed_integer_comparison;
-mod target_operations;
 
 use aggregate_layouts::LLVMAggregateLayouts;
 use foreign_functions::LLVMForeignFunctions;
@@ -164,8 +169,8 @@ struct LLVMModuleLowerer<'ctx, 'request> {
     aggregates: LLVMAggregateLayouts<'ctx>,
     foreign_functions: LLVMForeignFunctions<'ctx>,
     backend_target: &'request LLVMBackendTarget<'ctx>,
-    target_operation_kinds_by_id:
-        HashMap<MonomorphicLIRTargetOperationID, MonomorphicLIRTargetOperationKind>,
+    compiler_operations_by_id:
+        HashMap<MonomorphicLIRCompilerOperationID, MonomorphicLIRCompilerOperation>,
     functions: HashMap<MonomorphicLIRFunctionID, FunctionValue<'ctx>>,
 }
 
@@ -419,20 +424,20 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         backend_target: &'request LLVMBackendTarget<'ctx>,
         program: &MonomorphicLIRProgram,
     ) -> Self {
-        let mut target_operation_kinds_by_id =
-            HashMap::with_capacity(program.target_operations().len());
-        for operation in program.target_operations() {
+        let mut compiler_operations_by_id =
+            HashMap::with_capacity(program.compiler_operations().len());
+        for operation in program.compiler_operations() {
             assert!(
-                target_operation_kinds_by_id
-                    .insert(operation.id(), operation.kind())
+                compiler_operations_by_id
+                    .insert(operation.id(), operation.clone())
                     .is_none(),
-                "sealed monomorphic target operations have unique identities"
+                "sealed monomorphic compiler operations have unique identities"
             );
         }
         assert_eq!(
-            target_operation_kinds_by_id.len(),
-            program.target_operations().len(),
-            "every sealed target operation has one LLVM dispatch entry"
+            compiler_operations_by_id.len(),
+            program.compiler_operations().len(),
+            "every sealed compiler operation has one LLVM dispatch entry"
         );
         Self {
             context,
@@ -441,7 +446,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             aggregates,
             foreign_functions,
             backend_target,
-            target_operation_kinds_by_id,
+            compiler_operations_by_id,
             functions: HashMap::new(),
         }
     }
@@ -1040,8 +1045,13 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 MonomorphicLIRCallable::ForeignFunction(target) => self
                     .foreign_functions
                     .lower_call(self.builder, instruction, *target, arguments, values_by_id),
-                MonomorphicLIRCallable::TargetOperation(operation) => self
-                    .lower_target_operation_call(instruction, *operation, arguments, values_by_id),
+                MonomorphicLIRCallable::CompilerOperation(operation) => self
+                    .lower_compiler_operation_call(
+                        instruction,
+                        *operation,
+                        arguments,
+                        values_by_id,
+                    ),
                 MonomorphicLIRCallable::KernelIntrinsic(intrinsic) => self.lower_kernel_call(
                     instruction,
                     llvm_function,
@@ -1892,10 +1902,39 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRType::Enum(enumeration),
             "a sealed enum construction returns its case's exact nominal owner"
         );
+        let initializers = initializers
+            .iter()
+            .map(|initializer| {
+                (
+                    initializer.slot(),
+                    *values_by_id
+                        .get(&initializer.value())
+                        .expect("a sealed enum initializer operand is already defined"),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.lower_enum_value(
+            case,
+            &initializers,
+            &format!("lace.value.{}", instruction.result().index()),
+        )
+    }
 
+    /// Builds one enum value from already-lowered case-local operands.
+    ///
+    /// Ordinary enum instructions and compiler operations share this physical
+    /// construction primitive. Both callers supply exact sealed case and slot
+    /// identities; this helper never accepts names or guesses case ordinals.
+    fn lower_enum_value(
+        &self,
+        case: MonomorphicLIREnumCaseID,
+        initializers: &[(MonomorphicLIREnumPayloadSlotID, LoweredRuntimeValue<'ctx>)],
+        name: &str,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let enumeration = case.enumeration();
         let mut carrier = self.aggregates.enum_type(enumeration).const_zero();
         let tag = self.aggregates.enum_case_tag(case);
-        let tag_name = format!("lace.value.{}.tag", instruction.result().index());
+        let tag_name = format!("{name}.tag");
         carrier = expect_llvm_builder_result(
             "enum tag insertion",
             self.builder.build_insert_value(carrier, tag, 0, &tag_name),
@@ -1910,17 +1949,14 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         );
         if let Some(payload_layout) = payload_layout {
             let mut payload = payload_layout.llvm_type().const_zero();
-            for initializer in initializers {
-                let slot = self.aggregates.stored_enum_payload_slot(initializer.slot());
+            for (slot_id, value) in initializers {
+                let slot = self.aggregates.stored_enum_payload_slot(*slot_id);
                 assert_eq!(
-                    initializer.slot().case(),
+                    slot_id.case(),
                     case,
                     "a sealed enum initializer belongs to the selected exact case"
                 );
-                let value = *values_by_id
-                    .get(&initializer.value())
-                    .expect("a sealed enum initializer operand is already defined");
-                match (slot.logical_type(), value) {
+                match (slot.logical_type(), *value) {
                     (MonomorphicLIRType::Unit, LoweredRuntimeValue::ErasedUnit) => {}
                     (
                         MonomorphicLIRType::Bool
@@ -1935,18 +1971,14 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                         | MonomorphicLIRType::Struct(_),
                         LoweredRuntimeValue::Materialized(value),
                     ) => {
-                        let name = format!(
-                            "lace.value.{}.payload.{}",
-                            instruction.result().index(),
-                            slot.product_ordinal()
-                        );
+                        let slot_name = format!("{name}.payload.{}", slot.product_ordinal());
                         payload = expect_llvm_builder_result(
                             "enum payload insertion",
                             self.builder.build_insert_value(
                                 payload,
                                 value,
                                 slot.product_ordinal(),
-                                &name,
+                                &slot_name,
                             ),
                         )
                         .into_struct_value();
@@ -1957,7 +1989,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 }
             }
 
-            let payload_name = format!("lace.value.{}.payload", instruction.result().index());
+            let payload_name = format!("{name}.payload");
             carrier = expect_llvm_builder_result(
                 "enum case-product insertion",
                 self.builder.build_insert_value(
@@ -2148,25 +2180,298 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
     }
 
     /// Resolves one exact operation identity before delegating inline expansion.
-    fn lower_target_operation_call(
+    fn lower_compiler_operation_call(
         &self,
         instruction: &MonomorphicLIRInstruction,
-        operation: MonomorphicLIRTargetOperationID,
+        operation: MonomorphicLIRCompilerOperationID,
         arguments: &[MonomorphicLIRValueID],
         values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) -> LoweredRuntimeValue<'ctx> {
-        let kind = *self
-            .target_operation_kinds_by_id
+        let operation = self
+            .compiler_operations_by_id
             .get(&operation)
-            .expect("a sealed target-operation call resolves in this program");
-        target_operations::lower_target_operation_call(
-            self.builder,
-            self.backend_target,
-            instruction,
+            .expect("a sealed compiler-operation call resolves in this program");
+        match operation.kind() {
+            MonomorphicLIRCompilerOperationKind::Target(_) => {
+                compiler_operations::lower_target_operation_call(
+                    self.builder,
+                    self.backend_target,
+                    instruction,
+                    operation.kind(),
+                    arguments,
+                    values_by_id,
+                )
+            }
+            MonomorphicLIRCompilerOperationKind::ScalarBoundary(kind) => self
+                .lower_scalar_boundary_call(instruction, kind, operation, arguments, values_by_id),
+        }
+    }
+
+    /// Expands one explicit integer crossing from sealed range and outcome evidence.
+    ///
+    /// The range evidence, not LLVM's signless integer type, selects every
+    /// comparison predicate and extension rule. Failure values use exact
+    /// monomorphic case and payload identities transported from Core
+    /// authentication. The conversion itself may execute speculatively for a
+    /// failing input, but truncation/extension is total at the LLVM level and
+    /// only the success aggregate can expose that value.
+    fn lower_scalar_boundary_call(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        kind: MonomorphicLIRScalarBoundaryOperation,
+        operation: &MonomorphicLIRCompilerOperation,
+        arguments: &[MonomorphicLIRValueID],
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let [argument] = arguments else {
+            panic!("sealed scalar boundaries have exactly one source operand")
+        };
+        let LoweredRuntimeValue::Materialized(argument) = values_by_id
+            .get(argument)
+            .copied()
+            .expect("a sealed scalar-boundary operand is already defined")
+        else {
+            panic!("integer scalar-boundary operands are materialized")
+        };
+        let argument = argument.into_int_value();
+        let range = operation
+            .scalar_range()
+            .expect("every sealed scalar boundary retains exact range evidence");
+        assert_eq!(
+            operation.kind(),
+            MonomorphicLIRCompilerOperationKind::ScalarBoundary(kind),
+        );
+        assert_eq!(
+            argument.get_type(),
+            self.scalar_domain_type(range.source()),
+            "range evidence agrees with the selected source operand type",
+        );
+
+        let name = format!("lace.value.{}", instruction.result().index());
+        let converted = self.convert_scalar_integer(argument, range, &name);
+        if matches!(
             kind,
-            arguments,
-            values_by_id,
-        )
+            MonomorphicLIRScalarBoundaryOperation::CoreInt32FromByte
+        ) {
+            assert!(operation.scalar_outcome().is_none());
+            assert_eq!(instruction.result_type(), MonomorphicLIRType::Int32);
+            return LoweredRuntimeValue::Materialized(converted.as_basic_value_enum());
+        }
+
+        let evidence = operation
+            .scalar_outcome()
+            .expect("checked scalar boundaries retain exact outcome constructors");
+        assert_eq!(
+            instruction.result_type(),
+            MonomorphicLIRType::Enum(evidence.result_enum()),
+        );
+        let success = self.lower_enum_value(
+            evidence.success_case(),
+            &[(
+                evidence.success_payload(),
+                LoweredRuntimeValue::Materialized(converted.as_basic_value_enum()),
+            )],
+            &format!("{name}.success"),
+        );
+        let below = self.lower_scalar_failure_value(
+            evidence.below_minimum_case(),
+            evidence.failure_case(),
+            evidence.failure_payload(),
+            &format!("{name}.below"),
+        );
+        let above = self.lower_scalar_failure_value(
+            evidence.above_maximum_case(),
+            evidence.failure_case(),
+            evidence.failure_payload(),
+            &format!("{name}.above"),
+        );
+        let LoweredRuntimeValue::Materialized(mut selected) = success else {
+            unreachable!("Result is a materialized nominal enum")
+        };
+        if let Some(condition) = self.scalar_above_condition(argument, range, &name) {
+            let LoweredRuntimeValue::Materialized(above) = above else {
+                unreachable!("Failure is a materialized nominal enum")
+            };
+            selected = expect_llvm_builder_result(
+                "above-maximum conversion result selection",
+                self.builder.build_select(
+                    condition,
+                    above,
+                    selected,
+                    &format!("{name}.select.above"),
+                ),
+            );
+        }
+        if let Some(condition) = self.scalar_below_condition(argument, range, &name) {
+            let LoweredRuntimeValue::Materialized(below) = below else {
+                unreachable!("Failure is a materialized nominal enum")
+            };
+            selected = expect_llvm_builder_result(
+                "below-minimum conversion result selection",
+                self.builder.build_select(
+                    condition,
+                    below,
+                    selected,
+                    &format!("{name}.select.below"),
+                ),
+            );
+        }
+        LoweredRuntimeValue::Materialized(selected)
+    }
+
+    /// Builds one exact `Failure(IntegerConversionError.case)` value.
+    fn lower_scalar_failure_value(
+        &self,
+        error_case: MonomorphicLIREnumCaseID,
+        failure_case: MonomorphicLIREnumCaseID,
+        failure_payload: MonomorphicLIREnumPayloadSlotID,
+        name: &str,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let error = self.lower_enum_value(error_case, &[], &format!("{name}.error"));
+        self.lower_enum_value(failure_case, &[(failure_payload, error)], name)
+    }
+
+    /// Returns the LLVM integer type selected by one exact logical range domain.
+    fn scalar_domain_type(
+        &self,
+        domain: MonomorphicLIRScalarIntegerDomain,
+    ) -> inkwell::types::IntType<'ctx> {
+        match domain {
+            MonomorphicLIRScalarIntegerDomain::Byte => self.context.i8_type(),
+            MonomorphicLIRScalarIntegerDomain::Int32 => self.context.i32_type(),
+            MonomorphicLIRScalarIntegerDomain::LaceInt(_) => self.backend_target.lace_int_type(),
+            MonomorphicLIRScalarIntegerDomain::Target { carrier, .. } => {
+                self.backend_target.integer_type(carrier)
+            }
+        }
+    }
+
+    /// Returns width and signed interpretation without consulting LLVM type identity.
+    fn scalar_domain_shape(domain: MonomorphicLIRScalarIntegerDomain) -> (u32, bool) {
+        match domain {
+            MonomorphicLIRScalarIntegerDomain::Byte => (8, false),
+            MonomorphicLIRScalarIntegerDomain::Int32 => (32, true),
+            MonomorphicLIRScalarIntegerDomain::LaceInt(layout) => {
+                (u32::from(layout.bit_width()), true)
+            }
+            MonomorphicLIRScalarIntegerDomain::Target { layout, .. } => (
+                u32::from(layout.bit_width()),
+                layout.signedness() == IntegerSignedness::Signed,
+            ),
+        }
+    }
+
+    /// Converts one in-range mathematical integer to its destination carrier.
+    fn convert_scalar_integer(
+        &self,
+        source: IntValue<'ctx>,
+        range: MonomorphicLIRScalarBoundaryRangeEvidence,
+        name: &str,
+    ) -> IntValue<'ctx> {
+        let (source_width, source_signed) = Self::scalar_domain_shape(range.source());
+        let (destination_width, _) = Self::scalar_domain_shape(range.destination());
+        let destination_type = self.scalar_domain_type(range.destination());
+        assert_eq!(source.get_type().get_bit_width(), source_width);
+        assert_eq!(destination_type.get_bit_width(), destination_width);
+        match source_width.cmp(&destination_width) {
+            std::cmp::Ordering::Equal => source,
+            std::cmp::Ordering::Less if source_signed => expect_llvm_builder_result(
+                "signed scalar-boundary extension",
+                self.builder.build_int_s_extend(
+                    source,
+                    destination_type,
+                    &format!("{name}.extend"),
+                ),
+            ),
+            std::cmp::Ordering::Less => expect_llvm_builder_result(
+                "unsigned scalar-boundary extension",
+                self.builder.build_int_z_extend(
+                    source,
+                    destination_type,
+                    &format!("{name}.extend"),
+                ),
+            ),
+            std::cmp::Ordering::Greater => expect_llvm_builder_result(
+                "checked scalar-boundary truncation",
+                self.builder.build_int_truncate(
+                    source,
+                    destination_type,
+                    &format!("{name}.truncate"),
+                ),
+            ),
+        }
+    }
+
+    /// Compares against the destination minimum only when the source can fall below it.
+    fn scalar_below_condition(
+        &self,
+        source: IntValue<'ctx>,
+        range: MonomorphicLIRScalarBoundaryRangeEvidence,
+        name: &str,
+    ) -> Option<IntValue<'ctx>> {
+        let (source_width, source_signed) = Self::scalar_domain_shape(range.source());
+        let (destination_width, destination_signed) =
+            Self::scalar_domain_shape(range.destination());
+        let (predicate, boundary) = if !destination_signed && source_signed {
+            (IntPredicate::SLT, 0_i128)
+        } else if destination_signed && source_signed && destination_width < source_width {
+            (
+                IntPredicate::SLT,
+                -(1_i128 << (destination_width.saturating_sub(1))),
+            )
+        } else {
+            return None;
+        };
+        let boundary = source.get_type().const_int(boundary as u64, true);
+        Some(expect_llvm_builder_result(
+            "below-minimum scalar-boundary comparison",
+            self.builder.build_int_compare(
+                predicate,
+                source,
+                boundary,
+                &format!("{name}.below.minimum"),
+            ),
+        ))
+    }
+
+    /// Compares against the destination maximum only when the source can exceed it.
+    fn scalar_above_condition(
+        &self,
+        source: IntValue<'ctx>,
+        range: MonomorphicLIRScalarBoundaryRangeEvidence,
+        name: &str,
+    ) -> Option<IntValue<'ctx>> {
+        let (source_width, source_signed) = Self::scalar_domain_shape(range.source());
+        let (destination_width, destination_signed) =
+            Self::scalar_domain_shape(range.destination());
+        let needs_check = match (source_signed, destination_signed) {
+            (true, true) | (false, false) => destination_width < source_width,
+            (true, false) => destination_width < source_width.saturating_sub(1),
+            (false, true) => source_width >= destination_width,
+        };
+        if !needs_check {
+            return None;
+        }
+        let maximum = if destination_signed {
+            (1_u128 << (destination_width - 1)) - 1
+        } else {
+            (1_u128 << destination_width) - 1
+        };
+        let boundary = source.get_type().const_int(maximum as u64, false);
+        let predicate = if source_signed {
+            IntPredicate::SGT
+        } else {
+            IntPredicate::UGT
+        };
+        Some(expect_llvm_builder_result(
+            "above-maximum scalar-boundary comparison",
+            self.builder.build_int_compare(
+                predicate,
+                source,
+                boundary,
+                &format!("{name}.above.maximum"),
+            ),
+        ))
     }
 
     /// Expands one executable kernel identity without source-spelling dispatch.

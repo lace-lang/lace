@@ -2239,6 +2239,7 @@ fn activate_environment_component_closure(
                 | DeclarationSyntax::Struct(_)
                 | DeclarationSyntax::Kernel(_)
                 | DeclarationSyntax::CoreType(_)
+                | DeclarationSyntax::CoreFunction(_)
                 | DeclarationSyntax::TargetFacility(_)
                 | DeclarationSyntax::ScrapReference(_) => None,
             })
@@ -2704,6 +2705,7 @@ fn collect_scrap_references_in_declarations(
             // form. Foreign, kernel, Core-role, and target-facility signatures
             // likewise contain no scrap form; each is also bodyless.
             DeclarationSyntax::Alias(_)
+            | DeclarationSyntax::CoreFunction(_)
             | DeclarationSyntax::CoreType(_)
             | DeclarationSyntax::Foreign(_)
             | DeclarationSyntax::Import(_)
@@ -3761,6 +3763,16 @@ mod tests {
     use lace_syntax::{DeclarationSyntax, StatementSyntax};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// Stable LIR metadata contributed by the automatically activated Core component.
+    const CORE_SCALAR_OPERATIONS_LIR: &str = concat!(
+        "compiler operations\n",
+        "  Core.int32(Core.Byte) -> Int32 [range: Byte -> Int32, outcome: total]\n",
+        "  Core.byte(Int32) -> Result<Core.Byte, IntegerConversionError> ",
+        "[range: Int32 -> Byte, outcome: checked(Result enum<0> Success case<0>.payload<0> ",
+        "Failure case<1>.payload<0>; IntegerConversionError enum<1> ",
+        "BelowMinimum case<0> AboveMaximum case<1>)]\n",
+    );
+
     /// Compiles a driver unit-test input under the hosted test environment.
     ///
     /// Most tests in this module specify pipeline behavior unrelated to
@@ -4468,23 +4480,27 @@ mod tests {
         assert_ne!(first_role, second_role);
         assert_ne!(first_int32, second_int32);
         assert_ne!(first_core.id(), second_core.id());
-        let [first_result] = first_core
+        let [first_result, first_error] = first_core
             .hir()
             .expect("first Core HIR should exist")
             .nominal_enums()
         else {
-            panic!("the first Core instance should contain exactly Result");
+            panic!("the first Core instance should contain Result and IntegerConversionError");
         };
-        let [second_result] = second_core
+        let [second_result, second_error] = second_core
             .hir()
             .expect("second Core HIR should exist")
             .nominal_enums()
         else {
-            panic!("the second Core instance should contain exactly Result");
+            panic!("the second Core instance should contain Result and IntegerConversionError");
         };
         assert_ne!(
             first_result, second_result,
             "each checked program owns an exact Core.Result identity",
+        );
+        assert_ne!(
+            first_error, second_error,
+            "each checked program owns an exact Core.IntegerConversionError identity",
         );
         assert_eq!(compiled.inputs().len(), 2);
         assert_eq!(compiled.parsed_module_chunks().len(), 2);
@@ -4597,8 +4613,10 @@ mod tests {
         assert!(first_program.function(second_function.id()).is_none());
         assert_eq!(
             compiled.lir_dump().expect("LIR dump should be available"),
-            "module\n  function first -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n\
-             module\n  function second -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n"
+            format!(
+                "{CORE_SCALAR_OPERATIONS_LIR}module\n  function first -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n\
+                 {CORE_SCALAR_OPERATIONS_LIR}module\n  function second -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n"
+            )
         );
         assert_eq!(compiled.llvm_ir(), None);
         assert!(compiled.monomorphic_programs().is_none());
@@ -5698,7 +5716,7 @@ mod tests {
             compiled
                 .lir_dump()
                 .expect("LIR emit should retain the nominal definition"),
-            "module\n  struct Point\n    let x: Int32\n"
+            format!("{CORE_SCALAR_OPERATIONS_LIR}module\n  struct Point\n    let x: Int32\n")
         );
     }
 
@@ -5716,7 +5734,7 @@ mod tests {
             compiled
                 .lir_dump()
                 .expect("LIR emit should retain the nominal Int definition"),
-            "module\n  struct Payload\n    let value: Int\n",
+            format!("{CORE_SCALAR_OPERATIONS_LIR}module\n  struct Payload\n    let value: Int\n"),
         );
     }
 
@@ -5734,7 +5752,9 @@ mod tests {
             compiled
                 .lir_dump()
                 .expect("LIR emit should retain the lowered Unit program"),
-            "module\n  function main -> Unit\n    block block<0>() [entry] [display: entry]\n      %0 = unit : Unit\n      return %0\n"
+            format!(
+                "{CORE_SCALAR_OPERATIONS_LIR}module\n  function main -> Unit\n    block block<0>() [entry] [display: entry]\n      %0 = unit : Unit\n      return %0\n"
+            )
         );
     }
 

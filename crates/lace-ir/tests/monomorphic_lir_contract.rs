@@ -574,9 +574,9 @@ fn assert_callable_is_closed(program: &MonomorphicLIRProgram, callable: Monomorp
                 .foreign_function(target)
                 .expect("sealed calls use program-owned foreign identities");
         }
-        MonomorphicLIRCallable::TargetOperation(target) => {
+        MonomorphicLIRCallable::CompilerOperation(target) => {
             program
-                .target_operation(target)
+                .compiler_operation(target)
                 .expect("sealed calls use program-owned target-operation identities");
         }
         MonomorphicLIRCallable::KernelIntrinsic(intrinsic) => match intrinsic {

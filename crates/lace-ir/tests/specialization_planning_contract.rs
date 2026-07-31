@@ -347,14 +347,14 @@ fn named_plan(program: &GenericLIRProgram, plan: &MonomorphizationPlan) -> Named
                             .expect("a planned foreign call should resolve its target");
                         format!("foreign {}", target.display_name())
                     }
-                    PlannedCallable::TargetOperation(target) => {
+                    PlannedCallable::CompilerOperation(target) => {
                         let target = plan
-                            .target_operation(target)
-                            .expect("a planned target operation should resolve its target");
+                            .compiler_operation(target)
+                            .expect("a planned compiler operation should resolve its target");
                         let source = program
-                            .target_operation_declaration(target.source())
-                            .expect("a planned target operation retains its source");
-                        format!("target {}", source.kind().qualified_name())
+                            .compiler_operation_declaration(target.source())
+                            .expect("a planned compiler operation retains its source");
+                        format!("compiler operation {}", source.kind().qualified_name())
                     }
                     PlannedCallable::KernelIntrinsic(intrinsic) => format!("{intrinsic:?}"),
                 };

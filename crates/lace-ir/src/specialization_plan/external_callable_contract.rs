@@ -34,17 +34,17 @@ fn planned_external_ids_resolve_only_in_their_own_plan_and_slot() {
     let second = plan_monomorphic_specializations(&generic)
         .expect("the independent external-callable fixture should plan");
     let foreign = first.foreign_functions()[0].id();
-    let operation = first.target_operations()[0].id();
+    let operation = first.compiler_operations()[0].id();
 
     assert!(first.foreign_function(foreign).is_some());
-    assert!(first.target_operation(operation).is_some());
+    assert!(first.compiler_operation(operation).is_some());
     assert!(second.foreign_function(foreign).is_none());
-    assert!(second.target_operation(operation).is_none());
+    assert!(second.compiler_operation(operation).is_none());
     assert!(first
         .foreign_function(PlannedForeignFunctionID::new(first.id, usize::MAX))
         .is_none());
     assert!(first
-        .target_operation(PlannedTargetOperationID::new(first.id, usize::MAX))
+        .compiler_operation(PlannedCompilerOperationID::new(first.id, usize::MAX))
         .is_none());
 }
 
@@ -74,14 +74,14 @@ fn planned_calls_reject_an_external_callable_of_the_wrong_kind() {
     let generic = lower_external_program(DIRECT_SOURCE);
     let mut plan = plan_monomorphic_specializations(&generic)
         .expect("the external-callable fixture should plan before mutation");
-    let replacement = plan.target_operations()[0].id();
+    let replacement = plan.compiler_operations()[0].id();
     let call = plan
         .instances
         .iter_mut()
         .flat_map(|instance| &mut instance.calls)
         .find(|call| matches!(call.target, PlannedCallable::ForeignFunction(_)))
         .expect("the fixture should contain a planned foreign call");
-    call.target = PlannedCallable::TargetOperation(replacement);
+    call.target = PlannedCallable::CompilerOperation(replacement);
 
     plan.assert_structural_invariants(&generic);
 }

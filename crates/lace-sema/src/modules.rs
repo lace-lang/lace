@@ -183,6 +183,7 @@ fn collect_effective_module_imports<'syntax>(
             | DeclarationSyntax::Struct(_)
             | DeclarationSyntax::Kernel(_)
             | DeclarationSyntax::CoreType(_)
+            | DeclarationSyntax::CoreFunction(_)
             | DeclarationSyntax::TargetFacility(_) => {}
         }
     }

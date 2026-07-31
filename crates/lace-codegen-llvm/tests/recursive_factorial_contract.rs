@@ -225,7 +225,7 @@ fn generic_function_calls(function: &GenericLIRFunction) -> Vec<GenericLIRFuncti
             GenericLIRInstructionKind::Call {
                 callable:
                     GenericLIRCallableReference::ForeignFunction(_)
-                    | GenericLIRCallableReference::TargetOperation(_),
+                    | GenericLIRCallableReference::CompilerOperation(_),
                 ..
             } => panic!(
                 "ordinary `{}` source must not contain an external call",
@@ -275,7 +275,7 @@ fn monomorphic_function_calls(function: &MonomorphicLIRFunction) -> Vec<Monomorp
             MonomorphicLIRInstructionKind::Call {
                 callable:
                     MonomorphicLIRCallable::ForeignFunction(_)
-                    | MonomorphicLIRCallable::TargetOperation(_),
+                    | MonomorphicLIRCallable::CompilerOperation(_),
                 ..
             } => panic!(
                 "ordinary `{}` source must not contain an external call",

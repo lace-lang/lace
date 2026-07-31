@@ -29,7 +29,8 @@ use crate::{
     GenericLIRImplementationKind, GenericLIRImplementationReference, GenericLIRIncomingOperand,
     GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRModule,
     GenericLIRProgram, GenericLIRProtocolConstructor, GenericLIRProtocolPropositionID,
-    GenericLIRRequirementImplementationReference, GenericLIRStructDefinition,
+    GenericLIRRequirementImplementationReference, GenericLIRScalarBoundaryOutcomeEvidence,
+    GenericLIRScalarBoundaryRangeEvidence, GenericLIRStructDefinition,
     GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
     GenericLIRSynthesizedBindingRole, GenericLIRTerminator, GenericLIRTerminatorKind,
     GenericLIRType, GenericLIRValueID, LIRForeignABIResult, LIRForeignABIValueType,
@@ -37,7 +38,7 @@ use crate::{
 
 /// Formats one complete generic LIR program as a deterministic debug tree.
 ///
-/// Activated target declarations appear first as inert kind-local metadata,
+/// Activated environment declarations appear first as inert kind-local metadata,
 /// followed by the checked foreign inventory and modules explicitly presented
 /// by the program. Referenced prelude, synthesized, and kernel declarations are
 /// still resolved for names, types, call targets, propositions, and evidence
@@ -45,7 +46,7 @@ use crate::{
 pub fn dump_lir_program(program: &GenericLIRProgram) -> String {
     let mut dumper = GenericLIRTreeDumper::new(program);
 
-    dumper.dump_target_metadata();
+    dumper.dump_environment_metadata();
     dumper.dump_foreign_declarations();
     for module in program.modules() {
         dumper.dump_module(module);
@@ -73,8 +74,8 @@ impl<'program> GenericLIRTreeDumper<'program> {
         self.output
     }
 
-    /// Writes only activated target inventories, keeping ordinary dumps stable.
-    fn dump_target_metadata(&mut self) {
+    /// Writes only activated environment inventories, keeping ordinary dumps stable.
+    fn dump_environment_metadata(&mut self) {
         if !self.program.target_carrier_declarations().is_empty() {
             self.line("target carriers");
             self.indented(|dumper| {
@@ -100,10 +101,10 @@ impl<'program> GenericLIRTreeDumper<'program> {
                 }
             });
         }
-        if !self.program.target_operation_declarations().is_empty() {
-            self.line("target operations");
+        if !self.program.compiler_operation_declarations().is_empty() {
+            self.line("compiler operations");
             self.indented(|dumper| {
-                for declaration in dumper.program.target_operation_declarations() {
+                for declaration in dumper.program.compiler_operation_declarations() {
                     let parameters = declaration
                         .parameters()
                         .iter()
@@ -120,8 +121,12 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     } else {
                         ""
                     };
+                    let scalar_evidence = format_scalar_evidence(
+                        declaration.scalar_range(),
+                        declaration.scalar_outcome(),
+                    );
                     dumper.line(format_args!(
-                        "{}({parameters}){effect} -> {}",
+                        "{}({parameters}){effect} -> {}{scalar_evidence}",
                         declaration.kind().qualified_name(),
                         dumper.render_type(declaration.result_type()),
                     ));
@@ -1192,13 +1197,13 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     None,
                 )
             }
-            GenericLIRCallableReference::TargetOperation(operation) => {
+            GenericLIRCallableReference::CompilerOperation(operation) => {
                 let operation = self
                     .program
-                    .target_operation_declaration(operation)
-                    .expect("target callable references resolve in the same program");
+                    .compiler_operation_declaration(operation)
+                    .expect("compiler callable references resolve in the same program");
                 (
-                    format!("target {}", operation.kind().qualified_name()),
+                    format!("compiler operation {}", operation.kind().qualified_name()),
                     None,
                 )
             }
@@ -1434,12 +1439,12 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     .expect("foreign witness targets resolve in the same program");
                 format!("foreign {}", self.declaration_name(foreign.declaration()))
             }
-            GenericLIRRequirementImplementationReference::TargetOperation(operation) => {
+            GenericLIRRequirementImplementationReference::CompilerOperation(operation) => {
                 let operation = self
                     .program
-                    .target_operation_declaration(operation)
-                    .expect("target-operation witness targets resolve in the same program");
-                format!("target {}", operation.kind().qualified_name())
+                    .compiler_operation_declaration(operation)
+                    .expect("compiler-operation witness targets resolve in the same program");
+                format!("compiler operation {}", operation.kind().qualified_name())
             }
             GenericLIRRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
                 kernel_intrinsic_name(intrinsic).to_owned()
@@ -1533,6 +1538,43 @@ fn render_foreign_abi_result(result: LIRForeignABIResult) -> String {
     match result {
         LIRForeignABIResult::Void => "void".to_owned(),
         LIRForeignABIResult::Direct(type_) => render_foreign_abi_value_type(type_),
+    }
+}
+
+/// Renders scalar proof objects beside the callable contract they authorize.
+///
+/// These records are intentionally visible in the debug tree: source and
+/// destination types alone do not prove which selected-target ranges were
+/// compared or which exact nominal constructors checked conversions build.
+fn format_scalar_evidence(
+    range: Option<GenericLIRScalarBoundaryRangeEvidence>,
+    outcome: Option<GenericLIRScalarBoundaryOutcomeEvidence>,
+) -> String {
+    match (range, outcome) {
+        (None, None) => String::new(),
+        (Some(range), None) => format!(
+            " [range: {:?} -> {:?}, outcome: total]",
+            range.source(),
+            range.destination(),
+        ),
+        (Some(range), Some(outcome)) => format!(
+            " [range: {:?} -> {:?}, outcome: checked(Result enum<{}> \
+             Success case<{}>.payload<{}> Failure case<{}>.payload<{}>; \
+             IntegerConversionError enum<{}> BelowMinimum case<{}> AboveMaximum case<{}>)]",
+            range.source(),
+            range.destination(),
+            outcome.result_enum().index(),
+            outcome.success_case().ordinal(),
+            outcome.success_payload().ordinal(),
+            outcome.failure_case().ordinal(),
+            outcome.failure_payload().ordinal(),
+            outcome.integer_conversion_error_enum().index(),
+            outcome.below_minimum_case().ordinal(),
+            outcome.above_maximum_case().ordinal(),
+        ),
+        (None, Some(_)) => {
+            unreachable!("checked scalar outcome evidence always accompanies range evidence")
+        }
     }
 }
 

@@ -65,19 +65,20 @@ use crate::{
     CanonicalSpecializationTermKind, CanonicalSpecializationTermType, CanonicalSpecializationValue,
     CanonicalSpecializationWitnessID, GenericLIRBlock, GenericLIRBlockID,
     GenericLIRBranchDestination, GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic,
+    GenericLIRCompilerOperationDeclarationID, GenericLIRCompilerOperationKind,
     GenericLIRDeclarationID, GenericLIRFieldID, GenericLIRForeignFunctionDeclarationID,
     GenericLIRFunction, GenericLIRFunctionID, GenericLIRIncomingOperand, GenericLIRInstruction,
     GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
-    GenericLIRStoredFieldMutability, GenericLIRStructID, GenericLIRTargetOperationDeclarationID,
-    GenericLIRTargetOperationKind, GenericLIRTerminatorKind, GenericLIRValueID,
-    LIRCallAuthorization, LIRCallableEffects, LIRForeignABILoweringSignature,
+    GenericLIRScalarBoundaryOutcomeEvidence, GenericLIRScalarBoundaryRangeEvidence,
+    GenericLIRStoredFieldMutability, GenericLIRStructID, GenericLIRTerminatorKind,
+    GenericLIRValueID, LIRCallAuthorization, LIRCallableEffects, LIRForeignABILoweringSignature,
     LIRForeignSymbolContract, LIRParameterPassingMode, MonomorphizationPlan,
     PlannedAggregateOperation, PlannedArrayBoundsEvidence, PlannedBlockClosure, PlannedCallable,
-    PlannedEnumInstanceID, PlannedEnumSwitchCaseGroup, PlannedExternalCallable,
-    PlannedExternalCallableOrigin, PlannedForeignFunctionID, PlannedForeignSymbolContractID,
-    PlannedFunctionClosure, PlannedFunctionInstance, PlannedFunctionInstanceID,
-    PlannedFunctionOrigin, PlannedIncomingOperand, PlannedInstructionClosure,
-    PlannedRuntimeMaterialization, PlannedStructInstanceID, PlannedTargetOperationID,
+    PlannedCompilerOperationID, PlannedEnumInstanceID, PlannedEnumSwitchCaseGroup,
+    PlannedExternalCallable, PlannedExternalCallableOrigin, PlannedForeignFunctionID,
+    PlannedForeignSymbolContractID, PlannedFunctionClosure, PlannedFunctionInstance,
+    PlannedFunctionInstanceID, PlannedFunctionOrigin, PlannedIncomingOperand,
+    PlannedInstructionClosure, PlannedRuntimeMaterialization, PlannedStructInstanceID,
     PlannedTerminatorClosure,
 };
 
@@ -123,7 +124,7 @@ pub(crate) struct TypeSpecializedEnumPayloadSlotID {
 }
 
 impl TypeSpecializedEnumPayloadSlotID {
-    const fn new(case: TypeSpecializedEnumCaseID, ordinal: usize) -> Self {
+    pub(crate) const fn new(case: TypeSpecializedEnumCaseID, ordinal: usize) -> Self {
         Self { case, ordinal }
     }
 
@@ -137,7 +138,7 @@ impl TypeSpecializedEnumPayloadSlotID {
 }
 
 impl TypeSpecializedEnumCaseID {
-    const fn new(enumeration: TypeSpecializedEnumID, ordinal: usize) -> Self {
+    pub(crate) const fn new(enumeration: TypeSpecializedEnumID, ordinal: usize) -> Self {
         Self {
             enumeration,
             ordinal,
@@ -186,14 +187,14 @@ impl TypeSpecializedForeignFunctionID {
     }
 }
 
-/// Identifies one reachable authenticated target operation in a draft.
+/// Identifies one reachable authenticated compiler operation in a draft.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct TypeSpecializedTargetOperationID {
+pub(crate) struct TypeSpecializedCompilerOperationID {
     owner: TypeSpecializationDraftID,
     index: usize,
 }
 
-impl TypeSpecializedTargetOperationID {
+impl TypeSpecializedCompilerOperationID {
     const fn new(owner: TypeSpecializationDraftID, index: usize) -> Self {
         Self { owner, index }
     }
@@ -346,7 +347,7 @@ pub(crate) struct TypeSpecializationDraft<'input> {
     pub(crate) plan: &'input MonomorphizationPlan,
     pub(crate) roots: Vec<TypeSpecializedFunctionID>,
     pub(crate) foreign_functions: Vec<TypeSpecializedForeignFunction>,
-    pub(crate) target_operations: Vec<TypeSpecializedTargetOperation>,
+    pub(crate) compiler_operations: Vec<TypeSpecializedCompilerOperation>,
     pub(crate) foreign_symbol_contracts: Vec<TypeSpecializedForeignSymbolContract>,
     pub(crate) external_callables: Vec<TypeSpecializedExternalCallable>,
     pub(crate) enums: Vec<TypeSpecializedEnumDefinition>,
@@ -376,13 +377,13 @@ impl TypeSpecializationDraft<'_> {
             .filter(|foreign| foreign.id == id)
     }
 
-    /// Resolves a target operation only in this exact draft.
-    pub(crate) fn target_operation(
+    /// Resolves a compiler operation only in this exact draft.
+    pub(crate) fn compiler_operation(
         &self,
-        id: TypeSpecializedTargetOperationID,
-    ) -> Option<&TypeSpecializedTargetOperation> {
+        id: TypeSpecializedCompilerOperationID,
+    ) -> Option<&TypeSpecializedCompilerOperation> {
         (id.owner == self.id)
-            .then(|| self.target_operations.get(id.index))
+            .then(|| self.compiler_operations.get(id.index))
             .flatten()
             .filter(|operation| operation.id == id)
     }
@@ -513,18 +514,20 @@ pub(crate) struct TypeSpecializedForeignLinkage {
     pub(crate) symbol_span: Span,
 }
 
-/// One reachable authenticated target operation with a closed signature.
+/// One reachable authenticated compiler operation with a closed signature.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TypeSpecializedTargetOperation {
-    pub(crate) id: TypeSpecializedTargetOperationID,
-    pub(crate) planned: PlannedTargetOperationID,
-    pub(crate) source: GenericLIRTargetOperationDeclarationID,
+pub(crate) struct TypeSpecializedCompilerOperation {
+    pub(crate) id: TypeSpecializedCompilerOperationID,
+    pub(crate) planned: PlannedCompilerOperationID,
+    pub(crate) source: GenericLIRCompilerOperationDeclarationID,
     pub(crate) origin: TypeSpecializedExternalCallableOrigin,
-    pub(crate) kind: GenericLIRTargetOperationKind,
+    pub(crate) kind: GenericLIRCompilerOperationKind,
     pub(crate) declaration_span: Span,
     pub(crate) parameters: Vec<TypeSpecializedCallableParameter>,
     pub(crate) effects: LIRCallableEffects,
     pub(crate) return_type: TypeSpecializedType,
+    pub(crate) scalar_outcome: Option<GenericLIRScalarBoundaryOutcomeEvidence>,
+    pub(crate) scalar_range: Option<GenericLIRScalarBoundaryRangeEvidence>,
 }
 
 /// One canonical reachable exact-symbol contract in first-use order.
@@ -831,8 +834,8 @@ pub(crate) enum TypeSpecializedCallable {
     Function(TypeSpecializedFunctionID),
     /// A bodyless foreign declaration with a checked ABI contract.
     ForeignFunction(TypeSpecializedForeignFunctionID),
-    /// A bodyless authenticated target operation.
-    TargetOperation(TypeSpecializedTargetOperationID),
+    /// A bodyless authenticated compiler operation.
+    CompilerOperation(TypeSpecializedCompilerOperationID),
     /// A compiler-known operation with no Lace definition.
     KernelIntrinsic(GenericLIRKernelIntrinsic),
 }
@@ -842,8 +845,8 @@ pub(crate) enum TypeSpecializedCallable {
 pub(crate) enum TypeSpecializedExternalCallable {
     /// A bodyless foreign declaration.
     ForeignFunction(TypeSpecializedForeignFunctionID),
-    /// A bodyless authenticated target operation.
-    TargetOperation(TypeSpecializedTargetOperationID),
+    /// A bodyless authenticated compiler operation.
+    CompilerOperation(TypeSpecializedCompilerOperationID),
 }
 
 impl TypeSpecializedExternalCallable {
@@ -851,7 +854,7 @@ impl TypeSpecializedExternalCallable {
     pub(crate) const fn as_callable(self) -> TypeSpecializedCallable {
         match self {
             Self::ForeignFunction(id) => TypeSpecializedCallable::ForeignFunction(id),
-            Self::TargetOperation(id) => TypeSpecializedCallable::TargetOperation(id),
+            Self::CompilerOperation(id) => TypeSpecializedCallable::CompilerOperation(id),
         }
     }
 }
@@ -915,7 +918,7 @@ pub(crate) enum TypeSpecializedIncomingOperand {
 /// discovered later without making presentation order semantic.
 struct TypeSpecializedExternalIdentityMap {
     foreign_functions: Vec<TypeSpecializedForeignFunctionID>,
-    target_operations: Vec<TypeSpecializedTargetOperationID>,
+    compiler_operations: Vec<TypeSpecializedCompilerOperationID>,
     foreign_symbol_contracts: Vec<TypeSpecializedForeignSymbolContractID>,
 }
 
@@ -941,11 +944,11 @@ impl TypeSpecializedExternalIdentityMap {
                 .enumerate()
                 .map(|(index, _)| TypeSpecializedForeignFunctionID::new(owner, index))
                 .collect(),
-            target_operations: plan
-                .target_operations()
+            compiler_operations: plan
+                .compiler_operations()
                 .iter()
                 .enumerate()
-                .map(|(index, _)| TypeSpecializedTargetOperationID::new(owner, index))
+                .map(|(index, _)| TypeSpecializedCompilerOperationID::new(owner, index))
                 .collect(),
             foreign_symbol_contracts: plan
                 .foreign_symbol_contracts()
@@ -967,15 +970,15 @@ impl TypeSpecializedExternalIdentityMap {
         self.foreign_functions[planned.id().index()]
     }
 
-    fn target_operation(
+    fn compiler_operation(
         &self,
         plan: &MonomorphizationPlan,
-        source: PlannedTargetOperationID,
-    ) -> TypeSpecializedTargetOperationID {
+        source: PlannedCompilerOperationID,
+    ) -> TypeSpecializedCompilerOperationID {
         let planned = plan
-            .target_operation(source)
-            .expect("a specialized target-operation identity belongs to its plan");
-        self.target_operations[planned.id().index()]
+            .compiler_operation(source)
+            .expect("a specialized compiler-operation identity belongs to its plan");
+        self.compiler_operations[planned.id().index()]
     }
 
     fn foreign_symbol_contract(
@@ -1005,8 +1008,8 @@ impl TypeSpecializedExternalIdentityMap {
             PlannedCallable::ForeignFunction(foreign) => {
                 TypeSpecializedCallable::ForeignFunction(self.foreign_function(plan, foreign))
             }
-            PlannedCallable::TargetOperation(operation) => {
-                TypeSpecializedCallable::TargetOperation(self.target_operation(plan, operation))
+            PlannedCallable::CompilerOperation(operation) => {
+                TypeSpecializedCallable::CompilerOperation(self.compiler_operation(plan, operation))
             }
             PlannedCallable::KernelIntrinsic(intrinsic) => {
                 TypeSpecializedCallable::KernelIntrinsic(intrinsic)
@@ -1026,9 +1029,9 @@ impl TypeSpecializedExternalIdentityMap {
                     self.foreign_function(plan, foreign),
                 )
             }
-            PlannedExternalCallable::TargetOperation(operation) => {
-                TypeSpecializedExternalCallable::TargetOperation(
-                    self.target_operation(plan, operation),
+            PlannedExternalCallable::CompilerOperation(operation) => {
+                TypeSpecializedExternalCallable::CompilerOperation(
+                    self.compiler_operation(plan, operation),
                 )
             }
         }
@@ -1055,8 +1058,8 @@ pub(crate) fn materialize_type_specializations<'input>(
     let external_identities = TypeSpecializedExternalIdentityMap::predeclare(plan, id);
     let foreign_functions =
         materialize_foreign_functions(source, plan, &function_ids, &external_identities);
-    let target_operations =
-        materialize_target_operations(source, plan, &function_ids, &external_identities);
+    let compiler_operations =
+        materialize_compiler_operations(source, plan, &function_ids, &external_identities);
     let foreign_symbol_contracts = materialize_foreign_symbol_contracts(plan, &external_identities);
     let external_callables = plan
         .external_callables()
@@ -1112,7 +1115,7 @@ pub(crate) fn materialize_type_specializations<'input>(
         plan,
         roots,
         foreign_functions,
-        target_operations,
+        compiler_operations,
         foreign_symbol_contracts,
         external_callables,
         enums,
@@ -1249,24 +1252,24 @@ fn materialize_foreign_functions(
 }
 
 /// Copies reachable authenticated operations without interpreting their names.
-fn materialize_target_operations(
+fn materialize_compiler_operations(
     source: &GenericLIRProgram,
     plan: &MonomorphizationPlan,
     functions: &[TypeSpecializedFunctionID],
     identities: &TypeSpecializedExternalIdentityMap,
-) -> Vec<TypeSpecializedTargetOperation> {
-    plan.target_operations()
+) -> Vec<TypeSpecializedCompilerOperation> {
+    plan.compiler_operations()
         .iter()
         .map(|planned| {
             let declaration = source
-                .target_operation_declaration(planned.source())
-                .expect("a planned target operation belongs to its generic LIR program");
+                .compiler_operation_declaration(planned.source())
+                .expect("a planned compiler operation belongs to its generic LIR program");
             assert_eq!(
                 declaration.parameters().len(),
                 planned.parameter_types().len()
             );
-            TypeSpecializedTargetOperation {
-                id: identities.target_operation(plan, planned.id()),
+            TypeSpecializedCompilerOperation {
+                id: identities.compiler_operation(plan, planned.id()),
                 planned: planned.id(),
                 source: planned.source(),
                 origin: materialize_external_origin(plan, planned.origin(), functions),
@@ -1283,6 +1286,8 @@ fn materialize_target_operations(
                     .collect(),
                 effects: declaration.effects(),
                 return_type: TypeSpecializedType(planned.return_type()),
+                scalar_outcome: planned.scalar_outcome(),
+                scalar_range: planned.scalar_range(),
             }
         })
         .collect()
@@ -1811,16 +1816,16 @@ fn materialize_instruction(
                     "a planned foreign call retains its generic-LIR declaration",
                 ),
                 (
-                    GenericLIRCallableReference::TargetOperation(source),
-                    PlannedCallable::TargetOperation(target),
+                    GenericLIRCallableReference::CompilerOperation(source),
+                    PlannedCallable::CompilerOperation(target),
                 ) => assert_eq!(
                     *source,
                     materialization
                         .plan
-                        .target_operation(target)
-                        .expect("a planned target-operation call belongs to its plan")
+                        .compiler_operation(target)
+                        .expect("a planned compiler-operation call belongs to its plan")
                         .source(),
-                    "a planned target-operation call retains its generic-LIR declaration",
+                    "a planned compiler-operation call retains its generic-LIR declaration",
                 ),
                 _ => panic!("planned callable kind matches its source instruction"),
             }
@@ -2232,11 +2237,11 @@ impl TypeSpecializationDraft<'_> {
                 );
             }
             (
-                TypeSpecializedCallable::TargetOperation(actual),
-                PlannedCallable::TargetOperation(expected),
+                TypeSpecializedCallable::CompilerOperation(actual),
+                PlannedCallable::CompilerOperation(expected),
             ) => {
                 let actual = self
-                    .target_operation(actual)
+                    .compiler_operation(actual)
                     .expect("type-specialized evidence targets belong to the same draft");
                 assert_eq!(
                     actual.planned, expected,
@@ -2371,19 +2376,20 @@ impl TypeSpecializationDraft<'_> {
                                 &value_types,
                             );
                         }
-                        GenericLIRCallableReference::TargetOperation(source) => {
-                            let TypeSpecializedCallable::TargetOperation(target) = callable else {
+                        GenericLIRCallableReference::CompilerOperation(source) => {
+                            let TypeSpecializedCallable::CompilerOperation(target) = callable
+                            else {
                                 panic!(
                                     "a type-specialized external call retains its generic-LIR callable kind"
                                 )
                             };
-                            let PlannedCallable::TargetOperation(planned_target) = planned else {
+                            let PlannedCallable::CompilerOperation(planned_target) = planned else {
                                 panic!(
                                     "a type-specialized external call retains its generic-LIR callable kind"
                                 )
                             };
                             let target = self
-                                .target_operation(*target)
+                                .compiler_operation(*target)
                                 .expect("a type-specialized external call targets its own draft");
                             assert_eq!(
                                 target.source, *source,
@@ -2482,8 +2488,8 @@ impl TypeSpecializationDraft<'_> {
             self.foreign_functions.len()
         );
         assert_eq!(
-            self.plan.target_operations().len(),
-            self.target_operations.len()
+            self.plan.compiler_operations().len(),
+            self.compiler_operations.len()
         );
         assert_eq!(
             self.plan.foreign_symbol_contracts().len(),
@@ -2511,15 +2517,15 @@ impl TypeSpecializationDraft<'_> {
             self.foreign_symbol_contract(foreign.linkage.symbol_contract)
                 .expect("a draft foreign linkage resolves its canonical symbol contract");
         }
-        for (index, operation) in self.target_operations.iter().enumerate() {
+        for (index, operation) in self.compiler_operations.iter().enumerate() {
             assert_eq!(
                 operation.id,
-                TypeSpecializedTargetOperationID::new(self.id, index)
+                TypeSpecializedCompilerOperationID::new(self.id, index)
             );
             let planned = self
                 .plan
-                .target_operation(operation.planned)
-                .expect("a draft target operation retains its planned identity");
+                .compiler_operation(operation.planned)
+                .expect("a draft compiler operation retains its planned identity");
             assert_eq!(operation.source, planned.source());
             assert_eq!(
                 operation
@@ -2530,6 +2536,16 @@ impl TypeSpecializationDraft<'_> {
                 planned.parameter_types()
             );
             assert_eq!(operation.return_type.term(), planned.return_type());
+            assert_eq!(
+                operation.scalar_outcome,
+                planned.scalar_outcome(),
+                "a type-specialized compiler operation preserves exact planned scalar outcome evidence",
+            );
+            assert_eq!(
+                operation.scalar_range,
+                planned.scalar_range(),
+                "a type-specialized compiler operation preserves exact planned scalar range evidence",
+            );
         }
         for (index, contract) in self.foreign_symbol_contracts.iter().enumerate() {
             assert_eq!(
@@ -3706,8 +3722,8 @@ impl LinkageEncoder<'_> {
                 CanonicalRequirementImplementationReference::ForeignFunction(foreign) => {
                     fields("f", [self.foreign_identity(foreign)])
                 }
-                CanonicalRequirementImplementationReference::TargetOperation(operation) => {
-                    fields("o", [self.target_operation_identity(operation)])
+                CanonicalRequirementImplementationReference::CompilerOperation(operation) => {
+                    fields("o", [self.compiler_operation_identity(operation)])
                 }
                 CanonicalRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
                     fields("x", [intrinsic.stable_code().to_owned()])
@@ -3792,20 +3808,23 @@ impl LinkageEncoder<'_> {
         )
     }
 
-    /// Names an authenticated target operation by compiler-owned operation
+    /// Names an authenticated compiler operation by compiler-owned operation
     /// kind plus its closed logical signature.
-    fn target_operation_identity(&mut self, id: GenericLIRTargetOperationDeclarationID) -> String {
+    fn compiler_operation_identity(
+        &mut self,
+        id: GenericLIRCompilerOperationDeclarationID,
+    ) -> String {
         let planned = self
             .plan
-            .target_operations()
+            .compiler_operations()
             .iter()
             .find(|operation| operation.source() == id)
-            .expect("mangled target-operation evidence was reserved by specialization planning");
+            .expect("mangled compiler-operation evidence was reserved by specialization planning");
         let declaration = self
             .source
-            .target_operation_declaration(id)
-            .expect("mangled target-operation evidence belongs to its generic LIR program");
-        let kind = target_operation_code(declaration.kind()).to_owned();
+            .compiler_operation_declaration(id)
+            .expect("mangled compiler-operation evidence belongs to its generic LIR program");
+        let kind = compiler_operation_code(declaration.kind()).to_owned();
         let labels = declaration
             .parameters()
             .iter()
@@ -3824,7 +3843,7 @@ impl LinkageEncoder<'_> {
             },
         ));
         fields(
-            "target_operation",
+            "compiler_operation",
             [
                 kind,
                 if effects.requires_unsafe_authorization() {
@@ -4117,9 +4136,25 @@ fn target_pointer_constructor_code(
 }
 
 /// Returns the compiler-owned linkage code for an authenticated operation.
-fn target_operation_code(operation: GenericLIRTargetOperationKind) -> &'static str {
+fn compiler_operation_code(operation: GenericLIRCompilerOperationKind) -> &'static str {
     match operation {
-        GenericLIRTargetOperationKind::CEqual => "c_equal",
+        GenericLIRCompilerOperationKind::Target(crate::GenericLIRTargetOperationKind::CEqual) => {
+            "c_equal"
+        }
+        GenericLIRCompilerOperationKind::ScalarBoundary(operation) => match operation {
+            crate::GenericLIRScalarBoundaryOperation::CoreInt32FromByte => "core_int32_from_byte",
+            crate::GenericLIRScalarBoundaryOperation::CoreByteFromInt32 => "core_byte_from_int32",
+            crate::GenericLIRScalarBoundaryOperation::CIntFromLaceInt => "c_int_from_lace_int",
+            crate::GenericLIRScalarBoundaryOperation::CLaceIntFromCInt => "lace_int_from_c_int",
+            crate::GenericLIRScalarBoundaryOperation::CSizeFromLaceInt => "c_size_from_lace_int",
+            crate::GenericLIRScalarBoundaryOperation::CLaceIntFromCSize => "lace_int_from_c_size",
+            crate::GenericLIRScalarBoundaryOperation::POSIXSSizeFromLaceInt => {
+                "posix_ssize_from_lace_int"
+            }
+            crate::GenericLIRScalarBoundaryOperation::POSIXLaceIntFromSSize => {
+                "lace_int_from_posix_ssize"
+            }
+        },
     }
 }
 
@@ -4139,7 +4174,76 @@ mod tests {
         block_named, body_defined_backedge_program, function_named as generic_function_named,
         generic_diamond_program, BlockPresentation,
     };
-    use crate::plan_monomorphic_specializations;
+    use crate::{plan_monomorphic_specializations, GenericLIRScalarBoundaryOperation};
+
+    fn scalar_program() -> GenericLIRProgram {
+        crate::external_callable_test_support::lower_scalar_program(
+            "import C\n\
+             func to_size(value: Int) -> Core.Result<C.Size, Core.IntegerConversionError> {\n\
+                 return C.size(value)\n\
+             }\n",
+        )
+    }
+
+    fn specialized_scalar_operation_index(
+        draft: &TypeSpecializationDraft<'_>,
+        kind: GenericLIRScalarBoundaryOperation,
+    ) -> usize {
+        draft
+            .compiler_operations
+            .iter()
+            .position(|operation| {
+                operation.kind == GenericLIRCompilerOperationKind::ScalarBoundary(kind)
+            })
+            .expect("the type-specialization draft retains the requested compiler operation")
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a type-specialized compiler operation preserves exact planned scalar outcome evidence"
+    )]
+    fn publication_rejects_scalar_outcome_corruption_at_the_type_specialization_handoff() {
+        let program = scalar_program();
+        let plan = plan_monomorphic_specializations(&program)
+            .expect("the reachable C.size boundary should plan");
+        let mut draft = materialize_type_specializations(&program, &plan);
+        let index = specialized_scalar_operation_index(
+            &draft,
+            GenericLIRScalarBoundaryOperation::CSizeFromLaceInt,
+        );
+        let evidence = draft.compiler_operations[index]
+            .scalar_outcome
+            .as_mut()
+            .expect("C.size retains checked outcome evidence");
+        std::mem::swap(
+            &mut evidence.below_minimum_case,
+            &mut evidence.above_maximum_case,
+        );
+
+        draft.assert_structural_invariants();
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a type-specialized compiler operation preserves exact planned scalar range evidence"
+    )]
+    fn publication_rejects_scalar_range_corruption_at_the_type_specialization_handoff() {
+        let program = scalar_program();
+        let plan = plan_monomorphic_specializations(&program)
+            .expect("the reachable C.size boundary should plan");
+        let mut draft = materialize_type_specializations(&program, &plan);
+        let index = specialized_scalar_operation_index(
+            &draft,
+            GenericLIRScalarBoundaryOperation::CSizeFromLaceInt,
+        );
+        let range = draft.compiler_operations[index]
+            .scalar_range
+            .as_mut()
+            .expect("C.size retains selected-target range evidence");
+        range.destination = range.source;
+
+        draft.assert_structural_invariants();
+    }
 
     #[test]
     fn generic_diamond_identity_and_closed_join_survive_reversed_presentation() {

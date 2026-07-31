@@ -681,7 +681,7 @@ fn an_exact_foreign_requirement_match_enters_checked_conformance_evidence() {
 }
 
 #[test]
-fn an_exact_target_operation_requirement_match_enters_checked_conformance_evidence() {
+fn an_exact_compiler_operation_requirement_match_enters_checked_conformance_evidence() {
     if !host_supports_c_foreign_calls() {
         return;
     }
@@ -725,7 +725,7 @@ fn an_exact_target_operation_requirement_match_enters_checked_conformance_eviden
         .declarations()
         .content(mapping.implementation().content())
         .expect("the selected target operation should remain indexed");
-    let DeclContentKind::TargetOperation(selected) = content.kind() else {
+    let DeclContentKind::CompilerOperation(selected) = content.kind() else {
         panic!("the witness target should remain a distinct target operation");
     };
     assert_eq!(selected.operation(), operation.id());

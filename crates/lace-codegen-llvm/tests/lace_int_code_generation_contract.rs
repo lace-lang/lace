@@ -108,7 +108,7 @@ fn target_resolved_int_values_cross_the_complete_native_pipeline() {
         "ordinary Lace Int execution must not acquire a foreign dependency",
     );
     assert!(
-        program.target_operations().is_empty(),
+        program.compiler_operations().is_empty(),
         "ordinary Lace Int execution must not leak through an environment operation",
     );
 

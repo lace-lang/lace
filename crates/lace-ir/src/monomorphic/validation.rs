@@ -20,12 +20,12 @@ use crate::cfg_validation::Dominance;
 use super::{
     MonomorphicLIRArrayBoundsEvidence, MonomorphicLIRArrayID, MonomorphicLIRBlock,
     MonomorphicLIRBlockID, MonomorphicLIRBranchDestination, MonomorphicLIRCallable,
-    MonomorphicLIREnumID, MonomorphicLIRExternalCallable, MonomorphicLIRForeignFunctionID,
-    MonomorphicLIRForeignSymbolContractID, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
-    MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction, MonomorphicLIRInstructionKind,
-    MonomorphicLIRProgram, MonomorphicLIRStructID, MonomorphicLIRStructuralType,
-    MonomorphicLIRTargetIntegerType, MonomorphicLIRTargetOperationKind,
-    MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
+    MonomorphicLIRCompilerOperationKind, MonomorphicLIREnumID, MonomorphicLIRExternalCallable,
+    MonomorphicLIRForeignFunctionID, MonomorphicLIRForeignSymbolContractID, MonomorphicLIRFunction,
+    MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction,
+    MonomorphicLIRInstructionKind, MonomorphicLIRProgram, MonomorphicLIRStructID,
+    MonomorphicLIRStructuralType, MonomorphicLIRTargetIntegerType, MonomorphicLIRTerminatorKind,
+    MonomorphicLIRType, MonomorphicLIRValueID,
 };
 use crate::LIRParameterPassingMode;
 use crate::{LIRForeignABIResult, LIRForeignABIValueType};
@@ -50,7 +50,7 @@ impl ExternalParameter for super::MonomorphicLIRForeignFunctionSignatureParamete
     }
 }
 
-impl ExternalParameter for super::MonomorphicLIRTargetOperationParameter {
+impl ExternalParameter for super::MonomorphicLIRCompilerOperationParameter {
     fn type_(&self) -> MonomorphicLIRType {
         self.type_
     }
@@ -405,14 +405,16 @@ impl MonomorphicLIRProgram {
             "every reachable foreign symbol contract has a reachable declaration"
         );
 
-        for (index, operation) in self.target_operations.iter().enumerate() {
+        for (index, operation) in self.compiler_operations.iter().enumerate() {
             assert_eq!(
                 operation.id,
-                super::MonomorphicLIRTargetOperationID::new(self.id, index),
-                "a sealed target operation occupies its program-owned arena position"
+                super::MonomorphicLIRCompilerOperationID::new(self.id, index),
+                "a sealed compiler operation occupies its program-owned arena position"
             );
             let authenticated = match operation.kind {
-                MonomorphicLIRTargetOperationKind::CEqual => {
+                MonomorphicLIRCompilerOperationKind::Target(
+                    crate::MonomorphicLIRTargetOperationKind::CEqual,
+                ) => {
                     let c_int =
                         MonomorphicLIRType::TargetInteger(MonomorphicLIRTargetIntegerType::CInt);
                     operation.environment_module_role == lace_sema::EnvironmentModuleRole::C
@@ -423,11 +425,16 @@ impl MonomorphicLIRProgram {
                         && operation.parameters[1].type_ == c_int
                         && operation.effects == crate::LIRCallableEffects::SAFE
                         && operation.result_type == MonomorphicLIRType::Bool
+                        && operation.scalar_outcome.is_none()
+                        && operation.scalar_range.is_none()
+                }
+                MonomorphicLIRCompilerOperationKind::ScalarBoundary(kind) => {
+                    self.scalar_boundary_contract_is_exact(operation, kind)
                 }
             };
             assert!(
                 authenticated,
-                "a sealed target operation retains its authenticated callable contract"
+                "a sealed compiler operation retains its authenticated callable contract"
             );
             for parameter in &operation.parameters {
                 self.assert_type_belongs(parameter.type_);
@@ -436,7 +443,7 @@ impl MonomorphicLIRProgram {
         }
 
         let mut foreign_seen = HashSet::new();
-        let mut target_seen = HashSet::new();
+        let mut compiler_operations_seen = HashSet::new();
         for external in &self.reachable_external_callables {
             match external {
                 MonomorphicLIRExternalCallable::ForeignFunction(id) => {
@@ -444,20 +451,120 @@ impl MonomorphicLIRProgram {
                         .expect("reachable external order names a sealed foreign function");
                     assert!(foreign_seen.insert(*id));
                 }
-                MonomorphicLIRExternalCallable::TargetOperation(id) => {
-                    self.target_operation(*id)
-                        .expect("reachable external order names a sealed target operation");
-                    assert!(target_seen.insert(*id));
+                MonomorphicLIRExternalCallable::CompilerOperation(id) => {
+                    self.compiler_operation(*id)
+                        .expect("reachable external order names a sealed compiler operation");
+                    assert!(compiler_operations_seen.insert(*id));
                 }
             }
         }
         assert_eq!(foreign_seen.len(), self.foreign_functions.len());
-        assert_eq!(target_seen.len(), self.target_operations.len());
+        assert_eq!(
+            compiler_operations_seen.len(),
+            self.compiler_operations.len()
+        );
         assert_eq!(
             self.reachable_external_callables.len(),
-            self.foreign_functions.len() + self.target_operations.len(),
+            self.foreign_functions.len() + self.compiler_operations.len(),
             "reachable external order contains every bodyless callable exactly once"
         );
+    }
+
+    /// Re-derives one scalar boundary's complete backend-facing contract.
+    ///
+    /// This check intentionally compares logical identities and target-layout
+    /// evidence, not just bit widths. In particular, equal-width signed and
+    /// unsigned endpoints cannot exchange predicates merely because LLVM uses
+    /// the same signless integer carrier for both.
+    fn scalar_boundary_contract_is_exact(
+        &self,
+        operation: &super::MonomorphicLIRCompilerOperation,
+        kind: super::MonomorphicLIRScalarBoundaryOperation,
+    ) -> bool {
+        let [parameter] = operation.parameters.as_slice() else {
+            return false;
+        };
+        let Some(range) = operation.scalar_range else {
+            return false;
+        };
+        if operation.environment_module_role != kind.environment_module_role()
+            || parameter.external_label.is_some()
+            || operation.effects != crate::LIRCallableEffects::SAFE
+            || range != kind.expected_range(self.target_description)
+            || !Self::scalar_domain_matches_type(range.source(), parameter.type_)
+        {
+            return false;
+        }
+
+        if kind == super::MonomorphicLIRScalarBoundaryOperation::CoreInt32FromByte {
+            return operation.scalar_outcome.is_none()
+                && Self::scalar_domain_matches_type(range.destination(), operation.result_type);
+        }
+
+        let Some(evidence) = operation.scalar_outcome else {
+            return false;
+        };
+        if operation.result_type != MonomorphicLIRType::Enum(evidence.result_enum()) {
+            return false;
+        }
+        let Some(result) = self.enum_definition(evidence.result_enum()) else {
+            return false;
+        };
+        let Some(error) = self.enum_definition(evidence.integer_conversion_error_enum()) else {
+            return false;
+        };
+        let Some(success) = result.case(evidence.success_case()) else {
+            return false;
+        };
+        let Some(failure) = result.case(evidence.failure_case()) else {
+            return false;
+        };
+        let [success_payload] = success.payload() else {
+            return false;
+        };
+        let [failure_payload] = failure.payload() else {
+            return false;
+        };
+        let Some(below) = error.case(evidence.below_minimum_case()) else {
+            return false;
+        };
+        let Some(above) = error.case(evidence.above_maximum_case()) else {
+            return false;
+        };
+
+        result.cases().len() == 2
+            && error.cases().len() == 2
+            && success.id() != failure.id()
+            && below.id() != above.id()
+            && success.name() == "Success"
+            && failure.name() == "Failure"
+            && below.name() == "BelowMinimum"
+            && above.name() == "AboveMaximum"
+            && success_payload.id() == evidence.success_payload()
+            && failure_payload.id() == evidence.failure_payload()
+            && success_payload.external_label().is_none()
+            && failure_payload.external_label().is_none()
+            && Self::scalar_domain_matches_type(range.destination(), success_payload.type_())
+            && failure_payload.type_()
+                == MonomorphicLIRType::Enum(evidence.integer_conversion_error_enum())
+            && below.payload().is_empty()
+            && above.payload().is_empty()
+    }
+
+    fn scalar_domain_matches_type(
+        domain: super::MonomorphicLIRScalarIntegerDomain,
+        type_: MonomorphicLIRType,
+    ) -> bool {
+        match domain {
+            super::MonomorphicLIRScalarIntegerDomain::Byte => type_ == MonomorphicLIRType::Byte,
+            super::MonomorphicLIRScalarIntegerDomain::Int32 => type_ == MonomorphicLIRType::Int32,
+            super::MonomorphicLIRScalarIntegerDomain::LaceInt(_) => {
+                type_ == MonomorphicLIRType::Int
+            }
+            super::MonomorphicLIRScalarIntegerDomain::Target { carrier, .. } => {
+                type_ == MonomorphicLIRType::TargetInteger(carrier)
+            }
+        }
     }
 
     fn assert_foreign_abi_lowering(&self, foreign: &super::MonomorphicLIRForeignFunction) {
@@ -609,7 +716,7 @@ impl MonomorphicLIRProgram {
                 &mut struct_states,
             );
         }
-        for operation in &self.target_operations {
+        for operation in &self.compiler_operations {
             for parameter in &operation.parameters {
                 visit_contained_type(self, parameter.type_, &mut enum_states, &mut struct_states);
             }
@@ -867,9 +974,9 @@ impl<'program> FunctionValidator<'program> {
                             .foreign_function(*target)
                             .expect("monomorphic evidence targets its sealed external inventory");
                     }
-                    MonomorphicLIRCallable::TargetOperation(target) => {
+                    MonomorphicLIRCallable::CompilerOperation(target) => {
                         self.program
-                            .target_operation(*target)
+                            .compiler_operation(*target)
                             .expect("monomorphic evidence targets its sealed external inventory");
                     }
                     MonomorphicLIRCallable::KernelIntrinsic(_) => {}
@@ -1661,13 +1768,13 @@ impl<'program> FunctionValidator<'program> {
                 );
             }
             MonomorphicLIRInstructionKind::Call {
-                callable: MonomorphicLIRCallable::TargetOperation(target),
+                callable: MonomorphicLIRCallable::CompilerOperation(target),
                 arguments,
                 authorization,
             } => {
                 let target = self
                     .program
-                    .target_operation(*target)
+                    .compiler_operation(*target)
                     .expect("a sealed external call targets its own monomorphic program");
                 self.validate_external_call(
                     ExternalCallSignature {

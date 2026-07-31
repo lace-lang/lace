@@ -42,11 +42,12 @@
 //!
 //! Reachability discovery precedes function-body type closure. It follows
 //! ordinary calls and selected evidence edges while interning bodyless foreign
-//! and target callables in first-reachability order. Those declarations own
-//! closed logical signatures and exact symbol contracts, but no function
-//! instance, root, executable body, or recursive body edge. Direct calls and
-//! positional witness targets therefore share one callable identity without
-//! making an external declaration masquerade as Lace-defined code.
+//! and compiler-provided callables in first-reachability order. Those
+//! declarations own closed logical signatures and, for foreign functions,
+//! exact symbol contracts, but no function instance, root, executable body, or
+//! recursive body edge. Direct calls and positional witness targets therefore
+//! share one callable identity without making a bodyless declaration
+//! masquerade as Lace-defined code.
 //! Incoming edges need no redundant type record. An existing-value operand
 //! names a definition whose closed type is already recorded in the same
 //! function closure; a payload operand names a slot whose closed type belongs
@@ -92,16 +93,17 @@ use lace_target::{LaceIntegerLayout, TargetDescription};
 use crate::{
     GenericLIRArrayBoundsEvidence, GenericLIRBinderID, GenericLIRBlockID, GenericLIRBuiltinType,
     GenericLIRCallableReference, GenericLIRCompileTimeIntrinsic, GenericLIRCompileTimeTermID,
-    GenericLIRCompileTimeTermKind, GenericLIRCompileTimeTermType, GenericLIRConcreteValue,
+    GenericLIRCompileTimeTermKind, GenericLIRCompileTimeTermType,
+    GenericLIRCompilerOperationDeclarationID, GenericLIRConcreteValue,
     GenericLIRConformanceRequirementID, GenericLIRConformanceWitnessID, GenericLIRDeclarationID,
     GenericLIRDeclarationKind, GenericLIREnumCaseID, GenericLIREnumID, GenericLIREnumPayloadSlotID,
     GenericLIREvidence, GenericLIRFieldID, GenericLIRForeignFunctionDeclarationID,
     GenericLIRFunction, GenericLIRFunctionID, GenericLIRGenericID, GenericLIRImplementationID,
     GenericLIRIncomingOperand, GenericLIRInstructionKind, GenericLIRKernelIntrinsic,
     GenericLIRProgram, GenericLIRProtocolConstructorID,
-    GenericLIRRequirementImplementationReference, GenericLIRStructID,
-    GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
-    GenericLIRTargetOperationDeclarationID, GenericLIRTerminatorKind, GenericLIRType,
+    GenericLIRRequirementImplementationReference, GenericLIRScalarBoundaryOutcomeEvidence,
+    GenericLIRScalarBoundaryRangeEvidence, GenericLIRStructID, GenericLIRSubstitutionEnvironmentID,
+    GenericLIRSubstitutionEnvironmentKind, GenericLIRTerminatorKind, GenericLIRType,
     GenericLIRValueID, LIRCallableEffects, LIRForeignSymbolContract, LIRParameterPassingMode,
     MonomorphizationPlanningError,
 };
@@ -143,8 +145,8 @@ define_plan_id!(
     PlannedForeignFunctionID
 );
 define_plan_id!(
-    /// Identifies one reachable authenticated target operation.
-    PlannedTargetOperationID
+    /// Identifies one reachable authenticated compiler operation.
+    PlannedCompilerOperationID
 );
 define_plan_id!(
     /// Identifies one canonical exact-symbol contract used by reachable declarations.
@@ -220,8 +222,8 @@ pub enum PlannedCallable {
     Function(PlannedFunctionInstanceID),
     /// One reachable bodyless foreign declaration.
     ForeignFunction(PlannedForeignFunctionID),
-    /// One reachable authenticated target operation.
-    TargetOperation(PlannedTargetOperationID),
+    /// One reachable authenticated compiler operation.
+    CompilerOperation(PlannedCompilerOperationID),
     /// One compiler-known operation with no Lace definition.
     KernelIntrinsic(GenericLIRKernelIntrinsic),
 }
@@ -235,8 +237,8 @@ pub enum PlannedCallable {
 pub enum PlannedExternalCallable {
     /// A reachable bodyless foreign declaration.
     ForeignFunction(PlannedForeignFunctionID),
-    /// A reachable authenticated target operation.
-    TargetOperation(PlannedTargetOperationID),
+    /// A reachable authenticated compiler operation.
+    CompilerOperation(PlannedCompilerOperationID),
 }
 
 impl PlannedExternalCallable {
@@ -244,7 +246,7 @@ impl PlannedExternalCallable {
     pub(crate) const fn as_callable(self) -> PlannedCallable {
         match self {
             Self::ForeignFunction(id) => PlannedCallable::ForeignFunction(id),
-            Self::TargetOperation(id) => PlannedCallable::TargetOperation(id),
+            Self::CompilerOperation(id) => PlannedCallable::CompilerOperation(id),
         }
     }
 
@@ -252,7 +254,7 @@ impl PlannedExternalCallable {
     const fn from_callable(callable: PlannedCallable) -> Option<Self> {
         match callable {
             PlannedCallable::ForeignFunction(id) => Some(Self::ForeignFunction(id)),
-            PlannedCallable::TargetOperation(id) => Some(Self::TargetOperation(id)),
+            PlannedCallable::CompilerOperation(id) => Some(Self::CompilerOperation(id)),
             PlannedCallable::Function(_) | PlannedCallable::KernelIntrinsic(_) => None,
         }
     }
@@ -338,24 +340,26 @@ impl PlannedForeignFunction {
     }
 }
 
-/// One reachable target operation with its closed authenticated signature.
+/// One reachable compiler operation with its closed authenticated signature.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PlannedTargetOperation {
-    id: PlannedTargetOperationID,
-    source: GenericLIRTargetOperationDeclarationID,
+pub struct PlannedCompilerOperation {
+    id: PlannedCompilerOperationID,
+    source: GenericLIRCompilerOperationDeclarationID,
     origin: PlannedExternalCallableOrigin,
     parameter_types: Vec<CanonicalSpecializationTermID>,
     return_type: CanonicalSpecializationTermID,
+    scalar_outcome: Option<GenericLIRScalarBoundaryOutcomeEvidence>,
+    scalar_range: Option<GenericLIRScalarBoundaryRangeEvidence>,
 }
 
-impl PlannedTargetOperation {
+impl PlannedCompilerOperation {
     /// Returns this operation's identity in the owning plan.
-    pub const fn id(&self) -> PlannedTargetOperationID {
+    pub const fn id(&self) -> PlannedCompilerOperationID {
         self.id
     }
 
     /// Returns the exact generic-LIR operation that entered reachability.
-    pub const fn source(&self) -> GenericLIRTargetOperationDeclarationID {
+    pub const fn source(&self) -> GenericLIRCompilerOperationDeclarationID {
         self.source
     }
 
@@ -372,6 +376,22 @@ impl PlannedTargetOperation {
     /// Returns the closed logical result type, including direct Unit.
     pub const fn return_type(&self) -> CanonicalSpecializationTermID {
         self.return_type
+    }
+
+    /// Returns exact constructors retained for a checked scalar conversion result.
+    ///
+    /// Only checked scalar boundaries carry this evidence. Total scalar
+    /// observations and target-family operations return `None`.
+    pub const fn scalar_outcome(&self) -> Option<GenericLIRScalarBoundaryOutcomeEvidence> {
+        self.scalar_outcome
+    }
+
+    /// Returns exact selected-target range evidence retained for a scalar boundary.
+    ///
+    /// Every scalar boundary, including a total observation, carries this
+    /// evidence. Target-family operations return `None`.
+    pub const fn scalar_range(&self) -> Option<GenericLIRScalarBoundaryRangeEvidence> {
+        self.scalar_range
     }
 }
 
@@ -1077,7 +1097,7 @@ impl CanonicalDeclarationReference {
 /// A selected witness implementation after substitution closure.
 ///
 /// Function and generic references carry the canonical environments that close
-/// their enclosing binders. Foreign declarations and target operations have
+/// their enclosing binders. Foreign declarations and compiler operations have
 /// closed logical signatures already, so their program-owned identities cross
 /// this boundary without an invented substitution frame. Reachability interns
 /// each such identity directly as the corresponding [`PlannedCallable`].
@@ -1092,7 +1112,7 @@ pub enum CanonicalRequirementImplementationReference {
         environment: CanonicalSpecializationEnvironmentID,
     },
     ForeignFunction(GenericLIRForeignFunctionDeclarationID),
-    TargetOperation(GenericLIRTargetOperationDeclarationID),
+    CompilerOperation(GenericLIRCompilerOperationDeclarationID),
     KernelIntrinsic(GenericLIRKernelIntrinsic),
 }
 
@@ -1168,7 +1188,7 @@ pub struct MonomorphizationPlan {
     roots: Vec<PlannedFunctionInstanceID>,
     instances: Vec<PlannedFunctionInstance>,
     foreign_functions: Vec<PlannedForeignFunction>,
-    target_operations: Vec<PlannedTargetOperation>,
+    compiler_operations: Vec<PlannedCompilerOperation>,
     foreign_symbol_contracts: Vec<PlannedForeignSymbolContract>,
     external_callables: Vec<PlannedExternalCallable>,
     enums: Vec<PlannedEnumInstance>,
@@ -1218,18 +1238,18 @@ impl MonomorphizationPlan {
             .filter(|foreign| foreign.id == id)
     }
 
-    /// Returns reachable target operations in first-reachability order.
-    pub fn target_operations(&self) -> &[PlannedTargetOperation] {
-        &self.target_operations
+    /// Returns reachable compiler operations in first-reachability order.
+    pub fn compiler_operations(&self) -> &[PlannedCompilerOperation] {
+        &self.compiler_operations
     }
 
-    /// Resolves a target-operation identity only in its exact owning plan.
-    pub fn target_operation(
+    /// Resolves a compiler-operation identity only in its exact owning plan.
+    pub fn compiler_operation(
         &self,
-        id: PlannedTargetOperationID,
-    ) -> Option<&PlannedTargetOperation> {
+        id: PlannedCompilerOperationID,
+    ) -> Option<&PlannedCompilerOperation> {
         (id.owner == self.id)
-            .then(|| self.target_operations.get(id.index))
+            .then(|| self.compiler_operations.get(id.index))
             .flatten()
             .filter(|operation| operation.id == id)
     }
@@ -1613,9 +1633,9 @@ struct Planner<'program> {
     foreign_functions: Vec<PlannedForeignFunction>,
     foreign_function_keys:
         HashMap<GenericLIRForeignFunctionDeclarationID, PlannedForeignFunctionID>,
-    target_operations: Vec<PlannedTargetOperation>,
-    target_operation_keys:
-        HashMap<GenericLIRTargetOperationDeclarationID, PlannedTargetOperationID>,
+    compiler_operations: Vec<PlannedCompilerOperation>,
+    compiler_operation_keys:
+        HashMap<GenericLIRCompilerOperationDeclarationID, PlannedCompilerOperationID>,
     foreign_symbol_contracts: Vec<PlannedForeignSymbolContract>,
     foreign_symbol_keys: HashMap<Vec<u8>, PlannedForeignSymbolContractID>,
     external_callables: Vec<PlannedExternalCallable>,
@@ -1667,8 +1687,8 @@ impl<'program> Planner<'program> {
             keys: HashMap::new(),
             foreign_functions: Vec::new(),
             foreign_function_keys: HashMap::new(),
-            target_operations: Vec::new(),
-            target_operation_keys: HashMap::new(),
+            compiler_operations: Vec::new(),
+            compiler_operation_keys: HashMap::new(),
             foreign_symbol_contracts: Vec::new(),
             foreign_symbol_keys: HashMap::new(),
             external_callables: Vec::new(),
@@ -1719,7 +1739,7 @@ impl<'program> Planner<'program> {
             roots: self.roots,
             instances: self.instances,
             foreign_functions: self.foreign_functions,
-            target_operations: self.target_operations,
+            compiler_operations: self.compiler_operations,
             foreign_symbol_contracts: self.foreign_symbol_contracts,
             external_callables: self.external_callables,
             enums: self.enums,
@@ -1856,20 +1876,20 @@ impl<'program> Planner<'program> {
         Ok(id)
     }
 
-    /// Interns one reachable authenticated target operation without a body.
-    fn reserve_target_operation(
+    /// Interns one reachable authenticated compiler operation without a body.
+    fn reserve_compiler_operation(
         &mut self,
-        source: GenericLIRTargetOperationDeclarationID,
+        source: GenericLIRCompilerOperationDeclarationID,
         origin: PlannedExternalCallableOrigin,
-    ) -> Result<PlannedTargetOperationID, MonomorphizationPlanningError> {
-        if let Some(existing) = self.target_operation_keys.get(&source) {
+    ) -> Result<PlannedCompilerOperationID, MonomorphizationPlanningError> {
+        if let Some(existing) = self.compiler_operation_keys.get(&source) {
             return Ok(*existing);
         }
 
         let operation = self
             .program
-            .target_operation_declaration(source)
-            .expect("a reachable target call names authenticated generic-LIR metadata");
+            .compiler_operation_declaration(source)
+            .expect("a reachable compiler-operation call names authenticated generic-LIR metadata");
         let parameter_sources = operation
             .parameters()
             .iter()
@@ -1884,17 +1904,19 @@ impl<'program> Planner<'program> {
             .collect::<Result<Vec<_>, _>>()?;
         let return_type = self.close_runtime_type(return_source, &context, signature_span)?;
 
-        let id = PlannedTargetOperationID::new(self.id, self.target_operations.len());
-        self.target_operations.push(PlannedTargetOperation {
+        let id = PlannedCompilerOperationID::new(self.id, self.compiler_operations.len());
+        self.compiler_operations.push(PlannedCompilerOperation {
             id,
             source,
             origin,
             parameter_types,
             return_type,
+            scalar_outcome: operation.scalar_outcome(),
+            scalar_range: operation.scalar_range(),
         });
-        assert!(self.target_operation_keys.insert(source, id).is_none());
+        assert!(self.compiler_operation_keys.insert(source, id).is_none());
         self.external_callables
-            .push(PlannedExternalCallable::TargetOperation(id));
+            .push(PlannedExternalCallable::CompilerOperation(id));
         Ok(id)
     }
 
@@ -2969,8 +2991,8 @@ impl<'program> Planner<'program> {
                         )?;
                         Some(PlannedCallable::ForeignFunction(target))
                     }
-                    GenericLIRCallableReference::TargetOperation(operation) => {
-                        let target = self.reserve_target_operation(
+                    GenericLIRCallableReference::CompilerOperation(operation) => {
+                        let target = self.reserve_compiler_operation(
                             *operation,
                             PlannedExternalCallableOrigin::Call {
                                 caller: instance_id,
@@ -2978,7 +3000,7 @@ impl<'program> Planner<'program> {
                                 source_span: instruction.source_span(),
                             },
                         )?;
-                        Some(PlannedCallable::TargetOperation(target))
+                        Some(PlannedCallable::CompilerOperation(target))
                     }
                 };
                 if let Some(target) = target {
@@ -3518,8 +3540,8 @@ impl<'program> Planner<'program> {
                 )?;
                 return Ok(PlannedCallable::ForeignFunction(target));
             }
-            CanonicalRequirementImplementationReference::TargetOperation(operation) => {
-                let target = self.reserve_target_operation(
+            CanonicalRequirementImplementationReference::CompilerOperation(operation) => {
+                let target = self.reserve_compiler_operation(
                     operation,
                     PlannedExternalCallableOrigin::Evidence {
                         consumer,
@@ -3527,7 +3549,7 @@ impl<'program> Planner<'program> {
                         source_span,
                     },
                 )?;
-                return Ok(PlannedCallable::TargetOperation(target));
+                return Ok(PlannedCallable::CompilerOperation(target));
             }
             CanonicalRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
                 return Ok(PlannedCallable::KernelIntrinsic(intrinsic));
@@ -4101,8 +4123,8 @@ impl<'program> Planner<'program> {
                 GenericLIRRequirementImplementationReference::ForeignFunction(foreign) => {
                     CanonicalRequirementImplementationReference::ForeignFunction(foreign)
                 }
-                GenericLIRRequirementImplementationReference::TargetOperation(operation) => {
-                    CanonicalRequirementImplementationReference::TargetOperation(operation)
+                GenericLIRRequirementImplementationReference::CompilerOperation(operation) => {
+                    CanonicalRequirementImplementationReference::CompilerOperation(operation)
                 }
                 GenericLIRRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
                     CanonicalRequirementImplementationReference::KernelIntrinsic(intrinsic)
@@ -4974,30 +4996,40 @@ impl MonomorphizationPlan {
         }
 
         let mut source_operations = HashSet::new();
-        for (index, operation) in self.target_operations.iter().enumerate() {
+        for (index, operation) in self.compiler_operations.iter().enumerate() {
             assert_eq!(
                 operation.id,
-                PlannedTargetOperationID::new(self.id, index),
-                "a planned target operation occupies its owner-qualified arena slot"
+                PlannedCompilerOperationID::new(self.id, index),
+                "a planned compiler operation occupies its owner-qualified arena slot"
             );
             assert!(
                 source_operations.insert(operation.source),
-                "one generic-LIR target operation has one planned identity"
+                "one generic-LIR compiler operation has one planned identity"
             );
             let source = program
-                .target_operation_declaration(operation.source)
-                .expect("a planned target operation retains authenticated source metadata");
+                .compiler_operation_declaration(operation.source)
+                .expect("a planned compiler operation retains authenticated source metadata");
             assert_eq!(operation.parameter_types.len(), source.parameters().len());
             for type_ in &operation.parameter_types {
                 self.term(*type_)
-                    .expect("a planned target-operation parameter type belongs to its plan");
+                    .expect("a planned compiler-operation parameter type belongs to its plan");
             }
             self.term(operation.return_type)
-                .expect("a planned target-operation result type belongs to its plan");
+                .expect("a planned compiler-operation result type belongs to its plan");
+            assert_eq!(
+                operation.scalar_outcome,
+                source.scalar_outcome(),
+                "a planned compiler operation preserves exact scalar outcome evidence",
+            );
+            assert_eq!(
+                operation.scalar_range,
+                source.scalar_range(),
+                "a planned compiler operation preserves exact scalar range evidence",
+            );
             self.assert_external_origin(
                 program,
                 operation.origin,
-                PlannedCallable::TargetOperation(operation.id),
+                PlannedCallable::CompilerOperation(operation.id),
             );
         }
 
@@ -5098,9 +5130,9 @@ impl MonomorphizationPlan {
                         .expect("the replayed foreign identity belongs to this plan")
                         .origin
                 }
-                PlannedExternalCallable::TargetOperation(id) => {
-                    self.target_operation(id)
-                        .expect("the replayed target-operation identity belongs to this plan")
+                PlannedExternalCallable::CompilerOperation(id) => {
+                    self.compiler_operation(id)
+                        .expect("the replayed compiler-operation identity belongs to this plan")
                         .origin
                 }
             };
@@ -5115,9 +5147,9 @@ impl MonomorphizationPlan {
             .iter()
             .map(|foreign| PlannedExternalCallable::ForeignFunction(foreign.id))
             .chain(
-                self.target_operations
+                self.compiler_operations
                     .iter()
-                    .map(|operation| PlannedExternalCallable::TargetOperation(operation.id)),
+                    .map(|operation| PlannedExternalCallable::CompilerOperation(operation.id)),
             )
             .collect::<HashSet<_>>();
         let actual = self
@@ -5140,9 +5172,10 @@ impl MonomorphizationPlan {
                     self.foreign_function(*id)
                         .expect("the external ledger resolves each planned foreign identity");
                 }
-                PlannedExternalCallable::TargetOperation(id) => {
-                    self.target_operation(*id)
-                        .expect("the external ledger resolves each planned target identity");
+                PlannedExternalCallable::CompilerOperation(id) => {
+                    self.compiler_operation(*id).expect(
+                        "the external ledger resolves each planned compiler-operation identity",
+                    );
                 }
             }
         }
@@ -5229,10 +5262,10 @@ impl MonomorphizationPlan {
                 "a planned call retains the external declaration selected in generic LIR"
             ),
             (
-                GenericLIRCallableReference::TargetOperation(source),
-                PlannedCallable::TargetOperation(target),
+                GenericLIRCallableReference::CompilerOperation(source),
+                PlannedCallable::CompilerOperation(target),
             ) => assert_eq!(
-                self.target_operation(target)
+                self.compiler_operation(target)
                     .expect("a planned external call targets its own plan")
                     .source,
                 source,
@@ -5254,7 +5287,7 @@ impl MonomorphizationPlan {
         let belongs_to_plan = match planned {
             PlannedCallable::Function(id) => self.instance(id).is_some(),
             PlannedCallable::ForeignFunction(id) => self.foreign_function(id).is_some(),
-            PlannedCallable::TargetOperation(id) => self.target_operation(id).is_some(),
+            PlannedCallable::CompilerOperation(id) => self.compiler_operation(id).is_some(),
             PlannedCallable::KernelIntrinsic(_) => true,
         };
         assert!(
@@ -5289,10 +5322,10 @@ impl MonomorphizationPlan {
                 .foreign_function(target)
                 .is_some_and(|target| target.source == source),
             (
-                CanonicalRequirementImplementationReference::TargetOperation(source),
-                PlannedCallable::TargetOperation(target),
+                CanonicalRequirementImplementationReference::CompilerOperation(source),
+                PlannedCallable::CompilerOperation(target),
             ) => self
-                .target_operation(target)
+                .compiler_operation(target)
                 .is_some_and(|target| target.source == source),
             (
                 CanonicalRequirementImplementationReference::KernelIntrinsic(source),
@@ -5405,6 +5438,7 @@ mod tests {
     use crate::generic_cfg_test_support::{
         block_named, function_named, generic_diamond_program, BlockPresentation,
     };
+    use crate::{GenericLIRCompilerOperationKind, GenericLIRScalarBoundaryOperation};
 
     const C_SOURCE: &str = "target(c_int) type Int;\n\
                             target(c_size) type Size;\n\
@@ -5509,7 +5543,7 @@ mod tests {
         let plan = plan_monomorphic_specializations(&program)
             .expect("an unreached generic body should not affect the finite reachable graph");
         assert!(plan.foreign_functions().is_empty());
-        assert!(plan.target_operations().is_empty());
+        assert!(plan.compiler_operations().is_empty());
         assert!(plan.foreign_symbol_contracts().is_empty());
         assert!(plan.external_callables().is_empty());
         assert!(plan.instances().iter().all(|instance| {
@@ -5524,6 +5558,76 @@ mod tests {
                 .and_then(|binding| binding.name().text())
                 != Some("dormant")
         }));
+    }
+
+    fn scalar_plan() -> (GenericLIRProgram, MonomorphizationPlan) {
+        let program = crate::external_callable_test_support::lower_scalar_program(
+            "import C\n\
+             func to_size(value: Int) -> Core.Result<C.Size, Core.IntegerConversionError> {\n\
+                 return C.size(value)\n\
+             }\n",
+        );
+        let plan = plan_monomorphic_specializations(&program)
+            .expect("the reachable C.size boundary should enter the plan");
+        (program, plan)
+    }
+
+    fn planned_scalar_operation_index(
+        program: &GenericLIRProgram,
+        plan: &MonomorphizationPlan,
+        kind: GenericLIRScalarBoundaryOperation,
+    ) -> usize {
+        plan.compiler_operations
+            .iter()
+            .position(|operation| {
+                program
+                    .compiler_operation_declaration(operation.source)
+                    .is_some_and(|source| {
+                        source.kind() == GenericLIRCompilerOperationKind::ScalarBoundary(kind)
+                    })
+            })
+            .expect("the scalar plan retains the requested compiler operation")
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a planned compiler operation preserves exact scalar outcome evidence"
+    )]
+    fn publication_rejects_scalar_outcome_corruption_at_the_planning_handoff() {
+        let (program, mut plan) = scalar_plan();
+        let index = planned_scalar_operation_index(
+            &program,
+            &plan,
+            GenericLIRScalarBoundaryOperation::CSizeFromLaceInt,
+        );
+        let evidence = plan.compiler_operations[index]
+            .scalar_outcome
+            .as_mut()
+            .expect("C.size retains checked outcome evidence");
+        std::mem::swap(
+            &mut evidence.below_minimum_case,
+            &mut evidence.above_maximum_case,
+        );
+
+        plan.assert_structural_invariants(&program);
+    }
+
+    #[test]
+    #[should_panic(expected = "a planned compiler operation preserves exact scalar range evidence")]
+    fn publication_rejects_scalar_range_corruption_at_the_planning_handoff() {
+        let (program, mut plan) = scalar_plan();
+        let index = planned_scalar_operation_index(
+            &program,
+            &plan,
+            GenericLIRScalarBoundaryOperation::CSizeFromLaceInt,
+        );
+        let range = plan.compiler_operations[index]
+            .scalar_range
+            .as_mut()
+            .expect("C.size retains selected-target range evidence");
+        range.destination = range.source;
+
+        plan.assert_structural_invariants(&program);
     }
 
     #[test]

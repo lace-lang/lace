@@ -47,16 +47,16 @@ const PRIMARY_SOURCE: &str = "import C\n\
 #[derive(Clone, Copy, Debug)]
 enum ExternalWitnessKind {
     ForeignFunction,
-    TargetOperation,
+    CompilerOperation,
 }
 
 impl ExternalWitnessKind {
-    const ALL: [Self; 2] = [Self::ForeignFunction, Self::TargetOperation];
+    const ALL: [Self; 2] = [Self::ForeignFunction, Self::CompilerOperation];
 
     const fn caller_name(self) -> &'static str {
         match self {
             Self::ForeignFunction => "carry_foreign",
-            Self::TargetOperation => "carry_target",
+            Self::CompilerOperation => "carry_target",
         }
     }
 
@@ -65,8 +65,8 @@ impl ExternalWitnessKind {
             Self::ForeignFunction => {
                 "foreign requirement implementations belong to their generic LIR program"
             }
-            Self::TargetOperation => {
-                "target-operation requirement implementations belong to their generic LIR program"
+            Self::CompilerOperation => {
+                "compiler-operation requirement implementations belong to their generic LIR program"
             }
         }
     }
@@ -78,8 +78,8 @@ impl ExternalWitnessKind {
                 Self::ForeignFunction,
                 GenericLIRRequirementImplementationReference::ForeignFunction(_)
             ) | (
-                Self::TargetOperation,
-                GenericLIRRequirementImplementationReference::TargetOperation(_)
+                Self::CompilerOperation,
+                GenericLIRRequirementImplementationReference::CompilerOperation(_)
             )
         )
     }

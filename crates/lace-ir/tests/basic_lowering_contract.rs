@@ -303,6 +303,7 @@ fn parse_source_with_scraps(text: &str) -> ParsedSourceWithScraps {
             | DeclarationSyntax::Implementation(_)
             | DeclarationSyntax::Kernel(_)
             | DeclarationSyntax::CoreType(_)
+            | DeclarationSyntax::CoreFunction(_)
             | DeclarationSyntax::TargetFacility(_)
             | DeclarationSyntax::Operator(_)
             | DeclarationSyntax::PrecedenceGroup(_)

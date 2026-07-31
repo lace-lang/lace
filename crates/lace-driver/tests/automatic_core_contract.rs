@@ -240,15 +240,15 @@ fn unused_result_is_inert_through_planning_native_lowering_and_profile_inventori
 
         assert_eq!(
             generic.enum_definitions().len(),
-            1,
-            "checked Core.Result remains available as inert Generic-LIR metadata",
+            2,
+            "checked Core.Result and IntegerConversionError remain inert Generic-LIR metadata",
         );
         assert_eq!(plan.roots().len(), 1);
         assert_eq!(plan.instances().len(), 1);
         assert!(plan.enum_instances().is_empty());
         assert!(plan.struct_instances().is_empty());
         assert!(plan.foreign_functions().is_empty());
-        assert!(plan.target_operations().is_empty());
+        assert!(plan.compiler_operations().is_empty());
         assert!(plan.external_callables().is_empty());
         assert!(monomorphic.enum_definitions().is_empty());
         assert!(monomorphic.struct_definitions().is_empty());

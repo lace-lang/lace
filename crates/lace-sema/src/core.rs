@@ -16,11 +16,14 @@
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
-use lace_syntax::{CoreTypeDeclarationSyntax, DeclarationSyntax};
+use lace_syntax::{CoreFunctionDeclarationSyntax, CoreTypeDeclarationSyntax, DeclarationSyntax};
 
 use crate::kernel::KernelPrimitiveTypeDeclarations;
 use crate::modules::{EnvironmentModuleRole, EnvironmentModuleSyntaxInput, SemanticModuleLayout};
-use crate::{DeclRef, KernelPrimitiveTypeRole, ModuleID, SemanticProgramID};
+use crate::{
+    CallableSignature, DeclRef, KernelPrimitiveTypeRole, ModuleID, ScalarBoundaryOperation,
+    ScalarBoundaryOperationID, SemanticProgramID,
+};
 
 /// Closed compiler meaning of an authenticated Core structural type family.
 ///
@@ -451,6 +454,346 @@ impl<'syntax> AuthenticatedCoreArrayClaim<'syntax> {
     pub(crate) fn declaration(self) -> &'syntax CoreTypeDeclarationSyntax {
         self.validated.declaration()
     }
+}
+
+// ## Bodyless Scalar Operations
+//
+// Core's two scalar-boundary operations remain ordinary source-visible
+// callables, but ordinary Lace cannot provide their low-level bodies without
+// first acquiring the conversion machinery they define. Structural validation
+// reserves exact bodyless claims from the selected Core component. Canonical
+// type checking then closes the signature before declaration binding can mint
+// a scalar-boundary operation identity.
+
+/// Source and provenance shared by every structurally admitted Core function.
+///
+/// This record deliberately knows nothing about scalar conversions. New Core
+/// facility families can validate their own role, name, and surface contract,
+/// then reuse this capability as the sole path to canonical signature sealing.
+#[derive(Clone, Copy)]
+pub(crate) struct StructurallyValidatedCoreFunctionClaim<'syntax> {
+    module: ModuleID,
+    code_block_index: usize,
+    declaration: &'syntax CoreFunctionDeclarationSyntax,
+}
+
+impl<'syntax> StructurallyValidatedCoreFunctionClaim<'syntax> {
+    pub(crate) fn new(
+        module: ModuleID,
+        code_block_index: usize,
+        declaration: &'syntax CoreFunctionDeclarationSyntax,
+    ) -> Self {
+        Self {
+            module,
+            code_block_index,
+            declaration,
+        }
+    }
+
+    pub(crate) fn module(self) -> ModuleID {
+        self.module
+    }
+
+    pub(crate) fn code_block_index(self) -> usize {
+        self.code_block_index
+    }
+
+    pub(crate) fn declaration(self) -> &'syntax CoreFunctionDeclarationSyntax {
+        self.declaration
+    }
+
+    /// Seals canonical signature evidence after family-specific checking.
+    pub(crate) fn authenticate_signature(
+        self,
+        signature: CallableSignature,
+    ) -> AuthenticatedCoreFunctionClaim<'syntax> {
+        AuthenticatedCoreFunctionClaim {
+            validated: self,
+            signature,
+        }
+    }
+}
+
+/// One provenance-authenticated Core function with canonical callable evidence.
+///
+/// The content is the reusable seam shared with subsequent Core operation
+/// families. It still grants no lowering meaning by itself: a family-specific
+/// authenticated wrapper must attach the relevant closed operation identity
+/// before binding.
+#[derive(Clone)]
+pub(crate) struct AuthenticatedCoreFunctionClaim<'syntax> {
+    validated: StructurallyValidatedCoreFunctionClaim<'syntax>,
+    signature: CallableSignature,
+}
+
+impl<'syntax> AuthenticatedCoreFunctionClaim<'syntax> {
+    pub(crate) fn module(&self) -> ModuleID {
+        self.validated.module()
+    }
+
+    pub(crate) fn code_block_index(&self) -> usize {
+        self.validated.code_block_index()
+    }
+
+    pub(crate) fn declaration(&self) -> &'syntax CoreFunctionDeclarationSyntax {
+        self.validated.declaration()
+    }
+
+    pub(crate) fn signature(&self) -> &CallableSignature {
+        &self.signature
+    }
+}
+
+/// A scalar role paired with the reusable structural Core-function claim.
+#[derive(Clone, Copy)]
+pub(crate) struct StructurallyValidatedCoreOperationClaim<'syntax> {
+    operation: ScalarBoundaryOperation,
+    function: StructurallyValidatedCoreFunctionClaim<'syntax>,
+}
+
+impl<'syntax> StructurallyValidatedCoreOperationClaim<'syntax> {
+    pub(crate) fn operation(self) -> ScalarBoundaryOperation {
+        self.operation
+    }
+
+    pub(crate) fn module(self) -> ModuleID {
+        self.function.module()
+    }
+
+    pub(crate) fn declaration(self) -> &'syntax CoreFunctionDeclarationSyntax {
+        self.function.declaration()
+    }
+
+    /// Attaches scalar meaning only after the generic Core signature is sealed.
+    pub(crate) fn authenticate_signature(
+        self,
+        signature: CallableSignature,
+    ) -> AuthenticatedCoreOperationClaim<'syntax> {
+        AuthenticatedCoreOperationClaim {
+            operation: self.operation,
+            function: self.function.authenticate_signature(signature),
+        }
+    }
+}
+
+/// A complete Core scalar-boundary capability authorized for binding.
+#[derive(Clone)]
+pub(crate) struct AuthenticatedCoreOperationClaim<'syntax> {
+    operation: ScalarBoundaryOperation,
+    function: AuthenticatedCoreFunctionClaim<'syntax>,
+}
+
+impl<'syntax> AuthenticatedCoreOperationClaim<'syntax> {
+    pub(crate) fn operation(&self) -> ScalarBoundaryOperation {
+        self.operation
+    }
+
+    pub(crate) fn module(&self) -> ModuleID {
+        self.function.module()
+    }
+
+    pub(crate) fn code_block_index(&self) -> usize {
+        self.function.code_block_index()
+    }
+
+    pub(crate) fn declaration(&self) -> &'syntax CoreFunctionDeclarationSyntax {
+        self.function.declaration()
+    }
+
+    pub(crate) fn signature(&self) -> &CallableSignature {
+        self.function.signature()
+    }
+
+    pub(crate) fn operation_id(&self, declaration: DeclRef) -> ScalarBoundaryOperationID {
+        ScalarBoundaryOperationID::new(self.operation(), declaration)
+    }
+}
+
+/// Collects provenance-authenticated bodyless Core functions without assigning meaning.
+///
+/// This pass deliberately does not classify role names. Scalar conversions,
+/// String observations, and future closed compiler-operation families own
+/// separate dispatch and shape validation. Keeping collection neutral avoids
+/// making the first family to use `core(role) func` the accidental authority
+/// over every later family.
+pub(crate) fn collect_core_function_claims<'syntax>(
+    environment_modules: &'syntax [EnvironmentModuleSyntaxInput<'syntax>],
+    module_layout: &SemanticModuleLayout,
+) -> Vec<StructurallyValidatedCoreFunctionClaim<'syntax>> {
+    let Some(environment) = environment_modules
+        .iter()
+        .find(|module| module.role() == EnvironmentModuleRole::Core)
+    else {
+        return Vec::new();
+    };
+    let module = module_layout
+        .environment_id(EnvironmentModuleRole::Core)
+        .expect("an activated Core component has one preallocated module identity");
+    environment
+        .module()
+        .chunks()
+        .iter()
+        .flat_map(|chunk| {
+            chunk
+                .module()
+                .declarations()
+                .iter()
+                .filter_map(move |declaration| {
+                    let DeclarationSyntax::CoreFunction(declaration) = declaration else {
+                        return None;
+                    };
+                    Some(StructurallyValidatedCoreFunctionClaim::new(
+                        module,
+                        chunk.code_block_index(),
+                        declaration,
+                    ))
+                })
+        })
+        .collect()
+}
+
+/// Claims the scalar subset of collected Core functions and validates its shape.
+///
+/// The returned remainder is intentional dispatcher input, not an error. The
+/// semantic driver offers it to every other closed Core-operation family
+/// before diagnosing a genuinely unknown role.
+pub(crate) fn validate_core_scalar_boundary_claims<'syntax>(
+    environment_modules: &'syntax [EnvironmentModuleSyntaxInput<'syntax>],
+    functions: Vec<StructurallyValidatedCoreFunctionClaim<'syntax>>,
+) -> (
+    Vec<StructurallyValidatedCoreOperationClaim<'syntax>>,
+    Vec<StructurallyValidatedCoreFunctionClaim<'syntax>>,
+    Vec<Diagnostic>,
+) {
+    let Some(environment) = environment_modules
+        .iter()
+        .find(|module| module.role() == EnvironmentModuleRole::Core)
+    else {
+        assert!(functions.is_empty());
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let expected = [
+        ScalarBoundaryOperation::CoreInt32FromByte,
+        ScalarBoundaryOperation::CoreByteFromInt32,
+    ];
+    let mut seen = std::collections::HashMap::new();
+    let mut claims = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut result_vocabulary_seen = false;
+    let mut integer_conversion_error_seen = false;
+
+    for chunk in environment.module().chunks() {
+        for declaration in chunk.module().declarations() {
+            if let DeclarationSyntax::Enum(enumeration) = declaration {
+                result_vocabulary_seen |= enumeration.name().text() == "Result";
+                integer_conversion_error_seen |=
+                    enumeration.name().text() == "IntegerConversionError";
+            }
+        }
+    }
+    let mut remainder = Vec::new();
+    for function in functions {
+        let declaration = function.declaration();
+        let role_name = declaration.prefix().role().text();
+        let Some(operation) =
+            ScalarBoundaryOperation::for_role(EnvironmentModuleRole::Core, role_name)
+        else {
+            remainder.push(function);
+            continue;
+        };
+        if let Some(first) = seen.insert(operation, declaration.span()) {
+            diagnostics.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    format!("duplicate Core operation role `{role_name}`"),
+                    Label::new(declaration.span(), "this role was already claimed"),
+                )
+                .with_secondary_label(Label::new(first, "the first claim is here")),
+            );
+            continue;
+        }
+
+        let signature = declaration.signature();
+        if signature.name().text() != operation.declaration_name() {
+            diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "Core operation role `{role_name}` must declare `{}`",
+                    operation.declaration_name()
+                ),
+                Label::new(
+                    signature.name().span(),
+                    format!("expected `{}` for this role", operation.declaration_name()),
+                ),
+            ));
+            continue;
+        }
+        let parameters = signature.parameters().parameters();
+        if parameters.len() != 1 {
+            diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "Core operation `{}` requires exactly one parameter",
+                    operation.qualified_name()
+                ),
+                Label::new(
+                    signature.parameters().span(),
+                    "declare one explicitly typed positional parameter",
+                ),
+            ));
+            continue;
+        }
+        let parameter = &parameters[0];
+        if parameter.external_label().is_some() || parameter.type_expression().is_none() {
+            diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "Core operation `{}` requires one explicitly typed positional parameter",
+                    operation.qualified_name()
+                ),
+                Label::new(
+                    parameter.span(),
+                    "remove the external label and retain the type annotation",
+                ),
+            ));
+            continue;
+        }
+        claims.push(StructurallyValidatedCoreOperationClaim {
+            operation,
+            function,
+        });
+    }
+
+    let component_span = environment.module().chunks().first().map_or_else(
+        || panic!("an activated Core module has at least one chunk"),
+        |chunk| chunk.module().span(),
+    );
+    // Component-contract tests and reduced embeddings may intentionally omit
+    // this entire optional facility family. The standard outcome vocabulary
+    // or either operation claim activates the family; once demanded, the pair
+    // is one atomic capability and must be complete.
+    if (result_vocabulary_seen && integer_conversion_error_seen) || !seen.is_empty() {
+        for operation in expected {
+            if !seen.contains_key(&operation) {
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "Core component is missing operation role `{}`",
+                        operation.role_name()
+                    ),
+                    Label::new(
+                        component_span,
+                        format!(
+                            "declare the authenticated bodyless `{}` operation",
+                            operation.qualified_name()
+                        ),
+                    ),
+                ));
+            }
+        }
+    }
+
+    (claims, remainder, diagnostics)
 }
 
 /// Validates the complete compiler-known Core type inventory without binding it.

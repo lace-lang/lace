@@ -836,7 +836,7 @@ fn only_called_function<'program>(
             MonomorphicLIRInstructionKind::Call {
                 callable:
                     MonomorphicLIRCallable::ForeignFunction(_)
-                    | MonomorphicLIRCallable::TargetOperation(_),
+                    | MonomorphicLIRCallable::CompilerOperation(_),
                 ..
             } => panic!(
                 "`{}` unexpectedly contains an external call",

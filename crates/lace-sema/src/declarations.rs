@@ -39,8 +39,8 @@ use lace_syntax::{
 };
 
 use crate::core::{
-    AuthenticatedCoreArrayClaim, AuthenticatedCoreByteClaim, CoreArrayConstructorID,
-    CoreScalarType, CoreStructuralType,
+    AuthenticatedCoreArrayClaim, AuthenticatedCoreByteClaim, AuthenticatedCoreOperationClaim,
+    CoreArrayConstructorID, CoreScalarType, CoreStructuralType,
 };
 use crate::foreign_functions::{ForeignFunctionID, ValidatedForeignFunctionDraft};
 use crate::kernel::{
@@ -49,14 +49,15 @@ use crate::kernel::{
 };
 use crate::modules::SemanticModuleLayout;
 use crate::target_facilities::{
-    AuthenticatedTargetOperationClaim, AuthenticatedTargetPointerConstructorClaim, TargetCarrier,
-    TargetOperationID, TargetPointerConstructorID, ValidatedTargetCarrierClaim,
+    AuthenticatedTargetOperationClaim, AuthenticatedTargetPointerConstructorClaim,
+    AuthenticatedTargetScalarBoundaryClaim, TargetCarrier, TargetPointerConstructorID,
+    ValidatedTargetCarrierClaim,
 };
 use crate::{
-    CheckedKernelIntrinsicSignature, CheckedTypeTerm, CompileTimeNormalForm, ConformanceEvidence,
-    DeclBindingID, DeclContentID, EnumID, KernelIntrinsic, KernelPrimitiveTypeRole,
-    KernelStructuralTypeRole, ModuleID, ScopeID, SemanticProgramID, StructID,
-    SubstitutionEnvironmentID, SyntaxID, TypeStore,
+    CheckedKernelIntrinsicSignature, CheckedTypeTerm, CompileTimeNormalForm, CompilerOperationID,
+    ConformanceEvidence, DeclBindingID, DeclContentID, EnumID, KernelIntrinsic,
+    KernelPrimitiveTypeRole, KernelStructuralTypeRole, ModuleID, ScalarBoundaryOperationID,
+    ScopeID, SemanticProgramID, StructID, SubstitutionEnvironmentID, SyntaxID, TypeStore,
 };
 
 /// Direct source location for an indexed syntax occurrence.
@@ -101,12 +102,14 @@ pub enum IndexedSyntaxKind {
     KernelFunctionDeclaration,
     /// An authenticated compiler-known Core type declaration occurrence.
     CoreTypeDeclaration,
+    /// An authenticated bodyless Core callable operation occurrence.
+    CoreOperationDeclaration,
     /// An authenticated target-owned carrier type declaration occurrence.
     TargetCarrierDeclaration,
     /// The authenticated target-owned `C.Ptr` constructor occurrence.
     TargetPointerConstructorDeclaration,
     /// An authenticated target-owned callable operation occurrence.
-    TargetOperationDeclaration,
+    CompilerOperationDeclaration,
     /// An ordinary source declaration implemented by an external symbol.
     ForeignFunctionDeclaration,
     /// An alias declaration occurrence.
@@ -446,8 +449,8 @@ pub enum DeclContentKind {
     TargetCarrier(TargetCarrierDeclContent),
     /// The target-owned `C.Ptr` constructor authenticated from the C component.
     TargetPointerConstructor(TargetPointerConstructorDeclContent),
-    /// A target-owned safe callable authenticated from its environment component.
-    TargetOperation(TargetOperationDeclContent),
+    /// A bodyless callable authenticated by one closed compiler-operation family.
+    CompilerOperation(CompilerOperationDeclContent),
 }
 
 /// Declaration content for one checked foreign callable.
@@ -548,20 +551,20 @@ pub struct TargetPointerConstructorDeclContent {
     constructor: TargetPointerConstructorID,
 }
 
-/// Callable content for one authenticated target operation.
+/// Callable content for one authenticated compiler operation.
 ///
 /// The sealed identity prevents an ordinary source function from acquiring
-/// target lowering behavior. Its source-resolved canonical signature is the
+/// compiler-provided lowering behavior. Its source-resolved canonical signature is the
 /// same fact used by ordinary argument matching and HIR call construction.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TargetOperationDeclContent {
-    operation: TargetOperationID,
+pub struct CompilerOperationDeclContent {
+    operation: CompilerOperationID,
     signature: crate::CallableSignature,
 }
 
-impl TargetOperationDeclContent {
-    /// Returns the sealed target-operation identity.
-    pub fn operation(&self) -> TargetOperationID {
+impl CompilerOperationDeclContent {
+    /// Returns the sealed compiler-operation identity.
+    pub fn operation(&self) -> CompilerOperationID {
         self.operation
     }
 
@@ -4496,7 +4499,7 @@ impl DeclarationIndex {
     pub(crate) fn bind_target_operation(
         &mut self,
         claim: AuthenticatedTargetOperationClaim<'_>,
-    ) -> TargetOperationID {
+    ) -> CompilerOperationID {
         assert!(
             claim.belongs_to_program(self.program),
             "target-operation binding requires same-program authenticated evidence",
@@ -4513,7 +4516,7 @@ impl DeclarationIndex {
                 code_block_index: claim.code_block_index(),
                 span: declaration_syntax.span(),
             },
-            kind: IndexedSyntaxKind::TargetOperationDeclaration,
+            kind: IndexedSyntaxKind::CompilerOperationDeclaration,
         });
         let binding_id = DeclBindingID::new(self.program, self.bindings.len());
         let content_id = DeclContentID::new(self.program, self.contents.len());
@@ -4533,9 +4536,105 @@ impl DeclarationIndex {
         self.contents.push(DeclContent {
             binding: binding_id,
             outer_content: None,
-            kind: DeclContentKind::TargetOperation(TargetOperationDeclContent {
+            kind: DeclContentKind::CompilerOperation(CompilerOperationDeclContent {
                 operation,
                 signature: claim.checked_signature().clone(),
+            }),
+        });
+        self.insert_binding_into_scope(binding_id);
+        operation
+    }
+
+    /// Binds one authenticated target scalar boundary through shared callable content.
+    pub(crate) fn bind_target_scalar_boundary_operation(
+        &mut self,
+        claim: AuthenticatedTargetScalarBoundaryClaim<'_>,
+    ) -> ScalarBoundaryOperationID {
+        let module = claim.module();
+        let declaration_syntax = claim.declaration();
+        let function = claim.function_declaration();
+        let containing_scope = self
+            .module_scope_for(module)
+            .expect("an authenticated target scalar module retains its root scope");
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: claim.code_block_index(),
+                span: declaration_syntax.span(),
+            },
+            kind: IndexedSyntaxKind::CompilerOperationDeclaration,
+        });
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+        let declaration = self.reference_to_content(content_id);
+        let operation = claim.operation_id(declaration);
+
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::TargetFacility(syntax_id),
+            module,
+            name: DeclName::named(
+                function.signature().name().text(),
+                Some(function.signature().name().span()),
+            ),
+            containing_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::CompilerOperation(CompilerOperationDeclContent {
+                operation: operation.compiler_operation(),
+                signature: claim.signature().clone(),
+            }),
+        });
+        self.insert_binding_into_scope(binding_id);
+        operation
+    }
+
+    /// Binds one authenticated Core scalar-boundary operation into ordinary lookup.
+    ///
+    /// This seam consumes the capability produced by Core provenance and
+    /// canonical-signature authentication. The resulting declaration behaves
+    /// like an ordinary direct callable, while its sealed content remains the
+    /// only path by which lowering can obtain scalar-boundary authority.
+    pub(crate) fn bind_core_scalar_boundary_operation(
+        &mut self,
+        claim: AuthenticatedCoreOperationClaim<'_>,
+    ) -> ScalarBoundaryOperationID {
+        let module = claim.module();
+        let declaration_syntax = claim.declaration();
+        let containing_scope = self
+            .module_scope_for(module)
+            .expect("an authenticated Core operation retains its module scope");
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: claim.code_block_index(),
+                span: declaration_syntax.span(),
+            },
+            kind: IndexedSyntaxKind::CoreOperationDeclaration,
+        });
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+        let declaration = self.reference_to_content(content_id);
+        let operation = claim.operation_id(declaration);
+
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::Core(syntax_id),
+            module,
+            name: DeclName::named(
+                declaration_syntax.signature().name().text(),
+                Some(declaration_syntax.signature().name().span()),
+            ),
+            containing_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::CompilerOperation(CompilerOperationDeclContent {
+                operation: operation.compiler_operation(),
+                signature: claim.signature().clone(),
             }),
         });
         self.insert_binding_into_scope(binding_id);

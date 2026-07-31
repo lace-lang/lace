@@ -22,7 +22,7 @@
 //! likewise retain distinct Lace identity, source provenance, logical
 //! signature, exact symbol contract, and both checked ABI views as inert
 //! metadata. Direct calls and selected protocol-witness entries name foreign
-//! declarations and authenticated target operations without turning either
+//! declarations and authenticated compiler operations without turning either
 //! into an ordinary function template; later specialization still decides
 //! whether those callable kinds can enter a monomorphic program. The sealed
 //! vocabulary admits distinct `C.Int`, `C.Size`, and `POSIX.SSize` logical

@@ -151,13 +151,8 @@ fn malformed_core_type_claims_fail_at_the_offending_token() {
         ),
         (
             "core(array_type) struct Array {}",
-            "expected contextual `type` after this Core prefix",
+            "expected a Core facility declaration kind",
             "struct",
-        ),
-        (
-            "core(array_type) func Array() -> Type;",
-            "expected contextual `type` after this Core prefix",
-            "func",
         ),
         ("core(array_type) type ;", "expected Core type name", ";"),
         (

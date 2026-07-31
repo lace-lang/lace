@@ -15,10 +15,11 @@ use kernel_environment::parse_standard_kernel;
 use lace_frontend_test_support::parse_plain_module;
 use lace_ir::{
     dump_lir_program, lower_checked_program, GenericLIRBuiltinType, GenericLIRCallableReference,
-    GenericLIRCompileTimeTermKind, GenericLIRConcreteValue, GenericLIRConformanceWitness,
-    GenericLIREvidence, GenericLIRFunction, GenericLIRInstructionKind, GenericLIRProgram,
-    GenericLIRRequirementImplementationReference, GenericLIRSubstitutionEnvironmentKind,
-    GenericLIRTargetCarrier, GenericLIRTargetOperationKind, GenericLIRType, LIRCallableEffects,
+    GenericLIRCompileTimeTermKind, GenericLIRCompilerOperationKind, GenericLIRConcreteValue,
+    GenericLIRConformanceWitness, GenericLIREvidence, GenericLIRFunction,
+    GenericLIRInstructionKind, GenericLIRProgram, GenericLIRRequirementImplementationReference,
+    GenericLIRSubstitutionEnvironmentKind, GenericLIRTargetCarrier, GenericLIRType,
+    LIRCallableEffects,
 };
 use lace_sema::{
     check_semantic_program, CheckedProgram, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
@@ -99,7 +100,7 @@ fn a_foreign_requirement_target_resolves_its_exact_logical_and_linkage_inventory
 }
 
 #[test]
-fn a_target_operation_requirement_target_resolves_authenticated_signature_metadata() {
+fn a_compiler_operation_requirement_target_resolves_authenticated_signature_metadata() {
     let c_source = format!(
         "{C_SOURCE}\
          interface TargetEquality {{\n\
@@ -113,14 +114,21 @@ fn a_target_operation_requirement_target_resolves_authenticated_signature_metada
          func invoke(value: Unit) -> Unit { return C.retain(value) }\n",
         Some(&c_source),
     );
-    let [operation] = lowered.target_operation_declarations() else {
-        panic!("the authenticated C component should retain exactly C.equal");
-    };
+    let operation = lowered
+        .compiler_operation_declarations()
+        .iter()
+        .find(|operation| {
+            operation.kind()
+                == GenericLIRCompilerOperationKind::Target(
+                    lace_ir::GenericLIRTargetOperationKind::CEqual,
+                )
+        })
+        .expect("the authenticated C component should retain C.equal");
     let witness = witness_carried_by_call(&lowered, "invoke");
     let [mapping] = witness.requirements() else {
         panic!("TargetEquality evidence should retain its sole requirement mapping");
     };
-    let GenericLIRRequirementImplementationReference::TargetOperation(selected) =
+    let GenericLIRRequirementImplementationReference::CompilerOperation(selected) =
         mapping.implementation()
     else {
         panic!("the witness target must remain a distinct target-operation identity");
@@ -129,11 +137,14 @@ fn a_target_operation_requirement_target_resolves_authenticated_signature_metada
     assert_eq!(selected, operation.id());
     assert_eq!(
         lowered
-            .target_operation_declaration(selected)
+            .compiler_operation_declaration(selected)
             .expect("the selected witness target should resolve in its owning inventory"),
         operation,
     );
-    assert_eq!(operation.kind(), GenericLIRTargetOperationKind::CEqual);
+    assert_eq!(
+        operation.kind(),
+        GenericLIRCompilerOperationKind::Target(lace_ir::GenericLIRTargetOperationKind::CEqual),
+    );
     let [left, right] = operation.parameters() else {
         panic!("the authenticated C.equal contract should retain two parameters");
     };
@@ -148,7 +159,7 @@ fn a_target_operation_requirement_target_resolves_authenticated_signature_metada
     );
     assert_eq!(operation.effects(), LIRCallableEffects::SAFE);
     assert!(
-        dump_lir_program(&lowered).contains("-> target C.equal"),
+        dump_lir_program(&lowered).contains("-> compiler operation C.equal"),
         "the witness dump should expose target identity without inventing foreign linkage",
     );
 }

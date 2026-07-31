@@ -246,13 +246,23 @@ foreign callable, libc symbol, or operator overload. Merely importing these
 facilities introduces no runtime requirement, native symbol, or link input;
 only an executable use requires a lowering representation.
 
-The active epoch's component contract adds the exact checked conversion
-operations under later implementation, the immutable and mutable call-scoped regions
-under later implementation steps, checked advancement under later implementation, raw provider operations
-and outcomes under later implementation, and the explicitly unsafe stronger `read_into` and
-`write_all` families under later implementation. Those future source APIs remain inert without
-reachable calls and do not cause their private provider symbols or native
-inputs to be selected merely by import.
+The compiler-owned sources also declare the exact integer boundary operations
+specified under [Explicit Integer Boundary
+Operations](./language/types.md#explicit-integer-boundary-operations).
+Within an authenticated bodyless Core, C, or POSIX operation claim, the
+contextual term `builtin(Int)` denotes the ordinary Lace `Int` identity without
+requiring that component to acquire it through an import. This spelling is not
+a general source-level type term: it is accepted only while authenticating the
+closed expected role, provenance, and signature together. Copying the
+declaration, role prefix, or `builtin(Int)` spelling into user source grants no
+compiler authority.
+
+The active epoch's remaining component contract adds the immutable and mutable
+call-scoped regions under later implementation steps, checked advancement under later implementation, raw
+provider operations and outcomes under later implementation, and the explicitly unsafe
+stronger `read_into` and `write_all` families under later implementation. Those future source
+APIs remain inert without reachable calls and do not cause their private
+provider symbols or native inputs to be selected merely by import.
 
 The initial buffered POSIX proof uses a repository-owned C shim, but that shim
 is not a hidden part of `POSIX` availability or `hosted-native-test`. Each

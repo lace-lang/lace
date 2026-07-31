@@ -16,7 +16,10 @@ use crate::type_specialization::{
     TypeSpecializedCallable, TypeSpecializedIncomingOperand, TypeSpecializedInstructionKind,
     TypeSpecializedTerminatorKind,
 };
-use crate::{GenericLIRProgram, MonomorphizationPlan};
+use crate::{
+    GenericLIRProgram, GenericLIRScalarBoundaryOutcomeEvidence,
+    GenericLIRScalarBoundaryRangeEvidence, MonomorphizationPlan,
+};
 
 /// Materializes and renders the type-specialized intermediate draft.
 ///
@@ -63,11 +66,13 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
         )
         .expect("writing to a string cannot fail");
     }
-    for operation in &draft.target_operations {
+    for operation in &draft.compiler_operations {
         let parameters = format_external_parameters(draft, &operation.parameters);
+        let scalar_evidence =
+            format_scalar_evidence(operation.scalar_range, operation.scalar_outcome);
         writeln!(
             output,
-            "{}target {}@target<{}>({parameters}) -> {}",
+            "{}compiler_operation {}@compiler_operation<{}>({parameters}) -> {}{scalar_evidence}",
             if operation.effects.requires_unsafe_authorization() {
                 "unsafe "
             } else {
@@ -619,18 +624,51 @@ fn format_callable(
                 target.index()
             )
         }
-        TypeSpecializedCallable::TargetOperation(target) => {
+        TypeSpecializedCallable::CompilerOperation(target) => {
             let operation = draft
-                .target_operation(target)
-                .expect("a rendered target operation belongs to its draft");
+                .compiler_operation(target)
+                .expect("a rendered compiler operation belongs to its draft");
             format!(
-                "target {}@target<{}>",
+                "compiler_operation {}@compiler_operation<{}>",
                 operation.kind.qualified_name(),
                 target.index()
             )
         }
         TypeSpecializedCallable::KernelIntrinsic(intrinsic) => {
             format!("kernel::{}", intrinsic.stable_code())
+        }
+    }
+}
+
+/// Preserves proof-bearing scalar metadata in the intermediate debug surface.
+fn format_scalar_evidence(
+    range: Option<GenericLIRScalarBoundaryRangeEvidence>,
+    outcome: Option<GenericLIRScalarBoundaryOutcomeEvidence>,
+) -> String {
+    match (range, outcome) {
+        (None, None) => String::new(),
+        (Some(range), None) => format!(
+            " [range: {:?} -> {:?}, outcome: total]",
+            range.source(),
+            range.destination(),
+        ),
+        (Some(range), Some(outcome)) => format!(
+            " [range: {:?} -> {:?}, outcome: checked(Result enum<{}> \
+             Success case<{}>.payload<{}> Failure case<{}>.payload<{}>; \
+             IntegerConversionError enum<{}> BelowMinimum case<{}> AboveMaximum case<{}>)]",
+            range.source(),
+            range.destination(),
+            outcome.result_enum().index(),
+            outcome.success_case().ordinal(),
+            outcome.success_payload().ordinal(),
+            outcome.failure_case().ordinal(),
+            outcome.failure_payload().ordinal(),
+            outcome.integer_conversion_error_enum().index(),
+            outcome.below_minimum_case().ordinal(),
+            outcome.above_maximum_case().ordinal(),
+        ),
+        (None, Some(_)) => {
+            unreachable!("checked scalar outcome evidence always accompanies range evidence")
         }
     }
 }

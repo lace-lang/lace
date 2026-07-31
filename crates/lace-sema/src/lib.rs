@@ -94,6 +94,7 @@ mod assignment_checking;
 mod binding_checking;
 mod callable_instantiation;
 mod compile_time;
+mod compiler_operations;
 mod conformance_resolution;
 mod control_flow;
 mod convertibility;
@@ -130,6 +131,7 @@ mod protocol_contract_tests;
 mod protocol_declaration_contract_tests;
 mod protocols;
 mod query;
+mod scalar_boundaries;
 mod semantic_database;
 mod solver;
 mod specialization;
@@ -152,6 +154,7 @@ pub use compile_time::{
     CompoundCompileTimeTermID, ConcreteRecovery, ConcreteValue, DefinitionalEquality,
     NeutralCompileTimeTerm, NormalizationEnvironment,
 };
+pub use compiler_operations::{CompilerOperation, CompilerOperationID};
 pub use conformance_resolution::{
     ConformanceResolution, ConformanceResolutionCapability, ConformanceResolutionError,
 };
@@ -167,10 +170,10 @@ pub use core::{
 };
 pub use declaration_visibility::DeclarationVisibility;
 pub use declarations::{
-    AliasDeclContent, BuiltinTypeDeclContent, CoreScalarTypeDeclContent,
-    CoreStructuralTypeDeclContent, DeclBinding, DeclContent, DeclContentKind, DeclName, DeclOrigin,
-    DeclRef, DeclarationIndex, DeclarationSelectionError, EnumDeclContent,
-    ForeignFunctionDeclContent, FunctionDeclContent, FunctionParameterDeclContent,
+    AliasDeclContent, BuiltinTypeDeclContent, CompilerOperationDeclContent,
+    CoreScalarTypeDeclContent, CoreStructuralTypeDeclContent, DeclBinding, DeclContent,
+    DeclContentKind, DeclName, DeclOrigin, DeclRef, DeclarationIndex, DeclarationSelectionError,
+    EnumDeclContent, ForeignFunctionDeclContent, FunctionDeclContent, FunctionParameterDeclContent,
     FunctionRequirementDeclContent, FunctionRequirementParameterDeclContent, GenericDeclContent,
     GenericParameterDeclContent, ImplementationDeclContent, ImplementationKind,
     ImplementationMemberError, IndexedSyntax, IndexedSyntaxKind, KernelIntrinsicDeclContent,
@@ -178,7 +181,7 @@ pub use declarations::{
     ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
     StructDeclContent, SubstitutionEnvironment, SubstitutionEnvironmentError,
     SynthesizedDeclOrigin, SynthesizedDeclRole, TargetCarrierDeclContent,
-    TargetOperationDeclContent, TargetPointerConstructorDeclContent,
+    TargetPointerConstructorDeclContent,
 };
 pub use enum_checking::{EnumCasePayloadSlot, EnumCaseSignature, EnumSignature};
 pub use enum_construction::{HIREnumCaseConstructionExpression, HIREnumCasePayloadInitializer};
@@ -257,6 +260,10 @@ pub use protocols::{
     ConformanceWitness, ProtocolConstructor, ProtocolProposition, ProtocolStore,
     ProtocolStoreError, RequirementImplementation,
 };
+pub use scalar_boundaries::{
+    CheckedScalarBoundaryOperation, CheckedScalarBoundaryRegistry, ScalarBoundaryOperation,
+    ScalarBoundaryOperationID, ScalarBoundaryOutcomeEvidence,
+};
 pub use semantic_database::{
     RedeclarationValidation, SemanticDatabase, SemanticFact, SemanticFactRecord, SemanticQuery,
     SemanticQueryCyclePolicy,
@@ -277,7 +284,7 @@ pub use structs::{
 pub use target_facilities::{
     CheckedTargetCarrier, CheckedTargetFacilityRegistry, CheckedTargetOperation,
     CheckedTargetPointerConstructor, TargetCarrier, TargetIntegerLiteralContract, TargetOperation,
-    TargetOperationID, TargetPointerConstructorID,
+    TargetPointerConstructorID,
 };
 pub use tuples::{HIRTupleElementProjectionExpression, HIRTupleExpression};
 pub use types::{
@@ -328,18 +335,18 @@ use lace_source::Span;
 use lace_syntax::{
     AliasDeclarationSyntax, ArrayTypeExpressionSyntax, BindingPatternKindSyntax,
     BindingPatternSyntax, BindingStatementSyntax, BlockSyntax, CallExpressionSyntax,
-    CoreTypeDeclarationSyntax, DeclarationSyntax, EnumBodyElementSyntax, EnumCaseDeclarationSyntax,
-    EnumDeclarationSyntax, ExpressionStatementSyntax, ExpressionSyntax,
-    ForeignFunctionDeclarationSyntax, FunctionDeclarationSyntax, FunctionRequirementSyntax,
-    FunctionSignatureSyntax, FunctionTypeExpressionSyntax, GenericApplicationExpressionSyntax,
-    GenericParameterSyntax, IdentifierExpressionSyntax, IfStatementSyntax,
-    ImplementationDeclarationSyntax, ImportDeclarationSyntax,
-    InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax, InterfaceRequirementSyntax,
-    KernelDeclarationSyntax, MemberAccessExpressionSyntax, ModuleSyntax, ParameterSyntax,
-    ParsedDeclarationScrapReference, ParsedEnumBodyScrapReference, ParsedStatementScrapReference,
-    ParsedStructBodyScrapReference, PassingModeSyntax, ReturnStatementSyntax,
-    ScrapReferenceStatementSyntax, ScrapReferenceSyntax, SomeExpressionSyntax,
-    StatementSequenceSyntax, StatementSyntax, StoredFieldDeclarationSyntax,
+    CoreFunctionDeclarationSyntax, CoreTypeDeclarationSyntax, DeclarationSyntax,
+    EnumBodyElementSyntax, EnumCaseDeclarationSyntax, EnumDeclarationSyntax,
+    ExpressionStatementSyntax, ExpressionSyntax, ForeignFunctionDeclarationSyntax,
+    FunctionDeclarationSyntax, FunctionRequirementSyntax, FunctionSignatureSyntax,
+    FunctionTypeExpressionSyntax, GenericApplicationExpressionSyntax, GenericParameterSyntax,
+    IdentifierExpressionSyntax, IfStatementSyntax, ImplementationDeclarationSyntax,
+    ImportDeclarationSyntax, InfixOperatorSequenceExpressionSyntax, InterfaceDeclarationSyntax,
+    InterfaceRequirementSyntax, KernelDeclarationSyntax, MemberAccessExpressionSyntax,
+    ModuleSyntax, ParameterSyntax, ParsedDeclarationScrapReference, ParsedEnumBodyScrapReference,
+    ParsedStatementScrapReference, ParsedStructBodyScrapReference, PassingModeSyntax,
+    ReturnStatementSyntax, ScrapReferenceStatementSyntax, ScrapReferenceSyntax,
+    SomeExpressionSyntax, StatementSequenceSyntax, StatementSyntax, StoredFieldDeclarationSyntax,
     StoredFieldIntroducerSyntax, StructBodyElementSyntax, StructDeclarationSyntax,
     TargetFacilityDeclarationSyntax, WhereClauseSyntax, WhereConstraintSyntax,
 };
@@ -357,6 +364,31 @@ fn canonical_parameter_passing_mode(written: Option<&PassingModeSyntax>) -> Para
         None => ParameterPassingMode::Value,
         Some(PassingModeSyntax::Inout(_)) => ParameterPassingMode::Inout,
     }
+}
+
+/// Recognizes the one component-only type term needed by C boundary claims.
+///
+/// This helper deliberately performs exact CST matching rather than name
+/// lookup. Its caller invokes it only after authenticating the compiler-owned
+/// Core, C, or POSIX declaration role; every other occurrence of
+/// `builtin(Int)` remains an ordinary call expression.
+fn is_exact_builtin_lace_int_term(expression: &ExpressionSyntax) -> bool {
+    let ExpressionSyntax::Call(call) = expression else {
+        return false;
+    };
+    let ExpressionSyntax::Identifier(callee) = call.callee() else {
+        return false;
+    };
+    let [argument] = call.arguments() else {
+        return false;
+    };
+    let ExpressionSyntax::Identifier(type_name) = argument.expression() else {
+        return false;
+    };
+    callee.name().text() == "builtin"
+        && type_name.name().text() == "Int"
+        && argument.external_label().is_none()
+        && argument.passing_mode().is_none()
 }
 
 /// Declaration surface that controls the prototype's direct-`inout` boundary.
@@ -731,6 +763,7 @@ pub struct CheckedProgram {
     compile_time_terms: CompileTimeTermStore,
     kernel: CheckedKernel,
     core: CheckedCoreRegistry,
+    scalar_boundary_operations: CheckedScalarBoundaryRegistry,
     target_facilities: CheckedTargetFacilityRegistry,
     foreign_functions: ForeignFunctionStore,
     prelude: Option<CheckedPrelude>,
@@ -750,6 +783,11 @@ impl CheckedProgram {
     /// Returns complete authenticated facility knowledge for activated target modules.
     pub fn target_facilities(&self) -> &CheckedTargetFacilityRegistry {
         &self.target_facilities
+    }
+
+    /// Returns the authenticated explicit scalar-boundary operations.
+    pub fn scalar_boundary_operations(&self) -> &CheckedScalarBoundaryRegistry {
+        &self.scalar_boundary_operations
     }
 
     /// Returns every atomically admitted foreign declaration in this program.
@@ -1393,7 +1431,7 @@ impl<'syntax> ParsedScrapSyntaxInput<'syntax> {
 /// Checked presentation membership for one logical module.
 ///
 /// Nominal enums, nominal structs, authenticated target carriers, target
-/// constructors, target operations, foreign declarations, and executable
+/// constructors, compiler operations, foreign declarations, and executable
 /// declarations remain separate semantic kinds. This module therefore retains
 /// seven stable, kind-local inventories without inventing a cross-kind source
 /// order. Nominal membership records the module selected by indexing across all
@@ -1407,7 +1445,7 @@ pub struct HIRModule {
     nominal_structs: Vec<StructID>,
     target_carriers: Vec<DeclRef>,
     target_pointer_constructors: Vec<TargetPointerConstructorID>,
-    target_operations: Vec<HIRTargetOperationDeclaration>,
+    compiler_operations: Vec<HIRCompilerOperationDeclaration>,
     foreign_functions: Vec<HIRForeignFunction>,
     declarations: Vec<HIRDeclaration>,
 }
@@ -1459,13 +1497,13 @@ impl HIRModule {
         &self.target_pointer_constructors
     }
 
-    /// Returns authenticated target operations in kind-local source order.
+    /// Returns authenticated compiler operations in kind-local source order.
     ///
     /// Operations participate in ordinary callable selection but retain their
     /// own declaration inventory so backend staging never confuses them with
     /// source functions, kernel intrinsics, or foreign symbols.
-    pub fn target_operations(&self) -> &[HIRTargetOperationDeclaration] {
-        &self.target_operations
+    pub fn compiler_operations(&self) -> &[HIRCompilerOperationDeclaration] {
+        &self.compiler_operations
     }
 
     /// Returns checked foreign functions in kind-local source discovery order.
@@ -1484,17 +1522,18 @@ impl HIRModule {
     }
 }
 
-/// HIR presentation of one authenticated target-provided callable operation.
+/// HIR presentation of one authenticated compiler-provided callable operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HIRTargetOperationDeclaration {
-    operation: TargetOperationID,
+pub struct HIRCompilerOperationDeclaration {
+    operation: CompilerOperationID,
     declaration_span: Span,
     name_span: Span,
     signature_span: Span,
     signature: CallableSignature,
+    scalar_outcome: Option<ScalarBoundaryOutcomeEvidence>,
 }
 
-impl HIRTargetOperationDeclaration {
+impl HIRCompilerOperationDeclaration {
     fn from_checked(operation: &CheckedTargetOperation) -> Self {
         Self {
             operation: operation.id(),
@@ -1502,11 +1541,28 @@ impl HIRTargetOperationDeclaration {
             name_span: operation.name_span(),
             signature_span: operation.signature_span(),
             signature: operation.signature().clone(),
+            scalar_outcome: None,
         }
     }
 
-    /// Returns the exact target-operation identity represented by this HIR node.
-    pub fn operation(&self) -> TargetOperationID {
+    /// Reuses the bodyless callable HIR record for one scalar boundary.
+    ///
+    /// The nested semantic identity remains a
+    /// [`CompilerOperation::ScalarBoundary`] case, so representation sharing
+    /// cannot erase which logical integer crossing lowering must perform.
+    fn from_scalar_boundary(operation: &CheckedScalarBoundaryOperation) -> Self {
+        Self {
+            operation: operation.id().compiler_operation(),
+            declaration_span: operation.declaration_span(),
+            name_span: operation.name_span(),
+            signature_span: operation.signature_span(),
+            signature: operation.signature().clone(),
+            scalar_outcome: operation.outcome(),
+        }
+    }
+
+    /// Returns the exact compiler-operation identity represented by this HIR node.
+    pub fn operation(&self) -> CompilerOperationID {
         self.operation
     }
 
@@ -1528,6 +1584,16 @@ impl HIRTargetOperationDeclaration {
     /// Returns the canonical signature consumed by ordinary call checking.
     pub fn signature(&self) -> &CallableSignature {
         &self.signature
+    }
+
+    /// Returns exact nominal outcome identities for a checked scalar boundary.
+    ///
+    /// The total `Core.int32` operation and non-scalar compiler operations
+    /// return `None`. Checked scalar conversions carry the case and payload
+    /// identities captured during Core authentication so no later phase needs
+    /// to rediscover constructor names.
+    pub fn scalar_outcome(&self) -> Option<ScalarBoundaryOutcomeEvidence> {
+        self.scalar_outcome
     }
 }
 
@@ -4888,6 +4954,19 @@ struct DeferredOverloadDiagnostic {
     diagnostic: Diagnostic,
 }
 
+/// Authenticated Core outcome vocabulary used while sealing scalar signatures.
+///
+/// Exact nominal and case identities survive into HIR through `evidence`.
+/// The checked error type and Result template identity are retained here only
+/// while comparing source signatures; later phases must consume the captured
+/// identities rather than repeating Core lookup.
+#[derive(Clone, Copy)]
+struct AuthenticatedScalarOutcomeVocabulary {
+    evidence: ScalarBoundaryOutcomeEvidence,
+    result_enum: EnumID,
+    error_type: CheckedTypeTerm,
+}
+
 struct ActiveRedeclarationValidation {
     scope: ScopeID,
     deferred_overload_diagnostics: Vec<DeferredOverloadDiagnostic>,
@@ -4929,6 +5008,17 @@ struct SemanticChecker<'syntax> {
     checked_kernel: Option<CheckedKernel>,
     /// Complete authenticated Core type knowledge bound before ordinary type use.
     checked_core: CheckedCoreRegistry,
+    /// Authenticated explicit integer crossings from Core, C, and POSIX.
+    scalar_boundary_operations: CheckedScalarBoundaryRegistry,
+    /// Active trusted-component type signatures that may name Lace `Int` as `builtin(Int)`.
+    ///
+    /// C's own `Int` shadows the language integer inside the C component. The
+    /// compiler-owned scalar contract therefore needs one contextual escape
+    /// hatch, including recursively nested occurrences such as
+    /// `Core.Result<builtin(Int), Error>`. A depth counter scopes that spelling
+    /// to structurally authenticated bodyless claims; ordinary source type
+    /// resolution never observes this authority.
+    scalar_claim_builtin_type_depth: usize,
     /// Complete target-type knowledge published only after component authentication.
     target_facilities: CheckedTargetFacilityRegistry,
     /// Foreign declarations published only after their whole batch validates.
@@ -5245,6 +5335,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             compile_time_terms: CompileTimeTermStore::new(),
             checked_kernel: None,
             checked_core: CheckedCoreRegistry::empty(),
+            scalar_boundary_operations: CheckedScalarBoundaryRegistry::empty(),
+            scalar_claim_builtin_type_depth: 0,
             target_facilities: CheckedTargetFacilityRegistry::empty(),
             foreign_functions: ForeignFunctionStore::new(program),
             compiler_prelude_roles: None,
@@ -5729,7 +5821,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 nominal_structs: Vec::new(),
                 target_carriers: Vec::new(),
                 target_pointer_constructors: Vec::new(),
-                target_operations: Vec::new(),
+                compiler_operations: Vec::new(),
                 foreign_functions: Vec::new(),
                 declarations: Vec::new(),
             });
@@ -6498,6 +6590,533 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
     }
 
+    // ## Authenticated Scalar-Boundary Signatures
+    //
+    // Core and target components present these operations with different
+    // declaration prefixes, but their type contract is one closed compiler
+    // vocabulary. Both paths use ordinary callable signatures and type
+    // resolution. The sole exception is the exact `builtin(Int)` component
+    // term: C's own `Int` deliberately shadows Lace `Int`, so trusted
+    // bodyless claims need one non-exported way to identify the latter.
+    //
+    // Recognizing that term here, after component provenance and structural
+    // role validation, keeps it out of the language's general lookup rules.
+    // Copied source and even near-miss spellings therefore remain ordinary
+    // calls and cannot manufacture compiler authority.
+
+    /// Resolves one trusted scalar-claim type term under the narrow component grammar.
+    fn resolve_scalar_claim_type_expression(
+        &mut self,
+        root: &ActiveInferenceRoot,
+        expression: &ExpressionSyntax,
+        scope: ScopeID,
+    ) -> CheckedTypeTerm {
+        self.scalar_claim_builtin_type_depth += 1;
+        let checked = self.resolve_rigid_type_expression(root, expression, scope, &[]);
+        self.scalar_claim_builtin_type_depth -= 1;
+        checked
+    }
+
+    /// Authenticates one required Core enum name without trusting component shape.
+    ///
+    /// Target scalar claims can demand the outcome vocabulary even when Core's
+    /// optional scalar-function family was absent. Missing, overloaded, and
+    /// wrong-kind names are therefore component diagnostics, never internal
+    /// invariants.
+    fn authenticate_required_core_enum(
+        &mut self,
+        name: &str,
+        demand_span: Span,
+    ) -> Option<(EnumID, DeclRef)> {
+        let module = self
+            .module_layout
+            .environment_id(EnvironmentModuleRole::Core)
+            .expect("target scalar roles require an activated Core component");
+        let declaration = match self.lookup_direct_module_member(module, name) {
+            NameLookup::Unique(candidate) => candidate.declaration(),
+            NameLookup::NotFound => {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!("scalar conversions require `Core.{name}`"),
+                    Label::new(
+                        demand_span,
+                        format!(
+                            "this boundary family requires one direct Core enum named `{name}`"
+                        ),
+                    ),
+                ));
+                return None;
+            }
+            NameLookup::Overloaded(overloads) => {
+                let first = overloads
+                    .candidates()
+                    .first()
+                    .expect("an overload set is nonempty")
+                    .declaration();
+                let content = self
+                    .declarations
+                    .content(first.content())
+                    .expect("a lookup candidate resolves");
+                let span = self
+                    .declarations
+                    .declaration_span_for_binding(content.binding())
+                    .unwrap_or(demand_span);
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!("scalar conversions require a unique `Core.{name}` enum"),
+                    Label::new(span, "more than one direct Core declaration has this name"),
+                ));
+                return None;
+            }
+        };
+        let Some(enumeration) = self.generic_enum_source(declaration).or_else(|| {
+            let DeclContentKind::Enum(content) =
+                self.declarations.content(declaration.content())?.kind()
+            else {
+                return None;
+            };
+            Some(content.enum_id())
+        }) else {
+            let content = self
+                .declarations
+                .content(declaration.content())
+                .expect("a direct Core lookup candidate resolves");
+            let span = self
+                .declarations
+                .declaration_span_for_binding(content.binding())
+                .unwrap_or(demand_span);
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                format!("scalar conversions require `Core.{name}` to be an enum"),
+                Label::new(
+                    span,
+                    "this declaration has the required name but the wrong kind",
+                ),
+            ));
+            return None;
+        };
+        Some((enumeration, declaration))
+    }
+
+    /// Proves one checked result is the exact `Core.Result<Success, Error>` type.
+    fn is_exact_scalar_result(
+        &self,
+        checked: CheckedTypeTerm,
+        success: CheckedTypeTerm,
+        error: CheckedTypeTerm,
+        result_enum: EnumID,
+    ) -> bool {
+        let Some(TypeData::Enum(application)) = self.types.data(checked.type_id()) else {
+            return false;
+        };
+        if application.enum_id() != result_enum {
+            return false;
+        }
+        let Some(environment) = self
+            .declarations
+            .substitution_environment(application.declaration().substitutions())
+        else {
+            return false;
+        };
+        let [success_argument, error_argument] = environment.arguments() else {
+            return false;
+        };
+        let argument_type = |argument: &CompileTimeNormalForm| match argument {
+            CompileTimeNormalForm::Concrete(value) => value.as_type_value(),
+            CompileTimeNormalForm::Neutral(_) | CompileTimeNormalForm::Poisoned { .. } => None,
+        };
+        argument_type(success_argument) == Some(success.type_id())
+            && argument_type(error_argument) == Some(error.type_id())
+    }
+
+    /// Authenticates and captures Core's exact scalar-conversion outcome cases.
+    fn authenticate_scalar_outcome_evidence(
+        &mut self,
+        demand_span: Span,
+    ) -> Option<AuthenticatedScalarOutcomeVocabulary> {
+        let result = self.authenticate_required_core_enum("Result", demand_span);
+        let error = self.authenticate_required_core_enum("IntegerConversionError", demand_span);
+        let (result_enum, result_declaration) = result?;
+        let (error_enum, error_declaration) = error?;
+        let result_generic = if self.generic_enum_source(result_declaration).is_some() {
+            Some(self.query_generic_signature(None, result_declaration))
+        } else {
+            None
+        };
+        let error_content = self
+            .declarations
+            .content(error_declaration.content())
+            .expect("an authenticated Core error declaration resolves");
+        let direct_error_content = match error_content.kind() {
+            DeclContentKind::Enum(content) => Some(*content),
+            DeclContentKind::Generic(_) => None,
+            _ => unreachable!("required Core enum authentication filters declaration kinds"),
+        };
+        let result_definition = self
+            .enums
+            .definition(result_enum)
+            .expect("the required Result enum is completely indexed")
+            .clone();
+        let error_definition = self
+            .enums
+            .definition(error_enum)
+            .expect("the required conversion-error enum is completely indexed")
+            .clone();
+        let result_signature = self.query_enum_signature(None, result_enum);
+        let error_signature = self.query_enum_signature(None, error_enum);
+
+        let case_named = |definition: &EnumDefinition, name: &str| {
+            definition
+                .cases()
+                .iter()
+                .find(|case| case.name() == name)
+                .map(|case| case.id())
+        };
+        fn payload_for(
+            signature: &EnumSignature,
+            case: EnumCaseID,
+        ) -> Option<&[EnumCasePayloadSlot]> {
+            signature
+                .cases()
+                .iter()
+                .find(|candidate| candidate.case() == case)
+                .map(EnumCaseSignature::payload)
+        }
+        let success = case_named(&result_definition, "Success");
+        let failure = case_named(&result_definition, "Failure");
+        let below = case_named(&error_definition, "BelowMinimum");
+        let above = case_named(&error_definition, "AboveMaximum");
+        let result_parameters = result_generic
+            .as_ref()
+            .filter(|signature| signature.parameters().len() == 2)
+            .map(|signature| signature.parameters());
+        let expected_success = result_parameters.and_then(|parameters| parameters[0].type_term());
+        let expected_failure = result_parameters.and_then(|parameters| parameters[1].type_term());
+        let valid_result_inventory = result_definition.cases().len() == 2
+            && success.is_some()
+            && failure.is_some()
+            && success
+                .and_then(|case| payload_for(&result_signature, case))
+                .is_some_and(|payload| {
+                    payload.len() == 1
+                        && payload[0].external_label().is_none()
+                        && Some(payload[0].checked_type()) == expected_success
+                })
+            && failure
+                .and_then(|case| payload_for(&result_signature, case))
+                .is_some_and(|payload| {
+                    payload.len() == 1
+                        && payload[0].external_label().is_none()
+                        && Some(payload[0].checked_type()) == expected_failure
+                });
+        let valid_error_inventory = direct_error_content.is_some()
+            && error_definition.cases().len() == 2
+            && below.is_some()
+            && above.is_some()
+            && below
+                .and_then(|case| payload_for(&error_signature, case))
+                .is_some_and(<[_]>::is_empty)
+            && above
+                .and_then(|case| payload_for(&error_signature, case))
+                .is_some_and(<[_]>::is_empty);
+        if !valid_result_inventory {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                "`Core.Result` does not satisfy the scalar-conversion outcome contract",
+                Label::new(
+                    result_definition.span(),
+                    "expected exactly `<Value, Error>` with unlabeled `Success(Value)` and `Failure(Error)` cases",
+                ),
+            ));
+        }
+        if !valid_error_inventory {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                "`Core.IntegerConversionError` has the wrong case inventory",
+                Label::new(
+                    error_definition.span(),
+                    "expected exactly payload-free `BelowMinimum` and `AboveMaximum` cases",
+                ),
+            ));
+        }
+        if !valid_result_inventory || !valid_error_inventory {
+            return None;
+        }
+
+        let success = success.expect("validated Result retains Success");
+        let failure = failure.expect("validated Result retains Failure");
+        let below = below.expect("validated conversion error retains BelowMinimum");
+        let above = above.expect("validated conversion error retains AboveMaximum");
+        let [success_payload] =
+            payload_for(&result_signature, success).expect("validated Success resolves")
+        else {
+            unreachable!("validated Success has exactly one payload")
+        };
+        let [failure_payload] =
+            payload_for(&result_signature, failure).expect("validated Failure resolves")
+        else {
+            unreachable!("validated Failure has exactly one payload")
+        };
+        let evidence = ScalarBoundaryOutcomeEvidence::new(
+            result_enum,
+            success,
+            success_payload.id(),
+            failure,
+            failure_payload.id(),
+            error_enum,
+            below,
+            above,
+        );
+        let error_type = self
+            .types
+            .enum_type_for_declaration(error_enum, error_declaration)
+            .expect("a validated direct Core error enum retains its canonical type");
+        Some(AuthenticatedScalarOutcomeVocabulary {
+            evidence,
+            result_enum,
+            error_type,
+        })
+    }
+
+    /// Resolves and proves one bodyless Core scalar-boundary declaration.
+    fn authenticate_core_scalar_boundary_signature(
+        &mut self,
+        claim: core::StructurallyValidatedCoreOperationClaim<'syntax>,
+        outcome: AuthenticatedScalarOutcomeVocabulary,
+    ) -> Option<core::AuthenticatedCoreOperationClaim<'syntax>> {
+        let syntax = claim.declaration().signature();
+        let scope = self
+            .declarations
+            .module_scope_for(claim.module())
+            .expect("an authenticated Core module retains its root scope");
+        let diagnostic_count = self.diagnostics.len();
+        let root = self
+            .solver
+            .begin_inference_root(
+                &self.types,
+                None,
+                InferenceRootBoundary::Declaration(syntax.span()),
+            )
+            .expect("Core scalar authentication begins one inference root");
+        let parameter_syntax = &syntax.parameters().parameters()[0];
+        let parameter_type = self.resolve_scalar_claim_type_expression(
+            &root,
+            parameter_syntax
+                .type_expression()
+                .expect("structural authentication requires a type"),
+            scope,
+        );
+        let return_type = self.resolve_scalar_claim_type_expression(
+            &root,
+            syntax.return_type().type_expression(),
+            scope,
+        );
+        let signature = CallableSignature {
+            parameters: vec![CallableParameterSignature::new(
+                None,
+                canonical_parameter_passing_mode(parameter_syntax.passing_mode()),
+                parameter_type,
+            )],
+            effects: CallableEffects::SAFE,
+            return_type,
+            poisoned: false,
+        };
+        let signature = self.finish_declaration_inference(root, Some(syntax.span()), signature);
+        if self.diagnostics.len() != diagnostic_count {
+            return None;
+        }
+
+        let kernel = self
+            .checked_kernel
+            .expect("Core operation authentication follows kernel bootstrap")
+            .primitive_type_declarations();
+        let byte = self
+            .checked_core
+            .byte_type()
+            .expect("Core operation authentication follows Core type binding")
+            .checked_type();
+        let int32 = kernel.checked_type(KernelPrimitiveTypeRole::Int32, &self.types);
+        let (expected_parameter, expected_success) = match claim.operation() {
+            ScalarBoundaryOperation::CoreInt32FromByte => (byte, int32),
+            ScalarBoundaryOperation::CoreByteFromInt32 => (int32, byte),
+            _ => unreachable!("Core authentication receives only Core-owned boundaries"),
+        };
+        let result_is_exact = if claim.operation().is_total() {
+            signature.return_type() == expected_success
+        } else {
+            self.is_exact_scalar_result(
+                signature.return_type(),
+                expected_success,
+                outcome.error_type,
+                outcome.result_enum,
+            )
+        };
+        if signature.parameters()[0].passing_mode() != ParameterPassingMode::Value {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                "Core scalar-boundary operations require value parameters",
+                Label::new(
+                    parameter_syntax.span(),
+                    "remove this parameter passing mode",
+                ),
+            ));
+        }
+        if signature.parameters()[0].checked_type() != expected_parameter {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "`{}` has the wrong source type",
+                    claim.operation().qualified_name()
+                ),
+                Label::new(
+                    parameter_syntax
+                        .type_expression()
+                        .expect("structural authentication requires a type")
+                        .span(),
+                    "this type does not match the authenticated boundary source",
+                ),
+            ));
+        }
+        if !result_is_exact {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "`{}` has the wrong result type",
+                    claim.operation().qualified_name()
+                ),
+                Label::new(
+                    syntax.return_type().type_expression().span(),
+                    "this type does not match the authenticated boundary outcome",
+                ),
+            ));
+        }
+        (self.diagnostics.len() == diagnostic_count)
+            .then(|| claim.authenticate_signature(signature))
+    }
+
+    /// Resolves and proves one C/POSIX scalar-boundary declaration.
+    fn authenticate_target_scalar_boundary_signature(
+        &mut self,
+        claim: target_facilities::StructurallyValidatedTargetScalarBoundaryClaim<'syntax>,
+        outcome: AuthenticatedScalarOutcomeVocabulary,
+    ) -> Option<target_facilities::AuthenticatedTargetScalarBoundaryClaim<'syntax>> {
+        let syntax = claim.function_declaration().signature();
+        let scope = self
+            .declarations
+            .module_scope_for(claim.module())
+            .expect("an authenticated target module retains its root scope");
+        let diagnostic_count = self.diagnostics.len();
+        let root = self
+            .solver
+            .begin_inference_root(
+                &self.types,
+                None,
+                InferenceRootBoundary::Declaration(syntax.span()),
+            )
+            .expect("target scalar authentication begins one inference root");
+        let parameter_syntax = &syntax.parameters().parameters()[0];
+        let parameter_type = self.resolve_scalar_claim_type_expression(
+            &root,
+            parameter_syntax
+                .type_expression()
+                .expect("structural authentication requires a type"),
+            scope,
+        );
+        let return_type = self.resolve_scalar_claim_type_expression(
+            &root,
+            syntax.return_type().type_expression(),
+            scope,
+        );
+        let signature = CallableSignature {
+            parameters: vec![CallableParameterSignature::new(
+                None,
+                canonical_parameter_passing_mode(parameter_syntax.passing_mode()),
+                parameter_type,
+            )],
+            effects: CallableEffects::SAFE,
+            return_type,
+            poisoned: false,
+        };
+        let signature = self.finish_declaration_inference(root, Some(syntax.span()), signature);
+        if self.diagnostics.len() != diagnostic_count {
+            return None;
+        }
+
+        let lace_int = self
+            .checked_kernel
+            .expect("target scalar authentication follows kernel bootstrap")
+            .primitive_type_declarations()
+            .checked_type(KernelPrimitiveTypeRole::Int, &self.types);
+        let carrier = |carrier| {
+            self.target_facilities
+                .carrier(carrier)
+                .expect("target scalar authentication follows carrier binding")
+                .checked_type()
+        };
+        let (expected_parameter, expected_success) = match claim.operation() {
+            ScalarBoundaryOperation::CIntFromLaceInt => (lace_int, carrier(TargetCarrier::CInt)),
+            ScalarBoundaryOperation::CLaceIntFromCInt => (carrier(TargetCarrier::CInt), lace_int),
+            ScalarBoundaryOperation::CSizeFromLaceInt => (lace_int, carrier(TargetCarrier::CSize)),
+            ScalarBoundaryOperation::CLaceIntFromCSize => (carrier(TargetCarrier::CSize), lace_int),
+            ScalarBoundaryOperation::POSIXSSizeFromLaceInt => {
+                (lace_int, carrier(TargetCarrier::POSIXSSize))
+            }
+            ScalarBoundaryOperation::POSIXLaceIntFromSSize => {
+                (carrier(TargetCarrier::POSIXSSize), lace_int)
+            }
+            ScalarBoundaryOperation::CoreInt32FromByte
+            | ScalarBoundaryOperation::CoreByteFromInt32 => {
+                unreachable!("target authentication receives only target-owned boundaries")
+            }
+        };
+        if signature.parameters()[0].passing_mode() != ParameterPassingMode::Value {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                "scalar-boundary operations require value parameters",
+                Label::new(
+                    parameter_syntax.span(),
+                    "remove this parameter passing mode",
+                ),
+            ));
+        }
+        if signature.parameters()[0].checked_type() != expected_parameter {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "`{}` has the wrong source type",
+                    claim.operation().qualified_name()
+                ),
+                Label::new(
+                    parameter_syntax
+                        .type_expression()
+                        .expect("structural authentication requires a type")
+                        .span(),
+                    "this type does not match the authenticated boundary source",
+                ),
+            ));
+        }
+        if !self.is_exact_scalar_result(
+            signature.return_type(),
+            expected_success,
+            outcome.error_type,
+            outcome.result_enum,
+        ) {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "`{}` has the wrong result type",
+                    claim.operation().qualified_name()
+                ),
+                Label::new(
+                    syntax.return_type().type_expression().span(),
+                    "this type does not match `Core.Result` with the exact boundary destination",
+                ),
+            ));
+        }
+        (self.diagnostics.len() == diagnostic_count)
+            .then(|| claim.authenticate_signature(signature))
+    }
+
     /// Reserves source-valid compiler-known Core claims before ordinary indexing.
     ///
     /// Reservation prevents these source-shaped claims from also entering the
@@ -6835,6 +7454,44 @@ impl<'syntax> SemanticChecker<'syntax> {
             .register_module(self.module_layout.primary, primary.name().clone());
 
         let validated_core_claims = self.reserve_core_type_claims(environment_modules)?;
+        // `core(role) func` first establishes provenance only. Closed facility
+        // families then claim their own roles and validate their own shapes.
+        // This dispatcher is intentionally the one place where a role becomes
+        // either family-owned or genuinely unknown; adding a new Core family
+        // does not require weakening an older family's validator.
+        let core_functions =
+            core::collect_core_function_claims(environment_modules, &self.module_layout);
+        let (
+            structurally_validated_core_operations,
+            unclaimed_core_functions,
+            mut core_operation_diagnostics,
+        ) = core::validate_core_scalar_boundary_claims(environment_modules, core_functions);
+        for claim in unclaimed_core_functions {
+            let declaration = claim.declaration();
+            let role = declaration.prefix().role();
+            core_operation_diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                format!("unknown Core operation role `{}`", role.text()),
+                Label::new(
+                    role.span(),
+                    "no compiler-owned Core operation family claims this role",
+                ),
+            ));
+        }
+        if !core_operation_diagnostics.is_empty() {
+            return Err(SemanticError {
+                diagnostics: core_operation_diagnostics,
+            });
+        }
+        for claim in &structurally_validated_core_operations {
+            let inserted = self
+                .claimed_declaration_spans
+                .insert((claim.module(), claim.declaration().span()));
+            assert!(
+                inserted,
+                "one structurally valid Core operation claim is reserved once"
+            );
+        }
 
         let structurally_validated_target_facilities =
             match target_facilities::validate_target_facility_claims(
@@ -6847,7 +7504,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             };
         let mut authenticated_target_types =
             Vec::with_capacity(structurally_validated_target_facilities.len());
-        let mut structurally_validated_target_operations = Vec::new();
+        let mut structurally_validated_compiler_operations = Vec::new();
+        let mut structurally_validated_target_scalar_boundaries = Vec::new();
         let mut classifier_diagnostics = Vec::new();
         for claim in structurally_validated_target_facilities {
             match claim {
@@ -6878,7 +7536,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                         inserted,
                         "one structurally valid operation claim is reserved once"
                     );
-                    structurally_validated_target_operations.push(claim);
+                    structurally_validated_compiler_operations.push(claim);
+                }
+                target_facilities::StructurallyValidatedTargetFacilityClaim::ScalarBoundary(
+                    claim,
+                ) => {
+                    let inserted = self
+                        .claimed_declaration_spans
+                        .insert((claim.module(), claim.declaration().span()));
+                    assert!(
+                        inserted,
+                        "one structurally valid target scalar claim is reserved once"
+                    );
+                    structurally_validated_target_scalar_boundaries.push(claim);
                 }
             }
         }
@@ -6991,16 +7661,140 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         self.project_automatic_core_types(primary_scope, automatic_environment_imports)?;
 
+        // Core scalar operations use the completed module graph for ordinary
+        // aliases and exact Result application resolution. Their reserved
+        // source spans keep ordinary indexing from granting bodyless meaning.
+        let scalar_diagnostic_count = self.diagnostics.len();
+        let scalar_demand_span = structurally_validated_core_operations
+            .first()
+            .map(|claim| claim.declaration().span())
+            .or_else(|| {
+                structurally_validated_target_scalar_boundaries
+                    .first()
+                    .map(|claim| claim.declaration().span())
+            });
+        let scalar_outcome =
+            scalar_demand_span.and_then(|span| self.authenticate_scalar_outcome_evidence(span));
+        if self.diagnostics.len() != scalar_diagnostic_count {
+            return Err(SemanticError {
+                diagnostics: self.diagnostics,
+            });
+        }
+        let mut authenticated_core_operations =
+            Vec::with_capacity(structurally_validated_core_operations.len());
+        for claim in structurally_validated_core_operations {
+            if let Some(claim) = self.authenticate_core_scalar_boundary_signature(
+                claim,
+                scalar_outcome.expect(
+                    "a demanded diagnostic-free scalar family retains Core outcome vocabulary",
+                ),
+            ) {
+                authenticated_core_operations.push(claim);
+            }
+        }
+        if self.diagnostics.len() != scalar_diagnostic_count {
+            return Err(SemanticError {
+                diagnostics: self.diagnostics,
+            });
+        }
+        for claim in authenticated_core_operations {
+            let module = claim.module();
+            let declaration_span = claim.declaration().span();
+            let syntax = claim.declaration().signature();
+            let signature = claim.signature().clone();
+            let operation = self.declarations.bind_core_scalar_boundary_operation(claim);
+            let queried_signature = self.query_callable_signature(None, operation.declaration());
+            assert_eq!(
+                queried_signature, signature,
+                "Core scalar queries retain their authenticated signature",
+            );
+            let checked = CheckedScalarBoundaryOperation::new(
+                operation,
+                module,
+                declaration_span,
+                syntax.name().span(),
+                syntax.span(),
+                signature,
+                (!operation.operation().is_total()).then_some(
+                    scalar_outcome
+                        .expect("a checked boundary family retains exact outcome evidence")
+                        .evidence,
+                ),
+            );
+            hir_modules[module.index()]
+                .as_mut()
+                .expect("the Core environment module retains one HIR owner")
+                .compiler_operations
+                .push(HIRCompilerOperationDeclaration::from_scalar_boundary(
+                    &checked,
+                ));
+            self.scalar_boundary_operations.insert(checked);
+        }
+
+        let target_scalar_diagnostic_count = self.diagnostics.len();
+        let mut authenticated_target_scalar_boundaries =
+            Vec::with_capacity(structurally_validated_target_scalar_boundaries.len());
+        for claim in structurally_validated_target_scalar_boundaries {
+            if let Some(claim) = self.authenticate_target_scalar_boundary_signature(
+                claim,
+                scalar_outcome.expect(
+                    "a demanded diagnostic-free scalar family retains Core outcome vocabulary",
+                ),
+            ) {
+                authenticated_target_scalar_boundaries.push(claim);
+            }
+        }
+        if self.diagnostics.len() != target_scalar_diagnostic_count {
+            return Err(SemanticError {
+                diagnostics: self.diagnostics,
+            });
+        }
+        for claim in authenticated_target_scalar_boundaries {
+            let module = claim.module();
+            let declaration_span = claim.declaration().span();
+            let syntax = claim.function_declaration().signature();
+            let signature = claim.signature().clone();
+            let operation = self
+                .declarations
+                .bind_target_scalar_boundary_operation(claim);
+            let queried_signature = self.query_callable_signature(None, operation.declaration());
+            assert_eq!(
+                queried_signature, signature,
+                "target scalar queries retain their authenticated signature",
+            );
+            let checked = CheckedScalarBoundaryOperation::new(
+                operation,
+                module,
+                declaration_span,
+                syntax.name().span(),
+                syntax.span(),
+                signature,
+                Some(
+                    scalar_outcome
+                        .expect("target scalar claims require Core outcome evidence")
+                        .evidence,
+                ),
+            );
+            hir_modules[module.index()]
+                .as_mut()
+                .expect("a target scalar component retains one HIR owner")
+                .compiler_operations
+                .push(HIRCompilerOperationDeclaration::from_scalar_boundary(
+                    &checked,
+                ));
+            self.scalar_boundary_operations.insert(checked);
+        }
+
         // Operation annotations now see the completed ordinary declaration
         // graph, including transparent aliases. The target-operation spans
         // were reserved above, so ordinary indexing could not publish them;
         // exact canonical authentication remains the sole binding authority.
         let operation_diagnostic_count = self.diagnostics.len();
-        let mut authenticated_target_operations =
-            Vec::with_capacity(structurally_validated_target_operations.len());
-        for claim in structurally_validated_target_operations {
+        let mut authenticated_compiler_operations =
+            Vec::with_capacity(structurally_validated_compiler_operations.len());
+        for claim in structurally_validated_compiler_operations {
             if let Some(claim) = self.authenticate_target_operation_signature(claim) {
-                authenticated_target_operations.push(claim);
+                authenticated_compiler_operations.push(claim);
             }
         }
         if self.diagnostics.len() != operation_diagnostic_count {
@@ -7008,7 +7802,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 diagnostics: self.diagnostics,
             });
         }
-        for claim in authenticated_target_operations {
+        for claim in authenticated_compiler_operations {
             let module = claim.module();
             let declaration_span = claim.declaration().span();
             let function = claim.function_declaration();
@@ -7031,12 +7825,13 @@ impl<'syntax> SemanticChecker<'syntax> {
             hir_modules[module.index()]
                 .as_mut()
                 .expect("a target operation's environment module retains one HIR owner")
-                .target_operations
-                .push(HIRTargetOperationDeclaration::from_checked(&checked));
+                .compiler_operations
+                .push(HIRCompilerOperationDeclaration::from_checked(&checked));
         }
         self.target_facilities.assert_complete_for_activated_roles(
             environment_modules.iter().map(|module| module.role()),
         );
+        self.scalar_boundary_operations.assert_complete_families();
 
         let foreign_drafts = match self.check_foreign_function_batch() {
             Ok(drafts) => drafts,
@@ -7450,6 +8245,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 DeclarationSyntax::CoreType(core_type) => {
                     self.reject_untrusted_core_type_declaration(context, core_type);
                 }
+                DeclarationSyntax::CoreFunction(core_function) => {
+                    self.reject_untrusted_core_function_declaration(context, core_function);
+                }
                 DeclarationSyntax::TargetFacility(target_facility) => {
                     self.reject_untrusted_target_facility_declaration(context, target_facility);
                 }
@@ -7582,6 +8380,25 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         context: DeclarationIndexingContext,
         syntax: &CoreTypeDeclarationSyntax,
+    ) {
+        if !self.claim_declaration_span(context.declaration_scope, syntax.span()) {
+            return;
+        }
+        self.emit_diagnostic(Diagnostic::new(
+            Severity::Error,
+            "`core` declarations require the authenticated Core component",
+            Label::new(
+                syntax.prefix().core_token().span(),
+                "this source is not the compiler-selected Core component",
+            ),
+        ));
+    }
+
+    /// Rejects a bodyless Core operation not consumed by exact authentication.
+    fn reject_untrusted_core_function_declaration(
+        &mut self,
+        context: DeclarationIndexingContext,
+        syntax: &CoreFunctionDeclarationSyntax,
     ) {
         if !self.claim_declaration_span(context.declaration_scope, syntax.span()) {
             return;
@@ -8556,7 +9373,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
-            | DeclContentKind::TargetOperation(_)
+            | DeclContentKind::CompilerOperation(_)
             | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::GenericParameter(_)
@@ -9402,7 +10219,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Function(_)
             | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
-            | DeclContentKind::TargetOperation(_)
+            | DeclContentKind::CompilerOperation(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::FunctionParameter(_)
             | DeclContentKind::Protocol(_)
@@ -9592,7 +10409,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             return foreign.signature().clone();
         }
 
-        if let Some(DeclContentKind::TargetOperation(operation)) = self
+        if let Some(DeclContentKind::CompilerOperation(operation)) = self
             .declarations
             .content(declaration.content())
             .map(DeclContent::kind)
@@ -10132,7 +10949,14 @@ impl<'syntax> SemanticChecker<'syntax> {
         environment: TypeExpressionResolutionEnvironment<'_>,
     ) -> CheckedTypeTerm {
         let expression = expression.unparenthesized();
-        let checked = if matches!(
+        let checked = if self.scalar_claim_builtin_type_depth > 0
+            && is_exact_builtin_lace_int_term(expression)
+        {
+            self.checked_kernel
+                .expect("scalar claims authenticate after kernel bootstrap")
+                .primitive_type_declarations()
+                .checked_type(KernelPrimitiveTypeRole::Int, &self.types)
+        } else if matches!(
             expression,
             ExpressionSyntax::Tuple(tuple) if tuple.elements().is_empty()
         ) {
@@ -11368,7 +12192,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
-            | DeclContentKind::TargetOperation(_)
+            | DeclContentKind::CompilerOperation(_)
             | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::GenericParameter(_)
@@ -11575,7 +12399,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.declarations
                         .content(binding.outermost_content())
                         .map(DeclContent::kind),
-                    Some(DeclContentKind::TargetOperation(_) | DeclContentKind::ForeignFunction(_))
+                    Some(
+                        DeclContentKind::CompilerOperation(_) | DeclContentKind::ForeignFunction(_),
+                    )
                 );
 
                 (
@@ -11941,6 +12767,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .checked_kernel
                     .expect("a successful semantic check requires a complete kernel"),
                 core: self.checked_core,
+                scalar_boundary_operations: self.scalar_boundary_operations,
                 target_facilities: self.target_facilities,
                 foreign_functions: self.foreign_functions,
                 prelude,
@@ -11986,7 +12813,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     nominal_structs: Vec::new(),
                     target_carriers: Vec::new(),
                     target_pointer_constructors: Vec::new(),
-                    target_operations: Vec::new(),
+                    compiler_operations: Vec::new(),
                     foreign_functions: Vec::new(),
                     declarations: Vec::new(),
                 }),
@@ -13774,7 +14601,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Function(_)
             | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
-            | DeclContentKind::TargetOperation(_) => true,
+            | DeclContentKind::CompilerOperation(_) => true,
             DeclContentKind::Generic(generic) => self
                 .declarations
                 .content(generic.inner_content())
@@ -13911,7 +14738,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::Function(_)
             | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
-            | DeclContentKind::TargetOperation(_)
+            | DeclContentKind::CompilerOperation(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::Protocol(_)
             | DeclContentKind::FunctionRequirement(_)
@@ -13947,7 +14774,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.declarations
                     .content(candidate.declaration().content())
                     .map(DeclContent::kind),
-                Some(DeclContentKind::TargetOperation(_) | DeclContentKind::ForeignFunction(_))
+                Some(DeclContentKind::CompilerOperation(_) | DeclContentKind::ForeignFunction(_),)
             );
             !is_indexed_function && !is_direct_nongeneric_callable
         }) {
@@ -14635,7 +15462,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Function(_)
                 | DeclContentKind::ForeignFunction(_)
                 | DeclContentKind::KernelIntrinsic(_)
-                | DeclContentKind::TargetOperation(_)
+                | DeclContentKind::CompilerOperation(_)
         ) {
             let label = if matches!(content_kind, DeclContentKind::Struct(_)) {
                 "qualified struct construction is not implemented by this direct-function lookup"
@@ -15827,7 +16654,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::KernelIntrinsic(_)
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
-            | DeclContentKind::TargetOperation(_)
+            | DeclContentKind::CompilerOperation(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::TargetPointerConstructor(_)
             | DeclContentKind::Protocol(_)
@@ -16312,7 +17139,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Function(_)
             | DeclContentKind::ForeignFunction(_)
             | DeclContentKind::KernelIntrinsic(_)
-            | DeclContentKind::TargetOperation(_) => {}
+            | DeclContentKind::CompilerOperation(_) => {}
             DeclContentKind::Alias(_)
             | DeclContentKind::Generic(_)
             | DeclContentKind::GenericParameter(_)
@@ -16470,8 +17297,8 @@ impl<'program> HIRTreeDumper<'program> {
     fn dump_module(&mut self, module: &HIRModule) {
         self.line("module");
         self.indented(|dumper| {
-            for operation in module.target_operations() {
-                dumper.dump_target_operation(operation);
+            for operation in module.compiler_operations() {
+                dumper.dump_compiler_operation(operation);
             }
             for foreign in module.foreign_functions() {
                 dumper.dump_foreign_function(foreign);
@@ -16482,7 +17309,7 @@ impl<'program> HIRTreeDumper<'program> {
         });
     }
 
-    fn dump_target_operation(&mut self, operation: &HIRTargetOperationDeclaration) {
+    fn dump_compiler_operation(&mut self, operation: &HIRCompilerOperationDeclaration) {
         let parameters = operation
             .signature()
             .parameters()
@@ -16498,8 +17325,33 @@ impl<'program> HIRTreeDumper<'program> {
             .join(", ");
         let result =
             format_diagnostic_display(&self.types.display(operation.signature().return_type()));
+        let scalar_outcome = match (
+            operation.operation().operation(),
+            operation.scalar_outcome(),
+        ) {
+            (CompilerOperation::ScalarBoundary(_), None) => " [outcome: total]".to_owned(),
+            (CompilerOperation::ScalarBoundary(_), Some(outcome)) => {
+                format!(
+                    " [outcome: checked(Result enum<{}> Success case<{}>.payload<{}> \
+                     Failure case<{}>.payload<{}>; IntegerConversionError enum<{}> \
+                     BelowMinimum case<{}> AboveMaximum case<{}>)]",
+                    outcome.result_enum().index(),
+                    outcome.success_case().ordinal(),
+                    outcome.success_payload().ordinal(),
+                    outcome.failure_case().ordinal(),
+                    outcome.failure_payload().ordinal(),
+                    outcome.integer_conversion_error_enum().index(),
+                    outcome.below_minimum_case().ordinal(),
+                    outcome.above_maximum_case().ordinal(),
+                )
+            }
+            (CompilerOperation::Target(_), None) => String::new(),
+            (CompilerOperation::Target(_), Some(_)) => {
+                unreachable!("target-family operations carry no scalar outcome evidence")
+            }
+        };
         self.line(format_args!(
-            "target operation {}({parameters}) -> {result}",
+            "compiler operation {}({parameters}) -> {result}{scalar_outcome}",
             operation.operation().qualified_name(),
         ));
     }
@@ -18579,6 +19431,7 @@ mod tests {
                 | DeclarationSyntax::Interface(_)
                 | DeclarationSyntax::Implementation(_)
                 | DeclarationSyntax::Kernel(_)
+                | DeclarationSyntax::CoreFunction(_)
                 | DeclarationSyntax::CoreType(_)
                 | DeclarationSyntax::TargetFacility(_)
                 | DeclarationSyntax::Operator(_)

@@ -54,7 +54,7 @@ fn a_reachable_foreign_requirement_mapping_seals_as_evidence_without_a_body() {
         .expect("reachable foreign evidence should form a complete specialization plan");
 
     assert_eq!(plan.foreign_functions().len(), 1);
-    assert!(plan.target_operations().is_empty());
+    assert!(plan.compiler_operations().is_empty());
     assert_external_evidence_target(&program, &plan, "retain", ExternalKind::ForeignFunction);
     assert_eq!(
         plan.instances().len(),
@@ -70,7 +70,7 @@ fn a_reachable_foreign_requirement_mapping_seals_as_evidence_without_a_body() {
     let sealed = monomorphize_lir(&program)
         .expect("foreign evidence should cross the monomorphic publication seal");
     assert_eq!(sealed.foreign_functions().len(), 1);
-    assert!(sealed.target_operations().is_empty());
+    assert!(sealed.compiler_operations().is_empty());
     assert_monomorphic_external_evidence_target(&sealed, "retain", ExternalKind::ForeignFunction);
     assert_eq!(sealed.functions().len(), 2);
     assert!(!dump_monomorphic_lir(&sealed).contains("function release"));
@@ -174,7 +174,7 @@ fn evidence_and_direct_call_share_one_evidence_first_foreign_identity() {
 }
 
 #[test]
-fn a_reachable_target_operation_mapping_seals_as_evidence_without_a_body() {
+fn a_reachable_compiler_operation_mapping_seals_as_evidence_without_a_body() {
     if !host_supports_c_foreign_calls() {
         return;
     }
@@ -194,8 +194,8 @@ fn a_reachable_target_operation_mapping_seals_as_evidence_without_a_body() {
         .expect("reachable target-operation evidence should form a complete plan");
 
     assert!(plan.foreign_functions().is_empty());
-    assert_eq!(plan.target_operations().len(), 1);
-    assert_external_evidence_target(&program, &plan, "retain", ExternalKind::TargetOperation);
+    assert_eq!(plan.compiler_operations().len(), 1);
+    assert_external_evidence_target(&program, &plan, "retain", ExternalKind::CompilerOperation);
     assert_eq!(
         plan.instances().len(),
         3,
@@ -203,15 +203,15 @@ fn a_reachable_target_operation_mapping_seals_as_evidence_without_a_body() {
     );
 
     let specialized = dump_type_specialized_lir(&program, &plan);
-    assert!(specialized.contains("target C.equal"));
+    assert!(specialized.contains("compiler_operation C.equal"));
     assert!(specialized.contains("evidence "));
     assert!(!specialized.contains("function equal"));
 
     let sealed = monomorphize_lir(&program)
         .expect("target-operation evidence should cross monomorphic publication");
     assert!(sealed.foreign_functions().is_empty());
-    assert_eq!(sealed.target_operations().len(), 1);
-    assert_monomorphic_external_evidence_target(&sealed, "retain", ExternalKind::TargetOperation);
+    assert_eq!(sealed.compiler_operations().len(), 1);
+    assert_monomorphic_external_evidence_target(&sealed, "retain", ExternalKind::CompilerOperation);
     assert_eq!(sealed.functions().len(), 3);
     assert!(!dump_monomorphic_lir(&sealed).contains("function equal"));
 }
@@ -256,7 +256,7 @@ fn nested_foreign_evidence_hidden_by_an_ordinary_witness_target_seals_once() {
 }
 
 #[test]
-fn nested_target_operation_evidence_hidden_by_an_ordinary_witness_target_seals_once() {
+fn nested_compiler_operation_evidence_hidden_by_an_ordinary_witness_target_seals_once() {
     if !host_supports_c_foreign_calls() {
         return;
     }
@@ -279,8 +279,8 @@ fn nested_target_operation_evidence_hidden_by_an_ordinary_witness_target_seals_o
     let (program, _) = lower(c, primary);
     let plan = plan_monomorphic_specializations(&program)
         .expect("closing the inner generic call should seal target-operation evidence");
-    assert_eq!(plan.target_operations().len(), 1);
-    assert_external_evidence_target(&program, &plan, "inner", ExternalKind::TargetOperation);
+    assert_eq!(plan.compiler_operations().len(), 1);
+    assert_external_evidence_target(&program, &plan, "inner", ExternalKind::CompilerOperation);
     assert_eq!(
         planned_function_names(&program, &plan),
         ["inner", "main", "make_unit", "retain", "wrap"],
@@ -288,12 +288,12 @@ fn nested_target_operation_evidence_hidden_by_an_ordinary_witness_target_seals_o
     );
 
     let specialized = dump_type_specialized_lir(&program, &plan);
-    assert!(specialized.contains("target C.equal"));
+    assert!(specialized.contains("compiler_operation C.equal"));
     assert!(!specialized.contains("function equal"));
     let sealed = monomorphize_lir(&program)
         .expect("nested target-operation evidence should cross publication");
-    assert_eq!(sealed.target_operations().len(), 1);
-    assert_monomorphic_external_evidence_target(&sealed, "inner", ExternalKind::TargetOperation);
+    assert_eq!(sealed.compiler_operations().len(), 1);
+    assert_monomorphic_external_evidence_target(&sealed, "inner", ExternalKind::CompilerOperation);
     assert_eq!(
         monomorphic_function_names(&sealed),
         ["inner", "main", "make_unit", "retain", "wrap"],
@@ -315,20 +315,20 @@ fn a_dormant_foreign_requirement_mapping_does_not_enter_native_reachability() {
 
     assert_eq!(program.foreign_function_declarations().len(), 1);
     assert!(plan.foreign_functions().is_empty());
-    assert!(plan.target_operations().is_empty());
+    assert!(plan.compiler_operations().is_empty());
     assert_eq!(plan.instances().len(), 1);
     assert_eq!(function_name(&program, &plan), "main");
 
     let sealed = monomorphize_lir(&program)
         .expect("dormant external evidence needs no monomorphic declaration");
     assert!(sealed.foreign_functions().is_empty());
-    assert!(sealed.target_operations().is_empty());
+    assert!(sealed.compiler_operations().is_empty());
 }
 
 #[derive(Clone, Copy)]
 enum ExternalKind {
     ForeignFunction,
-    TargetOperation,
+    CompilerOperation,
 }
 
 /// Proves that evidence points at an inventory identity, not at an invented
@@ -357,8 +357,8 @@ fn assert_external_evidence_target(
         (ExternalKind::ForeignFunction, PlannedCallable::ForeignFunction(id)) => {
             assert!(plan.foreign_function(*id).is_some());
         }
-        (ExternalKind::TargetOperation, PlannedCallable::TargetOperation(id)) => {
-            assert!(plan.target_operation(*id).is_some());
+        (ExternalKind::CompilerOperation, PlannedCallable::CompilerOperation(id)) => {
+            assert!(plan.compiler_operation(*id).is_some());
         }
         _ => panic!("the evidence selected the wrong callable provider: {target:?}"),
     }
@@ -380,8 +380,8 @@ fn assert_monomorphic_external_evidence_target(
         (ExternalKind::ForeignFunction, MonomorphicLIRCallable::ForeignFunction(id)) => {
             assert!(program.foreign_function(*id).is_some());
         }
-        (ExternalKind::TargetOperation, MonomorphicLIRCallable::TargetOperation(id)) => {
-            assert!(program.target_operation(*id).is_some());
+        (ExternalKind::CompilerOperation, MonomorphicLIRCallable::CompilerOperation(id)) => {
+            assert!(program.compiler_operation(*id).is_some());
         }
         _ => panic!("the sealed evidence selected the wrong provider: {target:?}"),
     }

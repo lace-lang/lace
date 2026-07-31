@@ -542,7 +542,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         match kind {
             DeclContentKind::Function(_)
             | DeclContentKind::KernelIntrinsic(_)
-            | DeclContentKind::TargetOperation(_) => Some(DeclarationSignature::Ordinary(
+            | DeclContentKind::CompilerOperation(_) => Some(DeclarationSignature::Ordinary(
                 self.query_callable_signature(None, declaration),
             )),
             DeclContentKind::Generic(generic) => {

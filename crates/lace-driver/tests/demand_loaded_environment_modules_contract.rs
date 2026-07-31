@@ -1,8 +1,8 @@
 //! Public driver contracts for demand-loaded C and POSIX target facilities.
 //!
-//! The physical modules declare authenticated carrier types and safe target
-//! operations, but no executable functions or foreign symbols. These tests
-//! therefore concentrate on the environment boundary:
+//! The physical modules declare authenticated carrier types and compiler-owned
+//! scalar operations, but no source-defined functions or foreign symbols.
+//! These tests therefore concentrate on the environment boundary:
 //! catalog knowledge, profile availability, activation, source and semantic
 //! identity, checked import provenance, and the absence of runtime or native
 //! effects when the metadata remains unused.
@@ -128,8 +128,8 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         "<lace-posix>",
     );
     assert_ne!(components[2].source_id(), components[3].source_id());
-    assert_eq!(components[2].module().declarations().len(), 5);
-    assert_eq!(components[3].module().declarations().len(), 1);
+    assert_eq!(components[2].module().declarations().len(), 10);
+    assert_eq!(components[3].module().declarations().len(), 4);
 
     let program = &both.checked_programs()[0];
     let c_module = program
@@ -163,9 +163,9 @@ fn hosted_activation_follows_only_explicit_first_demand() {
         c_module
             .hir()
             .expect("C should retain semantic presentation")
-            .target_operations()
+            .compiler_operations()
             .len(),
-        1,
+        5,
     );
     assert_eq!(
         posix_module
@@ -174,6 +174,14 @@ fn hosted_activation_follows_only_explicit_first_demand() {
             .target_carriers()
             .len(),
         1,
+    );
+    assert_eq!(
+        posix_module
+            .hir()
+            .expect("POSIX should retain semantic presentation")
+            .compiler_operations()
+            .len(),
+        2,
     );
     assert!(program
         .target_facilities()

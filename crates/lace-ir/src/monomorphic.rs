@@ -92,21 +92,22 @@ use crate::specialization_plan_dump::format_witness;
 use crate::type_specialization::{
     materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedArrayBoundsEvidence,
     TypeSpecializedBlock, TypeSpecializedBlockID, TypeSpecializedBranchDestination,
-    TypeSpecializedCallable, TypeSpecializedEnumCaseID, TypeSpecializedEnumDefinition,
-    TypeSpecializedEnumID, TypeSpecializedEnumPayloadSlotID, TypeSpecializedExternalCallable,
-    TypeSpecializedFieldID, TypeSpecializedForeignFunction, TypeSpecializedFunction,
-    TypeSpecializedFunctionID, TypeSpecializedIncomingOperand, TypeSpecializedInstruction,
-    TypeSpecializedInstructionKind, TypeSpecializedStructConstructorID,
-    TypeSpecializedStructDefinition, TypeSpecializedStructID, TypeSpecializedTargetOperation,
-    TypeSpecializedTerminator, TypeSpecializedTerminatorKind, TypeSpecializedType,
-    TypeSpecializedValueID,
+    TypeSpecializedCallable, TypeSpecializedCompilerOperation, TypeSpecializedEnumCaseID,
+    TypeSpecializedEnumDefinition, TypeSpecializedEnumID, TypeSpecializedEnumPayloadSlotID,
+    TypeSpecializedExternalCallable, TypeSpecializedFieldID, TypeSpecializedForeignFunction,
+    TypeSpecializedFunction, TypeSpecializedFunctionID, TypeSpecializedIncomingOperand,
+    TypeSpecializedInstruction, TypeSpecializedInstructionKind, TypeSpecializedStructConstructorID,
+    TypeSpecializedStructDefinition, TypeSpecializedStructID, TypeSpecializedTerminator,
+    TypeSpecializedTerminatorKind, TypeSpecializedType, TypeSpecializedValueID,
 };
 use crate::{
     plan_monomorphic_specializations, CanonicalSpecializationTermID,
     CanonicalSpecializationTermKind, CanonicalSpecializationValue, GenericLIRBuiltinType,
-    GenericLIRProgram, GenericLIRStoredFieldMutability, LIRCallAuthorization, LIRCallableEffects,
-    LIRForeignABICompatibilitySignature, LIRForeignABILoweringSignature, LIRForeignSymbolName,
-    LIRParameterPassingMode, MonomorphizationError, PlannedFunctionOrigin,
+    GenericLIRProgram, GenericLIRScalarBoundaryOutcomeEvidence,
+    GenericLIRScalarBoundaryRangeEvidence, GenericLIRScalarIntegerDomain,
+    GenericLIRStoredFieldMutability, GenericLIRTargetCarrier, LIRCallAuthorization,
+    LIRCallableEffects, LIRForeignABICompatibilitySignature, LIRForeignABILoweringSignature,
+    LIRForeignSymbolName, LIRParameterPassingMode, MonomorphizationError, PlannedFunctionOrigin,
 };
 
 mod kernel_runtime_readiness;
@@ -148,8 +149,8 @@ define_external_program_id!(
     MonomorphicLIRForeignFunctionID
 );
 define_external_program_id!(
-    /// Identifies one reachable authenticated target operation in a sealed program.
-    MonomorphicLIRTargetOperationID
+    /// Identifies one reachable authenticated compiler operation in a sealed program.
+    MonomorphicLIRCompilerOperationID
 );
 define_external_program_id!(
     /// Identifies one canonical exact-symbol contract in a sealed program.
@@ -652,7 +653,34 @@ impl MonomorphicLIRForeignFunction {
     }
 }
 
-/// Authenticated compiler identity of a target-provided operation.
+/// Authenticated compiler identity of one bodyless compiler-provided operation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MonomorphicLIRCompilerOperationKind {
+    /// An operation authenticated by one selected target component.
+    Target(MonomorphicLIRTargetOperationKind),
+    /// One explicit integer scalar crossing.
+    ScalarBoundary(MonomorphicLIRScalarBoundaryOperation),
+}
+
+impl MonomorphicLIRCompilerOperationKind {
+    /// Returns the trusted environment component that owns this operation.
+    pub const fn environment_module_role(self) -> EnvironmentModuleRole {
+        match self {
+            Self::Target(operation) => operation.environment_module_role(),
+            Self::ScalarBoundary(operation) => operation.environment_module_role(),
+        }
+    }
+
+    /// Returns the stable reader-facing spelling of this authenticated kind.
+    pub const fn qualified_name(self) -> &'static str {
+        match self {
+            Self::Target(operation) => operation.qualified_name(),
+            Self::ScalarBoundary(operation) => operation.qualified_name(),
+        }
+    }
+}
+
+/// Closed target-family operation inside a sealed compiler operation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MonomorphicLIRTargetOperationKind {
     /// Equality over the selected target's C `int` carrier.
@@ -675,14 +703,216 @@ impl MonomorphicLIRTargetOperationKind {
     }
 }
 
-/// One labeled logical parameter of an authenticated target operation.
+/// Exact integer crossing preserved after type specialization.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MonomorphicLIRScalarBoundaryOperation {
+    /// Total `Core.Byte` observation as `Int32`.
+    CoreInt32FromByte,
+    /// Checked `Core.Byte` construction from `Int32`.
+    CoreByteFromInt32,
+    /// Checked `C.Int` construction from Lace `Int`.
+    CIntFromLaceInt,
+    /// Checked Lace `Int` construction from `C.Int`.
+    CLaceIntFromCInt,
+    /// Checked `C.Size` construction from Lace `Int`.
+    CSizeFromLaceInt,
+    /// Checked Lace `Int` construction from `C.Size`.
+    CLaceIntFromCSize,
+    /// Checked `POSIX.SSize` construction from Lace `Int`.
+    POSIXSSizeFromLaceInt,
+    /// Checked Lace `Int` construction from `POSIX.SSize`.
+    POSIXLaceIntFromSSize,
+}
+
+/// Exact sealed enum constructors used to build checked conversion results.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MonomorphicLIRScalarBoundaryOutcomeEvidence {
+    result_enum: MonomorphicLIREnumID,
+    success_case: MonomorphicLIREnumCaseID,
+    success_payload: MonomorphicLIREnumPayloadSlotID,
+    failure_case: MonomorphicLIREnumCaseID,
+    failure_payload: MonomorphicLIREnumPayloadSlotID,
+    integer_conversion_error_enum: MonomorphicLIREnumID,
+    below_minimum_case: MonomorphicLIREnumCaseID,
+    above_maximum_case: MonomorphicLIREnumCaseID,
+}
+
+impl MonomorphicLIRScalarBoundaryOutcomeEvidence {
+    /// Returns the exact sealed `Core.Result` enum application.
+    pub const fn result_enum(self) -> MonomorphicLIREnumID {
+        self.result_enum
+    }
+
+    /// Returns the exact `Success` case in [`Self::result_enum`].
+    pub const fn success_case(self) -> MonomorphicLIREnumCaseID {
+        self.success_case
+    }
+
+    /// Returns the destination-valued `Success` payload slot.
+    pub const fn success_payload(self) -> MonomorphicLIREnumPayloadSlotID {
+        self.success_payload
+    }
+
+    /// Returns the exact `Failure` case in [`Self::result_enum`].
+    pub const fn failure_case(self) -> MonomorphicLIREnumCaseID {
+        self.failure_case
+    }
+
+    /// Returns the error-valued `Failure` payload slot.
+    pub const fn failure_payload(self) -> MonomorphicLIREnumPayloadSlotID {
+        self.failure_payload
+    }
+
+    /// Returns the exact sealed `Core.IntegerConversionError` enum.
+    pub const fn integer_conversion_error_enum(self) -> MonomorphicLIREnumID {
+        self.integer_conversion_error_enum
+    }
+
+    /// Returns the exact below-minimum error case.
+    pub const fn below_minimum_case(self) -> MonomorphicLIREnumCaseID {
+        self.below_minimum_case
+    }
+
+    /// Returns the exact above-maximum error case.
+    pub const fn above_maximum_case(self) -> MonomorphicLIREnumCaseID {
+        self.above_maximum_case
+    }
+}
+
+/// Sealed scalar domain selected by semantic target evidence.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MonomorphicLIRScalarIntegerDomain {
+    /// Core's target-independent unsigned octet.
+    Byte,
+    /// Lace's target-independent signed 32-bit integer.
+    Int32,
+    /// The selected target's ordinary Lace signed integer.
+    LaceInt(lace_target::LaceIntegerLayout),
+    /// One selected target ABI integer carrier.
+    Target {
+        /// Logical target-carrier identity.
+        carrier: MonomorphicLIRTargetIntegerType,
+        /// Selected ABI range and alignment facts.
+        layout: lace_target::ABIIntegerLayout,
+    },
+}
+
+/// Exact source and destination range evidence sealed for native lowering.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MonomorphicLIRScalarBoundaryRangeEvidence {
+    source: MonomorphicLIRScalarIntegerDomain,
+    destination: MonomorphicLIRScalarIntegerDomain,
+}
+
+impl MonomorphicLIRScalarBoundaryRangeEvidence {
+    /// Returns the exact source domain.
+    pub const fn source(self) -> MonomorphicLIRScalarIntegerDomain {
+        self.source
+    }
+
+    /// Returns the exact destination domain.
+    pub const fn destination(self) -> MonomorphicLIRScalarIntegerDomain {
+        self.destination
+    }
+}
+
+impl MonomorphicLIRScalarBoundaryOperation {
+    /// Returns the authenticated component that owns this operation.
+    pub const fn environment_module_role(self) -> EnvironmentModuleRole {
+        match self {
+            Self::CoreInt32FromByte | Self::CoreByteFromInt32 => EnvironmentModuleRole::Core,
+            Self::CIntFromLaceInt
+            | Self::CLaceIntFromCInt
+            | Self::CSizeFromLaceInt
+            | Self::CLaceIntFromCSize => EnvironmentModuleRole::C,
+            Self::POSIXSSizeFromLaceInt | Self::POSIXLaceIntFromSSize => {
+                EnvironmentModuleRole::POSIX
+            }
+        }
+    }
+
+    /// Returns the unambiguous source-facing operation spelling.
+    pub const fn qualified_name(self) -> &'static str {
+        match self {
+            Self::CoreInt32FromByte => "Core.int32",
+            Self::CoreByteFromInt32 => "Core.byte",
+            Self::CIntFromLaceInt => "C.int",
+            Self::CLaceIntFromCInt | Self::CLaceIntFromCSize => "C.lace_int",
+            Self::CSizeFromLaceInt => "C.size",
+            Self::POSIXSSizeFromLaceInt => "POSIX.ssize",
+            Self::POSIXLaceIntFromSSize => "POSIX.lace_int",
+        }
+    }
+
+    /// Derives this phase's exact range pair from identity and retained target facts.
+    pub(crate) fn expected_range(
+        self,
+        target: TargetDescription,
+    ) -> MonomorphicLIRScalarBoundaryRangeEvidence {
+        let lace_int = || {
+            MonomorphicLIRScalarIntegerDomain::LaceInt(
+                target
+                    .lace_data_layout()
+                    .expect("executable scalar boundaries require Lace target layout")
+                    .int(),
+            )
+        };
+        let carrier = |carrier| {
+            let layout = match carrier {
+                MonomorphicLIRTargetIntegerType::CInt => target
+                    .c_abi()
+                    .expect("C scalar boundaries require the selected C ABI")
+                    .int(),
+                MonomorphicLIRTargetIntegerType::CSize => target
+                    .c_abi()
+                    .expect("C scalar boundaries require the selected C ABI")
+                    .size(),
+                MonomorphicLIRTargetIntegerType::POSIXSSize => target
+                    .posix_abi()
+                    .expect("POSIX scalar boundaries require the selected POSIX ABI")
+                    .ssize(),
+            };
+            MonomorphicLIRScalarIntegerDomain::Target { carrier, layout }
+        };
+        let (source, destination) = match self {
+            Self::CoreInt32FromByte => (
+                MonomorphicLIRScalarIntegerDomain::Byte,
+                MonomorphicLIRScalarIntegerDomain::Int32,
+            ),
+            Self::CoreByteFromInt32 => (
+                MonomorphicLIRScalarIntegerDomain::Int32,
+                MonomorphicLIRScalarIntegerDomain::Byte,
+            ),
+            Self::CIntFromLaceInt => (lace_int(), carrier(MonomorphicLIRTargetIntegerType::CInt)),
+            Self::CLaceIntFromCInt => (carrier(MonomorphicLIRTargetIntegerType::CInt), lace_int()),
+            Self::CSizeFromLaceInt => (lace_int(), carrier(MonomorphicLIRTargetIntegerType::CSize)),
+            Self::CLaceIntFromCSize => {
+                (carrier(MonomorphicLIRTargetIntegerType::CSize), lace_int())
+            }
+            Self::POSIXSSizeFromLaceInt => (
+                lace_int(),
+                carrier(MonomorphicLIRTargetIntegerType::POSIXSSize),
+            ),
+            Self::POSIXLaceIntFromSSize => (
+                carrier(MonomorphicLIRTargetIntegerType::POSIXSSize),
+                lace_int(),
+            ),
+        };
+        MonomorphicLIRScalarBoundaryRangeEvidence {
+            source,
+            destination,
+        }
+    }
+}
+
+/// One labeled logical parameter of an authenticated compiler operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MonomorphicLIRTargetOperationParameter {
+pub struct MonomorphicLIRCompilerOperationParameter {
     external_label: Option<String>,
     type_: MonomorphicLIRType,
 }
 
-impl MonomorphicLIRTargetOperationParameter {
+impl MonomorphicLIRCompilerOperationParameter {
     /// Returns the exact call-site label, or `None` for an unlabeled slot.
     pub fn external_label(&self) -> Option<&str> {
         self.external_label.as_deref()
@@ -694,23 +924,25 @@ impl MonomorphicLIRTargetOperationParameter {
     }
 }
 
-/// One reachable authenticated target operation with no Lace body.
+/// One reachable authenticated compiler operation with no Lace body.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MonomorphicLIRTargetOperation {
-    id: MonomorphicLIRTargetOperationID,
+pub struct MonomorphicLIRCompilerOperation {
+    id: MonomorphicLIRCompilerOperationID,
     environment_module_role: EnvironmentModuleRole,
-    kind: MonomorphicLIRTargetOperationKind,
+    kind: MonomorphicLIRCompilerOperationKind,
     declaration_span: Span,
     name_span: Span,
     signature_span: Span,
-    parameters: Vec<MonomorphicLIRTargetOperationParameter>,
+    parameters: Vec<MonomorphicLIRCompilerOperationParameter>,
     pub(crate) effects: LIRCallableEffects,
     result_type: MonomorphicLIRType,
+    scalar_outcome: Option<MonomorphicLIRScalarBoundaryOutcomeEvidence>,
+    scalar_range: Option<MonomorphicLIRScalarBoundaryRangeEvidence>,
 }
 
-impl MonomorphicLIRTargetOperation {
+impl MonomorphicLIRCompilerOperation {
     /// Returns this operation's program-owned callable identity.
-    pub const fn id(&self) -> MonomorphicLIRTargetOperationID {
+    pub const fn id(&self) -> MonomorphicLIRCompilerOperationID {
         self.id
     }
 
@@ -720,7 +952,7 @@ impl MonomorphicLIRTargetOperation {
     }
 
     /// Returns the authenticated compiler identity used for native dispatch.
-    pub const fn kind(&self) -> MonomorphicLIRTargetOperationKind {
+    pub const fn kind(&self) -> MonomorphicLIRCompilerOperationKind {
         self.kind
     }
 
@@ -729,7 +961,7 @@ impl MonomorphicLIRTargetOperation {
         self.declaration_span
     }
 
-    /// Returns the source extent of the target operation's declared name.
+    /// Returns the source extent of the compiler operation's declared name.
     pub const fn name_span(&self) -> Span {
         self.name_span
     }
@@ -740,7 +972,7 @@ impl MonomorphicLIRTargetOperation {
     }
 
     /// Returns logical parameters in declaration order.
-    pub fn parameters(&self) -> &[MonomorphicLIRTargetOperationParameter] {
+    pub fn parameters(&self) -> &[MonomorphicLIRCompilerOperationParameter] {
         &self.parameters
     }
 
@@ -753,6 +985,22 @@ impl MonomorphicLIRTargetOperation {
     pub const fn result_type(&self) -> MonomorphicLIRType {
         self.result_type
     }
+
+    /// Returns exact sealed constructors for a checked scalar conversion result.
+    ///
+    /// Only checked scalar boundaries carry this evidence. Total scalar
+    /// observations and target-family operations return `None`.
+    pub const fn scalar_outcome(&self) -> Option<MonomorphicLIRScalarBoundaryOutcomeEvidence> {
+        self.scalar_outcome
+    }
+
+    /// Returns exact selected-target range evidence for a scalar boundary.
+    ///
+    /// Every scalar boundary, including a total observation, carries this
+    /// evidence. Target-family operations return `None`.
+    pub const fn scalar_range(&self) -> Option<MonomorphicLIRScalarBoundaryRangeEvidence> {
+        self.scalar_range
+    }
 }
 
 /// One external callable in deterministic first-reachability order.
@@ -760,8 +1008,8 @@ impl MonomorphicLIRTargetOperation {
 pub enum MonomorphicLIRExternalCallable {
     /// A bodyless foreign function declaration.
     ForeignFunction(MonomorphicLIRForeignFunctionID),
-    /// An authenticated target-provided operation.
-    TargetOperation(MonomorphicLIRTargetOperationID),
+    /// An authenticated compiler-provided operation.
+    CompilerOperation(MonomorphicLIRCompilerOperationID),
 }
 
 /// A complete runtime-only program produced atomically by monomorphization.
@@ -777,7 +1025,7 @@ pub struct MonomorphicLIRProgram {
     struct_definitions: Vec<MonomorphicLIRStructDefinition>,
     pub(crate) foreign_symbol_contracts: Vec<MonomorphicLIRForeignSymbolContract>,
     pub(crate) foreign_functions: Vec<MonomorphicLIRForeignFunction>,
-    pub(crate) target_operations: Vec<MonomorphicLIRTargetOperation>,
+    pub(crate) compiler_operations: Vec<MonomorphicLIRCompilerOperation>,
     reachable_external_callables: Vec<MonomorphicLIRExternalCallable>,
     functions: Vec<MonomorphicLIRFunction>,
 }
@@ -823,18 +1071,18 @@ impl MonomorphicLIRProgram {
             .filter(|foreign| foreign.id == id)
     }
 
-    /// Returns reachable target operations in first-reachability order.
-    pub fn target_operations(&self) -> &[MonomorphicLIRTargetOperation] {
-        &self.target_operations
+    /// Returns reachable compiler operations in first-reachability order.
+    pub fn compiler_operations(&self) -> &[MonomorphicLIRCompilerOperation] {
+        &self.compiler_operations
     }
 
-    /// Resolves an authenticated target operation only in this exact program.
-    pub fn target_operation(
+    /// Resolves an authenticated compiler operation only in this exact program.
+    pub fn compiler_operation(
         &self,
-        id: MonomorphicLIRTargetOperationID,
-    ) -> Option<&MonomorphicLIRTargetOperation> {
+        id: MonomorphicLIRCompilerOperationID,
+    ) -> Option<&MonomorphicLIRCompilerOperation> {
         (id.owner == self.id)
-            .then(|| self.target_operations.get(id.index))
+            .then(|| self.compiler_operations.get(id.index))
             .flatten()
             .filter(|operation| operation.id == id)
     }
@@ -1932,7 +2180,7 @@ pub enum MonomorphicLIRInstructionKind {
     ///
     /// Every callable variant has a physical LLVM treatment once it reaches
     /// this sealed vocabulary. Bodyless foreign functions become calls through
-    /// canonical external declarations, while target operations expand inline
+    /// canonical external declarations, while compiler operations expand inline
     /// from their authenticated identities.
     Call {
         /// The exact operation selected by semantic checking and specialization.
@@ -1985,7 +2233,7 @@ impl MonomorphicLIREnumPayloadInitializer {
 /// A resolved callable identity with no overload or generic selection left.
 ///
 /// Lace-defined functions own executable bodies; foreign declarations and
-/// target operations are bodyless program-owned targets; kernel identities may
+/// compiler operations are bodyless program-owned targets; kernel identities may
 /// also occur in specialization evidence. Instruction calls accept kernel
 /// identities only when their operands and result have representable
 /// monomorphic-LIR types.
@@ -1995,8 +2243,8 @@ pub enum MonomorphicLIRCallable {
     Function(MonomorphicLIRFunctionID),
     /// A bodyless foreign function owned by the same sealed program.
     ForeignFunction(MonomorphicLIRForeignFunctionID),
-    /// An authenticated target operation owned by the same sealed program.
-    TargetOperation(MonomorphicLIRTargetOperationID),
+    /// An authenticated compiler operation owned by the same sealed program.
+    CompilerOperation(MonomorphicLIRCompilerOperationID),
     /// A compiler-known target retained for evidence and representable calls.
     KernelIntrinsic(MonomorphicLIRKernelIntrinsic),
 }
@@ -2174,11 +2422,11 @@ fn seal_monomorphic_lir(
         .enumerate()
         .map(|(index, _)| MonomorphicLIRForeignFunctionID::new(program_id, index))
         .collect::<Vec<_>>();
-    let target_operation_ids = draft
-        .target_operations
+    let compiler_operation_ids = draft
+        .compiler_operations
         .iter()
         .enumerate()
-        .map(|(index, _)| MonomorphicLIRTargetOperationID::new(program_id, index))
+        .map(|(index, _)| MonomorphicLIRCompilerOperationID::new(program_id, index))
         .collect::<Vec<_>>();
     let foreign_symbol_contract_ids = draft
         .foreign_symbol_contracts
@@ -2188,7 +2436,7 @@ fn seal_monomorphic_lir(
         .collect::<Vec<_>>();
 
     // Bodyless records are sealed before function bodies, each in its typed
-    // arena order (all foreign declarations, then all target operations). The
+    // arena order (all foreign declarations, then all compiler operations). The
     // separate external ledger below retains global cross-kind reachability
     // order. A pointer-shaped foreign signature therefore fails before any
     // partial program can be published.
@@ -2216,11 +2464,11 @@ fn seal_monomorphic_lir(
             )
         })
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
-    let target_operations = draft
-        .target_operations
+    let compiler_operations = draft
+        .compiler_operations
         .iter()
         .map(|operation| {
-            seal_target_operation(draft, operation, &type_identities, &target_operation_ids)
+            seal_compiler_operation(draft, operation, &type_identities, &compiler_operation_ids)
         })
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
     let reachable_external_callables = draft
@@ -2231,7 +2479,7 @@ fn seal_monomorphic_lir(
                 draft,
                 *callable,
                 &foreign_function_ids,
-                &target_operation_ids,
+                &compiler_operation_ids,
             )
         })
         .collect();
@@ -2266,7 +2514,7 @@ fn seal_monomorphic_lir(
                 &type_identities,
                 &function_ids,
                 &foreign_function_ids,
-                &target_operation_ids,
+                &compiler_operation_ids,
             )
         })
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
@@ -2282,7 +2530,7 @@ fn seal_monomorphic_lir(
         struct_definitions,
         foreign_symbol_contracts,
         foreign_functions,
-        target_operations,
+        compiler_operations,
         reachable_external_callables,
         functions,
     };
@@ -2377,17 +2625,99 @@ fn seal_foreign_function(
     })
 }
 
-/// Seals an authenticated target operation without consulting source spelling.
-fn seal_target_operation(
+/// Seals an authenticated compiler operation without consulting source spelling.
+fn seal_scalar_outcome_evidence(
     draft: &TypeSpecializationDraft<'_>,
-    operation: &TypeSpecializedTargetOperation,
+    operation: &TypeSpecializedCompilerOperation,
+    identities: &MonomorphicTypeIdentityMap,
+    evidence: GenericLIRScalarBoundaryOutcomeEvidence,
+) -> MonomorphicLIRScalarBoundaryOutcomeEvidence {
+    let result = draft
+        .enum_definition_for_type(operation.return_type)
+        .filter(|definition| definition.source == evidence.result_enum())
+        .expect("a checked scalar result type retains its exact Result definition");
+    let error = draft
+        .enums
+        .iter()
+        .find(|definition| definition.source == evidence.integer_conversion_error_enum())
+        .expect("a checked scalar result reaches its exact conversion-error definition");
+    let case = |definition: &TypeSpecializedEnumDefinition, ordinal| {
+        identities.get_enum_case(
+            draft,
+            TypeSpecializedEnumCaseID::new(definition.id, ordinal),
+        )
+    };
+    let payload = |definition: &TypeSpecializedEnumDefinition, case_ordinal, slot_ordinal| {
+        identities.get_enum_payload_slot(
+            draft,
+            TypeSpecializedEnumPayloadSlotID::new(
+                TypeSpecializedEnumCaseID::new(definition.id, case_ordinal),
+                slot_ordinal,
+            ),
+        )
+    };
+    MonomorphicLIRScalarBoundaryOutcomeEvidence {
+        result_enum: identities.get_enum(result.id),
+        success_case: case(result, evidence.success_case().ordinal()),
+        success_payload: payload(
+            result,
+            evidence.success_case().ordinal(),
+            evidence.success_payload().ordinal(),
+        ),
+        failure_case: case(result, evidence.failure_case().ordinal()),
+        failure_payload: payload(
+            result,
+            evidence.failure_case().ordinal(),
+            evidence.failure_payload().ordinal(),
+        ),
+        integer_conversion_error_enum: identities.get_enum(error.id),
+        below_minimum_case: case(error, evidence.below_minimum_case().ordinal()),
+        above_maximum_case: case(error, evidence.above_maximum_case().ordinal()),
+    }
+}
+
+fn seal_scalar_range_evidence(
+    evidence: GenericLIRScalarBoundaryRangeEvidence,
+) -> MonomorphicLIRScalarBoundaryRangeEvidence {
+    let lower = |domain| match domain {
+        GenericLIRScalarIntegerDomain::Byte => MonomorphicLIRScalarIntegerDomain::Byte,
+        GenericLIRScalarIntegerDomain::Int32 => MonomorphicLIRScalarIntegerDomain::Int32,
+        GenericLIRScalarIntegerDomain::LaceInt(layout) => {
+            MonomorphicLIRScalarIntegerDomain::LaceInt(layout)
+        }
+        GenericLIRScalarIntegerDomain::Target { carrier, layout } => {
+            MonomorphicLIRScalarIntegerDomain::Target {
+                carrier: match carrier {
+                    GenericLIRTargetCarrier::CInt => MonomorphicLIRTargetIntegerType::CInt,
+                    GenericLIRTargetCarrier::CSize => MonomorphicLIRTargetIntegerType::CSize,
+                    GenericLIRTargetCarrier::POSIXSSize => {
+                        MonomorphicLIRTargetIntegerType::POSIXSSize
+                    }
+                    GenericLIRTargetCarrier::CRawPointer => {
+                        unreachable!("scalar range evidence excludes raw pointers")
+                    }
+                },
+                layout,
+            }
+        }
+    };
+    MonomorphicLIRScalarBoundaryRangeEvidence {
+        source: lower(evidence.source()),
+        destination: lower(evidence.destination()),
+    }
+}
+
+/// Seals an authenticated compiler operation without consulting source spelling.
+fn seal_compiler_operation(
+    draft: &TypeSpecializationDraft<'_>,
+    operation: &TypeSpecializedCompilerOperation,
     type_identities: &MonomorphicTypeIdentityMap,
-    target_ids: &[MonomorphicLIRTargetOperationID],
-) -> Result<MonomorphicLIRTargetOperation, MonomorphizationError> {
+    compiler_operation_ids: &[MonomorphicLIRCompilerOperationID],
+) -> Result<MonomorphicLIRCompilerOperation, MonomorphizationError> {
     let source = draft
         .source
-        .target_operation_declaration(operation.source)
-        .expect("a specialized target operation retains its authenticated source");
+        .compiler_operation_declaration(operation.source)
+        .expect("a specialized compiler operation retains its authenticated source");
     let span = match operation.origin {
         crate::type_specialization::TypeSpecializedExternalCallableOrigin::Call {
             source_span,
@@ -2403,18 +2733,52 @@ fn seal_target_operation(
         .parameters
         .iter()
         .map(|parameter| {
-            Ok(MonomorphicLIRTargetOperationParameter {
+            Ok(MonomorphicLIRCompilerOperationParameter {
                 external_label: parameter.external_label.clone(),
                 type_: seal_type(draft, type_identities, parameter.type_, span)?,
             })
         })
         .collect::<Result<Vec<_>, MonomorphizationError>>()?;
     let kind = match operation.kind {
-        crate::GenericLIRTargetOperationKind::CEqual => MonomorphicLIRTargetOperationKind::CEqual,
+        crate::GenericLIRCompilerOperationKind::Target(
+            crate::GenericLIRTargetOperationKind::CEqual,
+        ) => MonomorphicLIRCompilerOperationKind::Target(MonomorphicLIRTargetOperationKind::CEqual),
+        crate::GenericLIRCompilerOperationKind::ScalarBoundary(operation) => {
+            MonomorphicLIRCompilerOperationKind::ScalarBoundary(match operation {
+                crate::GenericLIRScalarBoundaryOperation::CoreInt32FromByte => {
+                    MonomorphicLIRScalarBoundaryOperation::CoreInt32FromByte
+                }
+                crate::GenericLIRScalarBoundaryOperation::CoreByteFromInt32 => {
+                    MonomorphicLIRScalarBoundaryOperation::CoreByteFromInt32
+                }
+                crate::GenericLIRScalarBoundaryOperation::CIntFromLaceInt => {
+                    MonomorphicLIRScalarBoundaryOperation::CIntFromLaceInt
+                }
+                crate::GenericLIRScalarBoundaryOperation::CLaceIntFromCInt => {
+                    MonomorphicLIRScalarBoundaryOperation::CLaceIntFromCInt
+                }
+                crate::GenericLIRScalarBoundaryOperation::CSizeFromLaceInt => {
+                    MonomorphicLIRScalarBoundaryOperation::CSizeFromLaceInt
+                }
+                crate::GenericLIRScalarBoundaryOperation::CLaceIntFromCSize => {
+                    MonomorphicLIRScalarBoundaryOperation::CLaceIntFromCSize
+                }
+                crate::GenericLIRScalarBoundaryOperation::POSIXSSizeFromLaceInt => {
+                    MonomorphicLIRScalarBoundaryOperation::POSIXSSizeFromLaceInt
+                }
+                crate::GenericLIRScalarBoundaryOperation::POSIXLaceIntFromSSize => {
+                    MonomorphicLIRScalarBoundaryOperation::POSIXLaceIntFromSSize
+                }
+            })
+        }
     };
+    let scalar_outcome = operation
+        .scalar_outcome
+        .map(|evidence| seal_scalar_outcome_evidence(draft, operation, type_identities, evidence));
+    let scalar_range = operation.scalar_range.map(seal_scalar_range_evidence);
 
-    Ok(MonomorphicLIRTargetOperation {
-        id: target_ids[operation.planned.index()],
+    Ok(MonomorphicLIRCompilerOperation {
+        id: compiler_operation_ids[operation.planned.index()],
         environment_module_role: source.environment_module_role(),
         kind,
         declaration_span: source.declaration_span(),
@@ -2423,6 +2787,8 @@ fn seal_target_operation(
         parameters,
         effects: operation.effects,
         result_type: seal_type(draft, type_identities, operation.return_type, span)?,
+        scalar_outcome,
+        scalar_range,
     })
 }
 
@@ -2431,7 +2797,7 @@ fn seal_external_callable(
     draft: &TypeSpecializationDraft<'_>,
     callable: TypeSpecializedExternalCallable,
     foreign_ids: &[MonomorphicLIRForeignFunctionID],
-    target_ids: &[MonomorphicLIRTargetOperationID],
+    compiler_operation_ids: &[MonomorphicLIRCompilerOperationID],
 ) -> MonomorphicLIRExternalCallable {
     match callable {
         TypeSpecializedExternalCallable::ForeignFunction(id) => {
@@ -2440,11 +2806,13 @@ fn seal_external_callable(
                 .expect("the external ledger retains its specialized foreign identity");
             MonomorphicLIRExternalCallable::ForeignFunction(foreign_ids[foreign.planned.index()])
         }
-        TypeSpecializedExternalCallable::TargetOperation(id) => {
+        TypeSpecializedExternalCallable::CompilerOperation(id) => {
             let operation = draft
-                .target_operation(id)
-                .expect("the external ledger retains its specialized target identity");
-            MonomorphicLIRExternalCallable::TargetOperation(target_ids[operation.planned.index()])
+                .compiler_operation(id)
+                .expect("the external ledger retains its specialized compiler-operation identity");
+            MonomorphicLIRExternalCallable::CompilerOperation(
+                compiler_operation_ids[operation.planned.index()],
+            )
         }
     }
 }
@@ -2614,7 +2982,7 @@ struct MonomorphicBodySealingContext<'a, 'input> {
     type_identities: &'a MonomorphicTypeIdentityMap,
     function_ids: &'a [MonomorphicLIRFunctionID],
     foreign_ids: &'a [MonomorphicLIRForeignFunctionID],
-    target_ids: &'a [MonomorphicLIRTargetOperationID],
+    compiler_operation_ids: &'a [MonomorphicLIRCompilerOperationID],
 }
 
 /// Seals one type-specialized function under a fresh monomorphic identity.
@@ -2628,7 +2996,7 @@ fn seal_function(
     type_identities: &MonomorphicTypeIdentityMap,
     function_ids: &[MonomorphicLIRFunctionID],
     foreign_ids: &[MonomorphicLIRForeignFunctionID],
-    target_ids: &[MonomorphicLIRTargetOperationID],
+    compiler_operation_ids: &[MonomorphicLIRCompilerOperationID],
 ) -> Result<MonomorphicLIRFunction, MonomorphizationError> {
     // The planned-instance index aligns the independently predeclared function
     // identities with the draft's exact call and evidence targets.
@@ -2661,7 +3029,7 @@ fn seal_function(
         type_identities,
         function_ids,
         foreign_ids,
-        target_ids,
+        compiler_operation_ids,
     };
 
     let parameters = function
@@ -2695,7 +3063,13 @@ fn seal_function(
                 .requirement_targets
                 .iter()
                 .map(|target| {
-                    seal_specialized_callable(draft, *target, function_ids, foreign_ids, target_ids)
+                    seal_specialized_callable(
+                        draft,
+                        *target,
+                        function_ids,
+                        foreign_ids,
+                        compiler_operation_ids,
+                    )
                 })
                 .collect(),
         })
@@ -2938,7 +3312,7 @@ fn seal_instruction(
                 *callable,
                 body_sealing.function_ids,
                 body_sealing.foreign_ids,
-                body_sealing.target_ids,
+                body_sealing.compiler_operation_ids,
             ),
             arguments: arguments
                 .iter()
@@ -2967,7 +3341,7 @@ fn seal_specialized_callable(
     callable: TypeSpecializedCallable,
     function_ids: &[MonomorphicLIRFunctionID],
     foreign_ids: &[MonomorphicLIRForeignFunctionID],
-    target_ids: &[MonomorphicLIRTargetOperationID],
+    compiler_operation_ids: &[MonomorphicLIRCompilerOperationID],
 ) -> MonomorphicLIRCallable {
     match callable {
         TypeSpecializedCallable::Function(target) => {
@@ -2982,11 +3356,13 @@ fn seal_specialized_callable(
                 .expect("a specialized foreign call target belongs to its draft");
             MonomorphicLIRCallable::ForeignFunction(foreign_ids[target.planned.index()])
         }
-        TypeSpecializedCallable::TargetOperation(target) => {
+        TypeSpecializedCallable::CompilerOperation(target) => {
             let target = draft
-                .target_operation(target)
-                .expect("a specialized target-operation call belongs to its draft");
-            MonomorphicLIRCallable::TargetOperation(target_ids[target.planned.index()])
+                .compiler_operation(target)
+                .expect("a specialized compiler-operation call belongs to its draft");
+            MonomorphicLIRCallable::CompilerOperation(
+                compiler_operation_ids[target.planned.index()],
+            )
         }
         TypeSpecializedCallable::KernelIntrinsic(intrinsic) => {
             MonomorphicLIRCallable::KernelIntrinsic(

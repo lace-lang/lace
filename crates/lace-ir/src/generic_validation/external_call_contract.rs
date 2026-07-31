@@ -2,7 +2,7 @@
 //!
 //! Checked source normally makes every call below well formed. These tests
 //! deliberately mutate one already-lowered function, then republish it through
-//! the whole-program invariant seal. Exercising foreign and target operations
+//! the whole-program invariant seal. Exercising foreign and compiler operations
 //! together guards the shared logical-signature rule without conflating either
 //! identity with an ordinary function template or kernel intrinsic.
 
@@ -42,44 +42,46 @@ const PRIMARY_SOURCE: &str =
 #[derive(Clone, Copy, Debug)]
 enum BodylessCallKind {
     ForeignFunction,
-    TargetOperation,
+    CompilerOperation,
 }
 
 impl BodylessCallKind {
-    const ALL: [Self; 2] = [Self::ForeignFunction, Self::TargetOperation];
+    const ALL: [Self; 2] = [Self::ForeignFunction, Self::CompilerOperation];
 
     const fn function_name(self) -> &'static str {
         match self {
             Self::ForeignFunction => "call_foreign",
-            Self::TargetOperation => "call_target",
+            Self::CompilerOperation => "call_target",
         }
     }
 
     const fn wrong_operand_ordinal(self) -> usize {
         match self {
             Self::ForeignFunction => 1,
-            Self::TargetOperation => 2,
+            Self::CompilerOperation => 2,
         }
     }
 
     const fn wrong_result_ordinal(self) -> usize {
         match self {
             Self::ForeignFunction => 1,
-            Self::TargetOperation => 2,
+            Self::CompilerOperation => 2,
         }
     }
 
     const fn expected_identity_failure(self) -> &'static str {
         match self {
             Self::ForeignFunction => "called foreign functions belong to their generic LIR program",
-            Self::TargetOperation => "called target operations belong to their generic LIR program",
+            Self::CompilerOperation => {
+                "called compiler operations belong to their generic LIR program"
+            }
         }
     }
 
     const fn expected_contract_term(self) -> &'static str {
         match self {
             Self::ForeignFunction => "foreign-function",
-            Self::TargetOperation => "target-operation",
+            Self::CompilerOperation => "compiler-operation",
         }
     }
 }
@@ -166,7 +168,7 @@ fn bodyless_calls_reject_authorization_that_disagrees_with_effects() {
                 .expect("source calls retain diagnostic spans");
             *call_authorization_mut(function) = match kind {
                 BodylessCallKind::ForeignFunction => LIRCallAuthorization::Unmarked,
-                BodylessCallKind::TargetOperation => {
+                BodylessCallKind::CompilerOperation => {
                     LIRCallAuthorization::ExplicitUnsafe { marker_span: span }
                 }
             };

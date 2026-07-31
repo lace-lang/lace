@@ -18,8 +18,8 @@ use lace_codegen_llvm::{
 use lace_frontend_test_support::parse_plain_module;
 use lace_ir::{
     lower_checked_program, monomorphize_lir, GenericLIRProgram, LIRForeignABIResult,
-    LIRForeignABIValueType, MonomorphicLIRExternalCallable, MonomorphicLIRFunction,
-    MonomorphicLIRProgram, MonomorphicLIRTargetOperationKind, MonomorphicLIRType,
+    LIRForeignABIValueType, MonomorphicLIRCompilerOperationKind, MonomorphicLIRExternalCallable,
+    MonomorphicLIRFunction, MonomorphicLIRProgram, MonomorphicLIRType,
 };
 use lace_sema::{
     check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput, KernelSyntaxInput,
@@ -74,7 +74,7 @@ fn a_unit_only_foreign_call_lowers_to_an_external_void_call() {
 // but their physical treatments remain independent. Seeing an inline operation
 // first must not hide or replace a later native declaration and call.
 #[test]
-fn an_earlier_target_operation_and_a_later_foreign_call_both_lower() {
+fn an_earlier_compiler_operation_and_a_later_foreign_call_both_lower() {
     if !host_supports_c_foreign_calls() {
         return;
     }
@@ -89,7 +89,7 @@ fn an_earlier_target_operation_and_a_later_foreign_call_both_lower() {
     );
     let monomorphic = monomorphize_lir(&generic)
         .expect("both scalar target and Unit-only foreign calls should seal");
-    let [MonomorphicLIRExternalCallable::TargetOperation(_), MonomorphicLIRExternalCallable::ForeignFunction(_)] =
+    let [MonomorphicLIRExternalCallable::CompilerOperation(_), MonomorphicLIRExternalCallable::ForeignFunction(_)] =
         monomorphic.reachable_external_callables()
     else {
         panic!("target operation should precede the foreign call in one ordered ledger")
@@ -266,7 +266,7 @@ fn erased_unit_arguments_preserve_nested_foreign_call_evaluation_order() {
 // while code generation emits no comparison, declaration, or native dependency.
 //
 #[test]
-fn an_evidence_only_target_operation_emits_no_llvm_entity() {
+fn an_evidence_only_compiler_operation_emits_no_llvm_entity() {
     if !host_supports_c_foreign_calls() {
         return;
     }
@@ -282,10 +282,22 @@ fn an_evidence_only_target_operation_emits_no_llvm_entity() {
     );
     let monomorphic = monomorphize_lir(&generic)
         .expect("later implementation should seal an evidence-only target operation");
-    let [operation] = monomorphic.target_operations() else {
-        panic!("the closed evidence should retain exactly one target operation")
-    };
-    assert_eq!(operation.kind(), MonomorphicLIRTargetOperationKind::CEqual);
+    let operation = monomorphic
+        .compiler_operations()
+        .iter()
+        .find(|operation| {
+            operation.kind()
+                == MonomorphicLIRCompilerOperationKind::Target(
+                    lace_ir::MonomorphicLIRTargetOperationKind::CEqual,
+                )
+        })
+        .expect("the closed evidence should retain authenticated C.equal");
+    assert_eq!(
+        operation.kind(),
+        MonomorphicLIRCompilerOperationKind::Target(
+            lace_ir::MonomorphicLIRTargetOperationKind::CEqual,
+        ),
+    );
     assert!(monomorphic.foreign_functions().is_empty());
     assert!(monomorphic.reachable_foreign_symbol_contracts().is_empty());
 

@@ -23,7 +23,7 @@ func main() -> Int32
 // CHECK: = unsafe call foreign dispatch(
 // CHECK: = integer 0 : C.Int
 // CHECK: = integer 0 : C.Int
-// CHECK: = call target C.equal(
+// CHECK: = call compiler operation C.equal(
 // CHECK: = integer 0 : Int32
 // CHECK: return
 // PROFILE: hosted-native-test

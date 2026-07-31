@@ -1479,11 +1479,11 @@ impl<'program> FunctionValidator<'program> {
                     use_location,
                 );
             }
-            GenericLIRCallableReference::TargetOperation(operation) => {
+            GenericLIRCallableReference::CompilerOperation(operation) => {
                 let declaration = self
                     .program
-                    .target_operation_declaration(operation)
-                    .expect("called target operations belong to their generic LIR program");
+                    .compiler_operation_declaration(operation)
+                    .expect("called compiler operations belong to their generic LIR program");
                 self.validate_phase_owned_call(
                     result_type,
                     PhaseOwnedCallableContract {
@@ -1494,7 +1494,7 @@ impl<'program> FunctionValidator<'program> {
                             .collect(),
                         effects: declaration.effects(),
                         result_type: declaration.result_type(),
-                        kind: "target-operation",
+                        kind: "compiler-operation",
                     },
                     arguments,
                     authorization,
@@ -1506,7 +1506,7 @@ impl<'program> FunctionValidator<'program> {
 
     /// Validates a call whose complete logical contract is already phase-owned.
     ///
-    /// Foreign functions and authenticated target operations are bodyless, but
+    /// Foreign functions and authenticated compiler operations are bodyless, but
     /// that does not make their calls less strongly typed. Their program-owned
     /// declaration records retain the logical signature before ABI lowering;
     /// notably, a `Unit` parameter still consumes one SSA operand here even if

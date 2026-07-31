@@ -91,7 +91,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lace_sema::EnvironmentModuleRole;
 use lace_source::Span;
-use lace_target::{ForeignCallingConvention, TargetDescription};
+use lace_target::{
+    ABIIntegerLayout, ForeignCallingConvention, LaceIntegerLayout, TargetDescription,
+};
 
 use crate::{
     GenericLIREnumCase, GenericLIREnumCaseID, GenericLIREnumDefinition, GenericLIREnumID,
@@ -228,8 +230,8 @@ define_arena_id!(
     GenericLIRTargetPointerConstructorDeclarationID
 );
 define_arena_id!(
-    /// Identifies one authenticated target-operation declaration retained as metadata.
-    GenericLIRTargetOperationDeclarationID
+    /// Identifies one authenticated compiler-operation declaration retained as metadata.
+    GenericLIRCompilerOperationDeclarationID
 );
 define_arena_id!(
     /// Identifies one checked foreign-function declaration retained as metadata.
@@ -353,7 +355,7 @@ pub struct GenericLIRProgram {
     empty_environment: GenericLIRSubstitutionEnvironmentID,
     target_carrier_declarations: Vec<GenericLIRTargetCarrierDeclaration>,
     target_pointer_constructor_declarations: Vec<GenericLIRTargetPointerConstructorDeclaration>,
-    target_operation_declarations: Vec<GenericLIRTargetOperationDeclaration>,
+    compiler_operation_declarations: Vec<GenericLIRCompilerOperationDeclaration>,
     foreign_function_declarations: Vec<GenericLIRForeignFunctionDeclaration>,
     modules: Vec<GenericLIRModule>,
     bindings: Vec<GenericLIRBinding>,
@@ -381,7 +383,7 @@ pub(crate) struct GenericLIRProgramParts {
     pub(crate) target_carrier_declarations: Vec<GenericLIRTargetCarrierDeclaration>,
     pub(crate) target_pointer_constructor_declarations:
         Vec<GenericLIRTargetPointerConstructorDeclaration>,
-    pub(crate) target_operation_declarations: Vec<GenericLIRTargetOperationDeclaration>,
+    pub(crate) compiler_operation_declarations: Vec<GenericLIRCompilerOperationDeclaration>,
     pub(crate) foreign_function_declarations: Vec<GenericLIRForeignFunctionDeclaration>,
     pub(crate) modules: Vec<GenericLIRModule>,
     pub(crate) bindings: Vec<GenericLIRBinding>,
@@ -421,7 +423,7 @@ impl GenericLIRProgram {
             empty_environment: parts.empty_environment,
             target_carrier_declarations: parts.target_carrier_declarations,
             target_pointer_constructor_declarations: parts.target_pointer_constructor_declarations,
-            target_operation_declarations: parts.target_operation_declarations,
+            compiler_operation_declarations: parts.compiler_operation_declarations,
             foreign_function_declarations: parts.foreign_function_declarations,
             modules: parts.modules,
             bindings: parts.bindings,
@@ -780,9 +782,9 @@ impl GenericLIRProgram {
             "target pointer constructor"
         );
         assert_arena_ids!(
-            self.target_operation_declarations,
-            GenericLIRTargetOperationDeclarationID,
-            "target operation"
+            self.compiler_operation_declarations,
+            GenericLIRCompilerOperationDeclarationID,
+            "compiler operation"
         );
         assert_arena_ids!(
             self.foreign_function_declarations,
@@ -928,32 +930,34 @@ impl GenericLIRProgram {
         }
 
         let mut operation_kinds = HashSet::new();
-        for declaration in &self.target_operation_declarations {
+        for declaration in &self.compiler_operation_declarations {
             assert!(
                 operation_kinds.insert(declaration.kind()),
-                "one target operation kind appears at most once in generic LIR",
+                "one compiler operation kind appears at most once in generic LIR",
             );
             assert_eq!(
                 declaration.environment_module_role(),
                 declaration.kind().environment_module_role(),
-                "target operation metadata retains its authenticated environment owner",
+                "compiler operation metadata retains its authenticated environment owner",
             );
             assert!(
                 contains_span(declaration.declaration_span(), declaration.name_span()),
-                "a target operation declaration contains its written name",
+                "a compiler operation declaration contains its written name",
             );
             assert!(
                 contains_span(declaration.declaration_span(), declaration.signature_span()),
-                "a target operation declaration contains its callable signature",
+                "a compiler operation declaration contains its callable signature",
             );
             for parameter in declaration.parameters() {
                 self.term(parameter.type_().term())
-                    .expect("target operation parameter types belong to generic LIR");
+                    .expect("compiler operation parameter types belong to generic LIR");
             }
             self.term(declaration.result_type().term())
-                .expect("target operation result types belong to generic LIR");
+                .expect("compiler operation result types belong to generic LIR");
             match declaration.kind() {
-                GenericLIRTargetOperationKind::CEqual => {
+                GenericLIRCompilerOperationKind::Target(GenericLIRTargetOperationKind::CEqual) => {
+                    assert!(declaration.scalar_outcome().is_none());
+                    assert!(declaration.scalar_range().is_none());
                     let [left, right] = declaration.parameters() else {
                         panic!("the copied C.equal signature has exactly two parameters")
                     };
@@ -967,14 +971,24 @@ impl GenericLIRProgram {
                         GenericLIRBuiltinType::Bool,
                     ));
                 }
+                GenericLIRCompilerOperationKind::ScalarBoundary(kind) => {
+                    self.assert_scalar_boundary_operation_invariants(declaration, kind);
+                }
             }
         }
 
+        // Target-facility completeness and compiler-operation-family
+        // completeness are deliberately independent. Core and POSIX compiler
+        // operations must not activate C merely because all three kinds share
+        // one closed lowering representation.
+        let has_c_target_operation = operation_kinds.contains(
+            &GenericLIRCompilerOperationKind::Target(GenericLIRTargetOperationKind::CEqual),
+        );
         let has_c_metadata = carriers
             .iter()
             .any(|carrier| carrier.environment_module_role() == EnvironmentModuleRole::C)
             || !self.target_pointer_constructor_declarations.is_empty()
-            || !self.target_operation_declarations.is_empty();
+            || has_c_target_operation;
         assert_eq!(
             carriers.contains(&GenericLIRTargetCarrier::CInt),
             has_c_metadata,
@@ -996,7 +1010,7 @@ impl GenericLIRProgram {
             "the C metadata component contains exactly one C.Ptr constructor",
         );
         assert_eq!(
-            self.target_operation_declarations.len(),
+            usize::from(has_c_target_operation),
             usize::from(has_c_metadata),
             "the C metadata component contains exactly one C.equal operation",
         );
@@ -1005,11 +1019,246 @@ impl GenericLIRProgram {
             "activated C target metadata requires retained C ABI support",
         );
 
+        let scalar_operation_count = |owner| {
+            self.compiler_operation_declarations
+                .iter()
+                .filter(|operation| {
+                    matches!(
+                        operation.kind(),
+                        GenericLIRCompilerOperationKind::ScalarBoundary(_)
+                    ) && operation.environment_module_role() == owner
+                })
+                .count()
+        };
+        let core_scalar_count = scalar_operation_count(EnvironmentModuleRole::Core);
+        assert!(
+            matches!(core_scalar_count, 0 | 2),
+            "the optional Core scalar-boundary family is complete or absent",
+        );
+        let c_scalar_count = scalar_operation_count(EnvironmentModuleRole::C);
+        assert!(
+            matches!(c_scalar_count, 0 | 4),
+            "the optional C scalar-boundary family is complete or absent",
+        );
+        assert!(
+            c_scalar_count == 0 || has_c_metadata,
+            "C scalar boundaries retain their complete authenticated target component",
+        );
+
         let has_posix_metadata = carriers.contains(&GenericLIRTargetCarrier::POSIXSSize);
+        let posix_scalar_count = scalar_operation_count(EnvironmentModuleRole::POSIX);
+        assert!(
+            matches!(posix_scalar_count, 0 | 2),
+            "the optional POSIX scalar-boundary family is complete or absent",
+        );
+        assert!(
+            posix_scalar_count == 0 || has_posix_metadata,
+            "POSIX scalar boundaries retain their authenticated target carrier",
+        );
         assert!(
             !has_posix_metadata || self.target_description.posix_abi().is_some(),
             "activated POSIX target metadata requires retained POSIX ABI support",
         );
+    }
+
+    /// Proves one scalar operation's closed identity, signature, ranges, and outcomes.
+    ///
+    /// LLVM integer types are signless and can coincide across distinct source
+    /// identities. This validation therefore joins every copied fact back to
+    /// the operation's closed matrix and the program's selected target before
+    /// native lowering is allowed to inspect it.
+    fn assert_scalar_boundary_operation_invariants(
+        &self,
+        declaration: &GenericLIRCompilerOperationDeclaration,
+        kind: GenericLIRScalarBoundaryOperation,
+    ) {
+        assert_eq!(
+            declaration.environment_module_role(),
+            kind.environment_module_role(),
+            "a scalar boundary retains the environment owner selected by its identity",
+        );
+        let [parameter] = declaration.parameters() else {
+            panic!("a scalar boundary retains exactly one source value")
+        };
+        assert!(
+            parameter.external_label().is_none(),
+            "the standard scalar-boundary operations are positional",
+        );
+        assert_eq!(declaration.effects(), LIRCallableEffects::SAFE);
+
+        let expected_range = kind.expected_range(self.target_description);
+        let actual_range = declaration
+            .scalar_range()
+            .expect("every scalar boundary retains exact range evidence");
+        assert_eq!(
+            actual_range, expected_range,
+            "scalar range evidence is derived from exact operation identity and selected target",
+        );
+        assert!(
+            self.scalar_domain_matches_type(actual_range.source(), parameter.type_()),
+            "a scalar boundary parameter has the exact logical source-domain type",
+        );
+
+        if kind == GenericLIRScalarBoundaryOperation::CoreInt32FromByte {
+            assert!(declaration.scalar_outcome().is_none());
+            assert!(
+                self.scalar_domain_matches_type(
+                    actual_range.destination(),
+                    declaration.result_type(),
+                ),
+                "total Core.int32 returns its exact destination-domain type",
+            );
+            return;
+        }
+
+        let evidence = declaration
+            .scalar_outcome()
+            .expect("every checked scalar boundary retains exact outcome constructors");
+        self.assert_scalar_boundary_outcome_invariants(
+            declaration.result_type(),
+            actual_range.destination(),
+            evidence,
+        );
+    }
+
+    /// Reports whether one generic-LIR type denotes one exact scalar domain.
+    fn scalar_domain_matches_type(
+        &self,
+        domain: GenericLIRScalarIntegerDomain,
+        type_: GenericLIRType,
+    ) -> bool {
+        let term = self
+            .term(type_.term())
+            .expect("scalar-boundary signature types belong to generic LIR");
+        match (domain, term.kind()) {
+            (
+                GenericLIRScalarIntegerDomain::Byte,
+                GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::CoreScalarType(
+                    GenericLIRCoreScalar::Byte,
+                )),
+            )
+            | (
+                GenericLIRScalarIntegerDomain::Int32,
+                GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(
+                    GenericLIRBuiltinType::Int32,
+                )),
+            )
+            | (
+                GenericLIRScalarIntegerDomain::LaceInt(_),
+                GenericLIRCompileTimeTermKind::Concrete(GenericLIRConcreteValue::BuiltinType(
+                    GenericLIRBuiltinType::Int,
+                )),
+            ) => true,
+            (
+                GenericLIRScalarIntegerDomain::Target {
+                    carrier: expected, ..
+                },
+                GenericLIRCompileTimeTermKind::Concrete(
+                    GenericLIRConcreteValue::TargetCarrierType(actual),
+                ),
+            ) => expected == *actual,
+            _ => false,
+        }
+    }
+
+    /// Proves exact Result application and payload agreement for a checked boundary.
+    fn assert_scalar_boundary_outcome_invariants(
+        &self,
+        result_type: GenericLIRType,
+        destination: GenericLIRScalarIntegerDomain,
+        evidence: GenericLIRScalarBoundaryOutcomeEvidence,
+    ) {
+        let result = self
+            .enum_definition(evidence.result_enum())
+            .expect("scalar outcome Result identity belongs to generic LIR");
+        let error = self
+            .enum_definition(evidence.integer_conversion_error_enum())
+            .expect("scalar outcome error identity belongs to generic LIR");
+        let term = self
+            .term(result_type.term())
+            .expect("a checked scalar result type belongs to generic LIR");
+        let GenericLIRCompileTimeTermKind::Specialization {
+            declaration,
+            arguments,
+        } = term.kind()
+        else {
+            panic!("a checked scalar boundary returns an exact Result application")
+        };
+        let generic = self
+            .declaration(declaration.declaration())
+            .and_then(|declaration| match declaration.kind() {
+                GenericLIRDeclarationKind::Generic(generic) => self.generic(generic),
+                _ => None,
+            })
+            .expect("the scalar Result application names its generic wrapper");
+        assert_eq!(
+            generic.inner_declaration(),
+            result.declaration(),
+            "the scalar Result application uses the authenticated exact enum",
+        );
+        let [success_type, error_type] = arguments.as_slice() else {
+            panic!("the scalar Result application has exactly Value and Error arguments")
+        };
+        let success_type = GenericLIRType::new(*success_type);
+        assert!(
+            self.scalar_domain_matches_type(destination, success_type),
+            "the Result Success argument is the scalar destination-domain type",
+        );
+        assert_eq!(
+            *error_type,
+            error.type_().term(),
+            "the Result Failure argument is the authenticated conversion-error type",
+        );
+
+        let success_case = result
+            .case(evidence.success_case())
+            .expect("scalar Success evidence resolves in the exact Result");
+        let failure_case = result
+            .case(evidence.failure_case())
+            .expect("scalar Failure evidence resolves in the exact Result");
+        assert_eq!(
+            success_case.name(),
+            "Success",
+            "scalar Success evidence names the exact authenticated case",
+        );
+        assert_eq!(
+            failure_case.name(),
+            "Failure",
+            "scalar Failure evidence names the exact authenticated case",
+        );
+        assert_ne!(success_case.id(), failure_case.id());
+        assert_eq!(result.cases().len(), 2);
+        let [success_payload] = success_case.payload() else {
+            panic!("scalar Success has exactly one payload")
+        };
+        let [failure_payload] = failure_case.payload() else {
+            panic!("scalar Failure has exactly one payload")
+        };
+        assert_eq!(success_payload.id(), evidence.success_payload());
+        assert_eq!(failure_payload.id(), evidence.failure_payload());
+        assert!(success_payload.external_label().is_none());
+        assert!(failure_payload.external_label().is_none());
+
+        let below = error
+            .case(evidence.below_minimum_case())
+            .expect("BelowMinimum evidence resolves in the exact error enum");
+        let above = error
+            .case(evidence.above_maximum_case())
+            .expect("AboveMaximum evidence resolves in the exact error enum");
+        assert_eq!(
+            below.name(),
+            "BelowMinimum",
+            "below-minimum evidence names the exact authenticated case",
+        );
+        assert_eq!(
+            above.name(),
+            "AboveMaximum",
+            "above-maximum evidence names the exact authenticated case",
+        );
+        assert_ne!(below.id(), above.id());
+        assert_eq!(error.cases().len(), 2);
+        assert!(below.payload().is_empty());
+        assert!(above.payload().is_empty());
     }
 
     /// Proves that foreign metadata preserves both logical declaration identity
@@ -1866,9 +2115,9 @@ impl GenericLIRProgram {
                         "foreign requirement implementations belong to their generic LIR program",
                     );
                 }
-                GenericLIRRequirementImplementationReference::TargetOperation(operation) => {
-                    self.target_operation_declaration(operation).expect(
-                        "target-operation requirement implementations belong to their generic LIR program",
+                GenericLIRRequirementImplementationReference::CompilerOperation(operation) => {
+                    self.compiler_operation_declaration(operation).expect(
+                        "compiler-operation requirement implementations belong to their generic LIR program",
                     );
                 }
                 GenericLIRRequirementImplementationReference::KernelIntrinsic(_) => {}
@@ -1934,12 +2183,12 @@ impl GenericLIRProgram {
         )
     }
 
-    /// Resolves a target-operation metadata declaration owned by this program.
-    pub fn target_operation_declaration(
+    /// Resolves a compiler-operation metadata declaration owned by this program.
+    pub fn compiler_operation_declaration(
         &self,
-        id: GenericLIRTargetOperationDeclarationID,
-    ) -> Option<&GenericLIRTargetOperationDeclaration> {
-        self.resolve(id.owner, id.index, &self.target_operation_declarations)
+        id: GenericLIRCompilerOperationDeclarationID,
+    ) -> Option<&GenericLIRCompilerOperationDeclaration> {
+        self.resolve(id.owner, id.index, &self.compiler_operation_declarations)
     }
 
     /// Resolves a checked foreign-function declaration owned by this program.
@@ -2098,9 +2347,9 @@ impl GenericLIRProgram {
         &self.target_pointer_constructor_declarations
     }
 
-    /// Returns authenticated target-operation declarations in checked module/HIR kind-local order.
-    pub fn target_operation_declarations(&self) -> &[GenericLIRTargetOperationDeclaration] {
-        &self.target_operation_declarations
+    /// Returns authenticated compiler-operation declarations in checked module/HIR kind-local order.
+    pub fn compiler_operation_declarations(&self) -> &[GenericLIRCompilerOperationDeclaration] {
+        &self.compiler_operation_declarations
     }
 
     /// Returns checked foreign functions in module-inventory and HIR declaration order.
@@ -2827,7 +3076,34 @@ impl GenericLIRTargetPointerConstructorKind {
     }
 }
 
-/// Closed compiler identity of an authenticated target-provided operation.
+/// Closed compiler identity of an authenticated bodyless operation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRCompilerOperationKind {
+    /// An operation authenticated by one selected target component.
+    Target(GenericLIRTargetOperationKind),
+    /// An explicit conversion between logically distinct integer scalar types.
+    ScalarBoundary(GenericLIRScalarBoundaryOperation),
+}
+
+impl GenericLIRCompilerOperationKind {
+    /// Returns the authenticated environment role that owns this operation.
+    pub const fn environment_module_role(self) -> EnvironmentModuleRole {
+        match self {
+            Self::Target(operation) => operation.environment_module_role(),
+            Self::ScalarBoundary(operation) => operation.environment_module_role(),
+        }
+    }
+
+    /// Returns the unambiguous Lace spelling used by debug presentations.
+    pub const fn qualified_name(self) -> &'static str {
+        match self {
+            Self::Target(operation) => operation.qualified_name(),
+            Self::ScalarBoundary(operation) => operation.qualified_name(),
+        }
+    }
+}
+
+/// Closed target-family operation carried inside generic compiler-operation identity.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GenericLIRTargetOperationKind {
     /// Equality over two values of the selected target's C `int` carrier.
@@ -2846,6 +3122,218 @@ impl GenericLIRTargetOperationKind {
     pub const fn qualified_name(self) -> &'static str {
         match self {
             Self::CEqual => "C.equal",
+        }
+    }
+}
+
+/// Exact scalar crossing retained independently of source names.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRScalarBoundaryOperation {
+    /// Total `Core.Byte` observation as `Int32`.
+    CoreInt32FromByte,
+    /// Checked `Core.Byte` construction from `Int32`.
+    CoreByteFromInt32,
+    /// Checked `C.Int` construction from Lace `Int`.
+    CIntFromLaceInt,
+    /// Checked Lace `Int` construction from `C.Int`.
+    CLaceIntFromCInt,
+    /// Checked `C.Size` construction from Lace `Int`.
+    CSizeFromLaceInt,
+    /// Checked Lace `Int` construction from `C.Size`.
+    CLaceIntFromCSize,
+    /// Checked `POSIX.SSize` construction from Lace `Int`.
+    POSIXSSizeFromLaceInt,
+    /// Checked Lace `Int` construction from `POSIX.SSize`.
+    POSIXLaceIntFromSSize,
+}
+
+impl GenericLIRScalarBoundaryOperation {
+    /// Derives the one permitted range pair from operation identity and target facts.
+    ///
+    /// The operation identity chooses logical endpoints. The checked program's
+    /// retained target description remains the only width and signedness
+    /// authority, including when two distinct endpoints happen to have equal
+    /// physical widths.
+    pub(crate) fn expected_range(
+        self,
+        target: TargetDescription,
+    ) -> GenericLIRScalarBoundaryRangeEvidence {
+        let lace_int = || {
+            GenericLIRScalarIntegerDomain::LaceInt(
+                target
+                    .lace_data_layout()
+                    .expect("executable scalar boundaries require Lace target layout")
+                    .int(),
+            )
+        };
+        let carrier = |carrier| {
+            let layout = match carrier {
+                GenericLIRTargetCarrier::CInt => target
+                    .c_abi()
+                    .expect("C scalar boundaries require the selected C ABI")
+                    .int(),
+                GenericLIRTargetCarrier::CSize => target
+                    .c_abi()
+                    .expect("C scalar boundaries require the selected C ABI")
+                    .size(),
+                GenericLIRTargetCarrier::POSIXSSize => target
+                    .posix_abi()
+                    .expect("POSIX scalar boundaries require the selected POSIX ABI")
+                    .ssize(),
+                GenericLIRTargetCarrier::CRawPointer => {
+                    unreachable!("scalar boundaries do not cross raw-pointer carriers")
+                }
+            };
+            GenericLIRScalarIntegerDomain::Target { carrier, layout }
+        };
+        let (source, destination) = match self {
+            Self::CoreInt32FromByte => (
+                GenericLIRScalarIntegerDomain::Byte,
+                GenericLIRScalarIntegerDomain::Int32,
+            ),
+            Self::CoreByteFromInt32 => (
+                GenericLIRScalarIntegerDomain::Int32,
+                GenericLIRScalarIntegerDomain::Byte,
+            ),
+            Self::CIntFromLaceInt => (lace_int(), carrier(GenericLIRTargetCarrier::CInt)),
+            Self::CLaceIntFromCInt => (carrier(GenericLIRTargetCarrier::CInt), lace_int()),
+            Self::CSizeFromLaceInt => (lace_int(), carrier(GenericLIRTargetCarrier::CSize)),
+            Self::CLaceIntFromCSize => (carrier(GenericLIRTargetCarrier::CSize), lace_int()),
+            Self::POSIXSSizeFromLaceInt => {
+                (lace_int(), carrier(GenericLIRTargetCarrier::POSIXSSize))
+            }
+            Self::POSIXLaceIntFromSSize => {
+                (carrier(GenericLIRTargetCarrier::POSIXSSize), lace_int())
+            }
+        };
+        GenericLIRScalarBoundaryRangeEvidence {
+            source,
+            destination,
+        }
+    }
+}
+
+/// Exact nominal constructors used to materialize one checked conversion outcome.
+///
+/// These identities were authenticated from Core before HIR existed. Generic
+/// lowering only rehomes them; it does not search for case names or assume
+/// source ordinals from a separately reconstructed enum.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRScalarBoundaryOutcomeEvidence {
+    pub(crate) result_enum: GenericLIREnumID,
+    pub(crate) success_case: GenericLIREnumCaseID,
+    pub(crate) success_payload: GenericLIREnumPayloadSlotID,
+    pub(crate) failure_case: GenericLIREnumCaseID,
+    pub(crate) failure_payload: GenericLIREnumPayloadSlotID,
+    pub(crate) integer_conversion_error_enum: GenericLIREnumID,
+    pub(crate) below_minimum_case: GenericLIREnumCaseID,
+    pub(crate) above_maximum_case: GenericLIREnumCaseID,
+}
+
+/// Exact representable domains compared by one scalar conversion.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GenericLIRScalarIntegerDomain {
+    /// Core's unsigned eight-bit scalar.
+    Byte,
+    /// The target-independent signed 32-bit scalar.
+    Int32,
+    /// The selected target's ordinary Lace signed integer.
+    LaceInt(LaceIntegerLayout),
+    /// One selected target ABI integer carrier.
+    Target {
+        /// Logical target-carrier identity.
+        carrier: GenericLIRTargetCarrier,
+        /// Selected ABI range and alignment facts.
+        layout: ABIIntegerLayout,
+    },
+}
+
+/// Source and destination ranges proven while lowering an authenticated boundary.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenericLIRScalarBoundaryRangeEvidence {
+    pub(crate) source: GenericLIRScalarIntegerDomain,
+    pub(crate) destination: GenericLIRScalarIntegerDomain,
+}
+
+impl GenericLIRScalarBoundaryRangeEvidence {
+    /// Returns the exact representable source domain.
+    pub const fn source(self) -> GenericLIRScalarIntegerDomain {
+        self.source
+    }
+
+    /// Returns the exact representable destination domain.
+    pub const fn destination(self) -> GenericLIRScalarIntegerDomain {
+        self.destination
+    }
+}
+
+impl GenericLIRScalarBoundaryOutcomeEvidence {
+    /// Returns the exact closed `Core.Result` enum template.
+    pub const fn result_enum(self) -> GenericLIREnumID {
+        self.result_enum
+    }
+
+    /// Returns the exact `Success` case.
+    pub const fn success_case(self) -> GenericLIREnumCaseID {
+        self.success_case
+    }
+
+    /// Returns the destination-valued `Success` payload slot.
+    pub const fn success_payload(self) -> GenericLIREnumPayloadSlotID {
+        self.success_payload
+    }
+
+    /// Returns the exact `Failure` case.
+    pub const fn failure_case(self) -> GenericLIREnumCaseID {
+        self.failure_case
+    }
+
+    /// Returns the error-valued `Failure` payload slot.
+    pub const fn failure_payload(self) -> GenericLIREnumPayloadSlotID {
+        self.failure_payload
+    }
+
+    /// Returns the exact `Core.IntegerConversionError` enum.
+    pub const fn integer_conversion_error_enum(self) -> GenericLIREnumID {
+        self.integer_conversion_error_enum
+    }
+
+    /// Returns the exact below-minimum error case.
+    pub const fn below_minimum_case(self) -> GenericLIREnumCaseID {
+        self.below_minimum_case
+    }
+
+    /// Returns the exact above-maximum error case.
+    pub const fn above_maximum_case(self) -> GenericLIREnumCaseID {
+        self.above_maximum_case
+    }
+}
+
+impl GenericLIRScalarBoundaryOperation {
+    /// Returns the authenticated component that owns this operation.
+    pub const fn environment_module_role(self) -> EnvironmentModuleRole {
+        match self {
+            Self::CoreInt32FromByte | Self::CoreByteFromInt32 => EnvironmentModuleRole::Core,
+            Self::CIntFromLaceInt
+            | Self::CLaceIntFromCInt
+            | Self::CSizeFromLaceInt
+            | Self::CLaceIntFromCSize => EnvironmentModuleRole::C,
+            Self::POSIXSSizeFromLaceInt | Self::POSIXLaceIntFromSSize => {
+                EnvironmentModuleRole::POSIX
+            }
+        }
+    }
+
+    /// Returns the unambiguous source-facing operation spelling.
+    pub const fn qualified_name(self) -> &'static str {
+        match self {
+            Self::CoreInt32FromByte => "Core.int32",
+            Self::CoreByteFromInt32 => "Core.byte",
+            Self::CIntFromLaceInt => "C.int",
+            Self::CLaceIntFromCInt | Self::CLaceIntFromCSize => "C.lace_int",
+            Self::CSizeFromLaceInt => "C.size",
+            Self::POSIXSSizeFromLaceInt => "POSIX.ssize",
+            Self::POSIXLaceIntFromSSize => "POSIX.lace_int",
         }
     }
 }
@@ -2963,28 +3451,30 @@ impl GenericLIRTargetPointerConstructorDeclaration {
     }
 }
 
-/// Generic-LIR metadata for one authenticated target-provided callable.
+/// Generic-LIR metadata for one authenticated compiler-provided callable.
 ///
 /// The logical signature is phase-owned and self-contained. A call instruction
 /// may name this record directly, but the declaration itself never masquerades
 /// as a function template or foreign symbol: it enters no module, root, body,
 /// or native-symbol inventory.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GenericLIRTargetOperationDeclaration {
-    pub(crate) id: GenericLIRTargetOperationDeclarationID,
+pub struct GenericLIRCompilerOperationDeclaration {
+    pub(crate) id: GenericLIRCompilerOperationDeclarationID,
     pub(crate) environment_module_role: EnvironmentModuleRole,
-    pub(crate) kind: GenericLIRTargetOperationKind,
+    pub(crate) kind: GenericLIRCompilerOperationKind,
     pub(crate) declaration_span: Span,
     pub(crate) name_span: Span,
     pub(crate) signature_span: Span,
-    pub(crate) parameters: Vec<GenericLIRTargetOperationParameter>,
+    pub(crate) parameters: Vec<GenericLIRCompilerOperationParameter>,
     pub(crate) effects: LIRCallableEffects,
     pub(crate) result_type: GenericLIRType,
+    pub(crate) scalar_outcome: Option<GenericLIRScalarBoundaryOutcomeEvidence>,
+    pub(crate) scalar_range: Option<GenericLIRScalarBoundaryRangeEvidence>,
 }
 
-impl GenericLIRTargetOperationDeclaration {
+impl GenericLIRCompilerOperationDeclaration {
     /// Returns this declaration's identity in the owning generic-LIR program.
-    pub const fn id(&self) -> GenericLIRTargetOperationDeclarationID {
+    pub const fn id(&self) -> GenericLIRCompilerOperationDeclarationID {
         self.id
     }
 
@@ -2993,8 +3483,8 @@ impl GenericLIRTargetOperationDeclaration {
         self.environment_module_role
     }
 
-    /// Returns the closed compiler identity of the target operation.
-    pub const fn kind(&self) -> GenericLIRTargetOperationKind {
+    /// Returns the closed compiler identity of the operation.
+    pub const fn kind(&self) -> GenericLIRCompilerOperationKind {
         self.kind
     }
 
@@ -3014,7 +3504,7 @@ impl GenericLIRTargetOperationDeclaration {
     }
 
     /// Returns logical parameter contracts in declaration order.
-    pub fn parameters(&self) -> &[GenericLIRTargetOperationParameter] {
+    pub fn parameters(&self) -> &[GenericLIRCompilerOperationParameter] {
         &self.parameters
     }
 
@@ -3027,21 +3517,37 @@ impl GenericLIRTargetOperationDeclaration {
     pub const fn result_type(&self) -> GenericLIRType {
         self.result_type
     }
+
+    /// Returns exact constructors for a checked scalar conversion result.
+    ///
+    /// Only checked scalar boundaries carry this evidence. Total scalar
+    /// observations and target-family operations return `None`.
+    pub const fn scalar_outcome(&self) -> Option<GenericLIRScalarBoundaryOutcomeEvidence> {
+        self.scalar_outcome
+    }
+
+    /// Returns exact selected-target range evidence for a scalar boundary.
+    ///
+    /// Every scalar boundary, including a total observation, carries this
+    /// evidence. Target-family operations return `None`.
+    pub const fn scalar_range(&self) -> Option<GenericLIRScalarBoundaryRangeEvidence> {
+        self.scalar_range
+    }
 }
 
-/// One ordered logical parameter of an authenticated target operation.
+/// One ordered logical parameter of an authenticated compiler operation.
 ///
 /// External labels and structural types are callable identity. Internal source
 /// parameter spellings do not participate in that identity, and no body exists
 /// to consume them, so they are intentionally absent from this phase-owned
 /// signature metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GenericLIRTargetOperationParameter {
+pub struct GenericLIRCompilerOperationParameter {
     pub(crate) external_label: Option<String>,
     pub(crate) type_: GenericLIRType,
 }
 
-impl GenericLIRTargetOperationParameter {
+impl GenericLIRCompilerOperationParameter {
     /// Returns the exact external label required at a call site.
     pub fn external_label(&self) -> Option<&str> {
         self.external_label.as_deref()
@@ -3459,8 +3965,8 @@ pub enum GenericLIRCallableReference {
     Function(GenericLIRFunctionReference),
     /// One bodyless foreign declaration with separately retained ABI evidence.
     ForeignFunction(GenericLIRForeignFunctionDeclarationID),
-    /// One authenticated target-provided operation with no external symbol.
-    TargetOperation(GenericLIRTargetOperationDeclarationID),
+    /// One authenticated compiler-provided operation with no external symbol.
+    CompilerOperation(GenericLIRCompilerOperationDeclarationID),
     /// One irreducible compiler-kernel operation.
     KernelIntrinsic(GenericLIRKernelIntrinsic),
 }
@@ -3472,7 +3978,7 @@ pub enum GenericLIRCallableReference {
 /// generic, however, in which case its witness table must retain the selected
 /// generic wrapper so later specialization can apply the requirement's local
 /// arguments parametrically. Bodyless foreign declarations and authenticated
-/// target operations instead carry their closed, program-owned inventory
+/// compiler operations instead carry their closed, program-owned inventory
 /// identities. Keeping all five cases distinct prevents an unspecialized
 /// generic or an external callable from masquerading as a defined function.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -3480,7 +3986,7 @@ pub enum GenericLIRRequirementImplementationReference {
     Function(GenericLIRFunctionReference),
     Generic(GenericLIRGenericReference),
     ForeignFunction(GenericLIRForeignFunctionDeclarationID),
-    TargetOperation(GenericLIRTargetOperationDeclarationID),
+    CompilerOperation(GenericLIRCompilerOperationDeclarationID),
     KernelIntrinsic(GenericLIRKernelIntrinsic),
 }
 
@@ -4400,6 +4906,141 @@ mod foreign_declaration_publication_tests {
             first.replace_test_foreign_function_declaration(malformed);
         }))
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod scalar_boundary_publication_tests {
+    use lace_target::IntegerSignedness;
+
+    use super::*;
+
+    fn scalar_program() -> GenericLIRProgram {
+        crate::external_callable_test_support::lower_scalar_program(
+            "import C\nimport POSIX\nfunc main() -> Int32 { return 0 }\n",
+        )
+    }
+
+    fn operation_index(
+        program: &GenericLIRProgram,
+        kind: GenericLIRScalarBoundaryOperation,
+    ) -> usize {
+        program
+            .compiler_operation_declarations
+            .iter()
+            .position(|operation| {
+                operation.kind() == GenericLIRCompilerOperationKind::ScalarBoundary(kind)
+            })
+            .expect("the standard scalar fixture retains every operation kind")
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "scalar range evidence is derived from exact operation identity and selected target"
+    )]
+    fn publication_rejects_equal_width_signed_layout_substitution() {
+        let mut program = scalar_program();
+        let c_size = program
+            .target_description()
+            .c_abi()
+            .expect("the host scalar fixture has C ABI facts")
+            .size();
+        let ssize = program
+            .target_description()
+            .posix_abi()
+            .expect("the host scalar fixture has POSIX ABI facts")
+            .ssize();
+        assert_eq!(c_size.bit_width(), ssize.bit_width());
+        assert_eq!(c_size.signedness(), IntegerSignedness::Unsigned);
+        assert_eq!(ssize.signedness(), IntegerSignedness::Signed);
+
+        let index = operation_index(
+            &program,
+            GenericLIRScalarBoundaryOperation::CSizeFromLaceInt,
+        );
+        let range = program.compiler_operation_declarations[index]
+            .scalar_range
+            .as_mut()
+            .expect("C.size retains range evidence");
+        let GenericLIRScalarIntegerDomain::Target { layout, .. } = &mut range.destination else {
+            unreachable!("C.size has a target-owned destination")
+        };
+        *layout = ssize;
+
+        program.assert_structural_invariants();
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a scalar boundary parameter has the exact logical source-domain type"
+    )]
+    fn publication_rejects_a_same_width_foreign_endpoint_identity() {
+        let mut program = scalar_program();
+        let ssize_index = operation_index(
+            &program,
+            GenericLIRScalarBoundaryOperation::POSIXLaceIntFromSSize,
+        );
+        let ssize_type = program.compiler_operation_declarations[ssize_index].parameters[0].type_;
+        let c_size_index = operation_index(
+            &program,
+            GenericLIRScalarBoundaryOperation::CLaceIntFromCSize,
+        );
+        program.compiler_operation_declarations[c_size_index].parameters[0].type_ = ssize_type;
+
+        program.assert_structural_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "the Result Success argument is the scalar destination-domain type")]
+    fn publication_rejects_an_outcome_application_for_another_boundary() {
+        let mut program = scalar_program();
+        let c_int_index =
+            operation_index(&program, GenericLIRScalarBoundaryOperation::CIntFromLaceInt);
+        let c_int_result = program.compiler_operation_declarations[c_int_index].result_type;
+        let byte_index = operation_index(
+            &program,
+            GenericLIRScalarBoundaryOperation::CoreByteFromInt32,
+        );
+        program.compiler_operation_declarations[byte_index].result_type = c_int_result;
+
+        program.assert_structural_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "below-minimum evidence names the exact authenticated case")]
+    fn publication_rejects_swapped_scalar_error_case_meanings() {
+        let mut program = scalar_program();
+        let index = operation_index(
+            &program,
+            GenericLIRScalarBoundaryOperation::CoreByteFromInt32,
+        );
+        let evidence = program.compiler_operation_declarations[index]
+            .scalar_outcome
+            .as_mut()
+            .expect("Core.byte retains exact error-case evidence");
+        std::mem::swap(
+            &mut evidence.below_minimum_case,
+            &mut evidence.above_maximum_case,
+        );
+
+        program.assert_structural_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "scalar Success evidence names the exact authenticated case")]
+    fn publication_rejects_swapped_scalar_result_case_meanings() {
+        let mut program = scalar_program();
+        let index = operation_index(
+            &program,
+            GenericLIRScalarBoundaryOperation::CoreByteFromInt32,
+        );
+        let evidence = program.compiler_operation_declarations[index]
+            .scalar_outcome
+            .as_mut()
+            .expect("Core.byte retains exact result-case evidence");
+        std::mem::swap(&mut evidence.success_case, &mut evidence.failure_case);
+
+        program.assert_structural_invariants();
     }
 }
 

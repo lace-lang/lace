@@ -15,9 +15,10 @@ use crate::{
     CanonicalSpecializationEnvironmentKind, CanonicalSpecializationTermID,
     CanonicalSpecializationTermKind, CanonicalSpecializationValue,
     CanonicalSpecializationWitnessID, GenericLIRBindingName, GenericLIRDeclarationID,
-    GenericLIRFunctionID, GenericLIRGenericID, GenericLIRProgram, MonomorphizationPlan,
-    PlannedArrayBoundsEvidence, PlannedCallable, PlannedExternalCallable, PlannedIncomingOperand,
-    PlannedTerminatorClosure,
+    GenericLIRFunctionID, GenericLIRGenericID, GenericLIRProgram,
+    GenericLIRScalarBoundaryOutcomeEvidence, GenericLIRScalarBoundaryRangeEvidence,
+    MonomorphizationPlan, PlannedArrayBoundsEvidence, PlannedCallable, PlannedExternalCallable,
+    PlannedIncomingOperand, PlannedTerminatorClosure,
 };
 
 /// Renders a stable, human-readable view of one specialization plan.
@@ -107,13 +108,13 @@ pub fn dump_monomorphization_plan(
                     )
                     .expect("writing to a string cannot fail");
                 }
-                PlannedCallable::ForeignFunction(_) | PlannedCallable::TargetOperation(_) => {
+                PlannedCallable::ForeignFunction(_) | PlannedCallable::CompilerOperation(_) => {
                     let external = match call.target() {
                         PlannedCallable::ForeignFunction(id) => {
                             PlannedExternalCallable::ForeignFunction(id)
                         }
-                        PlannedCallable::TargetOperation(id) => {
-                            PlannedExternalCallable::TargetOperation(id)
+                        PlannedCallable::CompilerOperation(id) => {
+                            PlannedExternalCallable::CompilerOperation(id)
                         }
                         PlannedCallable::Function(_) | PlannedCallable::KernelIntrinsic(_) => {
                             unreachable!("this arm handles only external planned callables")
@@ -276,14 +277,20 @@ fn format_external_callable(
                 contract.contract().symbol(),
             )
         }
-        PlannedExternalCallable::TargetOperation(id) => {
-            let operation = plan
-                .target_operation(id)
-                .expect("a rendered target-operation identity belongs to the specialization plan");
+        PlannedExternalCallable::CompilerOperation(id) => {
+            let operation = plan.compiler_operation(id).expect(
+                "a rendered compiler-operation identity belongs to the specialization plan",
+            );
             let source = program
-                .target_operation_declaration(operation.source())
-                .expect("a planned target operation belongs to the source program");
-            format!("target#{} {}", id.index(), source.kind().qualified_name())
+                .compiler_operation_declaration(operation.source())
+                .expect("a planned compiler operation belongs to the source program");
+            let scalar_evidence =
+                format_scalar_evidence(source.scalar_range(), source.scalar_outcome());
+            format!(
+                "compiler_operation#{} {}{scalar_evidence}",
+                id.index(),
+                source.kind().qualified_name(),
+            )
         }
     }
 }
@@ -574,11 +581,11 @@ pub(crate) fn format_witness(
                         foreign.linkage().symbol(),
                     )
                 }
-                CanonicalRequirementImplementationReference::TargetOperation(operation) => {
-                    let operation = program
-                        .target_operation_declaration(operation)
-                        .expect("a closed target-operation witness belongs to its source program");
-                    format!("target {}", operation.kind().qualified_name())
+                CanonicalRequirementImplementationReference::CompilerOperation(operation) => {
+                    let operation = program.compiler_operation_declaration(operation).expect(
+                        "a closed compiler-operation witness belongs to its source program",
+                    );
+                    format!("compiler operation {}", operation.kind().qualified_name())
                 }
                 CanonicalRequirementImplementationReference::KernelIntrinsic(intrinsic) => {
                     format!("kernel::{}", intrinsic.stable_code())
@@ -591,6 +598,39 @@ pub(crate) fn format_witness(
     format!(
         "{protocol_name}<{proposition_arguments}> via {implementation_name}{implementation_environment} {{{requirements}}}"
     )
+}
+
+/// Keeps scalar proof evidence observable before type-specialized materialization.
+fn format_scalar_evidence(
+    range: Option<GenericLIRScalarBoundaryRangeEvidence>,
+    outcome: Option<GenericLIRScalarBoundaryOutcomeEvidence>,
+) -> String {
+    match (range, outcome) {
+        (None, None) => String::new(),
+        (Some(range), None) => format!(
+            " [range: {:?} -> {:?}, outcome: total]",
+            range.source(),
+            range.destination(),
+        ),
+        (Some(range), Some(outcome)) => format!(
+            " [range: {:?} -> {:?}, outcome: checked(Result enum<{}> \
+             Success case<{}>.payload<{}> Failure case<{}>.payload<{}>; \
+             IntegerConversionError enum<{}> BelowMinimum case<{}> AboveMaximum case<{}>)]",
+            range.source(),
+            range.destination(),
+            outcome.result_enum().index(),
+            outcome.success_case().ordinal(),
+            outcome.success_payload().ordinal(),
+            outcome.failure_case().ordinal(),
+            outcome.failure_payload().ordinal(),
+            outcome.integer_conversion_error_enum().index(),
+            outcome.below_minimum_case().ordinal(),
+            outcome.above_maximum_case().ordinal(),
+        ),
+        (None, Some(_)) => {
+            unreachable!("checked scalar outcome evidence always accompanies range evidence")
+        }
+    }
 }
 
 fn function_name(program: &GenericLIRProgram, id: GenericLIRFunctionID) -> &str {

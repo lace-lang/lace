@@ -32,16 +32,19 @@ fn draft_external_ids_resolve_only_in_their_own_owner_and_slot() {
     with_draft(DIRECT_SOURCE, |first| {
         with_draft(DIRECT_SOURCE, |second| {
             let foreign = first.foreign_functions[0].id;
-            let operation = first.target_operations[0].id;
+            let operation = first.compiler_operations[0].id;
             assert!(first.foreign_function(foreign).is_some());
-            assert!(first.target_operation(operation).is_some());
+            assert!(first.compiler_operation(operation).is_some());
             assert!(second.foreign_function(foreign).is_none());
-            assert!(second.target_operation(operation).is_none());
+            assert!(second.compiler_operation(operation).is_none());
             assert!(first
                 .foreign_function(TypeSpecializedForeignFunctionID::new(first.id, usize::MAX,))
                 .is_none());
             assert!(first
-                .target_operation(TypeSpecializedTargetOperationID::new(first.id, usize::MAX,))
+                .compiler_operation(TypeSpecializedCompilerOperationID::new(
+                    first.id,
+                    usize::MAX,
+                ))
                 .is_none());
         });
     });
@@ -63,8 +66,9 @@ fn draft_calls_reject_a_different_same_kind_declaration() {
 #[should_panic(expected = "a type-specialized external call retains its generic-LIR callable kind")]
 fn draft_calls_reject_an_external_callable_of_the_wrong_kind() {
     with_draft(DIRECT_SOURCE, |draft| {
-        let replacement = draft.target_operations[0].id;
-        *first_external_callable_mut(draft) = TypeSpecializedCallable::TargetOperation(replacement);
+        let replacement = draft.compiler_operations[0].id;
+        *first_external_callable_mut(draft) =
+            TypeSpecializedCallable::CompilerOperation(replacement);
         draft.assert_external_call_contracts();
     });
 }

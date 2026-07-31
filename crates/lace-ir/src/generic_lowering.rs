@@ -70,18 +70,18 @@ use std::collections::{HashMap, HashSet};
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_sema::{
     BuiltinType, CallableEffects, CheckedModuleProvenance, CheckedProgram, CheckedTypeTerm,
-    CompileTimeIntrinsic, CompileTimeNormalForm, ConcreteValue, ConformanceEvidence,
-    ConformanceWitnessID, DeclBindingID, DeclContentID, DeclContentKind, DeclName, DeclOrigin,
-    DeclRef, EnumCaseID, EnumCasePayloadSlotID, EnumDefinition, EnumID, EnvironmentModuleRole,
-    FieldID, ForeignABIResult, ForeignABIValueType, ForeignFunctionID,
-    GenericConformanceRequirement, GenericParameterSignature, HIRArrayCountBase, HIRBlock,
-    HIRCallArgument, HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace,
-    HIRPlaceProjection, HIRStatement, ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm,
-    NormalizationEnvironment, ParameterPassingMode, ProtocolConstructorID, ProtocolPropositionID,
-    ProtocolSignature, SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition,
-    StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
-    SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier, TargetOperation,
-    TargetOperationID, TargetPointerConstructorID, TypeConvertibilityWitness, TypeData, TypeID,
+    CompileTimeIntrinsic, CompileTimeNormalForm, CompilerOperation, CompilerOperationID,
+    ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID, DeclContentID,
+    DeclContentKind, DeclName, DeclOrigin, DeclRef, EnumCaseID, EnumCasePayloadSlotID,
+    EnumDefinition, EnumID, EnvironmentModuleRole, FieldID, ForeignABIResult, ForeignABIValueType,
+    ForeignFunctionID, GenericConformanceRequirement, GenericParameterSignature, HIRArrayCountBase,
+    HIRBlock, HIRCallArgument, HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion,
+    HIRPlace, HIRPlaceProjection, HIRStatement, ImplementationKind, KernelIntrinsic,
+    NeutralCompileTimeTerm, NormalizationEnvironment, ParameterPassingMode, ProtocolConstructorID,
+    ProtocolPropositionID, ProtocolSignature, ScalarBoundaryOperation, SemanticFact, SemanticQuery,
+    StoredFieldMutability, StructDefinition, StructID, StructRuntimeReadiness, StructSignature,
+    SubstitutionEnvironment, SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier,
+    TargetPointerConstructorID, TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -271,7 +271,7 @@ struct Lowerer<'program> {
     target_carrier_declarations: Vec<Option<GenericLIRTargetCarrierDeclaration>>,
     target_pointer_constructor_declarations:
         Vec<Option<GenericLIRTargetPointerConstructorDeclaration>>,
-    target_operation_declarations: Vec<Option<GenericLIRTargetOperationDeclaration>>,
+    compiler_operation_declarations: Vec<Option<GenericLIRCompilerOperationDeclaration>>,
     foreign_function_declarations: Vec<Option<GenericLIRForeignFunctionDeclaration>>,
     modules: Vec<GenericLIRModule>,
     bindings: Vec<Option<GenericLIRBinding>>,
@@ -331,12 +331,12 @@ struct Lowerer<'program> {
         TargetPointerConstructorID,
         GenericLIRTargetPointerConstructorDeclarationID,
     )>,
-    target_operation_declaration_ids:
-        HashMap<TargetOperationID, GenericLIRTargetOperationDeclarationID>,
-    target_operation_declaration_keys: Vec<(
+    compiler_operation_declaration_ids:
+        HashMap<CompilerOperationID, GenericLIRCompilerOperationDeclarationID>,
+    compiler_operation_declaration_keys: Vec<(
         EnvironmentModuleRole,
-        TargetOperationID,
-        GenericLIRTargetOperationDeclarationID,
+        CompilerOperationID,
+        GenericLIRCompilerOperationDeclarationID,
     )>,
     foreign_function_declaration_ids:
         HashMap<ForeignFunctionID, GenericLIRForeignFunctionDeclarationID>,
@@ -368,7 +368,7 @@ impl<'program> Lowerer<'program> {
             empty,
             target_carrier_declarations: Vec::new(),
             target_pointer_constructor_declarations: Vec::new(),
-            target_operation_declarations: Vec::new(),
+            compiler_operation_declarations: Vec::new(),
             foreign_function_declarations: Vec::new(),
             modules: Vec::new(),
             bindings: Vec::new(),
@@ -415,8 +415,8 @@ impl<'program> Lowerer<'program> {
             target_carrier_declaration_keys: Vec::new(),
             target_pointer_constructor_ids: HashMap::new(),
             target_pointer_constructor_declaration_keys: Vec::new(),
-            target_operation_declaration_ids: HashMap::new(),
-            target_operation_declaration_keys: Vec::new(),
+            compiler_operation_declaration_ids: HashMap::new(),
+            compiler_operation_declaration_keys: Vec::new(),
             foreign_function_declaration_ids: HashMap::new(),
             foreign_function_declaration_keys: Vec::new(),
             semantic_environments: HashMap::from([(semantic_empty, empty)]),
@@ -452,9 +452,9 @@ impl<'program> Lowerer<'program> {
                     self.target_pointer_constructor_declarations,
                     "target pointer constructor",
                 ),
-                target_operation_declarations: complete(
-                    self.target_operation_declarations,
-                    "target operation declaration",
+                compiler_operation_declarations: complete(
+                    self.compiler_operation_declarations,
+                    "compiler operation declaration",
                 ),
                 foreign_function_declarations: complete(
                     self.foreign_function_declarations,
@@ -480,7 +480,7 @@ impl<'program> Lowerer<'program> {
         )
     }
 
-    /// Reserves every target-metadata identity before lowering any metadata type.
+    /// Reserves every authenticated environment identity before lowering metadata types.
     ///
     /// Checked modules and each HIR kind already carry the only truthful order.
     /// Flattening that order independently for carriers, pointer constructors,
@@ -488,7 +488,7 @@ impl<'program> Lowerer<'program> {
     /// Reserving all pointer and operation slots up front also lets a recursive
     /// structural type refer to authenticated metadata that has not yet been
     /// populated, just as nominal declarations are reserved before fields.
-    fn reserve_target_metadata(&mut self) {
+    fn reserve_environment_metadata(&mut self) {
         let modules = self
             .program
             .module_inventory()
@@ -504,7 +504,7 @@ impl<'program> Lowerer<'program> {
                     role,
                     hir.target_carriers().to_vec(),
                     hir.target_pointer_constructors().to_vec(),
-                    hir.target_operations()
+                    hir.compiler_operations()
                         .iter()
                         .map(|operation| operation.operation())
                         .collect::<Vec<_>>(),
@@ -542,25 +542,25 @@ impl<'program> Lowerer<'program> {
         }
         for (role, _, _, operations) in modules {
             for operation in operations {
-                let id = GenericLIRTargetOperationDeclarationID::new(
+                let id = GenericLIRCompilerOperationDeclarationID::new(
                     self.owner,
-                    self.target_operation_declarations.len(),
+                    self.compiler_operation_declarations.len(),
                 );
                 assert!(
-                    self.target_operation_declaration_ids
+                    self.compiler_operation_declaration_ids
                         .insert(operation, id)
                         .is_none(),
-                    "checked HIR presents each target operation exactly once",
+                    "checked HIR presents each compiler operation exactly once",
                 );
-                self.target_operation_declaration_keys
+                self.compiler_operation_declaration_keys
                     .push((role, operation, id));
-                self.target_operation_declarations.push(None);
+                self.compiler_operation_declarations.push(None);
             }
         }
     }
 
-    /// Copies checked target declarations into phase-owned, non-executable records.
-    fn populate_target_metadata(&mut self) {
+    /// Copies checked environment declarations into phase-owned, non-executable records.
+    fn populate_environment_metadata(&mut self) {
         for (index, (role, declaration, id)) in self
             .target_carrier_declaration_keys
             .clone()
@@ -632,39 +632,81 @@ impl<'program> Lowerer<'program> {
         }
 
         for (index, (role, operation_id, id)) in self
-            .target_operation_declaration_keys
+            .compiler_operation_declaration_keys
             .clone()
             .into_iter()
             .enumerate()
         {
-            let operation = self
-                .program
-                .target_facilities()
-                .operation(operation_id.operation())
-                .filter(|operation| operation.id() == operation_id)
-                .expect("target-operation HIR membership resolves authenticated evidence")
-                .clone();
-            let parameters = operation
-                .signature()
+            let (signature, declaration_span, name_span, signature_span) = match operation_id
+                .operation()
+            {
+                CompilerOperation::Target(target) => {
+                    let operation = self
+                        .program
+                        .target_facilities()
+                        .operation(target)
+                        .filter(|operation| operation.id() == operation_id)
+                        .expect("target compiler-operation HIR resolves authenticated evidence");
+                    (
+                        operation.signature().clone(),
+                        operation.declaration_span(),
+                        operation.name_span(),
+                        operation.signature_span(),
+                    )
+                }
+                CompilerOperation::ScalarBoundary(scalar) => {
+                    let operation = self
+                        .program
+                        .scalar_boundary_operations()
+                        .operation(scalar)
+                        .filter(|operation| operation.id().compiler_operation() == operation_id)
+                        .expect("scalar compiler-operation HIR resolves exact evidence");
+                    (
+                        operation.signature().clone(),
+                        operation.declaration_span(),
+                        operation.name_span(),
+                        operation.signature_span(),
+                    )
+                }
+            };
+            let parameters = signature
                 .parameters()
                 .iter()
-                .map(|parameter| GenericLIRTargetOperationParameter {
+                .map(|parameter| GenericLIRCompilerOperationParameter {
                     external_label: parameter.external_label().map(str::to_owned),
                     type_: self.lower_closed_checked_type(parameter.checked_type()),
                 })
                 .collect();
-            let result_type = self.lower_closed_checked_type(operation.signature().return_type());
-            self.target_operation_declarations[index] =
-                Some(GenericLIRTargetOperationDeclaration {
+            let result_type = self.lower_closed_checked_type(signature.return_type());
+            let scalar_outcome = match operation_id.operation() {
+                CompilerOperation::Target(_) => None,
+                CompilerOperation::ScalarBoundary(scalar) => self
+                    .program
+                    .scalar_boundary_operations()
+                    .operation(scalar)
+                    .and_then(|operation| operation.outcome())
+                    .map(|evidence| self.lower_scalar_outcome_evidence(evidence)),
+            };
+            let kind = lower_compiler_operation(operation_id.operation());
+            let scalar_range = match kind {
+                GenericLIRCompilerOperationKind::Target(_) => None,
+                GenericLIRCompilerOperationKind::ScalarBoundary(operation) => {
+                    Some(operation.expected_range(self.program.target_description()))
+                }
+            };
+            self.compiler_operation_declarations[index] =
+                Some(GenericLIRCompilerOperationDeclaration {
                     id,
                     environment_module_role: role,
-                    kind: lower_target_operation(operation_id.operation()),
-                    declaration_span: operation.declaration_span(),
-                    name_span: operation.name_span(),
-                    signature_span: operation.signature_span(),
+                    kind,
+                    declaration_span,
+                    name_span,
+                    signature_span,
                     parameters,
-                    effects: lower_callable_effects(operation.signature().effects()),
+                    effects: lower_callable_effects(signature.effects()),
                     result_type,
+                    scalar_outcome,
+                    scalar_range,
                 });
         }
     }
@@ -836,9 +878,9 @@ impl<'program> Lowerer<'program> {
     /// blocks cannot steal ownership from their referencing module.
     ///
     fn preindex(&mut self) {
-        self.reserve_target_metadata();
+        self.reserve_environment_metadata();
         self.reserve_foreign_function_declarations();
-        self.populate_target_metadata();
+        self.populate_environment_metadata();
 
         // Enum and struct identities precede every declaration and type
         // traversal. Forward nominal references and field containment then
@@ -967,12 +1009,12 @@ impl<'program> Lowerer<'program> {
     /// Recognizes checked declarations whose meaning enters LIR without a body.
     ///
     /// Semantic lookup gives Core scalars, core and kernel structural families,
-    /// target carriers, target pointer constructors, and target operations
+    /// target carriers, target pointer constructors, and compiler operations
     /// ordinary HIR declaration wrappers. None is an executable Lace
     /// declaration that should become a generic template. Core scalars and
     /// structural applications instead lower to compact compile-time terms;
     /// target carriers and pointer applications enter the authenticated
-    /// target-type inventory; and target operations enter the inert
+    /// target-type inventory; and compiler operations enter the inert
     /// external-callable inventory when reachable. Skipping their HIR wrappers
     /// prevents those representations from also acquiring unusable generic
     /// declarations with bodies that cannot cross this boundary.
@@ -988,7 +1030,7 @@ impl<'program> Lowerer<'program> {
                     | DeclContentKind::KernelStructuralType(_)
                     | DeclContentKind::TargetCarrier(_)
                     | DeclContentKind::TargetPointerConstructor(_)
-                    | DeclContentKind::TargetOperation(_)
+                    | DeclContentKind::CompilerOperation(_)
             ),
         }
     }
@@ -1056,8 +1098,8 @@ impl<'program> Lowerer<'program> {
                 "target pointer constructor {} entered executable generic-LIR reachability",
                 constructor.constructor().qualified_name(),
             ),
-            DeclContentKind::TargetOperation(operation) => panic!(
-                "target operation {} entered executable generic-LIR reachability",
+            DeclContentKind::CompilerOperation(operation) => panic!(
+                "compiler operation {} entered executable generic-LIR reachability",
                 operation.operation().qualified_name(),
             ),
             DeclContentKind::Struct(structure) => {
@@ -1176,6 +1218,24 @@ impl<'program> Lowerer<'program> {
             "semantic payload-slot lookup preserves exact owner-qualified identity",
         );
         GenericLIREnumPayloadSlotID::new(self.lower_enum_case(slot.case()), slot.ordinal())
+    }
+
+    /// Rehomes already-authenticated scalar outcome constructors without name lookup.
+    fn lower_scalar_outcome_evidence(
+        &mut self,
+        evidence: lace_sema::ScalarBoundaryOutcomeEvidence,
+    ) -> GenericLIRScalarBoundaryOutcomeEvidence {
+        GenericLIRScalarBoundaryOutcomeEvidence {
+            result_enum: self.ensure_enum(evidence.result_enum()),
+            success_case: self.lower_enum_case(evidence.success_case()),
+            success_payload: self.lower_enum_payload_slot(evidence.success_payload()),
+            failure_case: self.lower_enum_case(evidence.failure_case()),
+            failure_payload: self.lower_enum_payload_slot(evidence.failure_payload()),
+            integer_conversion_error_enum: self
+                .ensure_enum(evidence.integer_conversion_error_enum()),
+            below_minimum_case: self.lower_enum_case(evidence.below_minimum_case()),
+            above_maximum_case: self.lower_enum_case(evidence.above_maximum_case()),
+        }
     }
 
     /// Translates one semantic aggregate field after proving its exact owner.
@@ -1567,8 +1627,8 @@ impl<'program> Lowerer<'program> {
                 DeclContentKind::TargetPointerConstructor(_) => unreachable!(
                     "target-pointer constructor declarations are checked-HIR metadata only"
                 ),
-                DeclContentKind::TargetOperation(_) => {
-                    unreachable!("target-operation declarations are checked-HIR metadata only")
+                DeclContentKind::CompilerOperation(_) => {
+                    unreachable!("compiler-operation declarations are checked-HIR metadata only")
                 }
             };
             self.declarations[index] = Some(GenericLIRDeclaration {
@@ -2772,7 +2832,7 @@ impl<'program> Lowerer<'program> {
     /// Rehomes one already-selected direct callable without conflating providers.
     ///
     /// Ordinary functions retain a substitution-bearing template reference.
-    /// Foreign functions and target operations instead resolve the dedicated
+    /// Foreign functions and compiler operations instead resolve the dedicated
     /// metadata identities reserved from their complete checked inventories;
     /// neither is forced through ordinary executable-declaration reachability.
     /// Kernel intrinsics keep their closed compiler identity.
@@ -2791,9 +2851,9 @@ impl<'program> Lowerer<'program> {
                     self.lower_foreign_function_identity(reference, foreign.foreign_function()),
                 )
             }
-            DeclContentKind::TargetOperation(operation) => {
-                GenericLIRCallableReference::TargetOperation(
-                    self.lower_target_operation_identity(reference, operation.operation()),
+            DeclContentKind::CompilerOperation(operation) => {
+                GenericLIRCallableReference::CompilerOperation(
+                    self.lower_compiler_operation_identity(reference, operation.operation()),
                 )
             }
             DeclContentKind::KernelIntrinsic(intrinsic) => {
@@ -2830,32 +2890,32 @@ impl<'program> Lowerer<'program> {
             .expect("every checked foreign callable has a reserved generic-LIR identity")
     }
 
-    /// Resolves one selected target operation to its authenticated inventory ID.
+    /// Resolves one selected compiler operation to its authenticated inventory ID.
     ///
-    /// Target operations have closed logical signatures and no caller-owned
+    /// Compiler operations have closed logical signatures and no caller-owned
     /// substitutions. The semantic declaration equality check prevents a
     /// selected occurrence from being paired with unrelated target metadata.
-    fn lower_target_operation_identity(
+    fn lower_compiler_operation_identity(
         &self,
         reference: DeclRef,
-        operation: TargetOperationID,
-    ) -> GenericLIRTargetOperationDeclarationID {
+        operation: CompilerOperationID,
+    ) -> GenericLIRCompilerOperationDeclarationID {
         assert_eq!(
             operation.declaration().content(),
             reference.content(),
-            "a selected target operation retains its authenticated declaration",
+            "a selected compiler operation retains its authenticated declaration",
         );
         *self
-            .target_operation_declaration_ids
+            .compiler_operation_declaration_ids
             .get(&operation)
-            .expect("every authenticated target callable has a reserved generic-LIR identity")
+            .expect("every authenticated compiler callable has a reserved generic-LIR identity")
     }
 
     /// Preserves a selected witness-table entry at its declaration boundary.
     ///
     /// Generic protocol requirements are satisfied by generic declaration
     /// wrappers, not by functions that can already be invoked. Foreign and
-    /// target providers instead retain the same closed inventory identities as
+    /// compiler-provided callables instead retain the same closed inventory identities as
     /// direct calls. Runtime calls never take this path: their semantic callee
     /// is already the executable inner declaration selected under a complete
     /// substitution environment.
@@ -2887,9 +2947,9 @@ impl<'program> Lowerer<'program> {
                     self.lower_foreign_function_identity(reference, foreign.foreign_function()),
                 )
             }
-            DeclContentKind::TargetOperation(operation) => {
-                GenericLIRRequirementImplementationReference::TargetOperation(
-                    self.lower_target_operation_identity(reference, operation.operation()),
+            DeclContentKind::CompilerOperation(operation) => {
+                GenericLIRRequirementImplementationReference::CompilerOperation(
+                    self.lower_compiler_operation_identity(reference, operation.operation()),
                 )
             }
             DeclContentKind::KernelIntrinsic(intrinsic) => {
@@ -3261,10 +3321,46 @@ fn lower_target_carrier(carrier: TargetCarrier) -> GenericLIRTargetCarrier {
     }
 }
 
-/// Rehomes target-operation identity without retaining semantic declaration IDs.
-fn lower_target_operation(operation: TargetOperation) -> GenericLIRTargetOperationKind {
+/// Rehomes compiler-operation identity without retaining semantic declaration IDs.
+fn lower_compiler_operation(operation: CompilerOperation) -> GenericLIRCompilerOperationKind {
     match operation {
-        TargetOperation::CEqual => GenericLIRTargetOperationKind::CEqual,
+        CompilerOperation::Target(target) => {
+            GenericLIRCompilerOperationKind::Target(match target {
+                lace_sema::TargetOperation::CEqual => GenericLIRTargetOperationKind::CEqual,
+            })
+        }
+        CompilerOperation::ScalarBoundary(operation) => {
+            GenericLIRCompilerOperationKind::ScalarBoundary(lower_scalar_boundary(operation))
+        }
+    }
+}
+
+fn lower_scalar_boundary(operation: ScalarBoundaryOperation) -> GenericLIRScalarBoundaryOperation {
+    match operation {
+        ScalarBoundaryOperation::CoreInt32FromByte => {
+            GenericLIRScalarBoundaryOperation::CoreInt32FromByte
+        }
+        ScalarBoundaryOperation::CoreByteFromInt32 => {
+            GenericLIRScalarBoundaryOperation::CoreByteFromInt32
+        }
+        ScalarBoundaryOperation::CIntFromLaceInt => {
+            GenericLIRScalarBoundaryOperation::CIntFromLaceInt
+        }
+        ScalarBoundaryOperation::CLaceIntFromCInt => {
+            GenericLIRScalarBoundaryOperation::CLaceIntFromCInt
+        }
+        ScalarBoundaryOperation::CSizeFromLaceInt => {
+            GenericLIRScalarBoundaryOperation::CSizeFromLaceInt
+        }
+        ScalarBoundaryOperation::CLaceIntFromCSize => {
+            GenericLIRScalarBoundaryOperation::CLaceIntFromCSize
+        }
+        ScalarBoundaryOperation::POSIXSSizeFromLaceInt => {
+            GenericLIRScalarBoundaryOperation::POSIXSSizeFromLaceInt
+        }
+        ScalarBoundaryOperation::POSIXLaceIntFromSSize => {
+            GenericLIRScalarBoundaryOperation::POSIXLaceIntFromSSize
+        }
     }
 }
 

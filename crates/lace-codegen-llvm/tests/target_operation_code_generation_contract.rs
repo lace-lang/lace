@@ -12,8 +12,8 @@ mod kernel_environment;
 use lace_codegen_llvm::{generate_target_artifact_with_llvm, TargetArtifact, TargetArtifactFormat};
 use lace_frontend_test_support::parse_plain_module;
 use lace_ir::{
-    lower_checked_program, monomorphize_lir, MonomorphicLIRFunction, MonomorphicLIRProgram,
-    MonomorphicLIRTargetOperationKind,
+    lower_checked_program, monomorphize_lir, MonomorphicLIRCompilerOperationKind,
+    MonomorphicLIRFunction, MonomorphicLIRProgram,
 };
 use lace_sema::{
     check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput, KernelSyntaxInput,
@@ -34,11 +34,23 @@ fn c_equal_lowers_inline_by_authenticated_identity() {
     if resolve_target(Target::Host).c_abi().is_none() {
         return;
     }
-    let program = target_operation_program();
-    let [operation] = program.target_operations() else {
-        panic!("the source should reach exactly one authenticated target operation")
-    };
-    assert_eq!(operation.kind(), MonomorphicLIRTargetOperationKind::CEqual);
+    let program = compiler_operation_program();
+    let operation = program
+        .compiler_operations()
+        .iter()
+        .find(|operation| {
+            operation.kind()
+                == MonomorphicLIRCompilerOperationKind::Target(
+                    lace_ir::MonomorphicLIRTargetOperationKind::CEqual,
+                )
+        })
+        .expect("the source should reach authenticated C.equal");
+    assert_eq!(
+        operation.kind(),
+        MonomorphicLIRCompilerOperationKind::Target(
+            lace_ir::MonomorphicLIRTargetOperationKind::CEqual,
+        ),
+    );
     assert!(program.foreign_functions().is_empty());
     assert!(program.reachable_foreign_symbol_contracts().is_empty());
 
@@ -65,7 +77,7 @@ fn c_equal_lowers_inline_by_authenticated_identity() {
     assert!(!object.is_empty());
 }
 
-fn target_operation_program() -> MonomorphicLIRProgram {
+fn compiler_operation_program() -> MonomorphicLIRProgram {
     let mut sources = SourceManager::new();
     let kernel = kernel_environment::parse_standard_kernel(&mut sources);
     let c = parse_plain_module(&mut sources, "llvm-target-operation-c.lace", C_SOURCE)
