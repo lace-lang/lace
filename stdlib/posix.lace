@@ -1,9 +1,10 @@
-// Compiler-owned declarations for the explicit-import POSIX platform module.
+// Public declarations for the explicit-import POSIX platform module.
 //
-// The carrier and conversion identities are authenticated here, while integer
-// widths, alignments, and signedness remain facts of the resolved target
-// description. Importing POSIX executes no operation and adds no native
-// dependency.
+// Authenticated target declarations own the SSize carrier and conversions,
+// while ordinary Lace owns explicitly unsafe bounded byte-I/O policy over the
+// private repository provider. Importing POSIX executes no operation and adds
+// no native dependency; only reachability of a wrapper body can reach its
+// provider symbols.
 import C
 import Core
 
@@ -34,6 +35,32 @@ enum RawWriteOutcome
     case ZeroProgress
     case Interrupted
     case Error(C.Int)
+}
+
+// A strong read reports either the first confirmed positive transfer or true
+// end-of-input. An explicitly empty selection is a successful zero-byte read,
+// distinct from a provider-observed end-of-input result.
+enum ReadOutcome
+{
+    case Read(Int)
+    case EndOfInput
+}
+
+// Ordinary system failures preserve the exact C errno value captured by the
+// provider. Malformed encodings and impossible progress are precondition
+// violations and trap before they can inhabit this recoverable error type.
+enum ReadFailure
+{
+    case System(C.Int)
+}
+
+// A write failure records the exact prefix completed before forward progress
+// stopped. Zero progress is explicit rather than retried forever; system
+// failure additionally preserves the provider's exact C errno value.
+enum WriteFailure
+{
+    case ZeroProgress(after: Int)
+    case System(after: Int, code: C.Int)
 }
 
 // One-shot writes borrow no caller storage at the language level: the
@@ -123,4 +150,143 @@ unsafe func write_once<N: Int>(
     if value < 0 { return RawWriteOutcome.Interrupted() }
     if value < 1 { return RawWriteOutcome.ZeroProgress() }
     return RawWriteOutcome.Progress(value)
+}
+
+// Retry interruption without exposing scratch publication from an interrupted
+// attempt, then stop after the first terminal one-shot result. Extent checking
+// precedes the empty fast path, so an empty request is call-free but not exempt
+// from the same Array bounds contract as a non-empty request.
+unsafe func read_into<N: Int>(
+    from descriptor: C.Int,
+    into buffer: inout Core.Array<N, Core.Byte>,
+    starting_at start: Int,
+    count selected_count: Int
+) -> Core.Result<ReadOutcome, ReadFailure>
+{
+    let (selected_start, validated_count) =
+        validated_selected_byte_bounds(
+            starting_at: start,
+            count: selected_count,
+            available: N)
+    if validated_count < 1
+    {
+        return Core.Result<ReadOutcome, ReadFailure>.Success(
+            ReadOutcome.Read(0))
+    }
+
+    while true
+    {
+        let outcome = unsafe read_once<N>(
+            from: descriptor,
+            into: inout buffer,
+            starting_at: selected_start,
+            count: validated_count)
+        match outcome
+        {
+        case .Progress(let count):
+            return Core.Result<ReadOutcome, ReadFailure>.Success(
+                ReadOutcome.Read(count))
+        case .EndOfInput:
+            return Core.Result<ReadOutcome, ReadFailure>.Success(
+                ReadOutcome.EndOfInput())
+        case .Interrupted: ()
+        case .Error(let code):
+            return Core.Result<ReadOutcome, ReadFailure>.Failure(
+                ReadFailure.System(code))
+        }
+    }
+
+    // The source control-flow model conservatively permits a `while` statement
+    // to finish. This path is semantically unreachable because `true` cannot
+    // terminate the loop, but retaining a typed tail keeps the declaration
+    // total without weakening that model.
+    precondition(false)
+    return Core.Result<ReadOutcome, ReadFailure>.Success(ReadOutcome.Read(0))
+}
+
+// Complete one selected Array extent by rebuilding every one-shot capability
+// from the original source and the checked remaining bounds. Only confirmed
+// progress advances `completed_count`; interruption repeats the identical
+// suffix, and every terminal failure reports the exact completed prefix.
+unsafe func write_all<N: Int>(
+    to descriptor: C.Int,
+    from buffer: Core.Array<N, Core.Byte>,
+    starting_at start: Int,
+    count selected_count: Int
+) -> Core.Result<Unit, WriteFailure>
+{
+    let (selected_start, validated_count) = validated_selected_byte_bounds(
+        starting_at: start,
+        count: selected_count,
+        available: N)
+    var completed_count: Int = 0
+    while completed_count < validated_count
+    {
+        let (remaining_start, remaining_count) =
+            Core.remaining_byte_region_bounds(
+                starting_at: selected_start,
+                count: validated_count,
+                after: completed_count)
+        let outcome = unsafe write_once<N>(
+            to: descriptor,
+            from: buffer,
+            starting_at: remaining_start,
+            count: remaining_count)
+        match outcome
+        {
+        case .Progress(let count):
+            completed_count = completed_count + count
+        case .ZeroProgress:
+            return Core.Result<Unit, WriteFailure>.Failure(
+                WriteFailure.ZeroProgress(after: completed_count))
+        case .Interrupted: ()
+        case .Error(let code):
+            return Core.Result<Unit, WriteFailure>.Failure(
+                WriteFailure.System(after: completed_count, code: code))
+        }
+    }
+    return Core.Result<Unit, WriteFailure>.Success(())
+}
+
+// String completion has the same transition system as Array completion. The
+// sole source-specific fact is its UTF-8 code-unit extent, which is validated
+// before the empty fast path and before any C byte-region capability exists.
+unsafe func write_all(
+    to descriptor: C.Int,
+    from text: Core.String,
+    starting_at start: Int,
+    count selected_count: Int
+) -> Core.Result<Unit, WriteFailure>
+{
+    let (selected_start, validated_count) = validated_selected_byte_bounds(
+        starting_at: start,
+        count: selected_count,
+        available: Core.utf8_code_unit_count(of: text))
+    var completed_count: Int = 0
+    while completed_count < validated_count
+    {
+        let (remaining_start, remaining_count) =
+            Core.remaining_byte_region_bounds(
+                starting_at: selected_start,
+                count: validated_count,
+                after: completed_count)
+        let outcome = unsafe write_once(
+            to: descriptor,
+            from: text,
+            starting_at: remaining_start,
+            count: remaining_count)
+        match outcome
+        {
+        case .Progress(let count):
+            completed_count = completed_count + count
+        case .ZeroProgress:
+            return Core.Result<Unit, WriteFailure>.Failure(
+                WriteFailure.ZeroProgress(after: completed_count))
+        case .Interrupted: ()
+        case .Error(let code):
+            return Core.Result<Unit, WriteFailure>.Failure(
+                WriteFailure.System(after: completed_count, code: code))
+        }
+    }
+    return Core.Result<Unit, WriteFailure>.Success(())
 }

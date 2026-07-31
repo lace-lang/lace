@@ -525,6 +525,13 @@ end of input. Its successful outcome distinguishes `Read(Int)` from
 `EndOfInput`; its only typed error is `ReadFailure.System`. The `read_once`
 preservation and provider-precondition rules apply across every retry.
 
+Before taking that empty path, `read_into` validates the complete selected
+extent against the Array capacity. Thus `start == N, count == 0` is valid and
+call-free, while an empty selection beyond the endpoint still traps. The same
+preflight rule applies to both `write_all` overloads, using Array capacity or
+the String's UTF-8 code-unit count as appropriate. Empty completion bypasses
+the provider only after this validation succeeds.
+
 The stronger unsafe `write_all` operation also retries `Interrupted`, then
 uses checked remaining regions until all bytes have transferred. An empty
 request succeeds without a provider call. Zero progress on a nonempty request
@@ -533,7 +540,10 @@ both the completed prefix count and the exact `WriteFailure.ZeroProgress` or
 `WriteFailure.System` cause. A provider-precondition violation traps rather
 than becoming a typed failure. Repeated interruption may wait indefinitely, as
 is normal for a synchronous retrying API; callers that need interruption
-exposed use the one-shot operation.
+exposed use the one-shot operation. After every positive transfer, the next
+one-shot capability is reconstructed from the original source and the checked
+remaining `(start, count)` pair; no pointer value or unchecked offset is
+carried between calls.
 
 Unit And C `void`
 -----------------

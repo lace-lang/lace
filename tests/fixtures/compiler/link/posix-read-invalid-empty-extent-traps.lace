@@ -1,0 +1,24 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -c %{c-source} -o %{aux-object}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// RUN: trap -- %{artifact}
+
+// An empty read still validates its complete requested extent before taking the
+// no-provider-call path. The endpoint one past this Array's capacity must trap
+// instead of being mistaken for a successful zero-byte read.
+
+import POSIX
+
+func main() -> Int32
+{
+    var bytes: Array<4, Byte> = [1, 2, 3, 4]
+    let _ = unsafe POSIX.read_into<4>(
+        from: 401,
+        into: inout bytes,
+        starting_at: 5,
+        count: 0)
+    return 91
+}

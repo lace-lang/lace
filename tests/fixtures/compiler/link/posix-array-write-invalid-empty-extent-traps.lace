@@ -1,0 +1,24 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -c %{c-source} -o %{aux-object}
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// RUN: trap -- %{artifact}
+
+// Array write completion shares the read wrapper's preflight contract. An
+// empty selection that starts beyond the Array endpoint must trap before the
+// otherwise call-free completion path can report success.
+
+import POSIX
+
+func main() -> Int32
+{
+    let bytes: Array<4, Byte> = [1, 2, 3, 4]
+    let _ = unsafe POSIX.write_all<4>(
+        to: 403,
+        from: bytes,
+        starting_at: 5,
+        count: 0)
+    return 93
+}

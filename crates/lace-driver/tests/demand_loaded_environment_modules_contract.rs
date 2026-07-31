@@ -1,9 +1,10 @@
 //! Public driver contracts for demand-loaded C and POSIX target facilities.
 //!
 //! The physical modules declare authenticated carriers and operations. POSIX
-//! also publishes ordinary one-shot wrappers backed by private foreign
-//! declarations, but those declarations remain dormant until a wrapper call is
-//! reachable. These tests therefore concentrate on the environment boundary:
+//! also publishes ordinary one-shot and partial-transfer wrappers backed by
+//! private foreign declarations, but those declarations remain dormant until a
+//! wrapper call is reachable. These tests therefore concentrate on the
+//! environment boundary:
 //! catalog knowledge, profile availability, activation, source and semantic
 //! identity, checked import provenance, and the absence of runtime or native
 //! effects when the facilities remain unused.
@@ -178,7 +179,7 @@ fn hosted_activation_follows_only_explicit_first_demand() {
     );
     assert_eq!(
         components[3].public_interface_module().declarations().len(),
-        10,
+        16,
     );
 
     let program = &both.checked_programs()[0];

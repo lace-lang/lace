@@ -1,0 +1,247 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// The deterministic production-provider primitive scripts interruptions,
+// partial progress, zero progress, EOF, and system failures across repeated
+// strong-wrapper calls. The Lace observations check typed outcomes and read
+// publication; the C status checks every pointer/count suffix and exact call
+// count, including the requirement that valid empty selections make no call.
+
+import C
+import POSIX
+
+foreign("C", symbol: "lace_fixture_eio")
+unsafe func fixture_eio() -> C.Int;
+
+foreign("C", symbol: "lace_fixture_epipe")
+unsafe func fixture_epipe() -> C.Int;
+
+foreign("C", symbol: "lace_fixture_provider_status")
+unsafe func fixture_provider_status() -> C.Int;
+
+func ints_are_equal(left: Int, right: Int) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func bytes_are_equal(left: Byte, right: Int32) -> Bool
+{
+    let value = Core.int32(left)
+    if value < right { return false }
+    if right < value { return false }
+    return true
+}
+
+func is_read_count(
+    result: Core.Result<POSIX.ReadOutcome, POSIX.ReadFailure>,
+    count: Int
+) -> Bool
+{
+    return match result
+    {
+    case .Success(let outcome): match outcome
+        {
+        case .Read(let actual): ints_are_equal(actual, count)
+        case .EndOfInput: false
+        }
+    case .Failure(_): false
+    }
+}
+
+func is_read_end(
+    result: Core.Result<POSIX.ReadOutcome, POSIX.ReadFailure>
+) -> Bool
+{
+    return match result
+    {
+    case .Success(let outcome): match outcome
+        {
+        case .Read(_): false
+        case .EndOfInput: true
+        }
+    case .Failure(_): false
+    }
+}
+
+func is_read_eio(
+    result: Core.Result<POSIX.ReadOutcome, POSIX.ReadFailure>
+) -> Bool
+{
+    return match result
+    {
+    case .Success(_): false
+    case .Failure(let failure): match failure
+        {
+        case .System(let code):
+            C.equal(left: code, right: unsafe fixture_eio())
+        }
+    }
+}
+
+func write_succeeded(
+    result: Core.Result<Unit, POSIX.WriteFailure>
+) -> Bool
+{
+    return match result
+    {
+    case .Success(_): true
+    case .Failure(_): false
+    }
+}
+
+func is_zero_after(
+    result: Core.Result<Unit, POSIX.WriteFailure>,
+    completed: Int
+) -> Bool
+{
+    return match result
+    {
+    case .Success(_): false
+    case .Failure(let failure): match failure
+        {
+        case .ZeroProgress(let actual): ints_are_equal(actual, completed)
+        case .System(_, _): false
+        }
+    }
+}
+
+func is_epipe_after(
+    result: Core.Result<Unit, POSIX.WriteFailure>,
+    completed: Int
+) -> Bool
+{
+    return match result
+    {
+    case .Success(_): false
+    case .Failure(let failure): match failure
+        {
+        case .ZeroProgress(_): false
+        case .System(let actual, let code):
+            is_expected_epipe(actual, code, completed)
+        }
+    }
+}
+
+func is_expected_epipe(actual: Int, code: C.Int, expected: Int) -> Bool
+{
+    if ints_are_equal(actual, expected) {} else { return false }
+    return C.equal(left: code, right: unsafe fixture_epipe())
+}
+
+func four_bytes_are_unchanged(buffer: Array<4, Byte>) -> Bool
+{
+    if bytes_are_equal(buffer[0], 10) {} else { return false }
+    if bytes_are_equal(buffer[1], 20) {} else { return false }
+    if bytes_are_equal(buffer[2], 30) {} else { return false }
+    return bytes_are_equal(buffer[3], 40)
+}
+
+func main() -> Int32
+{
+    var empty_read_buffer: Array<4, Byte> = [10, 20, 30, 40]
+    let empty_read = unsafe POSIX.read_into<4>(
+        from: 100,
+        into: inout empty_read_buffer,
+        starting_at: 4,
+        count: 0)
+    if is_read_count(empty_read, 0) {} else { return 1 }
+    if four_bytes_are_unchanged(empty_read_buffer) {} else { return 2 }
+
+    var first: Array<4, Byte> = [10, 20, 30, 40]
+    let first_result = unsafe POSIX.read_into<4>(
+        from: 101,
+        into: inout first,
+        starting_at: 0,
+        count: 4)
+    if is_read_count(first_result, 1) {} else { return 3 }
+    if bytes_are_equal(first[0], 101) {} else { return 4 }
+    if bytes_are_equal(first[1], 20) {} else { return 5 }
+    if bytes_are_equal(first[2], 30) {} else { return 6 }
+    if bytes_are_equal(first[3], 40) {} else { return 7 }
+
+    var retried: Array<5, Byte> = [10, 20, 30, 40, 50]
+    let retried_result = unsafe POSIX.read_into<5>(
+        from: 102,
+        into: inout retried,
+        starting_at: 1,
+        count: 4)
+    if is_read_count(retried_result, 2) {} else { return 8 }
+    if bytes_are_equal(retried[0], 10) {} else { return 9 }
+    if bytes_are_equal(retried[1], 121) {} else { return 10 }
+    if bytes_are_equal(retried[2], 122) {} else { return 11 }
+    if bytes_are_equal(retried[3], 40) {} else { return 12 }
+    if bytes_are_equal(retried[4], 50) {} else { return 13 }
+
+    var ended: Array<4, Byte> = [10, 20, 30, 40]
+    let ended_result = unsafe POSIX.read_into<4>(
+        from: 103,
+        into: inout ended,
+        starting_at: 0,
+        count: 3)
+    if is_read_end(ended_result) {} else { return 14 }
+    if four_bytes_are_unchanged(ended) {} else { return 15 }
+
+    var failed: Array<4, Byte> = [10, 20, 30, 40]
+    let failed_result = unsafe POSIX.read_into<4>(
+        from: 104,
+        into: inout failed,
+        starting_at: 1,
+        count: 2)
+    if is_read_eio(failed_result) {} else { return 16 }
+    if four_bytes_are_unchanged(failed) {} else { return 17 }
+
+    let bytes: Array<6, Byte> = [10, 20, 30, 40, 50, 60]
+    let empty_array_write = unsafe POSIX.write_all<6>(
+        to: 200,
+        from: bytes,
+        starting_at: 6,
+        count: 0)
+    if write_succeeded(empty_array_write) {} else { return 18 }
+    let empty_string_write = unsafe POSIX.write_all(
+        to: 201,
+        from: "é",
+        starting_at: 2,
+        count: 0)
+    if write_succeeded(empty_string_write) {} else { return 19 }
+
+    let completed_write = unsafe POSIX.write_all<6>(
+        to: 202,
+        from: bytes,
+        starting_at: 1,
+        count: 4)
+    if write_succeeded(completed_write) {} else { return 20 }
+    let immediate_zero = unsafe POSIX.write_all<6>(
+        to: 203,
+        from: bytes,
+        starting_at: 0,
+        count: 2)
+    if is_zero_after(immediate_zero, 0) {} else { return 21 }
+    let partial_zero = unsafe POSIX.write_all<6>(
+        to: 204,
+        from: bytes,
+        starting_at: 1,
+        count: 4)
+    if is_zero_after(partial_zero, 2) {} else { return 22 }
+    let string_failure = unsafe POSIX.write_all(
+        to: 205,
+        from: "ABCDE",
+        starting_at: 1,
+        count: 3)
+    if is_epipe_after(string_failure, 1) {} else { return 23 }
+
+    if C.equal(left: unsafe fixture_provider_status(), right: 0) { return 0 }
+    return 24
+}

@@ -88,6 +88,29 @@ func validated_provider_value(
     return value
 }
 
+// Validate a selected extent even when its empty fast path will not construct
+// a C byte region. `remaining_byte_region_bounds(... after: 0)` centralizes
+// non-negativity and endpoint-representability checks; subtracting that
+// endpoint from the known source extent then proves the source-specific upper
+// bound without creating storage authority or performing pointer arithmetic.
+func validated_selected_byte_bounds(
+    starting_at start: Int,
+    count selected_count: Int,
+    available available_count: Int
+) -> (Int, Int)
+{
+    precondition(-1 < available_count)
+    let (validated_start, validated_count) =
+        Core.remaining_byte_region_bounds(
+            starting_at: start,
+            count: selected_count,
+            after: 0)
+    let endpoint = validated_start + validated_count
+    let source_suffix_count = available_count - endpoint
+    precondition(-1 < source_suffix_count)
+    return (validated_start, validated_count)
+}
+
 // Publish only the provider-confirmed prefix from read scratch. Checked Int
 // addition and Array indexing retain the already validated region bounds; the
 // loop never touches the scratch suffix or any caller element outside it.
