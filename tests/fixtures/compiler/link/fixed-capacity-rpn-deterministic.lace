@@ -1,0 +1,81 @@
+// PROFILE: hosted-native-test
+// APPLIES: target-has-posix-abi
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -DRPN_EXACT_CAPACITY=1 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile tests/programs/fixed-capacity-rpn/fixed-capacity-rpn.lace.md --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDIN: ""
+// STDOUT: "5\n"
+// STDERR: ""
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -DRPN_INPUT_TOO_LONG=1 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile tests/programs/fixed-capacity-rpn/fixed-capacity-rpn.lace.md --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 1 -- %{artifact}
+// STDIN: ""
+// STDOUT: ""
+// STDERR: "error: input exceeds 256 bytes\n"
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -DRPN_SHORT_SUCCESS=1 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile tests/programs/fixed-capacity-rpn/fixed-capacity-rpn.lace.md --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDIN: ""
+// STDOUT: "68\n"
+// STDERR: ""
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -DRPN_READ_ERROR=1 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile tests/programs/fixed-capacity-rpn/fixed-capacity-rpn.lace.md --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 2 -- %{artifact}
+// STDIN: ""
+// STDOUT: ""
+// STDERR: "error: input read failed\n"
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -DRPN_WRITE_ZERO=1 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile tests/programs/fixed-capacity-rpn/fixed-capacity-rpn.lace.md --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 2 -- %{artifact}
+// STDIN: "2 3 +"
+// STDOUT: "5"
+// STDERR: "error: output write made no progress\n"
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -DRPN_WRITE_SYSTEM=1 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile tests/programs/fixed-capacity-rpn/fixed-capacity-rpn.lace.md --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 2 -- %{artifact}
+// STDIN: "20 3 - 4 *"
+// STDOUT: "6"
+// STDERR: "error: output write failed\n"
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -DRPN_DIAGNOSTIC_WRITE_ERROR=1 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile tests/programs/fixed-capacity-rpn/fixed-capacity-rpn.lace.md --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 2 -- %{artifact}
+// STDIN: "+"
+// STDOUT: ""
+// STDERR: "err"
+
+// These scenarios replace exactly the host operation needed to force each
+// provider boundary while compiling the same canonical application as the real
+// provider fixture. Scripted writes validate every requested suffix and publish
+// each prefix they report, so the captured streams remain exact evidence of
+// provider side effects.

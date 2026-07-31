@@ -308,6 +308,23 @@ and compilation step, followed by the artifact-only trap expectation:
 // RUN: trap -- %{artifact}
 ```
 
+### Shared Canonical Programs
+
+An application-scale fixture may compile a canonical source under
+`tests/programs` instead of placing a second implementation beside the fixture
+directives. Such a fixture remains directive-only: its `RUN:` command names the
+checked-in program path directly, and any natural `.c` sidecar supplies only
+the native boundary selected by that scenario. Multiple manifests may compile
+the same source when they prove materially different providers or environments;
+none may fork the application's Lace implementation.
+
+The fixed-capacity RPN pair demonstrates the convention. Its real-provider
+manifest proves the complete public stream/status matrix through the audited
+POSIX provider, while its deterministic manifest checks exact read and write
+call sequences beneath the same source. Both order the provider object before
+`dynamic-library=c`, because source imports still contribute no ambient native
+input.
+
 ## Adding Procedural Proofs
 
 Add each Procedural Language Core proof as soon as its prerequisite slice

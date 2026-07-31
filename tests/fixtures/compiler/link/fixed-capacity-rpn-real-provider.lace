@@ -1,0 +1,77 @@
+// PROFILE: hosted-native-test
+// APPLIES: target-has-posix-abi
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile tests/programs/fixed-capacity-rpn/fixed-capacity-rpn.lace.md --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDIN: "2 3 +"
+// STDOUT: "5\n"
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDIN: "20 3 - 4 *"
+// STDOUT: "68\n"
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDIN: "-7 3 /"
+// STDOUT: "-2\n"
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDIN: "-7 3 %"
+// STDOUT: "-1\n"
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDIN: " \t2\u000b3\u000c+\r\n"
+// STDOUT: "5\n"
+// STDERR: ""
+// RUN: exit 1 -- %{artifact}
+// STDIN: "1 1+2"
+// STDOUT: ""
+// STDERR: "error: malformed token at byte 2\n"
+// RUN: exit 1 -- %{artifact}
+// STDIN: "1 2147483648"
+// STDOUT: ""
+// STDERR: "error: integer out of range at byte 2\n"
+// RUN: exit 1 -- %{artifact}
+// STDIN: "+"
+// STDOUT: ""
+// STDERR: "error: stack underflow\n"
+// RUN: exit 1 -- %{artifact}
+// STDIN: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+// STDOUT: ""
+// STDERR: "error: stack overflow\n"
+// RUN: exit 1 -- %{artifact}
+// STDIN: "1 ?"
+// STDOUT: ""
+// STDERR: "error: unknown operator byte 63\n"
+// RUN: exit 1 -- %{artifact}
+// STDIN: "2147483647 1 +"
+// STDOUT: ""
+// STDERR: "error: arithmetic overflow\n"
+// RUN: exit 1 -- %{artifact}
+// STDIN: "-2147483648 -1 /"
+// STDOUT: ""
+// STDERR: "error: arithmetic overflow\n"
+// RUN: exit 1 -- %{artifact}
+// STDIN: "1 0 /"
+// STDOUT: ""
+// STDERR: "error: division by zero\n"
+// RUN: exit 1 -- %{artifact}
+// STDIN: ""
+// STDOUT: ""
+// STDERR: "error: incomplete expression\n"
+// RUN: exit 1 -- %{artifact}
+// STDIN: "1 2"
+// STDOUT: ""
+// STDERR: "error: extra operands\n"
+
+// This directive-only fixture always compiles the canonical literate RPN
+// application. The production provider and later C-library input prove the
+// application contract against the host POSIX ABI without giving an import any
+// ambient link behavior. The scenarios cover every arithmetic operator, all
+// six ASCII whitespace bytes, and every tokenizer and evaluator error family.
