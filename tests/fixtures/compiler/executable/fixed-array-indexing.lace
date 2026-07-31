@@ -18,6 +18,11 @@ func select_specialized<N: Int, I: Int>(
     return values[I]
 }
 
+func first<Value>(values: Array<1, Value>) -> Value
+{
+    return values[0]
+}
+
 func main() -> Int32
 {
     let runtime = select([11, 17, 23], 1)
@@ -27,6 +32,15 @@ func main() -> Int32
     let specialized = select_specialized<3, 2>([29, 31, 37])
     if specialized < 38 {} else { return 3 }
     if specialized < 37 { return 4 }
+
+    // One generic selection covers singleton storage at both a materialized
+    // element type and Unit's logically present, payload-free representation.
+    let singleton_values: Array<1, Int32> = [43]
+    let singleton = first<Int32>(singleton_values)
+    if singleton < 44 {} else { return 5 }
+    if singleton < 43 { return 6 }
+    let singleton_units: Array<1, Unit> = [()]
+    first<Unit>(singleton_units)
 
     let matrix: Array<2, Array<2, Int32>> = [[41, 43], [47, 0]]
     let nested = matrix[1][1]

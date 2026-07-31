@@ -88,5 +88,10 @@ func main() -> Int32
     let propagated_failure = explicitly_propagate(failure)
     if equal(observe(propagated_success, 41), 7) {} else { return 3 }
     if equal(observe(propagated_failure, 41), 41) {} else { return 4 }
+
+    // The callable one-case specialization must carry its Success payload
+    // through native execution after its impossible Failure arm disappears.
+    let infallible = Core.Result<Int32, Impossible>.Success(17)
+    if equal(classify_impossible_failure(infallible), 17) {} else { return 5 }
     return 0
 }

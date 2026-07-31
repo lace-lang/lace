@@ -5,8 +5,9 @@
 // This proof sends one closed payload-free sum through construction, copying,
 // calls, returns, statement and expression joins, nested tuple/struct storage,
 // and exhaustive selection.
-// General arms intentionally appear first: exact cases win by specificity,
-// never textual order.
+// Both arm orders are deliberate: expression selection puts the general arm
+// first, while statement selection puts exact arms first. The same outcomes
+// prove that specificity, rather than textual order, selects the best arm.
 
 enum Direction
 {
@@ -69,12 +70,12 @@ func classifyStatement(value: Direction) -> Int32
     var result: Int32 = 0
     match value
     {
-    default:
-        result = 9
     case .North:
         result = 1
     case .South:
         result = 2
+    default:
+        result = 9
     }
     return result
 }

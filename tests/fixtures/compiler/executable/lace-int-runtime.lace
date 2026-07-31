@@ -24,6 +24,13 @@ func widen(source: Int32) -> Int
     return source
 }
 
+func equal_int(left: Int, right: Int) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
 func relay(source: Int) -> Int
 {
     let local = source
@@ -80,6 +87,12 @@ func main() -> Int32
     if read_box(original_box) < zero {} else { return 8 }
     let positive_box = replace_box(original_box, positive)
     if zero < read_box(positive_box) {} else { return 9 }
+
+    // Generic Int materialization and signed Int32 widening are independent
+    // paths to the same exact values, not merely values with the same sign.
+    if equal_int(negative, widen(-37)) {} else { return 10 }
+    if equal_int(zero, widen(0)) {} else { return 11 }
+    if equal_int(positive, widen(42)) {} else { return 12 }
 
     return 0
 }
