@@ -1,0 +1,68 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// A stateful C observer makes evaluation order externally visible without
+// lending its C.Int carrier to the arithmetic itself. Each Lace helper records
+// one step and returns ordinary Int. Addition and subtraction must evaluate
+// their left operand before their right operand, exactly once each.
+
+import C
+
+foreign("C", symbol: "lace_fixture_observe_checked_int_operand")
+unsafe func observe_checked_int_operand(position expected_position: C.Int);
+
+foreign("C", symbol: "lace_fixture_checked_int_operand_status")
+unsafe func checked_int_operand_status() -> C.Int;
+
+func addition_left() -> Int
+{
+    unsafe observe_checked_int_operand(position: 0)
+    return 40
+}
+
+func addition_right() -> Int
+{
+    unsafe observe_checked_int_operand(position: 1)
+    return 2
+}
+
+func subtraction_left() -> Int
+{
+    unsafe observe_checked_int_operand(position: 2)
+    return 50
+}
+
+func subtraction_right() -> Int
+{
+    unsafe observe_checked_int_operand(position: 3)
+    return 8
+}
+
+func equal(left: Int, right: Int) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func main() -> Int32
+{
+    let sum = addition_left() + addition_right()
+    let difference = subtraction_left() - subtraction_right()
+
+    if equal(sum, 42) {} else { return 1 }
+    if equal(difference, 42) {} else { return 2 }
+    if C.equal(left: unsafe checked_int_operand_status(), right: 0) { return 0 }
+    return 3
+}

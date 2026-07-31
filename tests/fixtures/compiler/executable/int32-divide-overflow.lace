@@ -4,10 +4,13 @@
 
 // The minimum Int32 divided by -1 has an out-of-range mathematical quotient.
 // Source subtraction constructs both negative operands without requiring
-// prefix negation syntax.
+// prefix negation syntax. Typed intermediate bindings preserve that exact
+// Int32 contract while recursive overload context propagation remains later implementation.
 func main() -> Int32
 {
-    let minimum = 0 - 2147483647 - 1
-    let negative_one = 0 - 1
+    let zero: Int32 = 0
+    let negative_maximum = zero - 2147483647
+    let minimum = negative_maximum - 1
+    let negative_one = zero - 1
     return minimum / negative_one
 }

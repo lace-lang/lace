@@ -606,6 +606,13 @@ enum ConversionQuality {
     Identity,
     ProperTrueSubtype,
     UserDefined,
+    /// Contextual materialization at the expression's language default.
+    ///
+    /// The primary argument stage treats this exactly like any other
+    /// contextual materialization. Retaining the distinction lets the final
+    /// default stage choose a context-free meaning only after argument and
+    /// result evidence have tied.
+    DefaultMaterialization,
     ContextualMaterialization,
     /// Positive evidence whose final ground witness is not yet known.
     ///
@@ -648,9 +655,25 @@ impl ConversionQuality {
         }
     }
 
+    /// Classifies an argument while retaining a source-owned default choice.
+    fn from_prepared_argument_coercion(
+        coercion: &PreparedCoercion,
+        context_free_source: Option<CheckedTypeTerm>,
+    ) -> Self {
+        match coercion {
+            PreparedCoercion::IntegerLiteral { checked_type, .. }
+                if context_free_source == Some(*checked_type) =>
+            {
+                Self::DefaultMaterialization
+            }
+            _ => Self::from_prepared_coercion(coercion),
+        }
+    }
+
     fn compare(self, other: Self) -> CriterionOrdering {
         use ConversionQuality::{
-            ContextualMaterialization, Deferred, Identity, ProperTrueSubtype, UserDefined,
+            ContextualMaterialization, DefaultMaterialization, Deferred, Identity,
+            ProperTrueSubtype, UserDefined,
         };
 
         match (self, other) {
@@ -662,11 +685,34 @@ impl ConversionQuality {
             (Identity, Identity)
             | (ProperTrueSubtype, ProperTrueSubtype)
             | (UserDefined, UserDefined)
+            | (DefaultMaterialization, DefaultMaterialization)
             | (ContextualMaterialization, ContextualMaterialization) => CriterionOrdering::Equal,
-            (ContextualMaterialization, Identity | ProperTrueSubtype | UserDefined)
-            | (Identity | ProperTrueSubtype | UserDefined, ContextualMaterialization) => {
-                CriterionOrdering::Unordered
+            (
+                ContextualMaterialization | DefaultMaterialization,
+                Identity | ProperTrueSubtype | UserDefined,
+            )
+            | (
+                Identity | ProperTrueSubtype | UserDefined,
+                ContextualMaterialization | DefaultMaterialization,
+            ) => CriterionOrdering::Unordered,
+            (DefaultMaterialization, ContextualMaterialization)
+            | (ContextualMaterialization, DefaultMaterialization) => CriterionOrdering::Equal,
+        }
+    }
+
+    /// Compares only the weak language-default distinction.
+    fn compare_default(self, other: Self) -> CriterionOrdering {
+        match (self, other) {
+            (Self::DefaultMaterialization, Self::ContextualMaterialization) => {
+                CriterionOrdering::Better
             }
+            (Self::ContextualMaterialization, Self::DefaultMaterialization) => {
+                CriterionOrdering::Worse
+            }
+            _ if self == other || self.compare(other) == CriterionOrdering::Equal => {
+                CriterionOrdering::Equal
+            }
+            _ => CriterionOrdering::Unordered,
         }
     }
 
@@ -675,6 +721,7 @@ impl ConversionQuality {
             Self::Identity => "identity",
             Self::ProperTrueSubtype => "proper true-subtype conversion",
             Self::UserDefined => "user-defined conversion",
+            Self::DefaultMaterialization => "contextual materialization at the language default",
             Self::ContextualMaterialization => "contextual materialization",
             Self::Deferred => "deferred evidence",
         }
@@ -707,24 +754,70 @@ impl CandidateEvidence {
         }
     }
 
-    /// Tests strict Pareto dominance: better somewhere and worse nowhere.
-    fn strictly_dominates(&self, other: &Self) -> bool {
-        if self.criteria.len() != other.criteria.len() {
-            return false;
+    /// Compares one stage's aligned criteria as a Pareto vector.
+    fn compare_stage(
+        &self,
+        other: &Self,
+        includes: impl Fn(ConversionSite) -> bool,
+        compare: impl Fn(ConversionQuality, ConversionQuality) -> CriterionOrdering,
+    ) -> CriterionOrdering {
+        let mut left = self
+            .criteria
+            .iter()
+            .filter(|criterion| includes(criterion.site));
+        let mut right = other
+            .criteria
+            .iter()
+            .filter(|criterion| includes(criterion.site));
+        let mut found_better = false;
+        let mut found_worse = false;
+        loop {
+            match (left.next(), right.next()) {
+                (Some(left), Some(right)) if left.site == right.site => {
+                    match compare(left.quality, right.quality) {
+                        CriterionOrdering::Better => found_better = true,
+                        CriterionOrdering::Equal => {}
+                        CriterionOrdering::Worse => found_worse = true,
+                        CriterionOrdering::Unordered => return CriterionOrdering::Unordered,
+                    }
+                }
+                (None, None) => break,
+                (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) => {
+                    return CriterionOrdering::Unordered;
+                }
+            }
         }
 
-        let mut found_strict_improvement = false;
-        for (left, right) in self.criteria.iter().zip(other.criteria.iter()) {
-            if left.site != right.site {
-                return false;
-            }
-            match left.quality.compare(right.quality) {
-                CriterionOrdering::Better => found_strict_improvement = true,
-                CriterionOrdering::Equal => {}
-                CriterionOrdering::Worse | CriterionOrdering::Unordered => return false,
-            }
+        match (found_better, found_worse) {
+            (true, false) => CriterionOrdering::Better,
+            (false, true) => CriterionOrdering::Worse,
+            (false, false) => CriterionOrdering::Equal,
+            (true, true) => CriterionOrdering::Unordered,
         }
-        found_strict_improvement
+    }
+
+    fn compare_arguments(&self, other: &Self) -> CriterionOrdering {
+        self.compare_stage(
+            other,
+            |site| matches!(site, ConversionSite::Argument(_)),
+            ConversionQuality::compare,
+        )
+    }
+
+    fn compare_results(&self, other: &Self) -> CriterionOrdering {
+        self.compare_stage(
+            other,
+            |site| site == ConversionSite::Result,
+            ConversionQuality::compare,
+        )
+    }
+
+    fn compare_argument_defaults(&self, other: &Self) -> CriterionOrdering {
+        self.compare_stage(
+            other,
+            |site| matches!(site, ConversionSite::Argument(_)),
+            ConversionQuality::compare_default,
+        )
     }
 
     fn description(&self) -> String {
@@ -745,23 +838,80 @@ impl CandidateEvidence {
     }
 }
 
-/// Finds a candidate that is strictly better than every alternative.
-///
-/// Merely being undominated is insufficient: a unique selection exists only
-/// when one candidate directly dominates all other viable candidates.
-fn universal_dominator_index(evidence: &[&CandidateEvidence]) -> Option<usize> {
-    evidence
+/// Retains the candidates that no alternative strictly dominates at one stage.
+fn undominated_candidate_indices(
+    evidence: &[&CandidateEvidence],
+    candidates: &[usize],
+    compare: impl Fn(&CandidateEvidence, &CandidateEvidence) -> CriterionOrdering,
+) -> Vec<usize> {
+    candidates
         .iter()
-        .enumerate()
-        .find_map(|(candidate_index, candidate)| {
-            evidence
-                .iter()
-                .enumerate()
-                .all(|(other_index, other)| {
-                    candidate_index == other_index || candidate.strictly_dominates(other)
-                })
-                .then_some(candidate_index)
+        .copied()
+        .filter(|candidate_index| {
+            candidates.iter().copied().all(|other_index| {
+                candidate_index == &other_index
+                    || compare(evidence[other_index], evidence[*candidate_index])
+                        != CriterionOrdering::Better
+            })
         })
+        .collect()
+}
+
+/// Selects by argument evidence, then result evidence, then language defaults.
+///
+/// A stage with one undominated candidate has found its winner. Multiple
+/// candidates may proceed only when their evidence at that stage is genuinely
+/// equal; incomparable vectors diagnose ambiguity rather than allowing a later
+/// stage to erase the conflict.
+fn preferred_candidate_index(evidence: &[&CandidateEvidence]) -> Option<usize> {
+    let all = (0..evidence.len()).collect::<Vec<_>>();
+    let argument_frontier =
+        undominated_candidate_indices(evidence, &all, CandidateEvidence::compare_arguments);
+    if let [winner] = argument_frontier.as_slice() {
+        return Some(*winner);
+    }
+    if !all_candidate_pairs_are_equal(
+        evidence,
+        &argument_frontier,
+        CandidateEvidence::compare_arguments,
+    ) {
+        return None;
+    }
+
+    let result_frontier = undominated_candidate_indices(
+        evidence,
+        &argument_frontier,
+        CandidateEvidence::compare_results,
+    );
+    if let [winner] = result_frontier.as_slice() {
+        return Some(*winner);
+    }
+    if !all_candidate_pairs_are_equal(
+        evidence,
+        &result_frontier,
+        CandidateEvidence::compare_results,
+    ) {
+        return None;
+    }
+
+    let default_frontier = undominated_candidate_indices(
+        evidence,
+        &result_frontier,
+        CandidateEvidence::compare_argument_defaults,
+    );
+    (default_frontier.len() == 1).then_some(default_frontier[0])
+}
+
+fn all_candidate_pairs_are_equal(
+    evidence: &[&CandidateEvidence],
+    candidates: &[usize],
+    compare: impl Fn(&CandidateEvidence, &CandidateEvidence) -> CriterionOrdering,
+) -> bool {
+    candidates.iter().enumerate().all(|(left_ordinal, left)| {
+        candidates[left_ordinal + 1..]
+            .iter()
+            .all(|right| compare(evidence[*left], evidence[*right]) == CriterionOrdering::Equal)
+    })
 }
 
 /// One viable candidate whose isolated effects and exact plans can be committed.
@@ -1486,7 +1636,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .iter()
                     .map(|candidate| &candidate.evidence)
                     .collect::<Vec<_>>();
-                let Some(selected_index) = universal_dominator_index(&evidence) else {
+                let Some(selected_index) = preferred_candidate_index(&evidence) else {
                     self.diagnose_ambiguous_overload(inference_root, span, &callee, &viable);
                     self.recover_deferred_argument_questions(
                         inference_root,
@@ -2038,7 +2188,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 CoercionPreparation::Ready(plan) => {
                     criteria.push(ConversionCriterion::new(
                         ConversionSite::Argument(argument_ordinal),
-                        ConversionQuality::from_prepared_coercion(&plan),
+                        ConversionQuality::from_prepared_argument_coercion(
+                            &plan,
+                            argument_syntheses[argument_ordinal].source_type(),
+                        ),
                     ));
                     plans.push(PreparedCallArgument::Value(Box::new(plan)));
                 }
@@ -4485,8 +4638,8 @@ mod tests {
             ConversionQuality::ProperTrueSubtype,
         ]);
 
-        assert!(better.strictly_dominates(&worse));
-        assert!(!worse.strictly_dominates(&better));
+        assert_eq!(better.compare_arguments(&worse), CriterionOrdering::Better);
+        assert_eq!(worse.compare_arguments(&better), CriterionOrdering::Worse);
     }
 
     #[test]
@@ -4500,8 +4653,14 @@ mod tests {
             ConversionQuality::Identity,
         ]);
 
-        assert!(!first.strictly_dominates(&second));
-        assert!(!second.strictly_dominates(&first));
+        assert_eq!(
+            first.compare_arguments(&second),
+            CriterionOrdering::Unordered
+        );
+        assert_eq!(
+            second.compare_arguments(&first),
+            CriterionOrdering::Unordered
+        );
     }
 
     #[test]
@@ -4518,12 +4677,12 @@ mod tests {
             (ConversionSite::Result, ConversionQuality::ProperTrueSubtype),
         ]);
 
-        assert!(better.strictly_dominates(&worse));
-        assert!(!worse.strictly_dominates(&better));
+        assert_eq!(preferred_candidate_index(&[&better, &worse]), Some(0));
+        assert_eq!(preferred_candidate_index(&[&worse, &better]), Some(1));
     }
 
     #[test]
-    fn argument_and_result_advantages_are_incomparable() {
+    fn argument_advantage_precedes_result_advantage() {
         let better_argument = labeled_evidence(&[
             (ConversionSite::Argument(0), ConversionQuality::Identity),
             (ConversionSite::Result, ConversionQuality::ProperTrueSubtype),
@@ -4536,12 +4695,18 @@ mod tests {
             (ConversionSite::Result, ConversionQuality::Identity),
         ]);
 
-        assert!(!better_argument.strictly_dominates(&better_result));
-        assert!(!better_result.strictly_dominates(&better_argument));
+        assert_eq!(
+            preferred_candidate_index(&[&better_argument, &better_result]),
+            Some(0)
+        );
+        assert_eq!(
+            preferred_candidate_index(&[&better_result, &better_argument]),
+            Some(1)
+        );
     }
 
     #[test]
-    fn criteria_with_different_site_order_cannot_be_compared() {
+    fn stage_comparison_is_independent_of_cross_stage_storage_order() {
         let argument_then_result = labeled_evidence(&[
             (ConversionSite::Argument(0), ConversionQuality::Identity),
             (ConversionSite::Result, ConversionQuality::Identity),
@@ -4554,8 +4719,14 @@ mod tests {
             ),
         ]);
 
-        assert!(!argument_then_result.strictly_dominates(&result_then_argument));
-        assert!(!result_then_argument.strictly_dominates(&argument_then_result));
+        assert_eq!(
+            argument_then_result.compare_arguments(&result_then_argument),
+            CriterionOrdering::Better
+        );
+        assert_eq!(
+            argument_then_result.compare_results(&result_then_argument),
+            CriterionOrdering::Better
+        );
     }
 
     #[test]
@@ -4566,8 +4737,8 @@ mod tests {
         ]);
         let second = first.clone();
 
-        assert!(!first.strictly_dominates(&second));
-        assert_eq!(universal_dominator_index(&[&first, &second]), None);
+        assert_eq!(first.compare_arguments(&second), CriterionOrdering::Equal);
+        assert_eq!(preferred_candidate_index(&[&first, &second]), None);
     }
 
     #[test]
@@ -4585,6 +4756,25 @@ mod tests {
                 CriterionOrdering::Unordered
             );
         }
+    }
+
+    #[test]
+    fn language_default_breaks_only_an_otherwise_contextual_tie() {
+        let language_default = argument_evidence(&[ConversionQuality::DefaultMaterialization]);
+        let other_context = argument_evidence(&[ConversionQuality::ContextualMaterialization]);
+
+        assert_eq!(
+            language_default.compare_arguments(&other_context),
+            CriterionOrdering::Equal
+        );
+        assert_eq!(
+            language_default.compare_argument_defaults(&other_context),
+            CriterionOrdering::Better
+        );
+        assert_eq!(
+            preferred_candidate_index(&[&other_context, &language_default]),
+            Some(1)
+        );
     }
 
     #[test]
@@ -4620,11 +4810,11 @@ mod tests {
         ]);
 
         assert_eq!(
-            universal_dominator_index(&[&universal, &intermediate, &weakest]),
+            preferred_candidate_index(&[&universal, &intermediate, &weakest]),
             Some(0)
         );
         assert_eq!(
-            universal_dominator_index(&[&weakest, &universal, &intermediate]),
+            preferred_candidate_index(&[&weakest, &universal, &intermediate]),
             Some(1)
         );
     }

@@ -27,6 +27,8 @@ const COMPLETE_KERNEL: &str = concat!(
     "kernel(checked_divide_int32) func __lace_checked_divide_int32(left: Int32, right: Int32) -> Int32;\n",
     "kernel(checked_remainder_int32) func __lace_checked_remainder_int32(left: Int32, right: Int32) -> Int32;\n",
     "kernel(signed_less_than_int32) func __lace_signed_less_than_int32(left: Int32, right: Int32) -> Bool;\n",
+    "kernel(checked_add_int) func __lace_checked_add_int(left: Int, right: Int) -> Int;\n",
+    "kernel(checked_subtract_int) func __lace_checked_subtract_int(left: Int, right: Int) -> Int;\n",
     "kernel(signed_less_than_int) func __lace_signed_less_than_int(left: Int, right: Int) -> Bool;\n",
 );
 
@@ -271,7 +273,7 @@ struct IntrinsicContract {
     written_declaration: &'static str,
 }
 
-fn intrinsic_contracts() -> [IntrinsicContract; 8] {
+fn intrinsic_contracts() -> [IntrinsicContract; 10] {
     use KernelPrimitiveTypeRole::{Bool, Int, Int32};
 
     [
@@ -323,6 +325,20 @@ fn intrinsic_contracts() -> [IntrinsicContract; 8] {
             parameter_roles: &[Int32, Int32],
             return_role: Bool,
             written_declaration: "kernel(signed_less_than_int32) func __lace_signed_less_than_int32(left: Int32, right: Int32) -> Bool;",
+        },
+        IntrinsicContract {
+            intrinsic: KernelIntrinsic::CheckedAddInt,
+            declaration_name: "__lace_checked_add_int",
+            parameter_roles: &[Int, Int],
+            return_role: Int,
+            written_declaration: "kernel(checked_add_int) func __lace_checked_add_int(left: Int, right: Int) -> Int;",
+        },
+        IntrinsicContract {
+            intrinsic: KernelIntrinsic::CheckedSubtractInt,
+            declaration_name: "__lace_checked_subtract_int",
+            parameter_roles: &[Int, Int],
+            return_role: Int,
+            written_declaration: "kernel(checked_subtract_int) func __lace_checked_subtract_int(left: Int, right: Int) -> Int;",
         },
         IntrinsicContract {
             intrinsic: KernelIntrinsic::SignedLessThanInt,

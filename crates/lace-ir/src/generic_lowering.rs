@@ -3529,6 +3529,8 @@ fn lower_kernel(intrinsic: KernelIntrinsic) -> GenericLIRKernelIntrinsic {
         KernelIntrinsic::CheckedDivideInt32 => GenericLIRKernelIntrinsic::CheckedDivideInt32,
         KernelIntrinsic::CheckedRemainderInt32 => GenericLIRKernelIntrinsic::CheckedRemainderInt32,
         KernelIntrinsic::SignedLessThanInt32 => GenericLIRKernelIntrinsic::SignedLessThanInt32,
+        KernelIntrinsic::CheckedAddInt => GenericLIRKernelIntrinsic::CheckedAddInt,
+        KernelIntrinsic::CheckedSubtractInt => GenericLIRKernelIntrinsic::CheckedSubtractInt,
         KernelIntrinsic::SignedLessThanInt => GenericLIRKernelIntrinsic::SignedLessThanInt,
     }
 }

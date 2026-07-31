@@ -78,6 +78,20 @@ fn standard_integer_operators_preserve_wrapper_and_kernel_identities_through_eve
             "signed_less_than_int32",
         ),
         (
+            "add_int",
+            "+",
+            GenericLIRKernelIntrinsic::CheckedAddInt,
+            MonomorphicLIRKernelIntrinsic::CheckedAddInt,
+            "checked_add_int",
+        ),
+        (
+            "subtract_int",
+            "-",
+            GenericLIRKernelIntrinsic::CheckedSubtractInt,
+            MonomorphicLIRKernelIntrinsic::CheckedSubtractInt,
+            "checked_subtract_int",
+        ),
+        (
             "compare_int",
             "<",
             GenericLIRKernelIntrinsic::SignedLessThanInt,
@@ -116,6 +130,14 @@ fn standard_integer_operators_preserve_wrapper_and_kernel_identities_through_eve
             GenericLIRKernelIntrinsic::SignedLessThanInt32,
         ),
         (
+            "__lace_checked_add_int",
+            GenericLIRKernelIntrinsic::CheckedAddInt,
+        ),
+        (
+            "__lace_checked_subtract_int",
+            GenericLIRKernelIntrinsic::CheckedSubtractInt,
+        ),
+        (
             "__lace_signed_less_than_int",
             GenericLIRKernelIntrinsic::SignedLessThanInt,
         ),
@@ -129,7 +151,12 @@ fn standard_integer_operators_preserve_wrapper_and_kernel_identities_through_eve
         assert_eq!(generic_function_name(&generic, wrapper), wrapper_name);
         assert_generic_ordinary_call(user, wrapper);
         assert_generic_kernel_wrapper(wrapper, expected_kernel);
-        if expected_kernel == GenericLIRKernelIntrinsic::SignedLessThanInt {
+        if matches!(
+            expected_kernel,
+            GenericLIRKernelIntrinsic::CheckedAddInt
+                | GenericLIRKernelIntrinsic::CheckedSubtractInt
+                | GenericLIRKernelIntrinsic::SignedLessThanInt
+        ) {
             assert!(
                 user.parameters()
                     .iter()
@@ -139,7 +166,7 @@ fn standard_integer_operators_preserve_wrapper_and_kernel_identities_through_eve
                         parameter.type_(),
                         GenericLIRBuiltinType::Int,
                     )),
-                "the Int comparison edge must not inherit the Int32 operand contract",
+                "an Int operation edge must not inherit the Int32 operand contract",
             );
         }
     }
@@ -168,15 +195,26 @@ fn standard_integer_operators_preserve_wrapper_and_kernel_identities_through_eve
             .function(*actual_wrapper)
             .expect("an ordinary call target belongs to the sealed program");
         assert_eq!(wrapper.display_name(), wrapper_name);
-        if expected_kernel == MonomorphicLIRKernelIntrinsic::SignedLessThanInt {
+        if matches!(
+            expected_kernel,
+            MonomorphicLIRKernelIntrinsic::CheckedAddInt
+                | MonomorphicLIRKernelIntrinsic::CheckedSubtractInt
+                | MonomorphicLIRKernelIntrinsic::SignedLessThanInt
+        ) {
             assert!(
                 user.parameters()
                     .iter()
                     .chain(wrapper.parameters())
                     .all(|parameter| parameter.type_() == MonomorphicLIRType::Int),
-                "the sealed Int comparison must carry exact Int operands",
+                "a sealed Int operation must carry exact Int operands",
             );
-            assert_eq!(wrapper.return_type(), MonomorphicLIRType::Bool);
+            let expected_result =
+                if expected_kernel == MonomorphicLIRKernelIntrinsic::SignedLessThanInt {
+                    MonomorphicLIRType::Bool
+                } else {
+                    MonomorphicLIRType::Int
+                };
+            assert_eq!(wrapper.return_type(), expected_result);
         }
 
         let [wrapper_instruction] = wrapper.blocks()[0].instructions() else {
@@ -257,6 +295,8 @@ fn standard_integer_operator_program() -> (GenericLIRProgram, SourceID) {
                      func divide(left: Int32, right: Int32) -> Int32 { return left / right }\n\
                      func remainder(left: Int32, right: Int32) -> Int32 { return left % right }\n\
                      func compare(left: Int32, right: Int32) -> Bool { return left < right }\n\
+                     func add_int(left: Int, right: Int) -> Int { return left + right }\n\
+                     func subtract_int(left: Int, right: Int) -> Int { return left - right }\n\
                      func compare_int(left: Int, right: Int) -> Bool { return left < right }\n";
     let prelude_source = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
     let user_source = sources.add_source("integer-kernel-lowering-contract.lace", user_text);

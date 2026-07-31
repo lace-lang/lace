@@ -328,13 +328,29 @@ fn user_functions_link_to_operator_metadata_supplied_by_the_prelude_provider() {
         .operator_declared(closure, OperatorFixity::Infix, "+")
         .unwrap()
         .unwrap();
+    let callables = metadata.callables(closure, operator).unwrap();
+    let prelude_roles = checked
+        .prelude()
+        .expect("the standard prelude publishes compiler-known roles")
+        .roles();
+    let int32_addition = prelude_roles
+        .standard_int32_operators()
+        .addition()
+        .function();
+    let int_addition = prelude_roles.standard_int_operators().addition().function();
 
     assert_eq!(metadata.operator_providers(operator).unwrap().len(), 1);
     assert_eq!(
-        metadata.callables(closure, operator).unwrap().len(),
-        2,
-        "the prelude Int32 implementation and user Bool implementation share one operator"
+        callables.len(),
+        3,
+        "the prelude Int32 and Int implementations plus user Bool implementation share one operator"
     );
+    assert!(callables
+        .iter()
+        .any(|callable| callable.exposed_declaration() == int32_addition));
+    assert!(callables
+        .iter()
+        .any(|callable| callable.exposed_declaration() == int_addition));
 }
 
 fn primary_closure(checked: &lace_sema::CheckedProgram) -> lace_sema::ModuleProviderClosureID {

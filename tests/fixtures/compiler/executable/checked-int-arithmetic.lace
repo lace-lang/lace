@@ -1,0 +1,65 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// Standard target-Int addition and subtraction retain signed values across
+// ordinary and generic calls. The extremal values are formed and checked using
+// only operations whose result remains representable, so normal exit proves
+// both boundaries without relying on a foreign carrier or host-width constant.
+
+func value<N: Int>() -> Int
+{
+    return N
+}
+
+func equal(left: Int, right: Int) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func add(left: Int, right: Int) -> Int
+{
+    return left + right
+}
+
+func subtract(left: Int, right: Int) -> Int
+{
+    return left - right
+}
+
+func add_generic<N: Int>(left: Int) -> Int
+{
+    return left + N
+}
+
+func subtract_generic<N: Int>(left: Int) -> Int
+{
+    return left - N
+}
+
+func main() -> Int32
+{
+    let zero = value<0>()
+    let one = value<1>()
+    let maximum = value<9223372036854775807>()
+    let minimum = subtract(subtract(zero, maximum), one)
+
+    if equal(add(zero, zero), zero) {} else { return 1 }
+    if equal(add(value<-7>(), value<10>()), value<3>()) {} else { return 2 }
+    if equal(subtract(value<-7>(), value<10>()), value<-17>()) {} else { return 3 }
+
+    if equal(add(maximum, zero), maximum) {} else { return 4 }
+    if equal(add(minimum, zero), minimum) {} else { return 5 }
+    if equal(subtract(maximum, zero), maximum) {} else { return 6 }
+    if equal(subtract(minimum, zero), minimum) {} else { return 7 }
+
+    let thirty_nine = value<39>()
+    let forty_five = value<45>()
+    if equal(add_generic<3>(thirty_nine), value<42>()) {} else { return 8 }
+    if equal(subtract_generic<3>(forty_five), value<42>()) {} else { return 9 }
+    return 0
+}

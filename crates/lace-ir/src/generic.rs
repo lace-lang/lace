@@ -2772,6 +2772,10 @@ pub enum GenericLIRKernelIntrinsic {
     ///
     /// Comparison uses signed mathematical ordering and cannot overflow.
     SignedLessThanInt32,
+    /// Adds two target-resolved `Int` values and traps on signed overflow.
+    CheckedAddInt,
+    /// Subtracts two target-resolved `Int` values and traps on signed overflow.
+    CheckedSubtractInt,
     /// Returns true exactly when the left target-resolved `Int` is less than the right one.
     ///
     /// Comparison uses signed mathematical ordering and cannot overflow.

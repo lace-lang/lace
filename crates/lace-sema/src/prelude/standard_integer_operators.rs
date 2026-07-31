@@ -121,10 +121,22 @@ impl StandardInt32OperatorRoles {
 /// it is not a claim that general `Int` arithmetic is executable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StandardIntOperatorRoles {
+    addition: StandardOperatorRole,
+    subtraction: StandardOperatorRole,
     less_than: StandardOperatorRole,
 }
 
 impl StandardIntOperatorRoles {
+    /// Returns the standard checked `Int + Int -> Int` role.
+    pub fn addition(self) -> StandardOperatorRole {
+        self.addition
+    }
+
+    /// Returns the standard checked `Int - Int -> Int` role.
+    pub fn subtraction(self) -> StandardOperatorRole {
+        self.subtraction
+    }
+
     /// Returns the standard signed `Int < Int -> Bool` role.
     pub fn less_than(self) -> StandardOperatorRole {
         self.less_than
@@ -149,6 +161,7 @@ enum StandardIntegerType {
 
 #[derive(Clone, Copy)]
 enum StandardOperatorResult {
+    Int,
     Int32,
     Bool,
 }
@@ -201,6 +214,20 @@ const INT_LESS_THAN: StandardOperatorContract = StandardOperatorContract {
     operand: StandardIntegerType::Int,
     result: StandardOperatorResult::Bool,
     intrinsic: KernelIntrinsic::SignedLessThanInt,
+};
+const INT_ADDITION: StandardOperatorContract = StandardOperatorContract {
+    spelling: "+",
+    role_name: "Int.+",
+    operand: StandardIntegerType::Int,
+    result: StandardOperatorResult::Int,
+    intrinsic: KernelIntrinsic::CheckedAddInt,
+};
+const INT_SUBTRACTION: StandardOperatorContract = StandardOperatorContract {
+    spelling: "-",
+    role_name: "Int.-",
+    operand: StandardIntegerType::Int,
+    result: StandardOperatorResult::Int,
+    intrinsic: KernelIntrinsic::CheckedSubtractInt,
 };
 
 impl SemanticChecker<'_> {
@@ -312,17 +339,34 @@ impl SemanticChecker<'_> {
     pub(super) fn validate_standard_int_operator_roles(
         &mut self,
         prelude_span: Span,
+        addition_precedence: PrecedenceGroupID,
         comparison_precedence: PrecedenceGroupID,
     ) -> Option<StandardIntOperatorRoles> {
         self.operator_metadata.as_ref()?;
         let visibility = self.provider_visibility_context(self.declarations.prelude_scope());
+        let addition = self.validate_standard_operator_wrapper(
+            visibility,
+            prelude_span,
+            INT_ADDITION,
+            addition_precedence,
+        )?;
+        let subtraction = self.validate_standard_operator_wrapper(
+            visibility,
+            prelude_span,
+            INT_SUBTRACTION,
+            addition_precedence,
+        )?;
         let less_than = self.validate_standard_operator_wrapper(
             visibility,
             prelude_span,
             INT_LESS_THAN,
             comparison_precedence,
         )?;
-        Some(StandardIntOperatorRoles { less_than })
+        Some(StandardIntOperatorRoles {
+            addition,
+            subtraction,
+            less_than,
+        })
     }
 
     fn validate_standard_precedence_group(
@@ -514,6 +558,7 @@ impl SemanticChecker<'_> {
             StandardIntegerType::Int32 => self.types.int32(),
         };
         let expected_result = match contract.result {
+            StandardOperatorResult::Int => self.types.int(),
             StandardOperatorResult::Int32 => self.types.int32(),
             StandardOperatorResult::Bool => self.types.bool_type(),
         };

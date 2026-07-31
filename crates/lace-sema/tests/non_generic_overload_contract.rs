@@ -154,16 +154,21 @@ fn non_array_overloads_reject_an_empty_array_without_leaking_its_type_question()
 }
 
 #[test]
-fn equally_applicable_contextual_literal_overloads_are_ambiguous() {
+fn an_uncontextualized_integer_literal_prefers_the_language_default_overload() {
     for declarations in [
         "func choose(value: Int) -> Int32 { return 0 }\n\
          func choose(value: Int32) -> Int32 { return value }\n",
         "func choose(value: Int32) -> Int32 { return value }\n\
          func choose(value: Int) -> Int32 { return 0 }\n",
     ] {
-        assert_contextual_literal_ambiguity(&format!(
+        let checked = check(&format!(
             "{declarations}func caller() -> Int32 {{ return choose(0) }}\n"
         ));
+        let call = returned_call(unique_function_named(&checked, "caller"));
+        let selected =
+            overloaded_function_with_parameter_type(&checked, "choose", checked.types().int());
+
+        assert_eq!(call.callee(), selected.declaration());
     }
 }
 
@@ -241,26 +246,6 @@ fn an_unsolved_generic_candidate_does_not_mask_a_nongeneric_selection() {
          func choose(value: Int32) -> Int32 { return value }\n\
          func caller(value: Int32) -> Int32 { return choose(value) }\n",
     );
-}
-
-fn assert_contextual_literal_ambiguity(text: &str) {
-    let module = parse_module(text);
-    let error = check_module(module.kernel_input(), module.module())
-        .expect_err("an integer literal can materialize at either parameter type");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("the tied candidates should produce one ambiguity diagnostic");
-    };
-
-    assert_eq!(diagnostic.message(), "call to `choose` is ambiguous");
-    assert_eq!(
-        diagnostic.primary().message(),
-        "more than one declaration accepts these arguments"
-    );
-    assert_eq!(diagnostic.secondary_labels().len(), 2);
-    assert!(diagnostic
-        .secondary_labels()
-        .iter()
-        .all(|label| label.message() == "viable candidate declared here"));
 }
 
 fn check(text: &str) -> CheckedProgram {

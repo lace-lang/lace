@@ -694,13 +694,28 @@ candidate-independent duplicate-written-label diagnostic remains the earlier
 exception to this aggregation rule.
 
 When lookup and contextual checking leave more than one viable function, Lace
-compares the candidates using the evidence visible at the call site. Candidate
-`A` is better than candidate `B` only when `A` is no worse by every applicable
-comparison and is strictly better by at least one. Applicable comparisons
-include the conversions required for corresponding arguments and whether the
-call must supply omitted parameters from default arguments. An expected result
-type may eliminate or distinguish candidates when the surrounding expression
-provides one.
+compares the candidates using the evidence visible at the call site. Argument
+conversions are the primary comparison stage. Candidate `A` is better than
+candidate `B` at that stage only when `A` is no worse for every corresponding
+argument and is strictly better for at least one. If one candidate is better
+than every alternative by argument evidence, it wins even when another viable
+candidate would require a better conversion to the expected result. The
+callee's operand contract is selected from the expressions written as its
+arguments; result adaptation does not override a stronger operand match.
+
+An expected result type may eliminate candidates before comparison. Among
+candidates whose argument evidence is equal, result-conversion evidence then
+acts as a tie-breaker. If the argument evidence is incomparable rather than
+equal, a better result conversion does not manufacture a winner. Other
+applicable comparisons include whether the call must supply omitted parameters
+from default arguments.
+
+Expected-type propagation follows the associated expression tree rather than
+stopping at an overloaded infix boundary. For example, an `Int32` expectation
+on `(0 - 2147483647) - 1` supplies that context to the nested subtraction as
+well as the outer subtraction. Implementations must preserve candidate
+isolation while propagating this context; they must not eagerly default and
+commit the nested call before the enclosing overload has been resolved.
 
 At one argument or result site, identity evidence is better than a proper,
 representation-preserving true-subtype conversion or a compiler-defined
@@ -715,13 +730,22 @@ currently specified standard environment. A prelude conversion remains
 user-defined for this comparison even when its implementation invokes a
 compiler intrinsic.
 
+Contextual materialization of a literal is a separate kind of evidence from
+conversion of an independently typed value. When otherwise-equal candidates
+would each materialize an integer literal at a different integer type, an
+expected result may first distinguish their equal argument matches. Without
+such distinguishing context, materialization at the integer literal's default
+`Int` type is preferred. This final default preference gives an unannotated
+literal its specified context-free meaning without letting that weak default
+override either a stronger argument conversion or an expected result.
+
 When every other comparison is tied, a candidate that avoids a default another
-candidate needs is the better match. No single advantage is sufficient if that
-candidate is worse by another applicable comparison. If each candidate is
-better by a different comparison, neither wins: the call is ambiguous. The
-compiler does not combine unrelated comparisons into a scalar score, use source
-declaration order as a tie-breaker, or otherwise choose without contextual
-evidence that a reader could recognize.
+candidate needs is the better match. Within any one comparison stage, no single
+advantage is sufficient if that candidate is worse by another criterion in the
+same stage. If each candidate is better for a different argument, neither wins:
+the call is ambiguous. The compiler does not combine unrelated comparisons into
+a scalar score, use source declaration order as a tie-breaker, or otherwise
+choose without contextual evidence that a reader could recognize.
 
 Generic inference and conformance selection obey the same candidate boundary.
 Each overload candidate infers its compile-time arguments, instantiates its

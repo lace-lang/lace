@@ -11360,6 +11360,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 inference_root,
                 constraint.subject(),
                 &environment,
+                None,
             ) else {
                 valid = false;
                 continue;
@@ -18243,10 +18244,45 @@ impl<'syntax> SemanticChecker<'syntax> {
         let ExpressionSyntax::Identifier(base) = application.base().unparenthesized() else {
             unreachable!("explicit generic call preparation receives an identifier base")
         };
+        // Every arity-compatible generic candidate may contribute context for
+        // a source argument only when their telescopes unanimously normalize
+        // to the same type at that slot. Each candidate owns an independent
+        // telescope overlay, so a checked earlier argument can specialize a
+        // dependent later type without publishing a candidate specialization.
+        // Disagreement supplies no context at all. This preserves authenticated
+        // compile-time operations such as `Int32` addition without letting
+        // candidate order or one candidate's private expectation steer shared
+        // source checking.
+        let mut contextual_signatures = Vec::new();
+        for candidate in candidates {
+            let declaration = candidate.declaration();
+            let is_generic = self
+                .declarations
+                .content(declaration.content())
+                .is_some_and(|content| matches!(content.kind(), DeclContentKind::Generic(_)));
+            if is_generic {
+                let signature = self.query_generic_signature(Some(inference_root), declaration);
+                if signature.written_parameter_count() == application.arguments().len() {
+                    contextual_signatures.push(signature);
+                }
+            }
+        }
+        let empty_environment = CompileTimeNormalizer::new(
+            &self.types,
+            &self.declarations,
+            &self.protocols,
+            &self.semantic_database,
+            &self.compile_time_terms,
+        )
+        .empty_environment();
+        let mut contextual_telescopes = contextual_signatures
+            .into_iter()
+            .map(|signature| (signature, empty_environment.clone()))
+            .collect::<Vec<_>>();
         let mut generic_arguments = Vec::with_capacity(application.arguments().len());
         let mut generic_argument_spans = Vec::with_capacity(application.arguments().len());
         let mut generic_argument_names = Vec::with_capacity(application.arguments().len());
-        for argument in application.arguments() {
+        for (argument_index, argument) in application.arguments().iter().enumerate() {
             generic_argument_spans.push(argument.span());
             generic_argument_names.push(match argument.unparenthesized() {
                 ExpressionSyntax::Identifier(identifier) => {
@@ -18254,13 +18290,58 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 _ => None,
             });
-            let Some(argument) =
-                self.pre_check_source_generic_argument(inference_root, argument, environment)
-            else {
+            let contextual_types = contextual_telescopes
+                .iter()
+                .map(|(signature, environment)| {
+                    CompileTimeNormalizer::new(
+                        &self.types,
+                        &self.declarations,
+                        &self.protocols,
+                        &self.semantic_database,
+                        &self.compile_time_terms,
+                    )
+                    .normalize_checked_type(
+                        signature.parameters()[argument_index].declared_type(),
+                        environment,
+                    )
+                    .ok()
+                })
+                .collect::<Vec<_>>();
+            let expected_type = contextual_types.first().copied().flatten().filter(|first| {
+                contextual_types
+                    .iter()
+                    .all(|candidate| candidate == &Some(*first))
+            });
+            let Some(argument) = self.pre_check_source_generic_argument(
+                inference_root,
+                argument,
+                environment,
+                expected_type,
+            ) else {
                 return PrecheckedExpression::Checked(HIRExpression::Error(
                     HIRErrorExpression::new(call.span(), self.types.error()),
                 ));
             };
+            if let SourceSpecializationArgument::Resolved(SpecializationArgument::CompileTime(
+                term,
+            )) = argument
+            {
+                let normalizer = CompileTimeNormalizer::new(
+                    &self.types,
+                    &self.declarations,
+                    &self.protocols,
+                    &self.semantic_database,
+                    &self.compile_time_terms,
+                );
+                if let Ok(normal) = normalizer.normalize(term, &normalizer.empty_environment()) {
+                    for (signature, environment) in &mut contextual_telescopes {
+                        *environment = environment.with_substitution(
+                            signature.parameters()[argument_index].declaration(),
+                            normal.clone(),
+                        );
+                    }
+                }
+            }
             generic_arguments.push(argument);
         }
         let argument_clause_span = Span::new(
@@ -18314,6 +18395,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         expression: &ExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
+        expected_type: Option<CheckedTypeTerm>,
     ) -> Option<SourceSpecializationArgument> {
         if matches!(
             expression.unparenthesized(),
@@ -18327,7 +18409,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             return Some(SourceSpecializationArgument::SignedInteger { value, int_layout });
         }
 
-        self.pre_check_compile_time_argument(inference_root, expression, environment)
+        self.pre_check_compile_time_argument(inference_root, expression, environment, expected_type)
             .map(SourceSpecializationArgument::Resolved)
     }
 
@@ -18398,6 +18480,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         expression: &ExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
+        expected_type: Option<CheckedTypeTerm>,
     ) -> Option<SpecializationArgument> {
         match expression.unparenthesized() {
             ExpressionSyntax::IntegerLiteral(literal) => {
@@ -18481,9 +18564,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                     ))
                 }
             }
-            ExpressionSyntax::InfixOperatorSequence(sequence) => {
-                self.pre_check_compile_time_infix_sequence(inference_root, sequence, environment)
-            }
+            ExpressionSyntax::InfixOperatorSequence(sequence) => self
+                .pre_check_compile_time_infix_sequence(
+                    inference_root,
+                    sequence,
+                    environment,
+                    expected_type,
+                ),
             ExpressionSyntax::MemberAccess(member) => {
                 let has_type_directed_base = match member.base().unparenthesized() {
                     ExpressionSyntax::Identifier(base) => {
@@ -18693,6 +18780,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         inference_root: &ActiveInferenceRoot,
         sequence: &InfixOperatorSequenceExpressionSyntax,
         environment: &FunctionBodyEnvironment<'_>,
+        expected_type: Option<CheckedTypeTerm>,
     ) -> Option<SpecializationArgument> {
         if sequence.operators().len() != 1 {
             self.emit_inference_diagnostic(
@@ -18710,14 +18798,24 @@ impl<'syntax> SemanticChecker<'syntax> {
             return None;
         }
 
-        // Association and overload resolution are the language authority even
-        // in a compile-time context. This first pass therefore produces the
-        // same checked ordinary call as runtime source. Only its exact selected
-        // declaration may authorize reification into the smaller compile-time
-        // term language below.
+        // Association and overload resolution remain the language authority
+        // in a compile-time context. A unique generic telescope may supply a
+        // ground expected type for this complete argument; otherwise the
+        // expression synthesizes independently. The distinction is essential:
+        // `value<N: Int32>(3 + 1)` must retain authenticated compile-time
+        // Int32 addition, while an overloaded generic call must not borrow one
+        // candidate's context before candidate selection.
         let prechecked =
             self.precheck_infix_operator_sequence(inference_root, sequence, environment);
-        let checked = self.synthesize_expression(inference_root, prechecked);
+        let checked = match expected_type {
+            Some(expected_type) => self.coerce_expression(
+                inference_root,
+                prechecked,
+                expected_type,
+                self.provider_visibility_context(environment.body_scope),
+            ),
+            None => self.synthesize_expression(inference_root, prechecked),
+        };
         let Some(expression) = checked.known_expression() else {
             // Ordinary association or overload checking already owns the
             // useful source diagnostic. Error recovery must not fabricate a

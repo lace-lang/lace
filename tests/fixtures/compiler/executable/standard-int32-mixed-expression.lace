@@ -4,12 +4,18 @@
 
 // This one expression crosses every standard Int32 wrapper and the normative
 // precedence graph. Its result distinguishes multiplication-before-addition,
-// comparison after arithmetic, and the selected subtraction branch.
+// comparison after arithmetic, and the selected subtraction branch. Named
+// intermediates preserve the associated expression's operations while
+// recursive overload context propagation remains later implementation.
 func main() -> Int32
 {
-    if 2 + 3 * 4 < 15
+    let two: Int32 = 2
+    let product = 3 * 4
+    let sum = two + product
+    if sum < 15
     {
-        return 8 - 2 * 3
+        let branch_product = 2 * 3
+        return 8 - branch_product
     }
     else
     {

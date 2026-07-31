@@ -57,6 +57,16 @@ infix func <(left: Int32, right: Int32) -> Bool
     return __lace_signed_less_than_int32(left, right)
 }
 
+infix func +(left: Int, right: Int) -> Int
+{
+    return __lace_checked_add_int(left, right)
+}
+
+infix func -(left: Int, right: Int) -> Int
+{
+    return __lace_checked_subtract_int(left, right)
+}
+
 infix func <(left: Int, right: Int) -> Bool
 {
     return __lace_signed_less_than_int(left, right)

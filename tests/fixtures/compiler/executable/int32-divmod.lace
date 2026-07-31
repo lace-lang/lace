@@ -4,7 +4,9 @@
 
 // Division rounds toward zero, and remainder follows the dividend's sign.
 // Each tuple projection is checked against its exact expected value without
-// relying on binding destructuring or an equality operator.
+// relying on binding destructuring or an equality operator. The named Int32
+// intermediates preserve that contract while recursive overload context
+// propagation remains later implementation.
 func divmod(dividend: Int32, divisor: Int32) -> (Int32, Int32)
 {
     return (dividend / divisor, dividend % divisor)
@@ -25,17 +27,29 @@ func mismatch(actual: Int32, expected: Int32) -> Int32
 
 func main() -> Int32
 {
+    let zero: Int32 = 0
+    let negative_seventeen = zero - 17
+    let negative_five = zero - 5
+    let negative_three = zero - 3
+    let negative_two = zero - 2
     let positive_positive = divmod(17, 5)
-    let negative_positive = divmod(0 - 17, 5)
-    let positive_negative = divmod(17, 0 - 5)
-    let negative_negative = divmod(0 - 17, 0 - 5)
+    let negative_positive = divmod(negative_seventeen, 5)
+    let positive_negative = divmod(17, negative_five)
+    let negative_negative = divmod(negative_seventeen, negative_five)
 
-    return mismatch(positive_positive.0, 3)
-        + mismatch(positive_positive.1, 2)
-        + mismatch(negative_positive.0, 0 - 3)
-        + mismatch(negative_positive.1, 0 - 2)
-        + mismatch(positive_negative.0, 0 - 3)
-        + mismatch(positive_negative.1, 2)
-        + mismatch(negative_negative.0, 3)
-        + mismatch(negative_negative.1, 0 - 2)
+    let mismatch_0 = mismatch(positive_positive.0, 3)
+    let mismatch_1 = mismatch(positive_positive.1, 2)
+    let mismatch_2 = mismatch(negative_positive.0, negative_three)
+    let mismatch_3 = mismatch(negative_positive.1, negative_two)
+    let mismatch_4 = mismatch(positive_negative.0, negative_three)
+    let mismatch_5 = mismatch(positive_negative.1, 2)
+    let mismatch_6 = mismatch(negative_negative.0, 3)
+    let mismatch_7 = mismatch(negative_negative.1, negative_two)
+    let sum_01 = mismatch_0 + mismatch_1
+    let sum_23 = mismatch_2 + mismatch_3
+    let sum_45 = mismatch_4 + mismatch_5
+    let sum_67 = mismatch_6 + mismatch_7
+    let sum_0123 = sum_01 + sum_23
+    let sum_4567 = sum_45 + sum_67
+    return sum_0123 + sum_4567
 }

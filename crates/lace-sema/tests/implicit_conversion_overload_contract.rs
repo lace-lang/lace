@@ -108,6 +108,60 @@ fn argument_identity_beats_user_conversion_in_both_orders_without_committing_the
 }
 
 #[test]
+fn argument_identity_outweighs_a_better_expected_result_conversion_in_both_orders() {
+    for declarations in [
+        "func choose(value: Int32) -> Int32 { return value }\n\
+         func choose(value: Int) -> Int { return value }\n",
+        "func choose(value: Int) -> Int { return value }\n\
+         func choose(value: Int32) -> Int32 { return value }\n",
+    ] {
+        let checked = check(&format!(
+            "{declarations}func caller(value: Int32) -> Int {{ return choose(value) }}\n"
+        ))
+        .expect("argument identity should select Int32 before result adaptation is ranked");
+        let caller = unique_function_named(&checked, "caller");
+        let result_conversion = returned_coercion(caller);
+        let call = coercion_operand_as_call(result_conversion);
+        let selected =
+            overloaded_function_with_parameter_type(&checked, "choose", checked.types().int32());
+
+        assert_eq!(call.callee(), selected.declaration());
+        assert_exact_standard_conversion(
+            &checked,
+            result_conversion,
+            checked.types().int32(),
+            checked.types().int(),
+        );
+    }
+}
+
+#[test]
+fn argument_first_selection_is_not_specific_to_integer_types() {
+    let checked = check(
+        "implement ImplicitlyConvertibleTo<Unit> for Bool {\n\
+             func convert_implicitly(this) -> Unit { return () }\n\
+         }\n\
+         func choose(value: Bool) -> Bool { return value }\n\
+         func choose(value: Unit) -> Unit { return value }\n\
+         func caller(value: Bool) -> Unit { return choose(value) }\n",
+    )
+    .expect("the exact Bool argument should win before the Unit result identity");
+    let caller = unique_function_named(&checked, "caller");
+    let result_conversion = returned_coercion(caller);
+    let call = coercion_operand_as_call(result_conversion);
+    let selected =
+        overloaded_function_with_parameter_type(&checked, "choose", checked.types().bool_type());
+
+    assert_eq!(call.callee(), selected.declaration());
+    assert_eq!(call.checked_type(), checked.types().bool_type());
+    assert!(matches!(
+        result_conversion.witness(),
+        TypeConvertibilityWitness::UserDefined(_)
+    ));
+    assert_eq!(result_conversion.checked_type(), checked.types().unit());
+}
+
+#[test]
 fn opposing_identity_and_user_conversion_advantages_are_ambiguous_in_both_orders() {
     for declarations in [
         "func choose(left: Int32, right: Int) -> Int32 { return left }\n\

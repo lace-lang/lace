@@ -1,0 +1,22 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// The audited host target selects signed 64-bit Lace Int. Adding one to its
+// maximum value must trap rather than wrap to the minimum or become LLVM poison.
+
+func value<N: Int>() -> Int
+{
+    return N
+}
+
+func overflow(value: Int) -> Int
+{
+    return value + 1
+}
+
+func main() -> Int32
+{
+    let _ = overflow(value<9223372036854775807>())
+    return 0
+}

@@ -4,6 +4,8 @@
 
 // The argument expression constructs Int32's minimum without needing prefix
 // negation. Subtracting the specialized value N then crosses the lower bound.
+// Typed intermediate bindings preserve the same Int32 operations while
+// recursive overload context propagation remains later implementation.
 func decrement<N: Int32>(value: Int32) -> Int32
 {
     return value - N
@@ -11,5 +13,8 @@ func decrement<N: Int32>(value: Int32) -> Int32
 
 func main() -> Int32
 {
-    return decrement<1>((0 - 2147483647) - 1)
+    let zero: Int32 = 0
+    let negative_maximum = zero - 2147483647
+    let minimum = negative_maximum - 1
+    return decrement<1>(minimum)
 }

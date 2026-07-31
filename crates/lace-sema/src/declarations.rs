@@ -5384,7 +5384,7 @@ mod tests {
             BoundKernelIntrinsicDeclaration::new(
                 program,
                 KernelIntrinsic::SignedLessThanInt,
-                intrinsic_declarations[7],
+                intrinsic_declarations[9],
             ),
             BoundKernelIntrinsicDeclaration::new(
                 program,
@@ -5420,6 +5420,16 @@ mod tests {
                 program,
                 KernelIntrinsic::CheckedDivideInt32,
                 intrinsic_declarations[4],
+            ),
+            BoundKernelIntrinsicDeclaration::new(
+                program,
+                KernelIntrinsic::CheckedAddInt,
+                intrinsic_declarations[7],
+            ),
+            BoundKernelIntrinsicDeclaration::new(
+                program,
+                KernelIntrinsic::CheckedSubtractInt,
+                intrinsic_declarations[8],
             ),
         ];
         let intrinsics = crate::KernelIntrinsicDeclarations::new(program, intrinsic_bindings);

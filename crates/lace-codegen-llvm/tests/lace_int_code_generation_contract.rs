@@ -51,6 +51,18 @@ const SOURCE: &str = "struct IntBox { var value: Int }\n\
                       func widen_negative() -> Int { return widen(-7) }\n\
                       func less_than(left: Int, right: Int) -> Bool {\n\
                           return left < right\n\
+                      }\n\
+                      func add(left: Int, right: Int) -> Int {\n\
+                          return left + right\n\
+                      }\n\
+                      func subtract(left: Int, right: Int) -> Int {\n\
+                          return left - right\n\
+                      }\n\
+                      func shift<N: Int>(value: Int) -> Int {\n\
+                          return value + N\n\
+                      }\n\
+                      func shift_by_three(value: Int) -> Int {\n\
+                          return shift<3>(value)\n\
                       }\n";
 
 #[test]
@@ -171,6 +183,54 @@ fn target_resolved_int_values_cross_the_complete_native_pipeline() {
         .expect("the selected Int wrapper retains its exact comparison intrinsic");
     assert_eq!(comparison.result_type(), MonomorphicLIRType::Bool);
 
+    // Addition and subtraction use the same target-selected Int carrier as
+    // comparison, but preserve independent checked kernel identities. A
+    // generic caller closes to an ordinary Int wrapper call rather than
+    // acquiring compile-time or Int32 arithmetic semantics.
+    //
+    for (caller_name, wrapper_name, expected_kernel) in [
+        ("add", "+", MonomorphicLIRKernelIntrinsic::CheckedAddInt),
+        (
+            "subtract",
+            "-",
+            MonomorphicLIRKernelIntrinsic::CheckedSubtractInt,
+        ),
+    ] {
+        let caller = only_function_named(&program, caller_name);
+        let wrapper = only_called_function(&program, caller);
+        assert_eq!(wrapper.display_name(), wrapper_name);
+        assert!(caller
+            .parameters()
+            .iter()
+            .chain(wrapper.parameters())
+            .all(|parameter| parameter.type_() == MonomorphicLIRType::Int));
+        assert_eq!(wrapper.return_type(), MonomorphicLIRType::Int);
+        let [kernel_call] = wrapper.blocks()[0].instructions() else {
+            panic!("the standard `{wrapper_name}` wrapper should retain one kernel call")
+        };
+        assert!(matches!(
+            kernel_call.kind(),
+            MonomorphicLIRInstructionKind::Call {
+                callable: MonomorphicLIRCallable::KernelIntrinsic(actual),
+                ..
+            } if *actual == expected_kernel
+        ));
+        assert_eq!(kernel_call.result_type(), MonomorphicLIRType::Int);
+    }
+    let shift = only_function_named(&program, "shift");
+    assert_eq!(shift.return_type(), MonomorphicLIRType::Int);
+    assert!(shift
+        .blocks()
+        .iter()
+        .flat_map(|block| block.instructions())
+        .any(|instruction| matches!(
+            instruction.kind(),
+            MonomorphicLIRInstructionKind::Call {
+                callable: MonomorphicLIRCallable::Function(_),
+                ..
+            }
+        )));
+
     let llvm = textual_llvm(&program);
     for (value, function) in &materializations {
         let definition = llvm_function_definition(&llvm, function.linkage_name());
@@ -212,6 +272,27 @@ fn target_resolved_int_values_cross_the_complete_native_pipeline() {
         "ordinary Lace Int comparison must never use unsigned ordering:\n\
          {comparison_definition}",
     );
+    for (wrapper_name, intrinsic) in [
+        ("+", "llvm.sadd.with.overflow.i64"),
+        ("-", "llvm.ssub.with.overflow.i64"),
+    ] {
+        let wrapper = only_function_named(&program, wrapper_name);
+        let definition = llvm_function_definition(&llvm, wrapper.linkage_name());
+        assert!(
+            definition.contains(&format!(
+                "call {{ i64, i1 }} @{intrinsic}(i64 %left, i64 %right)"
+            )),
+            "checked target-Int `{wrapper_name}` should use `{intrinsic}`:\n{definition}",
+        );
+        assert!(definition.contains("call void @llvm.trap()"));
+        assert!(definition.lines().any(|line| line.trim() == "unreachable"));
+        for forbidden in [" add i64 ", " sub i64 ", " add nsw ", " sub nsw ", "poison"] {
+            assert!(
+                !definition.contains(forbidden),
+                "checked target-Int `{wrapper_name}` must not use `{forbidden}`:\n{definition}",
+            );
+        }
+    }
 
     let object = generate_target_artifact_with_llvm(&program, TargetArtifactFormat::ObjectCode)
         .expect("the same sealed Int program should produce host object code");

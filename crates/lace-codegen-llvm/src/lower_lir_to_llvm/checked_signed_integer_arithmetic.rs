@@ -1,4 +1,4 @@
-//! LLVM expansion of checked `Int32` arithmetic kernel calls.
+//! LLVM expansion of checked signed-integer arithmetic kernel calls.
 //!
 //! A checked operation is not an ordinary LLVM function call. LLVM's signed
 //! overflow intrinsics return both the wrapped bit pattern and an overflow bit;
@@ -6,6 +6,12 @@
 //! expansion splits the current physical LLVM block into a trap path and a
 //! continuation. Its caller must therefore treat the continuation as the new
 //! physical tail of the enclosing LIR block.
+//!
+//! The logical kernel contract has already distinguished `Int32` from
+//! target-selected `Int`. This module consumes the LLVM integer type chosen by
+//! that contract's lowering path and uses it solely to select the matching
+//! overloaded LLVM intrinsic. It neither chooses a Lace width nor consults a
+//! C-ABI carrier.
 
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
@@ -18,8 +24,8 @@ use lace_ir::MonomorphicLIRValueID;
 
 use super::expect_llvm_builder_result;
 
-/// One checked signed-`Int32` arithmetic operation understood by LLVM.
-pub(super) enum CheckedInt32ArithmeticOperation {
+/// One checked signed arithmetic operation understood by LLVM.
+pub(super) enum CheckedSignedIntegerArithmeticOperation {
     /// Mathematical addition with a trap on an out-of-range result.
     Add,
     /// Mathematical subtraction with a trap on an out-of-range result.
@@ -28,7 +34,7 @@ pub(super) enum CheckedInt32ArithmeticOperation {
     Multiply,
 }
 
-impl CheckedInt32ArithmeticOperation {
+impl CheckedSignedIntegerArithmeticOperation {
     /// Returns the overloaded LLVM intrinsic selected by this exact operation.
     const fn llvm_intrinsic_name(&self) -> &'static str {
         match self {
@@ -40,12 +46,12 @@ impl CheckedInt32ArithmeticOperation {
 }
 
 /// The value and physical continuation produced by one checked operation.
-pub(super) struct LoweredCheckedInt32Arithmetic<'ctx> {
+pub(super) struct LoweredCheckedSignedIntegerArithmetic<'ctx> {
     value: IntValue<'ctx>,
     continuation: BasicBlock<'ctx>,
 }
 
-impl<'ctx> LoweredCheckedInt32Arithmetic<'ctx> {
+impl<'ctx> LoweredCheckedSignedIntegerArithmetic<'ctx> {
     /// Returns the non-overflowing arithmetic result.
     pub(super) const fn value(&self) -> IntValue<'ctx> {
         self.value
@@ -58,14 +64,14 @@ impl<'ctx> LoweredCheckedInt32Arithmetic<'ctx> {
 }
 
 /// Function-local LLVM facilities used by every checked arithmetic expansion.
-pub(super) struct CheckedInt32ArithmeticLowerer<'ctx, 'request> {
+pub(super) struct CheckedSignedIntegerArithmeticLowerer<'ctx, 'request> {
     context: &'ctx Context,
     module: &'request Module<'ctx>,
     builder: &'request Builder<'ctx>,
     llvm_function: FunctionValue<'ctx>,
 }
 
-impl<'ctx, 'request> CheckedInt32ArithmeticLowerer<'ctx, 'request> {
+impl<'ctx, 'request> CheckedSignedIntegerArithmeticLowerer<'ctx, 'request> {
     /// Binds checked arithmetic expansion to one LLVM function body.
     pub(super) const fn new(
         context: &'ctx Context,
@@ -84,19 +90,26 @@ impl<'ctx, 'request> CheckedInt32ArithmeticLowerer<'ctx, 'request> {
     /// Expands one checked-arithmetic operation into overflow-aware LLVM CFG.
     pub(super) fn lower(
         &self,
-        operation: CheckedInt32ArithmeticOperation,
+        operation: CheckedSignedIntegerArithmeticOperation,
         left: IntValue<'ctx>,
         right: IntValue<'ctx>,
         result: MonomorphicLIRValueID,
-    ) -> LoweredCheckedInt32Arithmetic<'ctx> {
-        assert_eq!(left.get_type().get_bit_width(), 32);
-        assert_eq!(right.get_type().get_bit_width(), 32);
+    ) -> LoweredCheckedSignedIntegerArithmetic<'ctx> {
+        assert_eq!(
+            left.get_type(),
+            right.get_type(),
+            "checked signed arithmetic requires one exact operand type",
+        );
+        assert!(
+            left.get_type().get_bit_width() > 0,
+            "a sealed signed arithmetic operand has a materialized width",
+        );
 
-        let i32_type = self.context.i32_type();
+        let integer_type = left.get_type();
         let operation = Intrinsic::find(operation.llvm_intrinsic_name())
             .expect("LLVM 18 provides signed overflow intrinsics")
-            .get_declaration(self.module, &[i32_type.as_basic_type_enum()])
-            .expect("an i32 overload uniquely declares signed checked arithmetic");
+            .get_declaration(self.module, &[integer_type.as_basic_type_enum()])
+            .expect("one integer overload uniquely declares signed checked arithmetic");
         let prefix = format!("lace.checked.{}", result.index());
         let call = expect_llvm_builder_result(
             "checked arithmetic intrinsic call",
@@ -153,7 +166,7 @@ impl<'ctx, 'request> CheckedInt32ArithmeticLowerer<'ctx, 'request> {
             self.builder.build_unreachable(),
         );
 
-        LoweredCheckedInt32Arithmetic {
+        LoweredCheckedSignedIntegerArithmetic {
             value,
             continuation,
         }

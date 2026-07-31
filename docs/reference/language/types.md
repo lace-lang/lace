@@ -210,9 +210,9 @@ The default policy intended for standard fixed-width and platform-integer
 arithmetic is checked arithmetic. The currently specified executable contract
 is narrower: it covers the exact standard-library function declaration
 identities for `Int32` addition, subtraction, multiplication, division,
-remainder, and less-than comparison, plus target-resolved `Int` less-than
-comparison. Ordinary association and overload resolution must first select one
-of those declarations:
+remainder, and less-than comparison, plus target-resolved `Int` addition,
+subtraction, and less-than comparison. Ordinary association and overload
+resolution must first select one of those declarations:
 
 ```
 infix func +(left: Int32, right: Int32) -> Int32
@@ -221,16 +221,18 @@ infix func *(left: Int32, right: Int32) -> Int32
 infix func /(left: Int32, right: Int32) -> Int32
 infix func %(left: Int32, right: Int32) -> Int32
 infix func <(left: Int32, right: Int32) -> Bool
+infix func +(left: Int, right: Int) -> Int
+infix func -(left: Int, right: Int) -> Int
 infix func <(left: Int, right: Int) -> Bool
 ```
 
 Spelling, operand type, or result type alone does not confer checked-intrinsic
 semantics. A user overload named `+` has the contract expressed by that
-function, not the standard `Int32` addition contract. Broader checked
-arithmetic for `Int`, behavior for the other fixed-width types, and other
-operations remains intended but is not specified by this initial executable
-subset. The standard `Int` comparison uses signed mathematical ordering at the
-selected target's ordinary Lace integer width and cannot overflow.
+function, not either standard addition contract. Broader checked arithmetic
+for `Int`, behavior for the other fixed-width types, and other operations
+remains intended but is not specified by this initial executable subset. The
+three standard `Int` operations use the signed range determined by the selected
+target's ordinary Lace integer width. Comparison cannot overflow.
 
 Of these initial declarations, only standard `Int32` addition is designated as
 compile-time evaluable. In a context that requires a compile-time term, a
@@ -239,9 +241,10 @@ of `Int32`. An out-of-range result is a compile-time error and never wraps. If
 an operand remains symbolic, as in `N + 1` inside a generic declaration
 parameterized by `N: Int32`, the selected addition remains a symbolic
 compile-time term. Substitution that makes the operands concrete performs the
-same checked evaluation and can diagnose overflow then. Subtraction,
-multiplication, division, remainder, and both less-than comparisons remain
-runtime-only in this initial executable subset.
+same checked evaluation and can diagnose overflow then. `Int32` subtraction,
+multiplication, division, and remainder; both less-than comparisons; and both
+`Int` arithmetic operations remain runtime-only in this initial executable
+subset.
 
 For example:
 
@@ -266,10 +269,12 @@ intrinsic operation. Representability of an integer literal is a separate
 check: an out-of-range literal is diagnosed while materializing the literal as
 `Int32`, before an enclosing arithmetic operation is evaluated.
 
-At runtime, executing standard addition, subtraction, or multiplication traps
-when its mathematical result is outside the `Int32` range. It never wraps, and
-its implementation may not turn overflow into LLVM poison, undefined behavior,
-or any other optimization assumption that erases the trap. An expression in
+At runtime, executing standard `Int32` addition, subtraction, or multiplication
+traps when its mathematical result is outside the `Int32` range. Standard
+`Int` addition and subtraction apply the same rule at the selected target's
+ordinary Lace `Int` width. These operations never wrap, and their
+implementations may not turn overflow into LLVM poison, undefined behavior, or
+any other optimization assumption that erases the trap. An expression in
 runtime context is not rejected merely because its operands look constant or an
 optimizer can fold it; if execution reaches that operation, the checked runtime
 behavior remains observable.

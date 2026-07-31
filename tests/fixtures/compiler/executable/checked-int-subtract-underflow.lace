@@ -1,0 +1,26 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// The minimum target-Int value is formed through representable subtractions.
+// Subtracting one more must then trap before exposing a wrapped maximum value.
+
+func value<N: Int>() -> Int
+{
+    return N
+}
+
+func underflow(value: Int) -> Int
+{
+    return value - 1
+}
+
+func main() -> Int32
+{
+    let zero = value<0>()
+    let maximum = value<9223372036854775807>()
+    let negative_maximum = zero - maximum
+    let minimum = negative_maximum - 1
+    let _ = underflow(minimum)
+    return 0
+}

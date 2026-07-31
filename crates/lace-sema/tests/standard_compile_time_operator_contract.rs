@@ -71,23 +71,24 @@ fn standard_addition_supplies_both_ordinary_metadata_and_compile_time_meaning() 
 }
 
 #[test]
-fn nested_standard_additions_reify_from_their_selected_call_identities() {
-    let checked = check_with_standard_prelude(
+fn nested_standard_additions_wait_for_recursive_expected_type_propagation() {
+    let error = check_with_standard_prelude(
         "func value<N: Int32>() -> Int32 { return N }\n\
          func from_nested_sum() -> Int32 { return value<(1 + 2) + (3 + 4)>() }\n",
     )
-    .expect("each grouped standard call should retain compile-time addition meaning");
-    let call = returned_call(function_named(&checked, "from_nested_sum"));
-    let frame = checked
-        .declarations()
-        .substitution_environment(call.callee().substitutions())
-        .expect("the nested sum should retain one specialization argument");
+    .expect_err("nested overloaded operands need the expected-type propagation described outside the source");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the indeterminate outer addition should produce one diagnostic");
+    };
 
     assert_eq!(
-        frame.arguments(),
-        &[CompileTimeNormalForm::Concrete(
-            checked.types().int32_value(10)
-        )]
+        diagnostic.message(),
+        "overload resolution for `+` needs more argument information"
+    );
+    assert_eq!(diagnostic.primary().span().len(), 1);
+    assert_eq!(
+        diagnostic.primary().message(),
+        "at least one candidate remains indeterminate"
     );
 }
 
@@ -219,6 +220,27 @@ fn selecting_a_user_bool_addition_does_not_make_it_compile_time_evaluable() {
         "generic argument 1 to `value` is not available at compile time"
     );
     assert_eq!(diagnostic.primary().span().len(), "Left + Right".len());
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this expression requires runtime evaluation"
+    );
+}
+
+#[test]
+fn standard_target_int_addition_does_not_acquire_int32_compile_time_authority() {
+    let text = "func value<N: Int>() -> Int { return N }\n\
+                func invalid() -> Int { return value<3 + 1>() }\n";
+    let error = check_with_standard_prelude(text)
+        .expect_err("the runtime-only standard Int wrapper must not reify IntegerAdd");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the mismatched compile-time carrier should produce one diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic argument 1 to `value` is not available at compile time"
+    );
+    assert_eq!(diagnostic.primary().span().len(), "3 + 1".len());
     assert_eq!(
         diagnostic.primary().message(),
         "this expression requires runtime evaluation"

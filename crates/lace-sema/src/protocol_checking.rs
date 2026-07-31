@@ -1342,6 +1342,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 inference_root,
                 argument,
                 &environment,
+                None,
             )?);
         }
 

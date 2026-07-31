@@ -176,6 +176,10 @@ pub enum KernelIntrinsic {
     ///
     /// Comparison uses signed mathematical ordering and cannot overflow.
     SignedLessThanInt32,
+    /// Adds two target-selected `Int` values and traps on signed overflow.
+    CheckedAddInt,
+    /// Subtracts two target-selected `Int` values and traps on signed overflow.
+    CheckedSubtractInt,
     /// Returns true exactly when the left `Int` is less than the right one.
     ///
     /// Comparison uses signed mathematical ordering at the selected target's
@@ -193,6 +197,8 @@ impl KernelIntrinsic {
         Self::CheckedDivideInt32,
         Self::CheckedRemainderInt32,
         Self::SignedLessThanInt32,
+        Self::CheckedAddInt,
+        Self::CheckedSubtractInt,
         Self::SignedLessThanInt,
     ];
 
@@ -206,6 +212,8 @@ impl KernelIntrinsic {
             Self::CheckedDivideInt32 => "checked_divide_int32",
             Self::CheckedRemainderInt32 => "checked_remainder_int32",
             Self::SignedLessThanInt32 => "signed_less_than_int32",
+            Self::CheckedAddInt => "checked_add_int",
+            Self::CheckedSubtractInt => "checked_subtract_int",
             Self::SignedLessThanInt => "signed_less_than_int",
         }
     }
@@ -220,6 +228,8 @@ impl KernelIntrinsic {
             Self::CheckedDivideInt32 => "__lace_checked_divide_int32",
             Self::CheckedRemainderInt32 => "__lace_checked_remainder_int32",
             Self::SignedLessThanInt32 => "__lace_signed_less_than_int32",
+            Self::CheckedAddInt => "__lace_checked_add_int",
+            Self::CheckedSubtractInt => "__lace_checked_subtract_int",
             Self::SignedLessThanInt => "__lace_signed_less_than_int",
         }
     }
@@ -243,6 +253,9 @@ impl KernelIntrinsic {
                 INT32_BINARY_PARAMETERS,
                 KernelPrimitiveTypeRole::Bool,
             ),
+            Self::CheckedAddInt | Self::CheckedSubtractInt => {
+                KernelIntrinsicSignature::new(INT_BINARY_PARAMETERS, KernelPrimitiveTypeRole::Int)
+            }
             Self::SignedLessThanInt => {
                 KernelIntrinsicSignature::new(INT_BINARY_PARAMETERS, KernelPrimitiveTypeRole::Bool)
             }
@@ -258,7 +271,9 @@ impl KernelIntrinsic {
             Self::CheckedDivideInt32 => 4,
             Self::CheckedRemainderInt32 => 5,
             Self::SignedLessThanInt32 => 6,
-            Self::SignedLessThanInt => 7,
+            Self::CheckedAddInt => 7,
+            Self::CheckedSubtractInt => 8,
+            Self::SignedLessThanInt => 9,
         }
     }
 

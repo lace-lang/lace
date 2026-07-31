@@ -284,6 +284,9 @@ func get_decimal_integer_token(
     var negative_accumulator: Int32 = 0
     while digit_offset < run_end
     {
+        // These named Int32 arithmetic steps preserve the tokenizer contract
+        // while recursive overload context propagation remains later implementation.
+        //
         let digit_byte = input[digit_offset]
         if input_byte_is_ascii_digit(digit_byte) {} else
         {
@@ -293,7 +296,8 @@ func get_decimal_integer_token(
             >.Failure(RPNTokenizationError.MalformedToken(offset: run_start))
         }
 
-        let digit = Core.int32(digit_byte) - 48
+        let digit_value = Core.int32(digit_byte)
+        let digit = digit_value - 48
         if next_decimal_digit_fits_int32(
             negative_accumulator,
             digit,
@@ -307,7 +311,8 @@ func get_decimal_integer_token(
                 offset: run_start))
         }
 
-        negative_accumulator = negative_accumulator * 10 - digit
+        let shifted_accumulator = negative_accumulator * 10
+        negative_accumulator = shifted_accumulator - digit
         digit_offset = digit_offset + 1
     }
 

@@ -137,6 +137,35 @@ fn only_the_selected_candidate_interns_an_environment_and_specialized_fact() {
 }
 
 #[test]
+fn disagreeing_generic_telescope_types_supply_no_context_to_source_arguments() {
+    let error = check_with_standard_prelude(
+        "func choose<N: Int32>(value: Int32) -> Int32 { return value }\n\
+         func choose<N: Int>(value: Int) -> Int32 { return 0 }\n\
+         func invalid(value: Int32) -> Int32 { return choose<3 + 1>(value) }\n",
+    )
+    .expect_err("candidate-specific generic types must not steer shared source checking");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the runtime-only generic argument should produce one diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "no overload of `choose` accepts these arguments"
+    );
+    assert_eq!(
+        diagnostic.primary().span().len(),
+        "choose<3 + 1>(value)".len()
+    );
+    assert!(
+        diagnostic
+            .secondary_labels()
+            .iter()
+            .any(|label| label.message() == "generic argument 1 requires runtime evaluation"),
+        "candidate failure evidence should retain the shared generic-argument category failure",
+    );
+}
+
+#[test]
 fn ambiguous_explicit_generic_calls_do_not_use_declaration_order() {
     for declarations in [
         "func choose<T>(value: Int32) -> Int { return 0 }\n\

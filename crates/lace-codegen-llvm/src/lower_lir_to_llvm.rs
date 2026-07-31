@@ -141,8 +141,8 @@ use lace_target::IntegerSignedness;
 mod aggregate_layouts;
 mod checked_array_index;
 mod checked_byte_region;
-mod checked_int32_arithmetic;
 mod checked_int32_division;
+mod checked_signed_integer_arithmetic;
 mod checked_string_index;
 mod compiler_operations;
 mod foreign_functions;
@@ -3356,25 +3356,35 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRKernelIntrinsic::WidenInt32ToInt => {
                 unreachable!("widening takes the unary lowering path above")
             }
-            MonomorphicLIRKernelIntrinsic::CheckedAddInt32 => self.lower_checked_int32_arithmetic(
-                llvm_function,
-                checked_int32_arithmetic::CheckedInt32ArithmeticOperation::Add,
-                left,
-                right,
-                instruction.result(),
-            ),
-            MonomorphicLIRKernelIntrinsic::CheckedSubtractInt32 => self
-                .lower_checked_int32_arithmetic(
+            MonomorphicLIRKernelIntrinsic::CheckedAddInt32
+            | MonomorphicLIRKernelIntrinsic::CheckedAddInt => self
+                .lower_checked_signed_integer_arithmetic(
                     llvm_function,
-                    checked_int32_arithmetic::CheckedInt32ArithmeticOperation::Subtract,
+                    checked_signed_integer_arithmetic::CheckedSignedIntegerArithmeticOperation::Add,
+                    left,
+                    right,
+                    instruction.result(),
+                ),
+            MonomorphicLIRKernelIntrinsic::CheckedSubtractInt32 => self
+                .lower_checked_signed_integer_arithmetic(
+                    llvm_function,
+                    checked_signed_integer_arithmetic::CheckedSignedIntegerArithmeticOperation::Subtract,
+                    left,
+                    right,
+                    instruction.result(),
+                ),
+            MonomorphicLIRKernelIntrinsic::CheckedSubtractInt => self
+                .lower_checked_signed_integer_arithmetic(
+                    llvm_function,
+                    checked_signed_integer_arithmetic::CheckedSignedIntegerArithmeticOperation::Subtract,
                     left,
                     right,
                     instruction.result(),
                 ),
             MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt32 => self
-                .lower_checked_int32_arithmetic(
+                .lower_checked_signed_integer_arithmetic(
                     llvm_function,
-                    checked_int32_arithmetic::CheckedInt32ArithmeticOperation::Multiply,
+                    checked_signed_integer_arithmetic::CheckedSignedIntegerArithmeticOperation::Multiply,
                     left,
                     right,
                     instruction.result(),
@@ -3487,21 +3497,22 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
     }
 
     /// Expands one checked operation and advances to its non-overflow continuation.
-    fn lower_checked_int32_arithmetic(
+    fn lower_checked_signed_integer_arithmetic(
         &self,
         llvm_function: FunctionValue<'ctx>,
-        operation: checked_int32_arithmetic::CheckedInt32ArithmeticOperation,
+        operation: checked_signed_integer_arithmetic::CheckedSignedIntegerArithmeticOperation,
         left: IntValue<'ctx>,
         right: IntValue<'ctx>,
         result: MonomorphicLIRValueID,
     ) -> LoweredRuntimeValue<'ctx> {
-        let lowered = checked_int32_arithmetic::CheckedInt32ArithmeticLowerer::new(
-            self.context,
-            self.module,
-            self.builder,
-            llvm_function,
-        )
-        .lower(operation, left, right, result);
+        let lowered =
+            checked_signed_integer_arithmetic::CheckedSignedIntegerArithmeticLowerer::new(
+                self.context,
+                self.module,
+                self.builder,
+                llvm_function,
+            )
+            .lower(operation, left, right, result);
         self.builder.position_at_end(lowered.continuation());
         LoweredRuntimeValue::Materialized(lowered.value().as_basic_value_enum())
     }
