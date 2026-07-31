@@ -1,10 +1,14 @@
 # Compiler Fixture Contract
 
-Compiler fixtures are self-contained plain Lace or literate Lace Markdown
-inputs. Each file embeds the commands that exercise it and, when useful, the
-FileCheck constraints that describe the observable result. The harness runs
-fixtures from `tests/fixtures/compiler` in sorted path order and reports every
-fixture that fails.
+Compiler fixtures are normally self-contained plain Lace or literate Lace
+Markdown inputs. Each file embeds the commands that exercise it and, when
+useful, the FileCheck constraints that describe the observable result. A
+scenario whose subject is a checked-in example may instead be a directive-only
+fixture whose compile command names that example by a workspace-relative path.
+The harness runs every command from the workspace root, so this exceptional
+form tests the actual example rather than a copied source surrogate. The
+harness runs fixtures from `tests/fixtures/compiler` in sorted path order and
+reports every fixture that fails.
 
 Every fixture declares exactly one environment profile. Every Lace compiler RUN
 passes that fixture-wide identity through `%{lace} compile`'s public

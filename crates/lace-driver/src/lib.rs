@@ -3842,10 +3842,11 @@ fn is_lace_markdown_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lace_lex::{LexError, LexemeKind, TokenKind};
+    use lace_lex::LexError;
     use lace_literate::TokenRange;
     use lace_sema::{
-        HIRStatement, KernelIntrinsic, KernelPrimitiveTypeRole, KernelStructuralTypeRole,
+        HIRCallAuthorization, HIRExpression, HIRStatement, KernelIntrinsic,
+        KernelPrimitiveTypeRole, KernelStructuralTypeRole,
     };
     use lace_source::SourceFile;
     use lace_syntax::{DeclarationSyntax, StatementSyntax};
@@ -5253,12 +5254,13 @@ mod tests {
     }
 
     #[test]
-    fn compile_executable_links_hello_fixture() {
-        let source_path = workspace_path("examples/hello/src/hello/hello.lace.md");
+    fn compile_executable_links_pure_program() {
+        let source_path = temporary_path("lace");
         let output_path = temporary_path("executable");
+        fs::write(&source_path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
         let compiled = compile_source_files_with_options(
-            vec![source_path],
+            vec![source_path.clone()],
             CompileOptions::new(
                 Target::Host,
                 EnvironmentProfile::HostedNativeTest,
@@ -5272,6 +5274,7 @@ mod tests {
 
         let status = std::process::Command::new(&output_path).status().unwrap();
 
+        fs::remove_file(&source_path).unwrap();
         fs::remove_file(&output_path).unwrap();
 
         assert!(status.success());
@@ -6826,7 +6829,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_hir_lexes_examples_hello_fixture_scraps() {
+    fn compile_hir_preserves_hello_example_literate_program_shape() {
         let source_path = workspace_path("examples/hello/src/hello/hello.lace.md");
 
         let compiled =
@@ -6839,89 +6842,31 @@ mod tests {
         assert_eq!(compiled.parsed_module_chunks().len(), 1);
         assert_eq!(compiled.parsed_declaration_scrap_references().len(), 1);
         assert_eq!(compiled.parsed_statement_scrap_references().len(), 1);
-        assert_eq!(
-            lexed_token_texts(&compiled.lexed_code_blocks()[0]),
-            vec![
-                "func",
-                "main",
-                "(",
-                ")",
-                "->",
-                "Int32",
-                "{",
-                "<<program body>>",
-                "}"
-            ]
-        );
-        assert_eq!(
-            lexed_token_kinds(&compiled.lexed_code_blocks()[0]),
-            vec![
-                TokenKind::Identifier,
-                TokenKind::Identifier,
-                TokenKind::LeftParenthesis,
-                TokenKind::RightParenthesis,
-                TokenKind::Arrow,
-                TokenKind::Identifier,
-                TokenKind::LeftBrace,
-                TokenKind::ScrapReference,
-                TokenKind::RightBrace,
-            ]
-        );
-        assert_eq!(
-            lexed_token_texts(&compiled.lexed_code_blocks()[1]),
-            vec!["<<program body>>=", "return", "0"]
-        );
-        assert_eq!(
-            lexed_token_kinds(&compiled.lexed_code_blocks()[1]),
-            vec![
-                TokenKind::ScrapDefinition { append: false },
-                TokenKind::Identifier,
-                TokenKind::IntegerLiteral,
-            ]
-        );
-
-        let module_chunks = &compiled.chunked_code_blocks()[0];
-        let definition_chunks = &compiled.chunked_code_blocks()[1];
-
-        assert_eq!(module_chunks.module_chunk(), Some(TokenRange::new(0, 9)));
-        assert!(module_chunks.scrap_definitions().is_empty());
-        assert_eq!(definition_chunks.module_chunk(), None);
-        assert_eq!(definition_chunks.scrap_definitions().len(), 1);
-
-        let program_body = &definition_chunks.scrap_definitions()[0];
-
-        assert_eq!(program_body.introduction_token_index(), 0);
-        assert_eq!(program_body.raw_name(), "program body");
-        assert!(!program_body.append());
-        assert_eq!(program_body.body(), TokenRange::new(1, 3));
 
         let resolved_graph = &compiled.resolved_scrap_graphs()[0];
 
         assert_eq!(resolved_graph.references().len(), 1);
         assert_eq!(
             resolved_graph.references()[0].reference().raw_name(),
-            "program body"
+            "write the greeting to standard output"
         );
         assert_eq!(resolved_graph.references()[0].definitions().len(), 1);
-        assert_eq!(
-            resolved_graph.references()[0].definitions()[0].raw_name(),
-            "program body"
-        );
 
         let parsed_module = &compiled.parsed_module_chunks()[0];
-
-        assert_eq!(parsed_module.code_block_index(), 0);
-        assert_eq!(parsed_function_name(parsed_module.module()), "main");
-
-        let DeclarationSyntax::Function(function) = &parsed_module.module().declarations()[0]
+        let [DeclarationSyntax::Import(_), DeclarationSyntax::Function(function)] =
+            parsed_module.module().declarations()
         else {
-            panic!("hello module should parse as a function declaration");
+            panic!("hello module should import POSIX before declaring main");
         };
-        let StatementSyntax::ScrapReference(statement) = &function.body().statements()[0] else {
+        let [StatementSyntax::ScrapReference(statement)] = function.body().statements() else {
             panic!("hello function body should parse as a scrap reference statement");
         };
 
-        assert_eq!(statement.reference().raw_name(), "program body");
+        assert_eq!(function.name().text(), "main");
+        assert_eq!(
+            statement.reference().raw_name(),
+            "write the greeting to standard output"
+        );
         assert!(compiled.parsed_declaration_scrap_references()[0]
             .references()
             .is_empty());
@@ -6931,45 +6876,71 @@ mod tests {
         assert_eq!(parsed_statement_scraps.input_index(), 0);
         assert_eq!(parsed_statement_scraps.references().len(), 1);
 
-        let parsed_scrap = &parsed_statement_scraps.references()[0];
-
-        assert_eq!(parsed_scrap.reference_code_block_index(), 0);
-        assert_eq!(
-            parsed_scrap.reference().reference().raw_name(),
-            "program body"
-        );
-        assert_eq!(parsed_scrap.definition_bodies().len(), 1);
-        assert_eq!(parsed_scrap.definition_bodies()[0].code_block_index(), 1);
-
-        let StatementSyntax::Return(return_statement) =
-            &parsed_scrap.definition_bodies()[0].body().statements()[0]
-        else {
-            panic!("program body should parse as a return statement");
-        };
-
-        assert!(return_statement.expression().is_some());
         assert_eq!(compiled.checked_programs().len(), 1);
-        assert_eq!(
-            direct_hir_functions(compiled.checked_programs()[0].primary_hir_module())
-                .next()
-                .unwrap()
-                .name(),
-            "main"
-        );
 
         let function = direct_hir_functions(compiled.checked_programs()[0].primary_hir_module())
             .next()
             .unwrap();
-        let HIRStatement::ScrapReference(reference) = &function.body().statements()[0] else {
+        let [HIRStatement::ScrapReference(reference)] = function.body().statements() else {
             panic!("checked hello function body should preserve the statement scrap reference");
         };
 
-        assert_eq!(reference.raw_name(), "program body");
+        assert_eq!(function.name(), "main");
+        assert_eq!(
+            reference.raw_name(),
+            "write the greeting to standard output"
+        );
         assert_eq!(reference.definition_bodies().len(), 1);
+        let [HIRStatement::Binding(greeting), HIRStatement::Binding(result), HIRStatement::Return(status)] =
+            reference.definition_bodies()[0].statements()
+        else {
+            panic!("hello scrap should bind its String and write result before returning status");
+        };
+
+        assert_eq!(
+            greeting.pattern().introduced_local().unwrap().name(),
+            "greeting"
+        );
         assert!(matches!(
-            reference.definition_bodies()[0].statements()[0],
-            HIRStatement::Return(_)
+            greeting.initializer(),
+            HIRExpression::StringLiteral(_)
         ));
+        assert_eq!(
+            result.pattern().introduced_local().unwrap().name(),
+            "result"
+        );
+        let HIRExpression::Call(write) = result.initializer() else {
+            panic!("hello result should come from an ordinary checked call");
+        };
+        assert_eq!(write.callee_name(), "POSIX.write_all");
+        assert!(matches!(
+            write.authorization(),
+            HIRCallAuthorization::ExplicitUnsafe { .. }
+        ));
+        let HIRExpression::Match(status) = status.expression() else {
+            panic!("hello exit status should be selected by matching the typed write result");
+        };
+        let [success, failure] = status.arms() else {
+            panic!("hello should handle exactly the success and failure Result cases");
+        };
+        let checked_program = &compiled.checked_programs()[0];
+        let case_name = |arm: &lace_sema::HIRMatchExpressionArm| {
+            checked_program
+                .enums()
+                .case(arm.pattern().enum_case().unwrap())
+                .unwrap()
+                .name()
+        };
+        assert_eq!(case_name(success), "Success");
+        assert_eq!(case_name(failure), "Failure");
+        let HIRExpression::IntegerLiteral(success_status) = success.expression() else {
+            panic!("successful output should produce a literal process status");
+        };
+        let HIRExpression::IntegerLiteral(failure_status) = failure.expression() else {
+            panic!("failed output should produce a literal process status");
+        };
+        assert_eq!(success_status.value(), 0);
+        assert_eq!(failure_status.value(), 1);
     }
 
     #[test]
@@ -7803,21 +7774,6 @@ mod tests {
             .tokens()
             .iter()
             .map(|token| lexed_code_block.lexeme_info(token.raw_token()).text())
-            .collect()
-    }
-
-    fn lexed_token_kinds(lexed_code_block: &LexedCodeBlock) -> Vec<TokenKind> {
-        lexed_code_block
-            .tokens()
-            .iter()
-            .map(|token| {
-                let info = lexed_code_block.lexeme_info(token.raw_token());
-                let LexemeKind::Token(kind) = info.kind() else {
-                    panic!("attached token should point to a raw token")
-                };
-
-                kind.clone()
-            })
             .collect()
     }
 }

@@ -1403,8 +1403,9 @@ fn compile_executable_requires_output_path() {
 
 #[test]
 fn compile_executable_writes_runnable_binary() {
-    let input_path = workspace_path("examples/hello/src/hello/hello.lace.md");
+    let input_path = temporary_path("lace");
     let output_path = temporary_path("executable");
+    fs::write(&input_path, "func main() -> Int32\n{\n    return 0\n}\n").unwrap();
 
     lace()
         .args([
@@ -1424,6 +1425,7 @@ fn compile_executable_writes_runnable_binary() {
 
     let status = std::process::Command::new(&output_path).status().unwrap();
 
+    fs::remove_file(input_path).unwrap();
     fs::remove_file(output_path).unwrap();
 
     assert!(status.success());
@@ -1624,10 +1626,4 @@ fn temporary_path(extension: &str) -> PathBuf {
     };
 
     std::env::temp_dir().join(file_name)
-}
-
-fn workspace_path(relative_path: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(relative_path)
 }

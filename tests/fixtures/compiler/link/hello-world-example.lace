@@ -1,0 +1,34 @@
+// PROFILE: hosted-native-test
+// APPLIES: target-has-posix-abi
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -Wall -Wextra -Werror -pedantic -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile examples/hello/src/hello/hello.lace.md --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input} --native-input dynamic-library=c
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDIN: ""
+// STDOUT: "Hello, world!\n"
+// STDERR: ""
+// RUN: compiler-failure -- %{lace} compile examples/hello/src/hello/hello.lace.md --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{missing-aux-object-input} --native-input dynamic-library=c --diagnostic-format json | %{filecheck-json-stderr} %s
+
+// CHECK: "failure_class":"environment"
+// CHECK: "domain":"link"
+// CHECK: "diagnostics":[]
+// CHECK: "reason":"native-input-unavailable"
+// CHECK: "target":"host"
+// CHECK: "native_inputs":[{"index":0,"layer":"artifact","kind":"object-file"
+// CHECK: {"index":1,"layer":"artifact","kind":"object-file","path":{"spelling":
+// CHECK: "availability_error":{"reason":"inspect-failed","io_error":{"kind":"not-found"
+// CHECK: {"index":2,"layer":"artifact","kind":"dynamic-library-name","name":{"utf8":"c"}}
+// CHECK: "reachable_foreign_symbols":[{"utf8":"lace_posix_write_once"}]
+
+// This scenario deliberately compiles the checked-in literate example rather
+// than this directive-only fixture. Its success path proves the exact program
+// contract through the production POSIX provider. The missing-object path
+// stops at native-input preflight, where portable structured evidence still
+// has to retain the generated object, ordered provider and C-library inputs,
+// and the one foreign symbol made reachable by the example.
