@@ -117,29 +117,6 @@ fn opposing_operand_conversions_are_ambiguous_in_either_declaration_order() {
 }
 
 #[test]
-fn nested_overloaded_calls_preserve_outer_context_as_an_indeterminate_boundary() {
-    let text = "func minimum() -> Int32 { return (0 - 2147483647) - 1 }\n";
-    let error = check_error_with_embedded_prelude(text);
-    let [diagnostic] = error.diagnostics() else {
-        panic!("the unresolved recursive context should produce one diagnostic");
-    };
-
-    // the external tracker will replace this conservative boundary with
-    // candidate-isolated expected-type propagation. Until then, rejecting the
-    // expression is preferable to eagerly defaulting the inner subtraction to
-    // Int and silently discarding the enclosing Int32 expectation.
-    assert_eq!(
-        diagnostic.message(),
-        "overload resolution for `-` needs more argument information"
-    );
-    assert_eq!(
-        diagnostic.primary().message(),
-        "at least one candidate remains indeterminate"
-    );
-    assert_source_extent(diagnostic.primary().span(), text.rfind("- 1").unwrap(), "-");
-}
-
-#[test]
 fn an_inapplicable_precedence_mandated_tree_is_never_reassociated() {
     let text = "precedence Tight { higher_than: Loose }\n\
                 precedence Loose {}\n\

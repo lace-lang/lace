@@ -717,6 +717,26 @@ well as the outer subtraction. Implementations must preserve candidate
 isolation while propagating this context; they must not eagerly default and
 commit the nested call before the enclosing overload has been resolved.
 
+Each enclosing candidate completes a nested call under that candidate's ground
+parameter type. If different viable enclosing candidates impose different
+types and neither complete interpretation is better, the enclosing call is
+ambiguous; Lace does not first default the nested call to manufacture a winner.
+An expected type that is still an unsolved generic question likewise cannot
+contextualize the nested call. Context-free literal defaults apply only after
+the surrounding inference and overload evidence has genuinely been exhausted.
+
+For ranking the enclosing call, the nested expression contributes the quality
+of adapting its selected result to the enclosing parameter. For example, a
+nested call that natively returns `Int32` supplies identity evidence to an
+`Int32` parameter and user-defined widening evidence to an `Int` parameter.
+That argument distinction is considered before conversion of the enclosing
+call's result. The conversions among the nested call's own operands are used
+only to select its callee and are not copied into the enclosing evidence vector.
+If the nested selection ultimately depended on a language literal default, that
+weak provenance follows the completed expression only for the final default
+tie-break; it does not weaken or improve the expression's primary conversion
+quality.
+
 At one argument or result site, identity evidence is better than a proper,
 representation-preserving true-subtype conversion or a compiler-defined
 conversion, and either of those is better than a user-defined conversion.

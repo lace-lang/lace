@@ -606,6 +606,12 @@ enum ConversionQuality {
     Identity,
     ProperTrueSubtype,
     UserDefined,
+    /// Identity at a nested call boundary selected through literal defaults.
+    DefaultIdentity,
+    /// True-subtype adaptation at a nested call boundary selected through defaults.
+    DefaultProperTrueSubtype,
+    /// User conversion at a nested call boundary selected through defaults.
+    DefaultUserDefined,
     /// Contextual materialization at the expression's language default.
     ///
     /// The primary argument stage treats this exactly like any other
@@ -646,6 +652,17 @@ impl ConversionQuality {
             PreparedCoercion::SynthesizedThenConverted { conversion, .. } => {
                 Self::from_prepared_coercion(conversion)
             }
+            PreparedCoercion::Call(call) => {
+                let boundary = call
+                    .result_plan
+                    .as_ref()
+                    .map_or(Self::Identity, Self::from_prepared_coercion);
+                if call.evidence.uses_language_default() {
+                    boundary.with_language_default()
+                } else {
+                    boundary
+                }
+            }
             PreparedCoercion::IntegerLiteral { .. }
             | PreparedCoercion::StringLiteral { .. }
             | PreparedCoercion::Tuple { .. }
@@ -653,6 +670,40 @@ impl ConversionQuality {
             | PreparedCoercion::RepeatedArray { .. }
             | PreparedCoercion::Match { .. } => Self::ContextualMaterialization,
         }
+    }
+
+    /// Marks relation evidence whose nested callee was selected by defaults.
+    fn with_language_default(self) -> Self {
+        match self {
+            Self::Identity => Self::DefaultIdentity,
+            Self::ProperTrueSubtype => Self::DefaultProperTrueSubtype,
+            Self::UserDefined => Self::DefaultUserDefined,
+            already_default @ (Self::DefaultIdentity
+            | Self::DefaultProperTrueSubtype
+            | Self::DefaultUserDefined
+            | Self::DefaultMaterialization) => already_default,
+            Self::ContextualMaterialization | Self::Deferred => self,
+        }
+    }
+
+    /// Returns the relation tier independently of final default provenance.
+    fn without_language_default(self) -> Self {
+        match self {
+            Self::DefaultIdentity => Self::Identity,
+            Self::DefaultProperTrueSubtype => Self::ProperTrueSubtype,
+            Self::DefaultUserDefined => Self::UserDefined,
+            quality => quality,
+        }
+    }
+
+    fn uses_language_default(self) -> bool {
+        matches!(
+            self,
+            Self::DefaultIdentity
+                | Self::DefaultProperTrueSubtype
+                | Self::DefaultUserDefined
+                | Self::DefaultMaterialization
+        )
     }
 
     /// Classifies an argument while retaining a source-owned default choice.
@@ -672,11 +723,14 @@ impl ConversionQuality {
 
     fn compare(self, other: Self) -> CriterionOrdering {
         use ConversionQuality::{
-            ContextualMaterialization, DefaultMaterialization, Deferred, Identity,
-            ProperTrueSubtype, UserDefined,
+            ContextualMaterialization, DefaultIdentity, DefaultMaterialization,
+            DefaultProperTrueSubtype, DefaultUserDefined, Deferred, Identity, ProperTrueSubtype,
+            UserDefined,
         };
 
-        match (self, other) {
+        let self_relation = self.without_language_default();
+        let other_relation = other.without_language_default();
+        match (self_relation, other_relation) {
             (Deferred, _) | (_, Deferred) => CriterionOrdering::Unordered,
             (Identity, ProperTrueSubtype) => CriterionOrdering::Better,
             (ProperTrueSubtype, Identity) => CriterionOrdering::Worse,
@@ -697,11 +751,27 @@ impl ConversionQuality {
             ) => CriterionOrdering::Unordered,
             (DefaultMaterialization, ContextualMaterialization)
             | (ContextualMaterialization, DefaultMaterialization) => CriterionOrdering::Equal,
+            (DefaultIdentity | DefaultProperTrueSubtype | DefaultUserDefined, _)
+            | (_, DefaultIdentity | DefaultProperTrueSubtype | DefaultUserDefined) => {
+                unreachable!("default provenance is stripped before relation comparison")
+            }
         }
     }
 
     /// Compares only the weak language-default distinction.
     fn compare_default(self, other: Self) -> CriterionOrdering {
+        if self
+            .without_language_default()
+            .compare(other.without_language_default())
+            == CriterionOrdering::Equal
+            && self.uses_language_default() != other.uses_language_default()
+        {
+            return if self.uses_language_default() {
+                CriterionOrdering::Better
+            } else {
+                CriterionOrdering::Worse
+            };
+        }
         match (self, other) {
             (Self::DefaultMaterialization, Self::ContextualMaterialization) => {
                 CriterionOrdering::Better
@@ -721,6 +791,11 @@ impl ConversionQuality {
             Self::Identity => "identity",
             Self::ProperTrueSubtype => "proper true-subtype conversion",
             Self::UserDefined => "user-defined conversion",
+            Self::DefaultIdentity => "identity at a nested language default",
+            Self::DefaultProperTrueSubtype => {
+                "proper true-subtype conversion at a nested language default"
+            }
+            Self::DefaultUserDefined => "user-defined conversion at a nested language default",
             Self::DefaultMaterialization => "contextual materialization at the language default",
             Self::ContextualMaterialization => "contextual materialization",
             Self::Deferred => "deferred evidence",
@@ -752,6 +827,14 @@ impl CandidateEvidence {
         Self {
             criteria: criteria.into(),
         }
+    }
+
+    /// Reports whether weak literal defaults selected any argument subtree.
+    fn uses_language_default(&self) -> bool {
+        self.criteria.iter().any(|criterion| {
+            matches!(criterion.site, ConversionSite::Argument(_))
+                && criterion.quality.uses_language_default()
+        })
     }
 
     /// Compares one stage's aligned criteria as a Pareto vector.
@@ -914,9 +997,14 @@ fn all_candidate_pairs_are_equal(
     })
 }
 
-/// One viable candidate whose isolated effects and exact plans can be committed.
+/// Solver-free meaning retained for one selected call candidate.
 ///
-struct PreparedCandidate {
+/// Nested selection commits its transaction into the enclosing speculative
+/// world immediately, then stores this plan inside the outer coercion recipe.
+/// Top-level selection stores the same representation after committing to the
+/// statement root. Thus recursive materialization never needs a solver handle
+/// and cannot accidentally reopen overload policy.
+pub(super) struct PreparedCallPlan {
     source_declaration: DeclRef,
     callee: PreparedCallee,
     signature: PreparedCallableSignature,
@@ -924,7 +1012,33 @@ struct PreparedCandidate {
     argument_plans: Box<[PreparedCallArgument]>,
     result_plan: Option<PreparedCoercion>,
     evidence: CandidateEvidence,
+}
+
+/// One viable candidate whose isolated effects and exact plans can be committed.
+///
+struct PreparedCandidate {
+    plan: PreparedCallPlan,
     transaction: Box<CandidateInferenceTransaction>,
+}
+
+impl std::ops::Deref for PreparedCandidate {
+    type Target = PreparedCallPlan;
+
+    fn deref(&self) -> &Self::Target {
+        &self.plan
+    }
+}
+
+/// The immediate solver parent from which one overload candidate must fork.
+///
+/// Top-level calls isolate declarations under the active statement root.
+/// Recursive calls instead fork beneath the outer candidate whose parameter
+/// supplied their context, preventing that candidate-specific expectation from
+/// becoming shared inference state.
+#[derive(Clone, Copy)]
+enum CandidateForkSource<'world> {
+    Root(&'world ActiveInferenceRoot),
+    Candidate(&'world GroundCandidateInferenceWorld),
 }
 
 /// The selected treatment of one source-order call argument.
@@ -1469,7 +1583,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         // from influencing ordinary selection.
         let mut prepared = PreparedCandidateSet::default();
         for matched in authorized_shapes {
-            prepared.push(self.prepare_overload_candidate(matched, candidate_context));
+            prepared.push(self.prepare_overload_candidate(
+                CandidateForkSource::Root(inference_root),
+                matched,
+                candidate_context,
+            ));
         }
 
         if prepared.poisoned {
@@ -1491,7 +1609,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         if prepared.viable.is_empty() {
             let mut opposite = PreparedCandidateSet::default();
             for matched in opposite_effect_shapes {
-                opposite.push(self.prepare_overload_candidate(matched, candidate_context));
+                opposite.push(self.prepare_overload_candidate(
+                    CandidateForkSource::Root(inference_root),
+                    matched,
+                    candidate_context,
+                ));
             }
             if opposite.poisoned {
                 self.recover_deferred_argument_questions(inference_root, arguments.expressions());
@@ -1661,6 +1783,120 @@ impl<'syntax> SemanticChecker<'syntax> {
         )
     }
 
+    /// Prepares one nested call entirely beneath its enclosing candidate.
+    ///
+    /// The expected result is the enclosing parameter endpoint after any outer
+    /// generic inference has become ground. Every nested declaration still
+    /// receives its own child world. Selection composes exactly one of those
+    /// transactions into `parent`; no diagnostic or HIR is published until the
+    /// outermost candidate commits. A nested ambiguity remains indeterminate so
+    /// it cannot make its enclosing interpretation spuriously preferable.
+    pub(super) fn prepare_nested_call_coercion(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        parent: &mut GroundCandidateInferenceWorld,
+        call: &DeferredCall,
+        expected_result: CheckedTypeTerm,
+    ) -> Result<CoercionPreparation, super::solver::SolverError> {
+        let mut authorized_shapes = Vec::new();
+        let mut poisoned = false;
+        for candidate in call.callee.candidates().iter().copied() {
+            let shape = self.overload_candidate_shape(inference_root, candidate);
+            match shape {
+                CandidateShape::Ordinary { .. } | CandidateShape::Generic { .. } => {
+                    if let Ok(matched) = Self::match_callable_candidate_arguments(
+                        shape,
+                        call.arguments.written(),
+                        call.call_site.argument_notation(),
+                    ) {
+                        let effects = matched
+                            .shape
+                            .callable_effects()
+                            .expect("argument matching accepts only callable shapes");
+                        if authorization_admits_effects(&call.authorization, effects) {
+                            authorized_shapes.push(matched);
+                        }
+                    }
+                }
+                CandidateShape::NonCallable { .. } => {}
+                CandidateShape::Poisoned { .. } => poisoned = true,
+            }
+        }
+        if poisoned {
+            return Ok(CoercionPreparation::Poisoned);
+        }
+        if authorized_shapes.is_empty() {
+            // An opposite-effect declaration is not an interpretation of the
+            // call as written. Nested preparation remains diagnostic-free; if
+            // every outer interpretation fails, a later terminal-diagnostic
+            // policy may select from structured failure provenance.
+            return Ok(CoercionPreparation::Refuted);
+        }
+
+        if let Some(roles) = self.compiler_prelude_roles {
+            self.demand_structural_conformance_facts(
+                Some(inference_root),
+                call.visibility,
+                roles.implicit_conversion().constructor(),
+            )
+            .unwrap_or_else(|error| {
+                panic!("a nested overload call formed an invalid conversion preflight: {error}")
+            });
+        }
+        let argument_syntheses = call
+            .arguments
+            .expressions()
+            .iter()
+            .map(|argument| self.prepare_context_free_synthesis(argument))
+            .collect::<Vec<_>>();
+        let context = CandidateCallContext {
+            inference_root,
+            call_span: call.span,
+            explicit_generic_arguments: call.explicit_generic_arguments.as_ref(),
+            arguments: call.arguments.expressions(),
+            argument_syntheses: &argument_syntheses,
+            expected_result: Some(expected_result),
+            visibility: call.visibility,
+            available_requirements: &call.available_requirements,
+        };
+        let mut prepared = PreparedCandidateSet::default();
+        for matched in authorized_shapes {
+            prepared.push(self.prepare_overload_candidate(
+                CandidateForkSource::Candidate(parent),
+                matched,
+                context,
+            ));
+        }
+        if prepared.poisoned {
+            return Ok(CoercionPreparation::Poisoned);
+        }
+        if prepared.has_indeterminate {
+            return Ok(CoercionPreparation::Indeterminate);
+        }
+
+        let mut viable = prepared.viable;
+        let mut selected = match viable.len() {
+            0 => return Ok(CoercionPreparation::Refuted),
+            1 => viable
+                .pop()
+                .expect("one nested candidate remains after cardinality checking"),
+            _ => {
+                let evidence = viable
+                    .iter()
+                    .map(|candidate| &candidate.evidence)
+                    .collect::<Vec<_>>();
+                let Some(selected_index) = preferred_candidate_index(&evidence) else {
+                    return Ok(CoercionPreparation::Indeterminate);
+                };
+                viable.swap_remove(selected_index)
+            }
+        };
+        parent.commit_nested_candidate_world(&self.types, &mut selected.transaction)?;
+        Ok(CoercionPreparation::Ready(PreparedCoercion::Call(
+            Box::new(selected.plan),
+        )))
+    }
+
     /// Demands immutable declaration facts before any speculative work begins.
     ///
     fn overload_candidate_shape(
@@ -1795,6 +2031,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     ///
     fn prepare_overload_candidate(
         &mut self,
+        fork_source: CandidateForkSource<'_>,
         matched: MatchedCandidateShape,
         context: CandidateCallContext<'_>,
     ) -> CandidateDisposition {
@@ -1832,11 +2069,16 @@ impl<'syntax> SemanticChecker<'syntax> {
         // All remaining inference, conversion, and conformance failures stay in
         // this child world until selection commits exactly one transaction.
         //
-        let candidate = self
-            .solver
-            .fork_candidate_world(&self.types, inference_root)
-            .expect("an overload candidate forks from its active statement root");
-        let (candidate, callee, signature) = match shape {
+        let candidate = match fork_source {
+            CandidateForkSource::Root(root) => self
+                .solver
+                .fork_candidate_world(&self.types, root)
+                .expect("a top-level overload candidate forks from its active statement root"),
+            CandidateForkSource::Candidate(parent) => parent
+                .fork_nested_candidate_world(&self.types)
+                .expect("a nested overload candidate forks from its speculative parent"),
+        };
+        let (mut candidate, callee, signature) = match shape {
             CandidateShape::Ordinary {
                 declaration,
                 signature,
@@ -2177,7 +2419,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             let preparation = self
                 .prepare_candidate_coercion_for_expected(
                     inference_root,
-                    &candidate,
+                    &mut candidate,
                     argument,
                     argument_syntheses[argument_ordinal].source_type(),
                     parameter.checked_type(),
@@ -2463,13 +2705,15 @@ impl<'syntax> SemanticChecker<'syntax> {
         {
             CandidateInferenceClosure::Viable(transaction) => {
                 CandidateDisposition::Viable(Box::new(PreparedCandidate {
-                    source_declaration: declaration,
-                    callee,
-                    signature,
-                    argument_match,
-                    argument_plans: plans.into_boxed_slice(),
-                    result_plan,
-                    evidence: CandidateEvidence::new(criteria.into_boxed_slice()),
+                    plan: PreparedCallPlan {
+                        source_declaration: declaration,
+                        callee,
+                        signature,
+                        argument_match,
+                        argument_plans: plans.into_boxed_slice(),
+                        result_plan,
+                        evidence: CandidateEvidence::new(criteria.into_boxed_slice()),
+                    },
                     transaction,
                 }))
             }
@@ -3219,19 +3463,73 @@ impl<'syntax> SemanticChecker<'syntax> {
         arguments: PrecheckedCallArguments,
         mut selected: PreparedCandidate,
     ) -> HIRExpression {
+        self.solver
+            .commit_candidate_world(&self.types, inference_root, &mut selected.transaction)
+            .expect("the selected candidate still targets the unchanged statement root");
+        self.materialize_prepared_call(inference_root, source, arguments, selected.plan)
+    }
+
+    /// Materializes a nested call whose solver effects already belong to its outer winner.
+    pub(super) fn materialize_prepared_nested_call(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        call: DeferredCall,
+        selected: PreparedCallPlan,
+    ) -> HIRExpression {
+        let DeferredCall {
+            span,
+            callee,
+            call_site,
+            authorization,
+            explicit_generic_arguments: _,
+            arguments,
+            visibility: _,
+            available_requirements: _,
+        } = call;
+        self.materialize_prepared_call(
+            inference_root,
+            SelectedCallSource {
+                span,
+                callee,
+                call_site,
+                authorization,
+            },
+            arguments,
+            selected,
+        )
+    }
+
+    /// Materializes one transaction-free selected-call recipe.
+    ///
+    /// Top-level selection invokes this after committing to the statement
+    /// root. Nested selection invokes it only after the outermost composite
+    /// transaction has committed. Both paths therefore publish specializations,
+    /// conversion witnesses, and HIR exactly once and in source order.
+    fn materialize_prepared_call(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        source: SelectedCallSource,
+        arguments: PrecheckedCallArguments,
+        selected: PreparedCallPlan,
+    ) -> HIRExpression {
         let SelectedCallSource {
             span,
             callee,
             call_site,
             authorization,
         } = source;
-        self.solver
-            .commit_candidate_world(&self.types, inference_root, &mut selected.transaction)
-            .expect("the selected candidate still targets the unchanged statement root");
-        let (selected_declaration, selected_signature, evidence_arguments) = match selected.callee {
+        let PreparedCallPlan {
+            source_declaration,
+            callee: selected_callee,
+            signature,
+            argument_match,
+            argument_plans,
+            result_plan,
+            evidence: _,
+        } = selected;
+        let (selected_declaration, selected_signature, evidence_arguments) = match selected_callee {
             PreparedCallee::Ordinary(declaration) => {
-                let signature = selected
-                    .signature
+                let signature = signature
                     .materialize(
                         &self.type_presentation,
                         &mut self.types,
@@ -3249,11 +3547,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 let inner_content = specialization.inner_content();
                 let prepared_signature = specialization.callable_signature().clone();
                 assert_eq!(
-                    generic, selected.source_declaration,
+                    generic, source_declaration,
                     "the prepared generic plan retains the source declaration used for ranking",
                 );
                 assert_eq!(
-                    prepared_signature, selected.signature,
+                    prepared_signature, signature,
                     "candidate ranking uses the signature sealed into its specialization plan",
                 );
                 let mut evidence_arguments = Vec::with_capacity(evidence.len());
@@ -3308,7 +3606,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
         };
         let (written_arguments, arguments) = arguments.into_parts();
-        let parameter_ordinals = selected.argument_match.parameter_ordinals().to_vec();
+        let parameter_ordinals = argument_match.parameter_ordinals().to_vec();
         let mut positional_arguments = (0..selected_signature.parameters().len())
             .map(|_| None)
             .collect::<Vec<Option<HIRCallArgument>>>();
@@ -3317,7 +3615,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .arguments()
             .iter()
             .zip(arguments.into_vec())
-            .zip(selected.argument_plans.into_vec())
+            .zip(argument_plans.into_vec())
             .zip(parameter_ordinals)
         {
             let checked = match plan {
@@ -3390,7 +3688,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 checked_type: selected_signature.return_type(),
             },
         );
-        let Some(result_plan) = selected.result_plan else {
+        let Some(result_plan) = result_plan else {
             return call;
         };
         self.apply_prepared_coercion(
@@ -4774,6 +5072,26 @@ mod tests {
         assert_eq!(
             preferred_candidate_index(&[&other_context, &language_default]),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn nested_default_provenance_is_separate_from_boundary_conversion_quality() {
+        let language_default = argument_evidence(&[ConversionQuality::DefaultIdentity]);
+        let other_context = argument_evidence(&[ConversionQuality::Identity]);
+
+        assert_eq!(
+            language_default.compare_arguments(&other_context),
+            CriterionOrdering::Equal,
+            "default provenance must not weaken nested argument identity",
+        );
+        assert_eq!(
+            language_default.compare_argument_defaults(&other_context),
+            CriterionOrdering::Better,
+        );
+        assert_eq!(
+            preferred_candidate_index(&[&other_context, &language_default]),
+            Some(1),
         );
     }
 

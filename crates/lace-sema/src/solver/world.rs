@@ -151,6 +151,20 @@ impl InferenceWorldState {
 }
 
 impl WorldTransaction {
+    /// Forks a speculative grandchild from this sealed child snapshot.
+    pub(super) fn child_world(&self) -> ChildSolverWorld {
+        self.child.child_world()
+    }
+
+    /// Composes one immediate-child transaction into this sealed snapshot.
+    pub(super) fn commit_child_world(
+        &mut self,
+        types: &TypeStore,
+        transaction: &mut WorldTransaction,
+    ) -> Result<(), SolverError> {
+        self.child.commit_world(types, transaction)
+    }
+
     /// Zonk one term only after this transaction has passed finish validation.
     pub(super) fn finalize_candidate_term(
         &self,

@@ -71,24 +71,25 @@ fn standard_addition_supplies_both_ordinary_metadata_and_compile_time_meaning() 
 }
 
 #[test]
-fn nested_standard_additions_wait_for_recursive_expected_type_propagation() {
-    let error = check_with_standard_prelude(
+fn nested_standard_additions_receive_the_generic_argument_expectation() {
+    let checked = check_with_standard_prelude(
         "func value<N: Int32>() -> Int32 { return N }\n\
          func from_nested_sum() -> Int32 { return value<(1 + 2) + (3 + 4)>() }\n",
     )
-    .expect_err("nested overloaded operands need the expected-type propagation described outside the source");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("the indeterminate outer addition should produce one diagnostic");
-    };
+    .expect("the Int32 generic endpoint should complete every nested addition");
+    let value = generic_named(&checked, "value");
+    let call = returned_call(function_named(&checked, "from_nested_sum"));
+    let frame = checked
+        .declarations()
+        .substitution_environment(call.callee().substitutions())
+        .expect("the selected value specialization should retain its argument");
 
+    assert_eq!(frame.generic(), Some(value.declaration()));
     assert_eq!(
-        diagnostic.message(),
-        "overload resolution for `+` needs more argument information"
-    );
-    assert_eq!(diagnostic.primary().span().len(), 1);
-    assert_eq!(
-        diagnostic.primary().message(),
-        "at least one candidate remains indeterminate"
+        frame.arguments(),
+        &[CompileTimeNormalForm::Concrete(
+            checked.types().int32_value(10)
+        )]
     );
 }
 

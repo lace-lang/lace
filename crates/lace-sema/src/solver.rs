@@ -2218,6 +2218,46 @@ impl GroundCandidateInferenceWorld {
         Self::Solved(*candidate)
     }
 
+    /// Forks one nested overload candidate from this speculative parent.
+    ///
+    /// Recursive contextual checking must not return to the shared statement
+    /// root: doing so would let one outer candidate publish the inner choice
+    /// seen only in its parameter context. Both open ordinary candidates and
+    /// already-solved generic candidates retain a complete child-world
+    /// snapshot, so another candidate island can be nested beneath either
+    /// representation without weakening ownership.
+    pub(super) fn fork_nested_candidate_world(
+        &self,
+        types: &TypeStore,
+    ) -> Result<CandidateInferenceWorld, SolverError> {
+        let mut child = match self {
+            Self::Open(candidate) => candidate.child.child_world(),
+            Self::Solved(candidate) => candidate.transaction.child_world(),
+        };
+        let scope = child.open_scope(types, InferenceIsland::Candidate)?;
+        Ok(CandidateInferenceWorld { child, scope })
+    }
+
+    /// Composes one selected nested candidate into this speculative parent.
+    ///
+    /// The transaction is immediate-parent-bound. Committing it here changes
+    /// only the outer candidate snapshot; dropping that outer candidate still
+    /// rejects every nested constraint and buffered diagnostic atomically.
+    pub(super) fn commit_nested_candidate_world(
+        &mut self,
+        types: &TypeStore,
+        transaction: &mut CandidateInferenceTransaction,
+    ) -> Result<(), SolverError> {
+        match self {
+            Self::Open(candidate) => candidate
+                .child
+                .commit_world(types, &mut transaction.transaction),
+            Self::Solved(candidate) => candidate
+                .transaction
+                .commit_child_world(types, &mut transaction.transaction),
+        }
+    }
+
     /// Classifies durable endpoints without retaining inference-pass evidence.
     pub(super) fn prepare_checked_type_convertibility(
         &self,
@@ -3824,6 +3864,65 @@ mod tests {
                 .finish_inference_root(&mut solved)
                 .expect("the selected root finishes"),
             vec![selected_diagnostic]
+        );
+    }
+
+    #[test]
+    fn nested_candidate_effects_commit_only_with_their_outer_candidate() {
+        let types = type_store();
+        let mut solver = Solver::new(&types);
+        let mut root = solver
+            .begin_inference_root(&types, None, InferenceRootBoundary::Synthetic)
+            .expect("the enclosing inference island begins");
+
+        let rejected = solver
+            .fork_candidate_world(&types, &root)
+            .expect("the rejected outer candidate receives its own world");
+        let mut rejected = GroundCandidateInferenceWorld::open(rejected);
+        let mut rejected_nested = rejected
+            .fork_nested_candidate_world(&types)
+            .expect("the nested call forks beneath its outer candidate");
+        rejected_nested.emit_diagnostic(diagnostic("rejected nested candidate"));
+        let CandidateInferenceClosure::Viable(mut rejected_nested) =
+            rejected_nested.finish(&types).unwrap()
+        else {
+            panic!("the nested diagnostic should form a viable child transaction");
+        };
+        rejected
+            .commit_nested_candidate_world(&types, &mut rejected_nested)
+            .expect("nested effects compose into the rejected outer world");
+        drop(rejected);
+
+        let selected = solver
+            .fork_candidate_world(&types, &root)
+            .expect("the selected outer candidate starts from the unchanged root");
+        let mut selected = GroundCandidateInferenceWorld::open(selected);
+        let mut selected_nested = selected
+            .fork_nested_candidate_world(&types)
+            .expect("the selected nested call receives its own world");
+        let selected_diagnostic = diagnostic("selected nested candidate");
+        selected_nested.emit_diagnostic(selected_diagnostic.clone());
+        let CandidateInferenceClosure::Viable(mut selected_nested) =
+            selected_nested.finish(&types).unwrap()
+        else {
+            panic!("the selected nested candidate should close successfully");
+        };
+        selected
+            .commit_nested_candidate_world(&types, &mut selected_nested)
+            .expect("the selected inner delta composes into the outer candidate");
+        let CandidateInferenceClosure::Viable(mut selected) = selected.finish(&types).unwrap()
+        else {
+            panic!("the composite outer candidate should remain viable");
+        };
+        solver
+            .commit_candidate_world(&types, &root, &mut selected)
+            .expect("only the selected composite tree commits to the statement root");
+
+        let mut solved = solver.solve_inference_root(&types, &mut root).unwrap();
+        assert_eq!(
+            solver.finish_inference_root(&mut solved).unwrap(),
+            vec![selected_diagnostic],
+            "dropping an outer candidate must discard every nested diagnostic",
         );
     }
 

@@ -623,6 +623,12 @@ pub(super) enum PreparedCoercion {
         checked_type: CheckedTypeTerm,
         arms: Vec<PreparedCoercion>,
     },
+    /// Materialize one recursively selected call tree after its outer winner.
+    ///
+    /// The inner transaction has already been composed into the enclosing
+    /// candidate world. This payload therefore retains semantic meaning only:
+    /// no nested solver authority can escape into HIR materialization.
+    Call(Box<super::overload::PreparedCallPlan>),
 }
 
 /// How a structural coercion obtains the canonical type written into HIR.
@@ -1545,13 +1551,21 @@ impl<'syntax> SemanticChecker<'syntax> {
     pub(super) fn prepare_candidate_coercion_for_expected(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        candidate: &GroundCandidateInferenceWorld,
+        candidate: &mut GroundCandidateInferenceWorld,
         expression: &PrecheckedExpression,
         context_free_source: Option<CheckedTypeTerm>,
         expected_type: &PreparedCheckedType,
         visibility: ProviderVisibilityContext,
     ) -> Result<CoercionPreparation, SolverError> {
         if let Some(existing) = expected_type.find_existing(&self.types) {
+            if let PrecheckedExpression::Deferred(DeferredExpression::Call(call)) = expression {
+                return self.prepare_nested_call_coercion(
+                    inference_root,
+                    candidate,
+                    call,
+                    existing,
+                );
+            }
             return self.prepare_candidate_coercion(
                 inference_root,
                 candidate,
@@ -1656,7 +1670,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     pub(super) fn prepare_candidate_coercion(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        candidate: &GroundCandidateInferenceWorld,
+        candidate: &mut GroundCandidateInferenceWorld,
         expression: &PrecheckedExpression,
         context_free_source: Option<CheckedTypeTerm>,
         expected_type: CheckedTypeTerm,
@@ -2351,6 +2365,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                     checked_type,
                 )))
             }
+            (
+                PrecheckedExpression::Deferred(DeferredExpression::Call(call)),
+                PreparedCoercion::Call(selected),
+            ) => self.materialize_prepared_nested_call(inference_root, *call, *selected),
             _ => unreachable!("a prepared coercion is applied to the expression that produced it"),
         };
         CheckedExpressionDraft::durable(owner, expression)

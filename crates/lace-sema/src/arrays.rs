@@ -1541,7 +1541,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     pub(super) fn prepare_candidate_array_coercion_for_expected(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        candidate: &GroundCandidateInferenceWorld,
+        candidate: &mut GroundCandidateInferenceWorld,
         span: Span,
         elements: &[PrecheckedExpression],
         expected: &PreparedArrayType,
@@ -1580,7 +1580,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     pub(super) fn prepare_candidate_repeated_array_coercion_for_expected(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        candidate: &GroundCandidateInferenceWorld,
+        candidate: &mut GroundCandidateInferenceWorld,
         element: &PrecheckedExpression,
         count: &CompileTimeNormalForm,
         expected: &PreparedArrayType,
@@ -1612,7 +1612,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     pub(super) fn prepare_candidate_array_coercion(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        candidate: &GroundCandidateInferenceWorld,
+        candidate: &mut GroundCandidateInferenceWorld,
         elements: &[PrecheckedExpression],
         context_free_source: Option<CheckedTypeTerm>,
         expected_type: CheckedTypeTerm,
@@ -1706,7 +1706,7 @@ impl<'syntax> SemanticChecker<'syntax> {
     pub(super) fn prepare_candidate_repeated_array_coercion(
         &mut self,
         inference_root: &ActiveInferenceRoot,
-        candidate: &GroundCandidateInferenceWorld,
+        candidate: &mut GroundCandidateInferenceWorld,
         expression: &PrecheckedExpression,
         context_free_source: Option<CheckedTypeTerm>,
         expected_type: CheckedTypeTerm,
