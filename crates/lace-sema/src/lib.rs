@@ -135,6 +135,7 @@ mod scalar_boundaries;
 mod semantic_database;
 mod solver;
 mod specialization;
+mod string_literals;
 mod struct_checking;
 mod struct_construction;
 mod structs;
@@ -165,24 +166,24 @@ pub use convertibility::{
     TypeConvertibilityClassification, TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
 };
 pub use core::{
-    CheckedCoreArrayConstructor, CheckedCoreByteType, CheckedCoreRegistry, CoreArrayConstructorID,
-    CoreScalarType, CoreStructuralType,
+    CheckedCoreArrayConstructor, CheckedCoreByteType, CheckedCoreRegistry, CheckedCoreStringType,
+    CoreArrayConstructorID, CoreScalarType, CoreStructuralType,
 };
 pub use declaration_visibility::DeclarationVisibility;
 pub use declarations::{
     AliasDeclContent, BuiltinTypeDeclContent, CompilerOperationDeclContent,
-    CoreScalarTypeDeclContent, CoreStructuralTypeDeclContent, DeclBinding, DeclContent,
-    DeclContentKind, DeclName, DeclOrigin, DeclRef, DeclarationIndex, DeclarationSelectionError,
-    EnumDeclContent, ForeignByteRegionOperationDeclContent, ForeignByteRegionTypeDeclContent,
-    ForeignFunctionDeclContent, FunctionDeclContent, FunctionParameterDeclContent,
-    FunctionRequirementDeclContent, FunctionRequirementParameterDeclContent, GenericDeclContent,
-    GenericParameterDeclContent, ImplementationDeclContent, ImplementationKind,
-    ImplementationMemberError, IndexedSyntax, IndexedSyntaxKind, KernelIntrinsicDeclContent,
-    KernelStructuralTypeDeclContent, LookupCandidate, NameLookup, NamedDeclName, OverloadSet,
-    ProtocolDeclContent, ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin,
-    StructDeclContent, SubstitutionEnvironment, SubstitutionEnvironmentError,
-    SynthesizedDeclOrigin, SynthesizedDeclRole, TargetCarrierDeclContent,
-    TargetPointerConstructorDeclContent,
+    CoreScalarTypeDeclContent, CoreStringTypeDeclContent, CoreStructuralTypeDeclContent,
+    DeclBinding, DeclContent, DeclContentKind, DeclName, DeclOrigin, DeclRef, DeclarationIndex,
+    DeclarationSelectionError, EnumDeclContent, ForeignByteRegionOperationDeclContent,
+    ForeignByteRegionTypeDeclContent, ForeignFunctionDeclContent, FunctionDeclContent,
+    FunctionParameterDeclContent, FunctionRequirementDeclContent,
+    FunctionRequirementParameterDeclContent, GenericDeclContent, GenericParameterDeclContent,
+    ImplementationDeclContent, ImplementationKind, ImplementationMemberError, IndexedSyntax,
+    IndexedSyntaxKind, KernelIntrinsicDeclContent, KernelStructuralTypeDeclContent,
+    LookupCandidate, NameLookup, NamedDeclName, OverloadSet, ProtocolDeclContent,
+    ReservedInterfaceThisBinding, Scope, SourceSyntaxOrigin, StructDeclContent,
+    SubstitutionEnvironment, SubstitutionEnvironmentError, SynthesizedDeclOrigin,
+    SynthesizedDeclRole, TargetCarrierDeclContent, TargetPointerConstructorDeclContent,
 };
 pub use enum_checking::{EnumCasePayloadSlot, EnumCaseSignature, EnumSignature};
 pub use enum_construction::{HIREnumCaseConstructionExpression, HIREnumCasePayloadInitializer};
@@ -270,6 +271,11 @@ pub use semantic_database::{
     SemanticQueryCyclePolicy,
 };
 pub use specialization::{GenericSpecializationError, SpecializationArgument};
+pub use string_literals::{
+    CheckedStringOperation, CheckedStringOperationRegistry, HIRStringBoundsEvidence,
+    HIRStringCodeUnitCountExpression, HIRStringCodeUnitExpression, HIRStringLiteralExpression,
+    HIRStringScalarProvenance, StringOperation, StringOperationID,
+};
 use struct_construction::StructConstructionCallee;
 pub use struct_construction::{HIRStructConstructionExpression, HIRStructFieldInitializer};
 use structs::StoredFieldSyntaxSpans;
@@ -767,6 +773,7 @@ pub struct CheckedProgram {
     kernel: CheckedKernel,
     core: CheckedCoreRegistry,
     scalar_boundary_operations: CheckedScalarBoundaryRegistry,
+    string_operations: CheckedStringOperationRegistry,
     target_facilities: CheckedTargetFacilityRegistry,
     foreign_functions: ForeignFunctionStore,
     prelude: Option<CheckedPrelude>,
@@ -791,6 +798,11 @@ impl CheckedProgram {
     /// Returns the authenticated explicit scalar-boundary operations.
     pub fn scalar_boundary_operations(&self) -> &CheckedScalarBoundaryRegistry {
         &self.scalar_boundary_operations
+    }
+
+    /// Returns the exact authenticated observations over `Core.String`.
+    pub fn string_operations(&self) -> &CheckedStringOperationRegistry {
+        &self.string_operations
     }
 
     /// Returns every atomically admitted foreign declaration in this program.
@@ -1114,6 +1126,27 @@ impl CheckedProgram {
     /// Returns program-owned protocol constructors, propositions, and witnesses.
     pub fn protocols(&self) -> &ProtocolStore {
         &self.protocols
+    }
+
+    /// Returns one interface's checked parametric callable contract.
+    ///
+    /// This operation observes an already completed semantic fact and never
+    /// triggers checking. `None` means the constructor is foreign, unknown, or
+    /// did not produce a healthy signature. Whole-program representation
+    /// boundaries use this view for interface requirements that do not appear
+    /// in executable HIR until a conformance is selected.
+    pub fn protocol_signature(
+        &self,
+        constructor: ProtocolConstructorID,
+    ) -> Option<&ProtocolSignature> {
+        let record = self
+            .semantic_database
+            .record(SemanticQuery::ProtocolSignature(constructor))?;
+        let SemanticFact::ProtocolSignature(signature) = record.fact() else {
+            unreachable!("a protocol-signature query stores its matching fact")
+        };
+
+        (!signature.contains_error()).then_some(signature)
     }
 
     /// Returns the memoized semantic facts that justify this program's HIR.
@@ -1561,6 +1594,18 @@ impl HIRCompilerOperationDeclaration {
             signature_span: operation.signature_span(),
             signature: operation.signature().clone(),
             scalar_outcome: operation.outcome(),
+        }
+    }
+
+    /// Reuses bodyless callable HIR while retaining exact String semantics.
+    fn from_string_operation(operation: &CheckedStringOperation) -> Self {
+        Self {
+            operation: operation.id().compiler_operation(),
+            declaration_span: operation.declaration_span(),
+            name_span: operation.name_span(),
+            signature_span: operation.signature_span(),
+            signature: operation.signature().clone(),
+            scalar_outcome: None,
         }
     }
 
@@ -2320,6 +2365,8 @@ pub enum HIRExpression {
     BooleanLiteral(HIRBooleanLiteralExpression),
     /// An integer literal after a concrete type has been selected.
     IntegerLiteral(HIRIntegerLiteralExpression),
+    /// A decoded, length-bearing immutable `Core.String` literal value.
+    StringLiteral(HIRStringLiteralExpression),
     /// A runtime or compile-time parameter selected by declaration identity.
     ParameterReference(HIRParameterReferenceExpression),
     /// A value loaded explicitly from a typed storage place.
@@ -2344,6 +2391,10 @@ pub enum HIRExpression {
     ArrayCount(Box<HIRArrayCountExpression>),
     /// A bounds-checked fixed-Array value selection with retained provenance.
     ArrayIndex(Box<HIRArrayIndexExpression>),
+    /// The exact canonical UTF-8 code-unit count of a String value.
+    StringCodeUnitCount(Box<HIRStringCodeUnitCountExpression>),
+    /// One checked canonical UTF-8 code unit of a String value.
+    StringCodeUnit(Box<HIRStringCodeUnitExpression>),
     /// An exhaustive source-order-independent value choice over one nominal enum.
     Match(Box<HIRMatchExpression>),
 }
@@ -2357,6 +2408,7 @@ impl HIRExpression {
             HIRExpression::Unit(expression) => expression.span(),
             HIRExpression::BooleanLiteral(expression) => expression.span(),
             HIRExpression::IntegerLiteral(expression) => expression.span(),
+            HIRExpression::StringLiteral(expression) => expression.span(),
             HIRExpression::ParameterReference(expression) => expression.span(),
             HIRExpression::PlaceRead(expression) => expression.span(),
             HIRExpression::StoredFieldProjection(expression) => expression.span(),
@@ -2369,6 +2421,8 @@ impl HIRExpression {
             HIRExpression::RepeatedArray(expression) => expression.span(),
             HIRExpression::ArrayCount(expression) => expression.span(),
             HIRExpression::ArrayIndex(expression) => expression.span(),
+            HIRExpression::StringCodeUnitCount(expression) => expression.span(),
+            HIRExpression::StringCodeUnit(expression) => expression.span(),
             HIRExpression::Match(expression) => expression.span(),
         }
     }
@@ -2381,6 +2435,7 @@ impl HIRExpression {
             HIRExpression::Unit(expression) => expression.checked_type(),
             HIRExpression::BooleanLiteral(expression) => expression.checked_type(),
             HIRExpression::IntegerLiteral(expression) => expression.checked_type(),
+            HIRExpression::StringLiteral(expression) => expression.checked_type(),
             HIRExpression::ParameterReference(expression) => expression.checked_type(),
             HIRExpression::PlaceRead(expression) => expression.checked_type(),
             HIRExpression::StoredFieldProjection(expression) => expression.checked_type(),
@@ -2393,6 +2448,8 @@ impl HIRExpression {
             HIRExpression::RepeatedArray(expression) => expression.checked_type(),
             HIRExpression::ArrayCount(expression) => expression.checked_type(),
             HIRExpression::ArrayIndex(expression) => expression.checked_type(),
+            HIRExpression::StringCodeUnitCount(expression) => expression.checked_type(),
+            HIRExpression::StringCodeUnit(expression) => expression.checked_type(),
             HIRExpression::Match(expression) => expression.checked_type(),
         }
     }
@@ -2427,6 +2484,10 @@ impl HIRExpression {
             Self::ArrayIndex(expression) => {
                 expression.base().contains_error() || expression.index().contains_error()
             }
+            Self::StringCodeUnitCount(expression) => expression.operand().contains_error(),
+            Self::StringCodeUnit(expression) => {
+                expression.operand().contains_error() || expression.index().contains_error()
+            }
             Self::Match(expression) => {
                 expression.scrutinee().contains_error()
                     || expression
@@ -2437,6 +2498,7 @@ impl HIRExpression {
             Self::Unit(_)
             | Self::BooleanLiteral(_)
             | Self::IntegerLiteral(_)
+            | Self::StringLiteral(_)
             | Self::ParameterReference(_) => false,
             Self::PlaceRead(expression) => expression
                 .place()
@@ -2461,6 +2523,7 @@ impl HIRExpression {
             | Self::Unit(_)
             | Self::BooleanLiteral(_)
             | Self::IntegerLiteral(_)
+            | Self::StringLiteral(_)
             | Self::ParameterReference(_) => {}
             Self::Coercion(expression) => expression.operand().collect_accessed_places(accesses),
             Self::PlaceRead(expression) => {
@@ -2530,6 +2593,13 @@ impl HIRExpression {
                 expression.base().collect_accessed_places(accesses);
                 expression.index().collect_accessed_places(accesses);
             }
+            Self::StringCodeUnitCount(expression) => {
+                expression.operand().collect_accessed_places(accesses);
+            }
+            Self::StringCodeUnit(expression) => {
+                expression.operand().collect_accessed_places(accesses);
+                expression.index().collect_accessed_places(accesses);
+            }
             Self::Match(expression) => {
                 expression.scrutinee().collect_accessed_places(accesses);
                 for arm in expression.arms() {
@@ -2538,6 +2608,37 @@ impl HIRExpression {
             }
         }
     }
+}
+
+/// Peels only representation-free identity wrappers for local static proofs.
+///
+/// String bounds checking must not evaluate, fold, or otherwise reinterpret
+/// arbitrary expressions. Contextual identity coercions are nevertheless
+/// transparent evidence around the exact same value, so retaining them as a
+/// barrier would make source-equivalent literal calls receive different
+/// diagnostics.
+fn transparent_value_expression(mut expression: &HIRExpression) -> &HIRExpression {
+    while let HIRExpression::Coercion(coercion) = expression {
+        if !matches!(coercion.witness(), TypeConvertibilityWitness::Identity(_)) {
+            break;
+        }
+        expression = coercion.operand();
+    }
+    expression
+}
+
+fn transparent_integer_literal_value(expression: &HIRExpression) -> Option<i128> {
+    let HIRExpression::IntegerLiteral(literal) = transparent_value_expression(expression) else {
+        return None;
+    };
+    Some(literal.value())
+}
+
+fn transparent_string_literal(expression: &HIRExpression) -> Option<&HIRStringLiteralExpression> {
+    let HIRExpression::StringLiteral(literal) = transparent_value_expression(expression) else {
+        return None;
+    };
+    Some(literal)
 }
 
 /// One complete place access nested in expression or place preparation.
@@ -2803,6 +2904,32 @@ fn summarize_hir_expression_control_flow(
                 ))
                 .then(&result_flow(expression.checked_type()))
         }
+        HIRExpression::StringCodeUnitCount(expression) => summarize_hir_expression_control_flow(
+            types,
+            enums,
+            structs,
+            declarations,
+            semantic_database,
+            expression.operand(),
+        )
+        .then(&result_flow(expression.checked_type())),
+        HIRExpression::StringCodeUnit(expression) => summarize_hir_expression_control_flow(
+            types,
+            enums,
+            structs,
+            declarations,
+            semantic_database,
+            expression.operand(),
+        )
+        .then(&summarize_hir_expression_control_flow(
+            types,
+            enums,
+            structs,
+            declarations,
+            semantic_database,
+            expression.index(),
+        ))
+        .then(&result_flow(expression.checked_type())),
         HIRExpression::Match(expression) => {
             let arm_flows = expression
                 .arms()
@@ -2850,6 +2977,7 @@ fn summarize_hir_expression_control_flow(
         HIRExpression::Unit(_)
         | HIRExpression::BooleanLiteral(_)
         | HIRExpression::IntegerLiteral(_)
+        | HIRExpression::StringLiteral(_)
         | HIRExpression::ParameterReference(_) => result_flow(expression.checked_type()),
     }
 }
@@ -5172,6 +5300,8 @@ struct SemanticChecker<'syntax> {
     checked_core: CheckedCoreRegistry,
     /// Authenticated explicit integer crossings from Core, C, and POSIX.
     scalar_boundary_operations: CheckedScalarBoundaryRegistry,
+    /// Complete authenticated observations over the permanent Core String type.
+    string_operations: CheckedStringOperationRegistry,
     /// Active trusted-component type signatures that may name Lace `Int` as `builtin(Int)`.
     ///
     /// C's own `Int` shadows the language integer inside the C component. The
@@ -5498,6 +5628,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             checked_kernel: None,
             checked_core: CheckedCoreRegistry::empty(),
             scalar_boundary_operations: CheckedScalarBoundaryRegistry::empty(),
+            string_operations: CheckedStringOperationRegistry::empty(),
             scalar_claim_builtin_type_depth: 0,
             target_facilities: CheckedTargetFacilityRegistry::empty(),
             foreign_functions: ForeignFunctionStore::new(program),
@@ -7002,6 +7133,133 @@ impl<'syntax> SemanticChecker<'syntax> {
         checked
     }
 
+    /// Resolves and proves one bodyless `Core.String` observation.
+    ///
+    /// Structural validation has already fixed names, labels, and arity. This
+    /// phase deliberately resolves every written type through the ordinary
+    /// Core scope, then compares exact authenticated identities. A copied
+    /// spelling cannot reach this point, and an alias is accepted only when it
+    /// denotes the same canonical type.
+    fn authenticate_core_string_operation_signature(
+        &mut self,
+        claim: string_literals::StructurallyValidatedCoreStringOperationClaim<'syntax>,
+    ) -> Option<string_literals::AuthenticatedCoreStringOperationClaim<'syntax>> {
+        let syntax = claim.declaration().signature();
+        let scope = self
+            .declarations
+            .module_scope_for(claim.module())
+            .expect("an authenticated Core module retains its root scope");
+        let diagnostic_count = self.diagnostics.len();
+        let root = self
+            .solver
+            .begin_inference_root(
+                &self.types,
+                None,
+                InferenceRootBoundary::Declaration(syntax.span()),
+            )
+            .expect("Core String authentication begins one inference root");
+        let parameters = syntax
+            .parameters()
+            .parameters()
+            .iter()
+            .map(|parameter| {
+                let checked_type = self.resolve_scalar_claim_type_expression(
+                    &root,
+                    parameter
+                        .type_expression()
+                        .expect("structural authentication requires a type"),
+                    scope,
+                );
+                CallableParameterSignature::new(
+                    parameter
+                        .external_label()
+                        .map(|label| label.text().to_owned()),
+                    canonical_parameter_passing_mode(parameter.passing_mode()),
+                    checked_type,
+                )
+            })
+            .collect();
+        let return_type = self.resolve_scalar_claim_type_expression(
+            &root,
+            syntax.return_type().type_expression(),
+            scope,
+        );
+        let signature = self.finish_declaration_inference(
+            root,
+            Some(syntax.span()),
+            CallableSignature {
+                parameters,
+                effects: CallableEffects::SAFE,
+                return_type,
+                poisoned: false,
+            },
+        );
+        if self.diagnostics.len() != diagnostic_count {
+            return None;
+        }
+
+        let string = self
+            .checked_core
+            .string_type()
+            .expect("String operation authentication follows Core type binding")
+            .checked_type();
+        let byte = self
+            .checked_core
+            .byte_type()
+            .expect("String operation authentication follows Core type binding")
+            .checked_type();
+        let int = self
+            .checked_kernel
+            .expect("String operation authentication follows kernel bootstrap")
+            .primitive_type_declarations()
+            .checked_type(KernelPrimitiveTypeRole::Int, &self.types);
+        let (expected_parameters, expected_result): (&[CheckedTypeTerm], CheckedTypeTerm) =
+            match claim.operation() {
+                StringOperation::UTF8CodeUnitCount => (&[string], int),
+                StringOperation::UTF8CodeUnitAt => (&[string, int], byte),
+            };
+        for (parameter, expected) in signature.parameters().iter().zip(expected_parameters) {
+            if parameter.passing_mode() != ParameterPassingMode::Value {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    "Core String operations require value parameters",
+                    Label::new(
+                        syntax.parameters().span(),
+                        "remove this parameter passing mode",
+                    ),
+                ));
+            }
+            if parameter.checked_type() != *expected {
+                self.emit_diagnostic(Diagnostic::new(
+                    Severity::Error,
+                    format!(
+                        "`{}` has the wrong parameter type",
+                        claim.operation().qualified_name()
+                    ),
+                    Label::new(
+                        syntax.parameters().span(),
+                        "this type does not match the exact String operation contract",
+                    ),
+                ));
+            }
+        }
+        if signature.return_type() != expected_result {
+            self.emit_diagnostic(Diagnostic::new(
+                Severity::Error,
+                format!(
+                    "`{}` has the wrong result type",
+                    claim.operation().qualified_name()
+                ),
+                Label::new(
+                    syntax.return_type().type_expression().span(),
+                    "this type does not match the exact String operation contract",
+                ),
+            ));
+        }
+        (self.diagnostics.len() == diagnostic_count)
+            .then(|| claim.authenticate_signature(signature))
+    }
+
     /// Authenticates one required Core enum name without trusting component shape.
     ///
     /// Target scalar claims can demand the outcome vocabulary even when Core's
@@ -7522,6 +7780,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             for (module, span) in [
                 (claims.array().module(), claims.array().declaration().span()),
                 (claims.byte().module(), claims.byte().declaration().span()),
+                (
+                    claims.string().module(),
+                    claims.string().declaration().span(),
+                ),
             ] {
                 let inserted = self.claimed_declaration_spans.insert((module, span));
                 assert!(
@@ -7681,6 +7943,53 @@ impl<'syntax> SemanticChecker<'syntax> {
                     byte_type,
                     byte_claim,
                 ));
+
+            let string_claim = claims.string().authenticate();
+            let string_type = self.types.intern_core_string_type();
+            let string_declaration = self
+                .declarations
+                .bind_core_string_type(string_claim, string_type);
+            match self.declarations.lookup_direct(core_scope, "String") {
+                NameLookup::Unique(candidate) if candidate.declaration() == string_declaration => {}
+                NameLookup::Overloaded(overloads) => {
+                    let conflicting = overloads
+                        .candidates()
+                        .iter()
+                        .find(|candidate| candidate.declaration() != string_declaration)
+                        .expect("an overloaded Core.String bucket contains another declaration");
+                    let conflict_span = self
+                        .diagnostic_name_span_for_declaration(conflicting.declaration())
+                        .expect("a conflicting Core declaration retains its name span");
+                    self.emit_diagnostic(
+                        Diagnostic::new(
+                            Severity::Error,
+                            "authenticated `Core.String` conflicts with another Core declaration",
+                            Label::new(
+                                conflict_span,
+                                "no other declaration may use this permanent type name",
+                            ),
+                        )
+                        .with_secondary_label(Label::new(
+                            string_claim.declaration().type_claim().name().span(),
+                            "the authenticated String claim is here",
+                        )),
+                    );
+                    return Err(SemanticError {
+                        diagnostics: std::mem::take(&mut self.diagnostics),
+                    });
+                }
+                NameLookup::NotFound | NameLookup::Unique(_) => {
+                    unreachable!(
+                        "binding authenticated Core.String publishes its exact declaration"
+                    )
+                }
+            }
+            self.checked_core
+                .insert_string(CheckedCoreStringType::from_validated(
+                    string_declaration,
+                    string_type,
+                    string_claim,
+                ));
         }
 
         self.checked_core.assert_complete_for_activated_roles(
@@ -7711,6 +8020,10 @@ impl<'syntax> SemanticChecker<'syntax> {
             .checked_core
             .byte_type()
             .expect("automatic Core policy follows complete Core authentication");
+        let string = self
+            .checked_core
+            .string_type()
+            .expect("automatic Core policy follows complete Core authentication");
         let projections = [
             (
                 "Array",
@@ -7725,6 +8038,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                 byte.declaration(),
                 byte.name_span(),
                 "scalar type",
+            ),
+            (
+                "String",
+                "Core.String",
+                string.declaration(),
+                string.name_span(),
+                "permanent value type",
             ),
         ];
         let mut has_collision = false;
@@ -7852,6 +8172,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             unclaimed_core_functions,
             mut core_operation_diagnostics,
         ) = core::validate_core_scalar_boundary_claims(environment_modules, core_functions);
+        let (
+            structurally_validated_string_operations,
+            unclaimed_core_functions,
+            string_operation_diagnostics,
+        ) = string_literals::validate_core_string_operation_claims(
+            environment_modules,
+            unclaimed_core_functions,
+        );
+        core_operation_diagnostics.extend(string_operation_diagnostics);
         for claim in unclaimed_core_functions {
             let declaration = claim.declaration();
             let role = declaration.prefix().role();
@@ -7876,6 +8205,15 @@ impl<'syntax> SemanticChecker<'syntax> {
             assert!(
                 inserted,
                 "one structurally valid Core operation claim is reserved once"
+            );
+        }
+        for claim in &structurally_validated_string_operations {
+            let inserted = self
+                .claimed_declaration_spans
+                .insert((claim.module(), claim.declaration().span()));
+            assert!(
+                inserted,
+                "one structurally valid Core String operation claim is reserved once"
             );
         }
 
@@ -8127,6 +8465,52 @@ impl<'syntax> SemanticChecker<'syntax> {
 
         self.project_automatic_core_types(primary_scope, automatic_environment_imports)?;
 
+        // String observations become callable only after both the permanent
+        // String type and ordinary Core aliases have canonical meaning. Their
+        // specialized HIR is selected later at checked call sites; this phase
+        // publishes the exact operation identities those calls may consume.
+        let string_diagnostic_count = self.diagnostics.len();
+        let mut authenticated_string_operations =
+            Vec::with_capacity(structurally_validated_string_operations.len());
+        for claim in structurally_validated_string_operations {
+            if let Some(claim) = self.authenticate_core_string_operation_signature(claim) {
+                authenticated_string_operations.push(claim);
+            }
+        }
+        if self.diagnostics.len() != string_diagnostic_count {
+            return Err(SemanticError {
+                diagnostics: self.diagnostics,
+            });
+        }
+        for claim in authenticated_string_operations {
+            let module = claim.module();
+            let declaration_span = claim.declaration().span();
+            let syntax = claim.declaration().signature();
+            let signature = claim.signature().clone();
+            let operation = self.declarations.bind_core_string_operation(claim);
+            let queried_signature = self.query_callable_signature(None, operation.declaration());
+            assert_eq!(
+                queried_signature, signature,
+                "Core String queries retain their authenticated signature",
+            );
+            let checked = CheckedStringOperation::new(
+                operation,
+                module,
+                declaration_span,
+                syntax.name().span(),
+                syntax.span(),
+                signature,
+            );
+            hir_modules[module.index()]
+                .as_mut()
+                .expect("the Core environment module retains one HIR owner")
+                .compiler_operations
+                .push(HIRCompilerOperationDeclaration::from_string_operation(
+                    &checked,
+                ));
+            self.string_operations.insert(checked);
+        }
+
         // Core scalar operations use the completed module graph for ordinary
         // aliases and exact Result application resolution. Their reserved
         // source spans keep ordinary indexing from granting bodyless meaning.
@@ -8299,6 +8683,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             self.target_description,
         );
         self.scalar_boundary_operations.assert_complete_families();
+        self.string_operations.assert_complete(
+            environment_modules
+                .iter()
+                .any(|module| module.role() == EnvironmentModuleRole::Core),
+        );
 
         let foreign_drafts = match self.check_foreign_function_batch() {
             Ok(drafts) => drafts,
@@ -9849,6 +10238,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 builtin_type.checked_type().as_compile_time_term()
             }
             DeclContentKind::CoreScalarType(scalar) => scalar.checked_type().as_compile_time_term(),
+            DeclContentKind::CoreStringType(string) => string.checked_type().as_compile_time_term(),
             DeclContentKind::Struct(structure) => self
                 .types
                 .struct_type_for_declaration(structure.struct_id(), declaration)
@@ -10743,6 +11133,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         {
             DeclContentKind::BuiltinType(_)
             | DeclContentKind::CoreScalarType(_)
+            | DeclContentKind::CoreStringType(_)
             | DeclContentKind::Struct(_)
             | DeclContentKind::Enum(_)
             | DeclContentKind::TargetCarrier(_)
@@ -12781,6 +13172,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         match content_kind {
             DeclContentKind::BuiltinType(builtin_type) => Some(builtin_type.checked_type()),
             DeclContentKind::CoreScalarType(scalar) => Some(scalar.checked_type()),
+            DeclContentKind::CoreStringType(string) => Some(string.checked_type()),
             DeclContentKind::Struct(structure) => self
                 .types
                 .struct_type_for_declaration(structure.struct_id(), declaration),
@@ -13426,6 +13818,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     .expect("a successful semantic check requires a complete kernel"),
                 core: self.checked_core,
                 scalar_boundary_operations: self.scalar_boundary_operations,
+                string_operations: self.string_operations,
                 target_facilities: self.target_facilities,
                 foreign_functions: self.foreign_functions,
                 prelude,
@@ -15267,6 +15660,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::CoreScalarType(_)
+            | DeclContentKind::CoreStringType(_)
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
@@ -15389,6 +15783,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::Alias(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::CoreScalarType(_)
+            | DeclContentKind::CoreStringType(_)
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
@@ -16436,7 +16831,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             })
             .collect();
 
-        PrecheckedExpression::Checked(HIRExpression::Call(Box::new(HIRCallExpression {
+        let call = HIRCallExpression {
             span,
             call_site: HIRCallSite::Named {
                 spelling,
@@ -16447,7 +16842,143 @@ impl<'syntax> SemanticChecker<'syntax> {
             arguments,
             evidence_arguments: Vec::new(),
             checked_type: signature.return_type(),
-        })))
+        };
+        PrecheckedExpression::Checked(
+            self.specialize_checked_string_operation_call(inference_root, call),
+        )
+    }
+
+    /// Reifies an exact authenticated String call into its semantic HIR form.
+    ///
+    /// Ordinary lookup, labels, effects, conversions, and evaluation order have
+    /// already selected and checked the call. Only the sealed compiler-operation
+    /// identity may enter this branch; an ordinary same-named function remains
+    /// an ordinary [`HIRExpression::Call`]. Static rejection is intentionally
+    /// limited to facts visible in this checked tree, while every other index
+    /// retains an explicit runtime trap obligation.
+    fn specialize_checked_string_operation_call(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        call: HIRCallExpression,
+    ) -> HIRExpression {
+        let operation = self
+            .declarations
+            .content(call.callee.content())
+            .and_then(|content| match content.kind() {
+                DeclContentKind::CompilerOperation(content) => {
+                    match content.operation().operation() {
+                        CompilerOperation::String(operation) => Some(operation),
+                        CompilerOperation::Target(_) | CompilerOperation::ScalarBoundary(_) => None,
+                    }
+                }
+                _ => None,
+            });
+        let Some(operation) = operation else {
+            return HIRExpression::Call(Box::new(call));
+        };
+        assert!(
+            call.evidence_arguments.is_empty(),
+            "Core String operations carry no generic conformance evidence"
+        );
+        let operation_id = self
+            .string_operations
+            .operation(operation)
+            .expect("a selected String compiler operation is authenticated")
+            .id();
+        assert_eq!(
+            operation_id.declaration(),
+            call.callee,
+            "String operation selection preserves the exact authenticated declaration"
+        );
+        let result_type = call.checked_type;
+        let span = call.span;
+        let mut arguments = call.arguments.into_iter();
+        let operand = match arguments
+            .next()
+            .expect("every String observation takes a String operand")
+        {
+            HIRCallArgument::Value(value) => value,
+            HIRCallArgument::Inout(_) | HIRCallArgument::ForeignByteRegion(_) => {
+                unreachable!("authenticated String observations accept value parameters")
+            }
+        };
+
+        match operation {
+            StringOperation::UTF8CodeUnitCount => {
+                assert!(
+                    arguments.next().is_none(),
+                    "the count observation has exactly one operand"
+                );
+                HIRExpression::StringCodeUnitCount(Box::new(HIRStringCodeUnitCountExpression::new(
+                    span,
+                    operation_id,
+                    operand,
+                    result_type,
+                )))
+            }
+            StringOperation::UTF8CodeUnitAt => {
+                let index = match arguments
+                    .next()
+                    .expect("the code-unit observation takes an index")
+                {
+                    HIRCallArgument::Value(value) => value,
+                    HIRCallArgument::Inout(_) | HIRCallArgument::ForeignByteRegion(_) => {
+                        unreachable!("authenticated String observations accept value parameters")
+                    }
+                };
+                assert!(
+                    arguments.next().is_none(),
+                    "the code-unit observation has exactly two operands"
+                );
+                let index_source_span = index.span();
+                let known_index = transparent_integer_literal_value(&index);
+                let literal_count = transparent_string_literal(&operand)
+                    .map(|literal| literal.utf8_code_unit_count());
+                let bounds_evidence = match (known_index, literal_count) {
+                    (Some(index), _) if index < 0 => {
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                "String UTF-8 code-unit index is always out of bounds",
+                                Label::new(index_source_span, "this index is negative"),
+                            )
+                            .with_note("a dynamically out-of-range String index traps at runtime"),
+                        );
+                        return HIRExpression::Error(HIRErrorExpression::new(span, result_type));
+                    }
+                    (Some(index), Some(count)) if index as u128 >= count as u128 => {
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                "String UTF-8 code-unit index is always out of bounds",
+                                Label::new(
+                                    index_source_span,
+                                    format!(
+                                        "index {index} cannot select one of this literal's {count} UTF-8 code units"
+                                    ),
+                                ),
+                            )
+                            .with_note(
+                                "a dynamically out-of-range String index traps at runtime",
+                            ),
+                        );
+                        return HIRExpression::Error(HIRErrorExpression::new(span, result_type));
+                    }
+                    (Some(_), Some(_)) => HIRStringBoundsEvidence::KnownInBounds,
+                    (Some(_), None) | (None, _) => HIRStringBoundsEvidence::RuntimeGuardRequired,
+                };
+                HIRExpression::StringCodeUnit(Box::new(HIRStringCodeUnitExpression::new(
+                    span,
+                    operation_id,
+                    operand,
+                    index,
+                    bounds_evidence,
+                    result_type,
+                )))
+            }
+        }
     }
 
     /// Checks one source argument against an already-selected direct parameter.
@@ -17772,6 +18303,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             DeclContentKind::CoreScalarType(scalar) => Some(SpecializationArgument::CompileTime(
                 scalar.checked_type().as_compile_time_term(),
             )),
+            DeclContentKind::CoreStringType(string) => Some(SpecializationArgument::CompileTime(
+                string.checked_type().as_compile_time_term(),
+            )),
             DeclContentKind::Struct(structure) => self
                 .types
                 .struct_type_for_declaration(structure.struct_id(), declaration)
@@ -17970,6 +18504,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             HIRExpression::Unit(_)
             | HIRExpression::BooleanLiteral(_)
+            | HIRExpression::StringLiteral(_)
             | HIRExpression::StoredFieldProjection(_)
             | HIRExpression::TupleElementProjection(_)
             | HIRExpression::StructConstruction(_)
@@ -17979,6 +18514,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             | HIRExpression::RepeatedArray(_)
             | HIRExpression::ArrayCount(_)
             | HIRExpression::ArrayIndex(_)
+            | HIRExpression::StringCodeUnitCount(_)
+            | HIRExpression::StringCodeUnit(_)
             | HIRExpression::Match(_)
             | HIRExpression::PlaceRead(_) => Some(SpecializationArgument::RuntimeOnly {
                 checked_type: expression.checked_type(),
@@ -18309,6 +18846,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::CoreScalarType(_)
+            | DeclContentKind::CoreStringType(_)
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::Struct(_)
@@ -18509,6 +19047,10 @@ impl<'program> HIRTreeDumper<'program> {
             (CompilerOperation::Target(_), None) => String::new(),
             (CompilerOperation::Target(_), Some(_)) => {
                 unreachable!("target-family operations carry no scalar outcome evidence")
+            }
+            (CompilerOperation::String(_), None) => String::new(),
+            (CompilerOperation::String(_), Some(_)) => {
+                unreachable!("String operations carry no scalar outcome evidence")
             }
         };
         self.line(format_args!(
@@ -18815,6 +19357,12 @@ impl<'program> HIRTreeDumper<'program> {
                 expression.text(),
                 format_diagnostic_display(&self.types.display(expression.checked_type()))
             )),
+            HIRExpression::StringLiteral(expression) => self.line(format_args!(
+                "string {:?} utf8-count {} : {}",
+                expression.utf8_code_units(),
+                expression.utf8_code_unit_count(),
+                format_diagnostic_display(&self.types.display(expression.checked_type()))
+            )),
             HIRExpression::ParameterReference(expression) => self.line(format_args!(
                 "parameter {} : {}",
                 expression.name(),
@@ -19010,6 +19558,24 @@ impl<'program> HIRTreeDumper<'program> {
                 ));
                 self.indented(|dumper| {
                     dumper.dump_expression(expression.base());
+                    dumper.dump_expression(expression.index());
+                });
+            }
+            HIRExpression::StringCodeUnitCount(expression) => {
+                self.line(format_args!(
+                    "string utf8 code-unit count : {}",
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ));
+                self.indented(|dumper| dumper.dump_expression(expression.operand()));
+            }
+            HIRExpression::StringCodeUnit(expression) => {
+                self.line(format_args!(
+                    "string utf8 code unit bounds {:?} : {}",
+                    expression.bounds_evidence(),
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ));
+                self.indented(|dumper| {
+                    dumper.dump_expression(expression.operand());
                     dumper.dump_expression(expression.index());
                 });
             }

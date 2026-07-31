@@ -26,7 +26,7 @@
 //! neither partially checked syntax nor solver-owned identities.
 
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
-use lace_source::Span;
+use lace_source::{BytePosition, Span};
 use lace_syntax::{ExpressionSyntax, InfixOperatorSequenceExpressionSyntax};
 use lace_target::{LaceIntegerLayout, TargetDescription};
 
@@ -47,6 +47,7 @@ use super::{
         InferenceDraftOwner, InferenceTerm, RelationEnforcement, SolvedInferenceRoot, SolverError,
         TypeConvertibilityEvidence,
     },
+    string_literals::{self, DecodedStringLiteral},
     BuiltinType, CheckedTypeTerm, CompileTimeNormalForm, DeclRef, DirectCallSyntax,
     FunctionBodyEnvironment, HIRBooleanLiteralExpression, HIRCallAuthorization,
     HIRCoercionExpression, HIRErrorExpression, HIRExpression, HIRIntegerLiteralExpression,
@@ -481,8 +482,10 @@ impl PrecheckedExpression {
 
     /// Returns the known type supplied to a value consumer before conversion.
     ///
-    /// A place contributes its stored type, while genuinely deferred syntax
-    /// has no source type until contextual materialization selects one.
+    /// A place contributes its stored type. Deferred syntax returns `None`
+    /// here because this accessor never chooses a language default;
+    /// [`SemanticChecker::prepare_context_free_synthesis`] separately derives
+    /// candidate-independent default evidence for integer and String literals.
     pub(super) fn value_source_type(&self) -> Option<CheckedTypeTerm> {
         match self {
             Self::Checked(expression) => Some(expression.checked_type()),
@@ -503,9 +506,11 @@ impl PrecheckedExpression {
 
 /// Source meaning that cannot yet be represented as checked HIR.
 ///
-/// This enum contains only genuinely contextual cases.  Invalid source emits
-/// its owning diagnostic during prechecking and becomes a checked HIR error
-/// value, so error recovery never masquerades as a third elaboration state.
+/// Some cases require an expected type, while integer and String literals may
+/// instead select their language defaults during synthesis. Invalid source
+/// emits its owning diagnostic during prechecking and becomes a checked HIR
+/// error value, so error recovery never masquerades as another elaboration
+/// state.
 pub(super) enum DeferredExpression {
     /// An ordered array literal awaiting contextual or inferred element typing.
     Array {
@@ -526,14 +531,10 @@ pub(super) enum DeferredExpression {
         magnitude_text: String,
         is_negative: bool,
     },
-    /// A string literal waiting for the future bootstrap `String` type.
+    /// A decoded string literal waiting for the authenticated `Core.String` type.
     String {
         span: Span,
-        #[allow(
-            dead_code,
-            reason = "source spelling is preserved now for later String literal materialization"
-        )]
-        text: String,
+        decoded: DecodedStringLiteral,
     },
     /// A same-named declaration set waiting for contextual selection.
     OverloadSet(DeferredOverloadSet),
@@ -588,6 +589,8 @@ pub(super) enum PreparedCoercion {
         checked_type: CheckedTypeTerm,
         target_contract: Option<TargetIntegerLiteralContract>,
     },
+    /// Materialize the already-decoded source as the exact permanent String type.
+    StringLiteral { checked_type: CheckedTypeTerm },
     /// Contextually checks every structural product element by ordinal.
     ///
     /// The expected tuple type is retained so applying a selected overload
@@ -680,8 +683,8 @@ pub(super) enum CoercionPreparation {
 impl<'syntax> SemanticChecker<'syntax> {
     /// Prepares one diagnostic-free, context-free value type for call probing.
     ///
-    /// Deferred calls, overload sets, strings, matches, and empty arrays still
-    /// require context. Integer literals use the language default, while
+    /// Deferred calls, overload sets, matches, and empty arrays still require
+    /// context. Integer and String literals use their language defaults, while
     /// structural literals recurse without letting one child contextualize a
     /// peer.
     pub(super) fn prepare_context_free_synthesis(
@@ -712,6 +715,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                     self.types.int(),
                 ))
             }
+            PrecheckedExpression::Deferred(DeferredExpression::String { .. }) => self
+                .types
+                .core_string()
+                .map_or(ContextFreeSynthesis::NoEvidence, |string| {
+                    ContextFreeSynthesis::Known(ContextFreeSourceType::default_derived(string))
+                }),
             PrecheckedExpression::Deferred(DeferredExpression::Array { elements, .. }) => {
                 self.prepare_context_free_array_synthesis(elements)
             }
@@ -760,8 +769,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 })
             }
             PrecheckedExpression::Deferred(
-                DeferredExpression::String { .. }
-                | DeferredExpression::OverloadSet(_)
+                DeferredExpression::OverloadSet(_)
                 | DeferredExpression::Call(_)
                 | DeferredExpression::Match(_),
             ) => ContextFreeSynthesis::NoEvidence,
@@ -965,10 +973,33 @@ impl<'syntax> SemanticChecker<'syntax> {
                 ))
             }
             ExpressionSyntax::StringLiteral(expression) => {
-                PrecheckedExpression::Deferred(DeferredExpression::String {
-                    span: expression.span(),
-                    text: expression.token().text().to_owned(),
-                })
+                let span = expression.span();
+                match string_literals::decode_string_literal(expression.token().text()) {
+                    Ok(decoded) => {
+                        PrecheckedExpression::Deferred(DeferredExpression::String { span, decoded })
+                    }
+                    Err(error) => {
+                        let offending = string_literal_subspan(
+                            span,
+                            error.relative_start(),
+                            error.relative_end(),
+                        );
+                        self.emit_inference_diagnostic(
+                            inference_root,
+                            Diagnostic::new(
+                                Severity::Error,
+                                error.message(),
+                                Label::new(
+                                    offending,
+                                    "this source cannot denote a plain string literal",
+                                ),
+                            ),
+                        );
+                        PrecheckedExpression::Checked(HIRExpression::Error(
+                            HIRErrorExpression::new(span, self.types.error()),
+                        ))
+                    }
+                }
             }
             ExpressionSyntax::Identifier(expression) => {
                 self.precheck_identifier_expression(inference_root, expression, environment)
@@ -2027,7 +2058,13 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
             }
             PrecheckedExpression::Deferred(DeferredExpression::String { .. }) => {
-                CoercionPreparation::Refuted
+                if self.types.core_string() == Some(expected_type) {
+                    CoercionPreparation::Ready(PreparedCoercion::StringLiteral {
+                        checked_type: expected_type,
+                    })
+                } else {
+                    CoercionPreparation::Refuted
+                }
             }
             PrecheckedExpression::Deferred(DeferredExpression::Array { .. })
             | PrecheckedExpression::Deferred(DeferredExpression::RepeatedArray { .. })
@@ -2169,6 +2206,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 checked_type,
                 target_contract,
             ),
+            (
+                PrecheckedExpression::Deferred(DeferredExpression::String { span, decoded }),
+                PreparedCoercion::StringLiteral { checked_type },
+            ) => string_literals::materialize_string_literal(span, decoded, checked_type),
             (
                 PrecheckedExpression::Deferred(DeferredExpression::Array {
                     span,
@@ -2639,22 +2680,29 @@ impl<'syntax> SemanticChecker<'syntax> {
                     None,
                 ),
             ),
-            PrecheckedExpression::Deferred(DeferredExpression::String { span, .. }) => {
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        "cannot synthesize the default type of this string literal yet",
-                        Label::new(
-                            span,
-                            "the prototype bootstrap does not define the `String` type",
+            PrecheckedExpression::Deferred(DeferredExpression::String { span, decoded }) => {
+                if let Some(string) = self.types.core_string() {
+                    CheckedExpressionDraft::durable(
+                        owner,
+                        string_literals::materialize_string_literal(span, decoded, string),
+                    )
+                } else {
+                    self.emit_inference_diagnostic(
+                        inference_root,
+                        Diagnostic::new(
+                            Severity::Error,
+                            "cannot synthesize a string literal without `Core.String`",
+                            Label::new(
+                                span,
+                                "activate the authenticated Core component for String values",
+                            ),
                         ),
-                    ),
-                );
-                CheckedExpressionDraft::durable(
-                    owner,
-                    HIRExpression::Error(HIRErrorExpression::new(span, self.types.error())),
-                )
+                    );
+                    CheckedExpressionDraft::durable(
+                        owner,
+                        HIRExpression::Error(HIRErrorExpression::new(span, self.types.error())),
+                    )
+                }
             }
             PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(overloads)) => {
                 self.emit_inference_diagnostic(
@@ -2774,6 +2822,20 @@ fn apply_type_convertibility_witness(
     witness: TypeConvertibilityWitness,
 ) -> HIRExpression {
     HIRExpression::Coercion(Box::new(HIRCoercionExpression::new(expression, witness)))
+}
+
+/// Maps one decoder-relative byte range back into its literal source.
+///
+/// The decoder deliberately has no dependency on source ownership. Elaboration
+/// is the first layer that owns an absolute token span, so it seals the
+/// relative provenance into a diagnostic coordinate here.
+fn string_literal_subspan(literal: Span, relative_start: usize, relative_end: usize) -> Span {
+    Span::new(
+        literal.source_id(),
+        BytePosition::new(literal.start().offset() + relative_start),
+        BytePosition::new(literal.start().offset() + relative_end),
+    )
+    .expect("decoder ranges preserve increasing byte positions")
 }
 
 #[cfg(test)]

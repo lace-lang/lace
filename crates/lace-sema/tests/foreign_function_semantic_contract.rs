@@ -172,13 +172,13 @@ fn malformed_linkage_values_are_rejected_at_the_decoding_boundary() {
         (
             r#"foreign("C", symbol: "bad\q") unsafe func invalid();
 "#,
-            "unknown escape in foreign linkage string",
+            "unknown escape in string literal",
             r#"\q"#,
         ),
         (
             r#"foreign("C", symbol: "é\q") unsafe func invalid();
 "#,
-            "unknown escape in foreign linkage string",
+            "unknown escape in string literal",
             r#"\q"#,
         ),
         (
@@ -210,6 +210,12 @@ fn malformed_linkage_values_are_rejected_at_the_decoding_boundary() {
 "#,
             "Unicode escape is missing its closing `}`",
             r#"\u{12"#,
+        ),
+        (
+            r#"foreign("C", symbol: "bad\u{1234567}") unsafe func invalid();
+"#,
+            "Unicode escape may contain at most six hexadecimal digits",
+            "7",
         ),
     ] {
         let error = check_plain_error(text);
@@ -911,7 +917,7 @@ fn surface_and_linkage_failures_precede_deeper_foreign_checks() {
         (
             r#"foreign("C", symbol: "é\q") unsafe func invalid(value: Missing);
 "#,
-            "unknown escape in foreign linkage string",
+            "unknown escape in string literal",
             r#"\q"#,
         ),
     ] {

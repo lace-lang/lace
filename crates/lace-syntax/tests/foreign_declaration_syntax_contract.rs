@@ -288,22 +288,7 @@ fn malformed_foreign_linkage_clauses_have_part_specific_diagnostics() {
 }
 
 #[test]
-fn linkage_operands_reject_interpolation_but_preserve_plain_literal_spelling() {
-    for (source, message, offending) in [
-        (
-            r#"foreign("\(convention)", symbol: "read") unsafe func read() -> Unit;"#,
-            "calling convention cannot use string interpolation",
-            r#""\(convention)""#,
-        ),
-        (
-            r#"foreign("C", symbol: "\(name)") unsafe func read() -> Unit;"#,
-            "foreign symbol cannot use string interpolation",
-            r#""\(name)""#,
-        ),
-    ] {
-        assert_parse_error_at_occurrence(source, message, offending, 0);
-    }
-
+fn linkage_operands_preserve_plain_literal_spelling() {
     let source = r#"foreign("C", symbol: "lace\\symbol") unsafe func invoke() -> Unit;"#;
     let module = parse_module(source);
     let [DeclarationSyntax::Foreign(declaration)] = module.declarations() else {

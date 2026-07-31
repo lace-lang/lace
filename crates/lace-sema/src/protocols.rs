@@ -385,6 +385,25 @@ impl ProtocolStore {
         self.constructors.len()
     }
 
+    /// Iterates nominal constructors in their stable program-owned order.
+    ///
+    /// Whole-program representation gates need to inspect interface contracts
+    /// even when no executable body references a conformance. Returning each
+    /// exact identity with its record lets those clients query retained
+    /// signatures without reconstructing IDs from declaration spellings or
+    /// exposing the store's owner token.
+    pub fn constructors(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (ProtocolConstructorID, &ProtocolConstructor)> {
+        let program = self.program;
+        self.constructors
+            .iter()
+            .enumerate()
+            .map(move |(index, constructor)| {
+                (ProtocolConstructorID::new(program, index), constructor)
+            })
+    }
+
     /// Returns the number of canonical specialized propositions.
     pub fn proposition_count(&self) -> usize {
         self.propositions.len()

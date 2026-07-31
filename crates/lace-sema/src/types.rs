@@ -132,6 +132,12 @@ pub enum TypeData {
     /// 256-value range is enforced during contextual literal checking, while
     /// physical octet storage remains a private backend choice.
     CoreByte,
+    /// The permanent authenticated `Core.String` value type.
+    ///
+    /// This semantic identity is independent of literal backing. Its initial
+    /// executable subset is copyable and observable as canonical UTF-8, while
+    /// storage strategy and the deferred Unicode API remain unrepresented.
+    CoreString,
     /// One nominal struct application in this semantic program.
     ///
     /// The compact descriptor retains both the source definition and the exact
@@ -803,6 +809,13 @@ impl TypeStore {
     pub fn core_byte(&self) -> Option<CheckedTypeTerm> {
         let interner = self.interner.borrow();
         let index = *interner.addresses.get(&TypeData::CoreByte)?;
+        Some(self.checked_type(self.type_id(TypeAddress::Interned(index))))
+    }
+
+    /// Returns the canonical authenticated `Core.String` type, when interned.
+    pub fn core_string(&self) -> Option<CheckedTypeTerm> {
+        let interner = self.interner.borrow();
+        let index = *interner.addresses.get(&TypeData::CoreString)?;
         Some(self.checked_type(self.type_id(TypeAddress::Interned(index))))
     }
 
@@ -1612,6 +1625,7 @@ impl TypeStore {
                 ) | TypeData::Tuple(_)
                     | TypeData::Array(_)
                     | TypeData::CoreByte
+                    | TypeData::CoreString
                     | TypeData::Struct(_)
                     | TypeData::Enum(_)
                     | TypeData::TargetCarrier(_)
@@ -1660,6 +1674,7 @@ impl TypeStore {
             TypeData::Tuple(_) => Ok(self.type_classifier()),
             TypeData::Array(_) => Ok(self.type_classifier()),
             TypeData::CoreByte => Ok(self.type_classifier()),
+            TypeData::CoreString => Ok(self.type_classifier()),
             TypeData::Struct(_) => Ok(self.type_classifier()),
             TypeData::Enum(_) => Ok(self.type_classifier()),
             TypeData::TargetCarrier(_) => Ok(self.type_classifier()),
@@ -1904,6 +1919,7 @@ impl TypeStore {
             | TypeData::Universe(_)
             | TypeData::ProtocolProposition(_)
             | TypeData::CoreByte
+            | TypeData::CoreString
             | TypeData::Struct(_)
             | TypeData::Enum(_)
             | TypeData::TargetCarrier(_)
@@ -1914,6 +1930,12 @@ impl TypeStore {
     /// Interns Byte after exact Core source authentication.
     pub(crate) fn intern_core_byte_type(&self) -> CheckedTypeTerm {
         let type_id = self.intern(TypeData::CoreByte);
+        self.checked_type(type_id)
+    }
+
+    /// Interns String after exact Core source authentication.
+    pub(crate) fn intern_core_string_type(&self) -> CheckedTypeTerm {
+        let type_id = self.intern(TypeData::CoreString);
         self.checked_type(type_id)
     }
 
@@ -1954,6 +1976,7 @@ impl TypeStore {
             | TypeData::Tuple(_)
             | TypeData::Array(_)
             | TypeData::CoreByte
+            | TypeData::CoreString
             | TypeData::Struct(_)
             | TypeData::Enum(_) => {
                 return Ok(ForeignObjectTypeClassification::NotRepresentable);
@@ -2280,6 +2303,7 @@ impl DiagnosticDisplay for TypeDisplay<'_> {
             ),
             Some(TypeData::TargetCarrier(carrier)) => formatter.write_str(carrier.qualified_name()),
             Some(TypeData::CoreByte) => formatter.write_str("Core.Byte"),
+            Some(TypeData::CoreString) => formatter.write_str("Core.String"),
             Some(TypeData::TargetPointer(pointer)) => {
                 formatter.write_str(pointer.constructor().qualified_name())?;
                 formatter.write_str("<")?;
@@ -2338,6 +2362,7 @@ impl fmt::Display for TypeDisplay<'_> {
             ),
             Some(TypeData::TargetCarrier(carrier)) => formatter.write_str(carrier.qualified_name()),
             Some(TypeData::CoreByte) => formatter.write_str("Core.Byte"),
+            Some(TypeData::CoreString) => formatter.write_str("Core.String"),
             Some(TypeData::TargetPointer(pointer)) => write!(
                 formatter,
                 "{}<{}>",

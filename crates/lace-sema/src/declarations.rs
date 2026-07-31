@@ -40,7 +40,7 @@ use lace_syntax::{
 
 use crate::core::{
     AuthenticatedCoreArrayClaim, AuthenticatedCoreByteClaim, AuthenticatedCoreOperationClaim,
-    CoreArrayConstructorID, CoreScalarType, CoreStructuralType,
+    AuthenticatedCoreStringClaim, CoreArrayConstructorID, CoreScalarType, CoreStructuralType,
 };
 use crate::foreign_functions::{ForeignFunctionID, ValidatedForeignFunctionDraft};
 use crate::kernel::{
@@ -48,6 +48,7 @@ use crate::kernel::{
     ValidatedKernelStructuralTypeClaim,
 };
 use crate::modules::SemanticModuleLayout;
+use crate::string_literals::{AuthenticatedCoreStringOperationClaim, StringOperationID};
 use crate::target_facilities::{
     AuthenticatedForeignByteRegionOperationClaim, AuthenticatedTargetOperationClaim,
     AuthenticatedTargetPointerConstructorClaim, AuthenticatedTargetScalarBoundaryClaim,
@@ -448,6 +449,8 @@ pub enum DeclContentKind {
     CoreStructuralType(CoreStructuralTypeDeclContent),
     /// An ordinary scalar type authenticated from compiler-distributed Core source.
     CoreScalarType(CoreScalarTypeDeclContent),
+    /// The permanent String value type authenticated from Core source.
+    CoreStringType(CoreStringTypeDeclContent),
     /// An irreducible callable supplied by the compiler's semantic kernel.
     KernelIntrinsic(KernelIntrinsicDeclContent),
     /// A target-owned carrier authenticated from an exact environment component.
@@ -1260,6 +1263,23 @@ pub struct CoreStructuralTypeDeclContent {
 pub struct CoreScalarTypeDeclContent {
     scalar_type: CoreScalarType,
     checked_type: CheckedTypeTerm,
+}
+
+/// Type-denoting content for the permanent authenticated `Core.String` identity.
+///
+/// This content carries no storage or ABI promise. Literal payload and
+/// observation semantics live in checked HIR rather than in a source spelling
+/// or physical representation attached to the type declaration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CoreStringTypeDeclContent {
+    checked_type: CheckedTypeTerm,
+}
+
+impl CoreStringTypeDeclContent {
+    /// Returns the canonical checked String type introduced by this declaration.
+    pub const fn checked_type(self) -> CheckedTypeTerm {
+        self.checked_type
+    }
 }
 
 impl CoreScalarTypeDeclContent {
@@ -4497,6 +4517,48 @@ impl DeclarationIndex {
         self.reference_to_content(content_id)
     }
 
+    /// Binds authenticated `Core.String` as one permanent ordinary value type.
+    ///
+    /// Qualified lookup and automatic bare projection share this exact binding.
+    /// The declaration grants no backing-storage or C-string privilege; only
+    /// separately authenticated String operations can observe its UTF-8 data.
+    pub(crate) fn bind_core_string_type(
+        &mut self,
+        claim: AuthenticatedCoreStringClaim<'_>,
+        checked_type: CheckedTypeTerm,
+    ) -> DeclRef {
+        let module = claim.module();
+        let syntax = claim.declaration();
+        let type_claim = syntax.type_claim();
+        let containing_scope = self
+            .module_scope_for(module)
+            .expect("an authenticated Core module retains its root scope");
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: claim.code_block_index(),
+                span: syntax.span(),
+            },
+            kind: IndexedSyntaxKind::CoreTypeDeclaration,
+        });
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::Core(syntax_id),
+            module,
+            name: DeclName::named(type_claim.name().text(), Some(type_claim.name().span())),
+            containing_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::CoreStringType(CoreStringTypeDeclContent { checked_type }),
+        });
+        self.insert_binding_into_scope(binding_id);
+        self.reference_to_content(content_id)
+    }
+
     /// Projects one exact existing binding into another same-program scope.
     ///
     /// This operation deliberately creates no alias and changes no declaration
@@ -4692,6 +4754,56 @@ impl DeclarationIndex {
         let containing_scope = self
             .module_scope_for(module)
             .expect("an authenticated Core operation retains its module scope");
+        let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
+        self.syntaxes.push(IndexedSyntax {
+            origin: SourceSyntaxOrigin {
+                code_block_index: claim.code_block_index(),
+                span: declaration_syntax.span(),
+            },
+            kind: IndexedSyntaxKind::CoreOperationDeclaration,
+        });
+        let binding_id = DeclBindingID::new(self.program, self.bindings.len());
+        let content_id = DeclContentID::new(self.program, self.contents.len());
+        let declaration = self.reference_to_content(content_id);
+        let operation = claim.operation_id(declaration);
+
+        self.bindings.push(DeclBinding {
+            origin: DeclOrigin::Core(syntax_id),
+            module,
+            name: DeclName::named(
+                declaration_syntax.signature().name().text(),
+                Some(declaration_syntax.signature().name().span()),
+            ),
+            containing_scope,
+            outermost_content: content_id,
+        });
+        self.contents.push(DeclContent {
+            binding: binding_id,
+            outer_content: None,
+            kind: DeclContentKind::CompilerOperation(CompilerOperationDeclContent {
+                operation: operation.compiler_operation(),
+                signature: claim.signature().clone(),
+            }),
+        });
+        self.insert_binding_into_scope(binding_id);
+        operation
+    }
+
+    /// Binds one authenticated Core String observation into ordinary lookup.
+    ///
+    /// The family-specific claim carries the exact operation case and the
+    /// reusable authenticated Core-function signature. Shared compiler-
+    /// operation content then gives calls stable lowering authority without
+    /// reclassifying the declaration as a source function.
+    pub(crate) fn bind_core_string_operation(
+        &mut self,
+        claim: AuthenticatedCoreStringOperationClaim<'_>,
+    ) -> StringOperationID {
+        let module = claim.module();
+        let declaration_syntax = claim.declaration();
+        let containing_scope = self
+            .module_scope_for(module)
+            .expect("an authenticated Core String operation retains its module scope");
         let syntax_id = SyntaxID::new(self.program, self.syntaxes.len());
         self.syntaxes.push(IndexedSyntax {
             origin: SourceSyntaxOrigin {

@@ -26,8 +26,11 @@ use lace_source::SourceManager;
 use lace_syntax::OperatorFixity;
 
 const ENVIRONMENT_NAME: &str = "Core";
-const CORE_TYPE_CLAIMS: &str =
-    "core(array_type) type Array<N: Int, T>;\ncore(byte_type) type Byte;\n";
+const CORE_TYPE_CLAIMS: &str = "core(array_type) type Array<N: Int, T>;\n\
+     core(byte_type) type Byte;\n\
+     core(string_type) type String;\n\
+     core(utf8_code_unit_count) func utf8_code_unit_count(of text: String) -> Int;\n\
+     core(utf8_code_unit) func utf8_code_unit(of text: String, at index: Int) -> Byte;\n";
 
 #[test]
 fn inherited_prelude_operator_selects_the_sibling_local_callable() {

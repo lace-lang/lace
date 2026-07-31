@@ -1010,6 +1010,13 @@ fn count_expression_calls(expression: &HIRExpression) -> usize {
         HIRExpression::ArrayIndex(selection) => {
             count_expression_calls(selection.base()) + count_expression_calls(selection.index())
         }
+        HIRExpression::StringCodeUnitCount(observation) => {
+            1 + count_expression_calls(observation.operand())
+        }
+        HIRExpression::StringCodeUnit(observation) => {
+            1 + count_expression_calls(observation.operand())
+                + count_expression_calls(observation.index())
+        }
         HIRExpression::Match(expression) => {
             count_expression_calls(expression.scrutinee())
                 + expression
@@ -1027,6 +1034,7 @@ fn count_expression_calls(expression: &HIRExpression) -> usize {
         | HIRExpression::Unit(_)
         | HIRExpression::BooleanLiteral(_)
         | HIRExpression::IntegerLiteral(_)
+        | HIRExpression::StringLiteral(_)
         | HIRExpression::ParameterReference(_) => 0,
         HIRExpression::PlaceRead(read) => count_place_preparation_calls(read.place()),
     }

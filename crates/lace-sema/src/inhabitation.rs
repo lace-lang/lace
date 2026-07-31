@@ -283,6 +283,7 @@ impl<'program> InhabitationAnalysis<'program> {
                 TypeData::Error
                 | TypeData::Builtin(_)
                 | TypeData::CoreByte
+                | TypeData::CoreString
                 | TypeData::Universe(_)
                 | TypeData::ProtocolProposition(_)
                 | TypeData::Function(_)

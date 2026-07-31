@@ -5,6 +5,10 @@
 // its text into another module grants no privilege.
 core(array_type) type Array<N: Int, T>;
 core(byte_type) type Byte;
+core(string_type) type String;
+
+core(utf8_code_unit_count) func utf8_code_unit_count(of text: String) -> Int;
+core(utf8_code_unit) func utf8_code_unit(of text: String, at index: Int) -> Byte;
 
 enum IntegerConversionError
 {

@@ -2,9 +2,10 @@
 //!
 //! A `core(...)` prefix is parsed source evidence, not authority. The semantic
 //! seam below proves that only the exact compiler-selected Core component can
-//! publish the structural `Array` constructor and scalar `Byte` identity. It
-//! also proves that automatic Core policy projects those existing declarations
-//! into the primary root without flattening adjacent Core vocabulary.
+//! publish the structural `Array` constructor, scalar `Byte` identity, and
+//! permanent `String` value identity. It also proves that automatic Core policy
+//! projects those existing declarations into the primary root without
+//! flattening adjacent Core vocabulary.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -21,8 +22,14 @@ use lace_source::SourceManager;
 
 const VALID_ARRAY_CLAIM: &str = "core(array_type) type Array<N: Int, T>;\n";
 const VALID_BYTE_CLAIM: &str = "core(byte_type) type Byte;\n";
-const VALID_CORE_CLAIMS: &str =
-    "core(array_type) type Array<N: Int, T>;\ncore(byte_type) type Byte;\n";
+const VALID_STRING_CLAIMS: &str = "core(string_type) type String;\n\
+    core(utf8_code_unit_count) func utf8_code_unit_count(of text: String) -> Int;\n\
+    core(utf8_code_unit) func utf8_code_unit(of text: String, at index: Int) -> Byte;\n";
+const VALID_CORE_CLAIMS: &str = "core(array_type) type Array<N: Int, T>;\n\
+    core(byte_type) type Byte;\n\
+    core(string_type) type String;\n\
+    core(utf8_code_unit_count) func utf8_code_unit_count(of text: String) -> Int;\n\
+    core(utf8_code_unit) func utf8_code_unit(of text: String, at index: Int) -> Byte;\n";
 
 #[test]
 fn activated_core_requires_a_parsed_source_chunk() {
@@ -55,7 +62,7 @@ fn activated_core_requires_a_parsed_source_chunk() {
 }
 
 #[test]
-fn automatic_core_projects_authenticated_array_and_byte_bindings_without_flattening_neighbors() {
+fn automatic_core_projects_authenticated_value_bindings_without_flattening_neighbors() {
     let checked = check(
         VALID_CORE_CLAIMS,
         "enum Result { case Success }\n",
@@ -74,6 +81,10 @@ fn automatic_core_projects_authenticated_array_and_byte_bindings_without_flatten
         .core()
         .byte_type()
         .expect("activated Core should publish its required Byte type");
+    let string = checked
+        .core()
+        .string_type()
+        .expect("activated Core should publish its required String type");
 
     assert_eq!(array.structural_type(), CoreStructuralType::Array);
     assert_eq!(array.module(), core.id());
@@ -82,6 +93,11 @@ fn automatic_core_projects_authenticated_array_and_byte_bindings_without_flatten
     assert_eq!(
         checked.types().display(byte.checked_type()).to_string(),
         "Core.Byte",
+    );
+    assert_eq!(string.module(), core.id());
+    assert_eq!(
+        checked.types().display(string.checked_type()).to_string(),
+        "Core.String",
     );
 
     let NameLookup::Unique(qualified) = checked
@@ -112,6 +128,20 @@ fn automatic_core_projects_authenticated_array_and_byte_bindings_without_flatten
     };
     assert_eq!(qualified_byte.declaration(), byte.declaration());
     assert_eq!(bare_byte.declaration(), byte.declaration());
+    let NameLookup::Unique(qualified_string) = checked
+        .declarations()
+        .lookup_direct(core.declaration_scope(), "String")
+    else {
+        panic!("Core should retain one exact qualified String binding");
+    };
+    let NameLookup::Unique(bare_string) = checked
+        .declarations()
+        .lookup_direct(checked.module_scope(), "String")
+    else {
+        panic!("automatic Core policy should project one bare String binding");
+    };
+    assert_eq!(qualified_string.declaration(), string.declaration());
+    assert_eq!(bare_string.declaration(), string.declaration());
     assert_eq!(
         checked
             .declarations()
@@ -283,9 +313,98 @@ fn a_byte_claim_copied_into_primary_source_has_no_authority() {
 }
 
 #[test]
+fn a_string_claim_copied_into_primary_source_has_no_authority() {
+    let error = check(
+        VALID_CORE_CLAIMS,
+        "",
+        "core(string_type) type String;\n",
+        true,
+    )
+    .expect_err("ordinary source cannot copy Core String authority");
+    let SemanticProgramCheckError::Semantic(error) = error else {
+        panic!("the component inventory is structurally valid");
+    };
+
+    assert!(error.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message().contains("`core`")
+            && diagnostic.message().contains("Core")
+            && diagnostic.message().contains("component")
+    }));
+}
+
+#[test]
+fn malformed_missing_and_duplicate_string_roles_receive_focused_diagnostics() {
+    for (string_claim, expected_message) in [
+        ("core(string_type) type Text;\n", "must declare `String`"),
+        (
+            "core(string_type) type String<T>;\n",
+            "cannot declare generic parameters",
+        ),
+    ] {
+        let core_source = format!(
+            "{VALID_ARRAY_CLAIM}{VALID_BYTE_CLAIM}{string_claim}\
+             core(utf8_code_unit_count) func utf8_code_unit_count(of text: String) -> Int;\n\
+             core(utf8_code_unit) func utf8_code_unit(of text: String, at index: Int) -> Byte;\n"
+        );
+        let error = check(&core_source, "", "", false)
+            .expect_err("a malformed authenticated Core String claim must fail");
+        let SemanticProgramCheckError::Semantic(error) = error else {
+            panic!("the component inventory is structurally valid");
+        };
+        assert!(
+            error
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.message().contains(expected_message)),
+            "expected `{expected_message}` in {:#?}",
+            error.diagnostics(),
+        );
+    }
+
+    let missing = check(
+        &format!("{VALID_ARRAY_CLAIM}{VALID_BYTE_CLAIM}"),
+        "",
+        "",
+        false,
+    )
+    .expect_err("Core must declare its String role");
+    let SemanticProgramCheckError::Semantic(missing) = missing else {
+        panic!("the component inventory is structurally valid");
+    };
+    assert!(missing.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message().contains("missing") && diagnostic.message().contains("string_type")
+    }));
+
+    let duplicate = check(
+        &format!(
+            "{VALID_ARRAY_CLAIM}{VALID_BYTE_CLAIM}\
+             core(string_type) type String;\n\
+             core(string_type) type String;\n\
+             core(utf8_code_unit_count) func utf8_code_unit_count(of text: String) -> Int;\n\
+             core(utf8_code_unit) func utf8_code_unit(of text: String, at index: Int) -> Byte;\n"
+        ),
+        "",
+        "",
+        false,
+    )
+    .expect_err("Core cannot claim the String role twice");
+    let SemanticProgramCheckError::Semantic(duplicate) = duplicate else {
+        panic!("the component inventory is structurally valid");
+    };
+    assert!(duplicate.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message().contains("duplicate")
+            && diagnostic.message().contains("string_type")
+            && diagnostic.secondary_labels().len() == 1
+    }));
+}
+
+#[test]
 fn the_element_classifier_may_use_implicit_sugar_or_exact_kernel_type() {
     check(
-        "core(array_type) type Array<N: Int, T: Type>;\ncore(byte_type) type Byte;\n",
+        &format!(
+            "core(array_type) type Array<N: Int, T: Type>;\n\
+             {VALID_BYTE_CLAIM}{VALID_STRING_CLAIMS}"
+        ),
         "",
         "",
         false,
@@ -302,7 +421,7 @@ fn malformed_missing_and_duplicate_byte_roles_receive_focused_diagnostics() {
             "cannot declare generic parameters",
         ),
     ] {
-        let core_source = format!("{VALID_ARRAY_CLAIM}{byte_claim}");
+        let core_source = format!("{VALID_ARRAY_CLAIM}{byte_claim}{VALID_STRING_CLAIMS}");
         let error = check(&core_source, "", "", false)
             .expect_err("a malformed authenticated Core Byte claim must fail");
         let SemanticProgramCheckError::Semantic(error) = error else {
@@ -318,8 +437,13 @@ fn malformed_missing_and_duplicate_byte_roles_receive_focused_diagnostics() {
         );
     }
 
-    let missing =
-        check(VALID_ARRAY_CLAIM, "", "", false).expect_err("Core must declare its Byte role");
+    let missing = check(
+        &format!("{VALID_ARRAY_CLAIM}{VALID_STRING_CLAIMS}"),
+        "",
+        "",
+        false,
+    )
+    .expect_err("Core must declare its Byte role");
     let SemanticProgramCheckError::Semantic(missing) = missing else {
         panic!("the component inventory is structurally valid");
     };
@@ -328,7 +452,7 @@ fn malformed_missing_and_duplicate_byte_roles_receive_focused_diagnostics() {
     }));
 
     let duplicate = check(
-        &format!("{VALID_ARRAY_CLAIM}{VALID_BYTE_CLAIM}{VALID_BYTE_CLAIM}"),
+        &format!("{VALID_ARRAY_CLAIM}{VALID_BYTE_CLAIM}{VALID_BYTE_CLAIM}{VALID_STRING_CLAIMS}"),
         "",
         "",
         false,
@@ -376,7 +500,7 @@ fn malformed_missing_and_duplicate_array_roles_receive_focused_diagnostics() {
             "second parameter must be named `T`",
         ),
     ] {
-        let core_source = format!("{core_prefix}{VALID_BYTE_CLAIM}");
+        let core_source = format!("{core_prefix}{VALID_BYTE_CLAIM}{VALID_STRING_CLAIMS}");
         let error = check(&core_source, "", "", false)
             .expect_err("a malformed authenticated Core claim must fail");
         let SemanticProgramCheckError::Semantic(error) = error else {
@@ -392,7 +516,13 @@ fn malformed_missing_and_duplicate_array_roles_receive_focused_diagnostics() {
         );
     }
 
-    let missing = check("", "", "", false).expect_err("Core must declare its array role");
+    let missing = check(
+        &format!("{VALID_BYTE_CLAIM}{VALID_STRING_CLAIMS}"),
+        "",
+        "",
+        false,
+    )
+    .expect_err("Core must declare its array role");
     let SemanticProgramCheckError::Semantic(missing) = missing else {
         panic!("the component inventory is structurally valid");
     };
@@ -401,7 +531,7 @@ fn malformed_missing_and_duplicate_array_roles_receive_focused_diagnostics() {
     }));
 
     let duplicate = check(
-        &format!("{VALID_ARRAY_CLAIM}{VALID_ARRAY_CLAIM}{VALID_BYTE_CLAIM}"),
+        &format!("{VALID_ARRAY_CLAIM}{VALID_ARRAY_CLAIM}{VALID_BYTE_CLAIM}{VALID_STRING_CLAIMS}"),
         "",
         "",
         false,
@@ -454,6 +584,27 @@ fn automatic_byte_projection_diagnoses_a_primary_root_collision() {
 
     assert!(error.diagnostics().iter().any(|diagnostic| {
         diagnostic.message().contains("Byte")
+            && diagnostic.message().contains("Core")
+            && diagnostic.secondary_labels().len() == 1
+    }));
+}
+
+#[test]
+fn automatic_string_projection_diagnoses_a_primary_root_collision() {
+    let error = check(
+        VALID_CORE_CLAIMS,
+        "",
+        "struct String {}\n\
+         func use(value: String) -> Unit { return }\n",
+        true,
+    )
+    .expect_err("automatic String projection must not shadow a primary declaration");
+    let SemanticProgramCheckError::Semantic(error) = error else {
+        panic!("the component inventory is structurally valid");
+    };
+
+    assert!(error.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message().contains("String")
             && diagnostic.message().contains("Core")
             && diagnostic.secondary_labels().len() == 1
     }));

@@ -14,7 +14,8 @@
 //! have been minted by its owning authenticator.
 
 use crate::{
-    target_facilities::TargetOperation, DeclRef, ScalarBoundaryOperation, SemanticProgramID,
+    string_literals::StringOperation, target_facilities::TargetOperation, DeclRef,
+    ScalarBoundaryOperation, SemanticProgramID,
 };
 
 /// Closed meaning of one compiler-implemented callable operation.
@@ -24,6 +25,8 @@ pub enum CompilerOperation {
     Target(TargetOperation),
     /// One explicit crossing between logically distinct integer scalar types.
     ScalarBoundary(ScalarBoundaryOperation),
+    /// One exact observation of the initial immutable `Core.String` value.
+    String(StringOperation),
 }
 
 impl CompilerOperation {
@@ -32,6 +35,7 @@ impl CompilerOperation {
         match self {
             Self::Target(operation) => operation.qualified_name(),
             Self::ScalarBoundary(operation) => operation.qualified_name(),
+            Self::String(operation) => operation.qualified_name(),
         }
     }
 }

@@ -640,6 +640,7 @@ impl ConversionQuality {
                 Self::from_prepared_coercion(conversion)
             }
             PreparedCoercion::IntegerLiteral { .. }
+            | PreparedCoercion::StringLiteral { .. }
             | PreparedCoercion::Tuple { .. }
             | PreparedCoercion::Array { .. }
             | PreparedCoercion::RepeatedArray { .. }
@@ -1572,6 +1573,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::CoreScalarType(_)
+            | DeclContentKind::CoreStringType(_)
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetCarrier(_)
@@ -3223,15 +3225,18 @@ impl<'syntax> SemanticChecker<'syntax> {
             })
             .collect();
 
-        let call = HIRExpression::Call(Box::new(HIRCallExpression {
-            span,
-            call_site: call_site.materialize(&callee),
-            authorization,
-            callee: selected_declaration,
-            arguments,
-            evidence_arguments,
-            checked_type: selected_signature.return_type(),
-        }));
+        let call = self.specialize_checked_string_operation_call(
+            inference_root,
+            HIRCallExpression {
+                span,
+                call_site: call_site.materialize(&callee),
+                authorization,
+                callee: selected_declaration,
+                arguments,
+                evidence_arguments,
+                checked_type: selected_signature.return_type(),
+            },
+        );
         let Some(result_plan) = selected.result_plan else {
             return call;
         };

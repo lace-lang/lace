@@ -1144,6 +1144,7 @@ fn first_rigid_parameter_in_type(
         TypeData::Error
         | TypeData::Builtin(_)
         | TypeData::CoreByte
+        | TypeData::CoreString
         | TypeData::Universe(_)
         | TypeData::Function(_)
         | TypeData::Tuple(_)

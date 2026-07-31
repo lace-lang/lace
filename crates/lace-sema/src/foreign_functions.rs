@@ -22,6 +22,7 @@ use lace_target::{
 };
 
 use crate::declarations::DeclarationSyntaxDomain;
+use crate::string_literals::DecodedStringLiteral;
 use crate::{
     CallableEffects, CallableSignature, CheckedTypeTerm, DeclRef, ForeignObjectRepresentation,
     ForeignObjectTypeClassification, ModuleID, ScopeID, SemanticProgramID, TargetCarrier,
@@ -61,8 +62,8 @@ impl ForeignFunctionID {
 pub struct ForeignSymbolName(Box<[u8]>);
 
 impl ForeignSymbolName {
-    fn from_validated_decoded_literal(value: String) -> Self {
-        Self(value.into_bytes().into_boxed_slice())
+    fn from_validated_decoded_literal(utf8_code_units: Box<[u8]>) -> Self {
+        Self(utf8_code_units)
     }
 
     /// Returns the exact decoded symbol bytes.
@@ -142,13 +143,13 @@ impl CheckedForeignLinkage {
     /// Validates decoded linkage and seals it as target-supported evidence.
     pub(crate) fn validate(
         target_description: TargetDescription,
-        calling_convention: DecodedMetadataLiteral,
-        symbol: DecodedMetadataLiteral,
+        calling_convention: DecodedStringLiteral,
+        symbol: DecodedStringLiteral,
         clause_span: Span,
         calling_convention_span: Span,
         symbol_span: Span,
     ) -> Result<Self, ForeignLinkageValidationError> {
-        let calling_convention = match calling_convention.value() {
+        let calling_convention = match calling_convention.as_str() {
             "C" => ForeignCallingConvention::C,
             unknown => {
                 return Err(ForeignLinkageValidationError::UnknownCallingConvention(
@@ -165,16 +166,17 @@ impl CheckedForeignLinkage {
                 ForeignLinkageValidationError::UnsupportedCallingConvention { calling_convention },
             );
         }
-        if symbol.value().is_empty() {
+        if symbol.utf8_code_units().is_empty() {
             return Err(ForeignLinkageValidationError::EmptySymbol);
         }
-        if let Some((relative_start, relative_end)) = symbol.first_nul_range() {
+        if let Some(source_range) = symbol.first_source_range_for_code_unit(0) {
             return Err(ForeignLinkageValidationError::NulSymbol {
-                relative_start,
-                relative_end,
+                relative_start: source_range.start,
+                relative_end: source_range.end,
             });
         }
-        let symbol = ForeignSymbolName::from_validated_decoded_literal(symbol.into_value());
+        let symbol =
+            ForeignSymbolName::from_validated_decoded_literal(symbol.into_utf8_code_units());
         Ok(Self {
             target_description,
             calling_convention,
@@ -966,212 +968,5 @@ impl HIRForeignFunction {
     /// Returns the ordinal-free ABI compatibility view.
     pub fn abi_compatibility_signature(&self) -> &ForeignABICompatibilitySignature {
         self.declaration.abi_compatibility_signature()
-    }
-}
-
-/// Failure to decode one static metadata string literal.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct MetadataLiteralDecodeError {
-    relative_start: usize,
-    relative_end: usize,
-    message: &'static str,
-}
-
-/// Decoded metadata together with the first exact NUL source range, if any.
-///
-/// Linker symbol names reject NUL bytes. Retaining the producing source range
-/// here distinguishes a raw scalar from `\0` and `\u{0}` without reverse
-/// mapping a decoded string.
-pub(crate) struct DecodedMetadataLiteral {
-    value: String,
-    first_nul_range: Option<(usize, usize)>,
-}
-
-impl DecodedMetadataLiteral {
-    pub(crate) fn value(&self) -> &str {
-        &self.value
-    }
-
-    pub(crate) fn into_value(self) -> String {
-        self.value
-    }
-
-    pub(crate) fn first_nul_range(&self) -> Option<(usize, usize)> {
-        self.first_nul_range
-    }
-}
-
-impl MetadataLiteralDecodeError {
-    fn new(relative_start: usize, relative_end: usize, message: &'static str) -> Self {
-        Self {
-            relative_start,
-            relative_end,
-            message,
-        }
-    }
-
-    pub(crate) fn relative_start(&self) -> usize {
-        self.relative_start
-    }
-
-    pub(crate) fn relative_end(&self) -> usize {
-        self.relative_end
-    }
-
-    pub(crate) fn message(&self) -> &'static str {
-        self.message
-    }
-}
-
-/// Decodes the deliberately small metadata-literal escape vocabulary.
-///
-/// Offsets in an error include the opening quote so the checker can derive an
-/// exact source subspan without asking the syntax layer to interpret escapes.
-pub(crate) fn decode_metadata_literal(
-    spelling: &str,
-) -> Result<DecodedMetadataLiteral, MetadataLiteralDecodeError> {
-    debug_assert!(spelling.starts_with('"') && spelling.ends_with('"'));
-    let content_end = spelling.len().saturating_sub(1);
-    let mut cursor = 1;
-    let mut decoded = String::new();
-    let mut first_nul_range = None;
-
-    while cursor < content_end {
-        let character = spelling[cursor..content_end]
-            .chars()
-            .next()
-            .expect("cursor before the closing quote begins one character");
-        if character != '\\' {
-            decoded.push(character);
-            if character == '\0' && first_nul_range.is_none() {
-                first_nul_range = Some((cursor, cursor + character.len_utf8()));
-            }
-            cursor += character.len_utf8();
-            continue;
-        }
-
-        let escape_start = cursor;
-        cursor += 1;
-        if cursor >= content_end {
-            return Err(MetadataLiteralDecodeError::new(
-                escape_start,
-                cursor,
-                "incomplete escape sequence in foreign metadata",
-            ));
-        }
-        let escape = spelling[cursor..content_end]
-            .chars()
-            .next()
-            .expect("an escape introducer is followed by one character");
-        cursor += escape.len_utf8();
-        match escape {
-            '\\' => decoded.push('\\'),
-            '"' => decoded.push('"'),
-            '\'' => decoded.push('\''),
-            'n' => decoded.push('\n'),
-            'r' => decoded.push('\r'),
-            't' => decoded.push('\t'),
-            '0' => {
-                decoded.push('\0');
-                first_nul_range.get_or_insert((escape_start, cursor));
-            }
-            'u' => {
-                if cursor >= content_end || spelling.as_bytes()[cursor] != b'{' {
-                    return Err(MetadataLiteralDecodeError::new(
-                        escape_start,
-                        cursor,
-                        "Unicode escape must use `\\u{...}` form",
-                    ));
-                }
-                cursor += 1;
-                let digits_start = cursor;
-                while cursor < content_end && spelling.as_bytes()[cursor] != b'}' {
-                    let digit = spelling[cursor..content_end]
-                        .chars()
-                        .next()
-                        .expect("a Unicode escape cursor begins one scalar");
-                    if !digit.is_ascii_hexdigit() {
-                        return Err(MetadataLiteralDecodeError::new(
-                            cursor,
-                            cursor + digit.len_utf8(),
-                            "Unicode escape contains a non-hexadecimal digit",
-                        ));
-                    }
-                    cursor += digit.len_utf8();
-                }
-                if cursor >= content_end {
-                    return Err(MetadataLiteralDecodeError::new(
-                        escape_start,
-                        cursor,
-                        "Unicode escape is missing its closing `}`",
-                    ));
-                }
-                if cursor == digits_start {
-                    return Err(MetadataLiteralDecodeError::new(
-                        escape_start,
-                        cursor + 1,
-                        "Unicode escape cannot be empty",
-                    ));
-                }
-                let scalar_value = u32::from_str_radix(&spelling[digits_start..cursor], 16)
-                    .map_err(|_| {
-                        MetadataLiteralDecodeError::new(
-                            escape_start,
-                            cursor + 1,
-                            "Unicode escape is above U+10FFFF",
-                        )
-                    })?;
-                if scalar_value > 0x10_ffff {
-                    return Err(MetadataLiteralDecodeError::new(
-                        escape_start,
-                        cursor + 1,
-                        "Unicode escape is above U+10FFFF",
-                    ));
-                }
-                let Some(scalar) = char::from_u32(scalar_value) else {
-                    return Err(MetadataLiteralDecodeError::new(
-                        escape_start,
-                        cursor + 1,
-                        "Unicode escape does not denote a scalar value",
-                    ));
-                };
-                decoded.push(scalar);
-                cursor += 1;
-                if scalar == '\0' && first_nul_range.is_none() {
-                    first_nul_range = Some((escape_start, cursor));
-                }
-            }
-            _ => {
-                return Err(MetadataLiteralDecodeError::new(
-                    escape_start,
-                    cursor,
-                    "unknown escape in foreign linkage string",
-                ));
-            }
-        }
-    }
-
-    Ok(DecodedMetadataLiteral {
-        value: decoded,
-        first_nul_range,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::decode_metadata_literal;
-
-    #[test]
-    fn metadata_decoder_preserves_utf8_and_decodes_the_closed_escape_set() {
-        let decoded = decode_metadata_literal(r#""é\u{e9}\\\"\'\n\r\t""#)
-            .expect("the documented escape vocabulary should decode");
-        assert_eq!(decoded.value(), "éé\\\"'\n\r\t");
-    }
-
-    #[test]
-    fn metadata_decoder_rejects_invalid_unicode_and_unknown_escapes() {
-        for spelling in [r#""\u{}""#, r#""\u{d800}""#, r#""\u{110000}""#, r#""\q""#] {
-            assert!(decode_metadata_literal(spelling).is_err());
-        }
     }
 }

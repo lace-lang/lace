@@ -32,8 +32,8 @@ pub(super) struct IndexedForeignFunction<'syntax> {
 /// Decoded but still identity-free linkage retained between batch stages.
 struct DecodedForeignFunction<'syntax> {
     indexed: IndexedForeignFunction<'syntax>,
-    calling_convention: foreign_functions::DecodedMetadataLiteral,
-    symbol: foreign_functions::DecodedMetadataLiteral,
+    calling_convention: string_literals::DecodedStringLiteral,
+    symbol: string_literals::DecodedStringLiteral,
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
@@ -203,8 +203,8 @@ impl<'syntax> SemanticChecker<'syntax> {
         &mut self,
         spelling: &str,
         literal_span: Span,
-    ) -> Option<foreign_functions::DecodedMetadataLiteral> {
-        match foreign_functions::decode_metadata_literal(spelling) {
+    ) -> Option<string_literals::DecodedStringLiteral> {
+        match string_literals::decode_string_literal(spelling) {
             Ok(decoded) => Some(decoded),
             Err(error) => {
                 let span = Self::foreign_literal_subspan(
@@ -651,6 +651,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | DeclContentKind::Implementation(_)
             | DeclContentKind::BuiltinType(_)
             | DeclContentKind::CoreScalarType(_)
+            | DeclContentKind::CoreStringType(_)
             | DeclContentKind::CoreStructuralType(_)
             | DeclContentKind::KernelStructuralType(_)
             | DeclContentKind::TargetCarrier(_)

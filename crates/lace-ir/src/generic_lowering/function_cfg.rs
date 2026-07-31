@@ -1413,6 +1413,11 @@ impl CheckedFunctionCFGLowerer {
             HIRExpression::IntegerLiteral(literal) => {
                 LoweredExpression::Continues(self.lower_integer(literal, lowerer))
             }
+            HIRExpression::StringLiteral(_)
+            | HIRExpression::StringCodeUnitCount(_)
+            | HIRExpression::StringCodeUnit(_) => {
+                unreachable!("generic-LIR readiness rejects String HIR before CFG lowering")
+            }
             HIRExpression::PlaceRead(read) => self.lower_place_read(read, lowerer),
             HIRExpression::ParameterReference(reference) => {
                 LoweredExpression::Continues(self.lower_parameter(reference, lowerer))

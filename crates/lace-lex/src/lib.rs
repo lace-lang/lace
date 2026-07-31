@@ -439,6 +439,10 @@ pub enum LexError {
     SpanNotCharBoundary { span: Span },
     /// A string literal reached a line break or end of input before closing.
     UnterminatedStringLiteral { span: Span },
+    /// The reserved `"""` delimiter selected an unsupported multiline literal.
+    UnsupportedMultilineStringLiteral { span: Span },
+    /// The reserved `\(` opener selected unsupported String interpolation.
+    UnsupportedStringInterpolation { span: Span },
     /// A nested block comment reached end of input before closing.
     UnterminatedBlockComment { span: Span },
 }
@@ -447,8 +451,8 @@ impl LexError {
     /// Builds the structured diagnostic for a source-backed lexer error.
     ///
     /// Span-validation variants represent broken compiler-owned call contracts,
-    /// so they return `None` and remain internal failures. Unterminated source
-    /// constructs retain their complete lexer span regardless of whether the
+    /// so they return `None` and remain internal failures. Rejected source
+    /// constructs retain their exact lexer span regardless of whether the
     /// source is user-authored or compiler-owned; the driver classifies that
     /// provenance before a client renders the diagnostic.
     pub fn diagnostic(&self) -> Option<Diagnostic> {
@@ -461,6 +465,22 @@ impl LexError {
                 )
                 .with_note("add a closing quote before the line break or end of input"),
             ),
+            LexError::UnsupportedMultilineStringLiteral { span } => Some(Diagnostic::new(
+                Severity::Error,
+                "multiline string literals are not implemented yet",
+                Label::new(
+                    *span,
+                    "use a plain single-line string literal in this compiler subset",
+                ),
+            )),
+            LexError::UnsupportedStringInterpolation { span } => Some(Diagnostic::new(
+                Severity::Error,
+                "string interpolation is not implemented",
+                Label::new(
+                    *span,
+                    "this reserved interpolation opener is not supported yet",
+                ),
+            )),
             LexError::UnterminatedBlockComment { span } => Some(
                 Diagnostic::new(
                     Severity::Error,
@@ -508,6 +528,16 @@ impl fmt::Display for LexError {
             LexError::UnterminatedStringLiteral { span } => write!(
                 formatter,
                 "unterminated string literal at byte {}",
+                span.start().offset()
+            ),
+            LexError::UnsupportedMultilineStringLiteral { span } => write!(
+                formatter,
+                "unsupported multiline string literal at byte {}",
+                span.start().offset()
+            ),
+            LexError::UnsupportedStringInterpolation { span } => write!(
+                formatter,
+                "unsupported string interpolation at byte {}",
                 span.start().offset()
             ),
             LexError::UnterminatedBlockComment { span } => write!(
@@ -862,6 +892,13 @@ impl<'source> Lexer<'source> {
     fn lex_string_literal(&mut self) -> Result<(), LexError> {
         let start = self.cursor;
 
+        if self.remaining_text().starts_with("\"\"\"") {
+            self.cursor += 3;
+            return Err(LexError::UnsupportedMultilineStringLiteral {
+                span: self.span_for_relative_range(start, self.cursor),
+            });
+        }
+
         self.advance_char();
 
         while let Some(character) = self.peek_char() {
@@ -878,6 +915,7 @@ impl<'source> Lexer<'source> {
             }
 
             if character == '\\' {
+                let escape_start = self.cursor;
                 self.advance_char();
 
                 let Some(escaped_character) = self.peek_char() else {
@@ -887,6 +925,13 @@ impl<'source> Lexer<'source> {
                 if is_line_break_start(escaped_character) {
                     return Err(LexError::UnterminatedStringLiteral {
                         span: self.span_for_relative_range(start, self.cursor),
+                    });
+                }
+
+                if escaped_character == '(' {
+                    self.advance_char();
+                    return Err(LexError::UnsupportedStringInterpolation {
+                        span: self.span_for_relative_range(escape_start, self.cursor),
                     });
                 }
 
@@ -1368,6 +1413,63 @@ mod tests {
         assert_eq!(
             diagnostic.primary().message(),
             "this string literal is not closed"
+        );
+    }
+
+    #[test]
+    fn rejects_reserved_multiline_string_syntax_with_a_source_diagnostic() {
+        let (source_manager, source_id) = source_file("\"\"\"\nfuture text\n\"\"\"");
+        let source = source_manager.source(source_id).unwrap();
+        let span = whole_file_span(source);
+
+        let error = lex_code_block(source, span).unwrap_err();
+
+        let LexError::UnsupportedMultilineStringLiteral { span } = error else {
+            panic!("a triple quote should select the reserved multiline-string diagnostic");
+        };
+        assert_eq!(
+            span.len(),
+            3,
+            "the opening delimiter is the diagnostic anchor"
+        );
+        let diagnostic = LexError::UnsupportedMultilineStringLiteral { span }
+            .diagnostic()
+            .expect("unsupported source syntax should retain a diagnostic");
+        assert_eq!(
+            diagnostic.message(),
+            "multiline string literals are not implemented yet"
+        );
+        assert_eq!(
+            diagnostic.primary().message(),
+            "use a plain single-line string literal in this compiler subset"
+        );
+    }
+
+    #[test]
+    fn rejects_interpolation_before_nested_quotes_can_end_the_outer_token() {
+        let text = r#""x \(g("y"))""#;
+        let (source_manager, source_id) = source_file(text);
+        let source = source_manager.source(source_id).unwrap();
+        let span = whole_file_span(source);
+
+        let error = lex_code_block(source, span).unwrap_err();
+
+        let LexError::UnsupportedStringInterpolation { span } = error else {
+            panic!("the reserved interpolation opener should fail during string lexing");
+        };
+        let opener = text.find(r"\(").expect("the fixture contains one opener");
+        assert_eq!(span.start().offset(), opener);
+        assert_eq!(span.len(), 2);
+        let diagnostic = LexError::UnsupportedStringInterpolation { span }
+            .diagnostic()
+            .expect("reserved interpolation syntax should retain a diagnostic");
+        assert_eq!(
+            diagnostic.message(),
+            "string interpolation is not implemented"
+        );
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this reserved interpolation opener is not supported yet"
         );
     }
 

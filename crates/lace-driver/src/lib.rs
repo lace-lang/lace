@@ -1172,6 +1172,8 @@ impl CompileFailure {
                 | LexError::SpanOutOfBounds { .. }
                 | LexError::SpanNotCharBoundary { .. } => CompileFailureClass::Internal,
                 LexError::UnterminatedStringLiteral { .. }
+                | LexError::UnsupportedMultilineStringLiteral { .. }
+                | LexError::UnsupportedStringInterpolation { .. }
                 | LexError::UnterminatedBlockComment { .. } => {
                     self.source_failure_class(CompileFailureClass::Source)
                 }
@@ -1681,6 +1683,8 @@ impl CompileError {
                 | LexError::SpanOutOfBounds { source_id, .. } => *source_id,
                 LexError::SpanNotCharBoundary { span }
                 | LexError::UnterminatedStringLiteral { span }
+                | LexError::UnsupportedMultilineStringLiteral { span }
+                | LexError::UnsupportedStringInterpolation { span }
                 | LexError::UnterminatedBlockComment { span } => span.source_id(),
             }),
             CompileError::NoInputs
@@ -4302,6 +4306,9 @@ mod tests {
         let core = format!(
             "core(array_type) type Array<N: Int, T>;\n\
              core(byte_type) type Byte;\n\
+             core(string_type) type String;\n\
+             core(utf8_code_unit_count) func utf8_code_unit_count(of text: String) -> Int;\n\
+             core(utf8_code_unit) func utf8_code_unit(of text: String, at index: Int) -> Byte;\n\
              {copied_claim}"
         );
         let (failure, compiler_sources) = compile_hir_with_environment_source(
@@ -5363,6 +5370,42 @@ mod tests {
 
         assert_eq!(source_name, &path.display().to_string());
         assert!(matches!(source, LexError::UnterminatedStringLiteral { .. }));
+    }
+
+    #[test]
+    fn compile_hir_reports_nested_string_interpolation_at_its_opener() {
+        let path = temporary_path("lace");
+        let text = r#"func broken() -> String { return "x \(g("y"))" }
+"#;
+        fs::write(&path, text).unwrap();
+
+        let error =
+            compile_source_files_for_hosted_test(vec![path.clone()], EmitKind::HIR).unwrap_err();
+
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(error.class(), CompileFailureClass::Source);
+        assert_eq!(error.domain(), CompileFailureDomain::Lexing);
+        let [diagnostic] = error.diagnostics() else {
+            panic!("one reserved interpolation opener should produce one diagnostic");
+        };
+        assert_eq!(
+            diagnostic.message(),
+            "string interpolation is not implemented"
+        );
+        let expected_start = text
+            .find(r"\(")
+            .expect("the fixture should contain one interpolation opener");
+        assert_eq!(diagnostic.primary().span().start().offset(), expected_start);
+        assert_eq!(diagnostic.primary().span().len(), 2);
+
+        assert!(matches!(
+            error.error(),
+            CompileError::LexSource {
+                source: LexError::UnsupportedStringInterpolation { .. },
+                ..
+            }
+        ));
     }
 
     #[test]

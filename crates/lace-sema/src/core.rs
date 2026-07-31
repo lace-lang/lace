@@ -9,10 +9,10 @@
 //! privileged identity.
 //!
 //! The registry distinguishes the fixed-array constructor from the ordinary
-//! Byte scalar. `Array` receives structural-family meaning, while `Byte`
-//! receives one target-independent scalar identity. Neither role chooses a
-//! physical representation here: later compiler stages preserve the logical
-//! identity and the native backend may privately represent Byte as an octet.
+//! Byte and String values. `Array` receives structural-family meaning; `Byte`
+//! receives one target-independent scalar identity; and `String` receives one
+//! permanent copyable text identity whose initial operations remain a strict
+//! subset. None of these roles chooses physical representation here.
 
 use lace_diagnostics::{Diagnostic, Label, Severity};
 use lace_source::Span;
@@ -136,6 +136,54 @@ pub struct CheckedCoreByteType {
     name_span: Span,
 }
 
+/// Checked source and canonical type evidence for `Core.String`.
+///
+/// The identity promises ordinary copyable String value semantics, not a
+/// static-storage address, C-string terminator, dynamic allocation strategy, or
+/// the deferred full Unicode operation set.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckedCoreStringType {
+    declaration: DeclRef,
+    checked_type: crate::CheckedTypeTerm,
+    module: ModuleID,
+    name_span: Span,
+}
+
+impl CheckedCoreStringType {
+    pub(crate) fn from_validated(
+        declaration: DeclRef,
+        checked_type: crate::CheckedTypeTerm,
+        claim: AuthenticatedCoreStringClaim<'_>,
+    ) -> Self {
+        Self {
+            declaration,
+            checked_type,
+            module: claim.module(),
+            name_span: claim.declaration().type_claim().name().span(),
+        }
+    }
+
+    /// Returns the exact authenticated declaration selected by lookup.
+    pub const fn declaration(&self) -> DeclRef {
+        self.declaration
+    }
+
+    /// Returns the permanent canonical ordinary String type.
+    pub const fn checked_type(&self) -> crate::CheckedTypeTerm {
+        self.checked_type
+    }
+
+    /// Returns the exact compiler-selected Core module that owns the claim.
+    pub const fn module(&self) -> ModuleID {
+        self.module
+    }
+
+    /// Returns the source span of the required `String` name.
+    pub const fn name_span(&self) -> Span {
+        self.name_span
+    }
+}
+
 impl CheckedCoreByteType {
     pub(crate) fn from_validated(
         declaration: DeclRef,
@@ -252,6 +300,7 @@ impl CheckedCoreArrayConstructor {
 pub struct CheckedCoreRegistry {
     array_constructor: Option<CheckedCoreArrayConstructor>,
     byte_type: Option<CheckedCoreByteType>,
+    string_type: Option<CheckedCoreStringType>,
 }
 
 impl CheckedCoreRegistry {
@@ -259,6 +308,7 @@ impl CheckedCoreRegistry {
         Self {
             array_constructor: None,
             byte_type: None,
+            string_type: None,
         }
     }
 
@@ -273,6 +323,13 @@ impl CheckedCoreRegistry {
         assert!(
             self.byte_type.replace(byte_type).is_none(),
             "one authenticated Core Byte type is published once",
+        );
+    }
+
+    pub(crate) fn insert_string(&mut self, string_type: CheckedCoreStringType) {
+        assert!(
+            self.string_type.replace(string_type).is_none(),
+            "one authenticated Core String type is published once",
         );
     }
 
@@ -293,6 +350,11 @@ impl CheckedCoreRegistry {
             core_is_activated,
             "the checked Core Byte registry must be complete exactly when Core is activated",
         );
+        assert_eq!(
+            self.string_type.is_some(),
+            core_is_activated,
+            "the checked Core String registry must be complete exactly when Core is activated",
+        );
     }
 
     /// Returns the authenticated array constructor when Core is activated.
@@ -304,6 +366,11 @@ impl CheckedCoreRegistry {
     pub fn byte_type(&self) -> Option<&CheckedCoreByteType> {
         self.byte_type.as_ref()
     }
+
+    /// Returns the permanent authenticated String type when Core is activated.
+    pub fn string_type(&self) -> Option<&CheckedCoreStringType> {
+        self.string_type.as_ref()
+    }
 }
 
 /// Structurally valid Core claims reserved before ordinary indexing.
@@ -314,6 +381,7 @@ impl CheckedCoreRegistry {
 pub(crate) struct StructurallyValidatedCoreClaims<'syntax> {
     array: StructurallyValidatedCoreArrayClaim<'syntax>,
     byte: StructurallyValidatedCoreByteClaim<'syntax>,
+    string: StructurallyValidatedCoreStringClaim<'syntax>,
 }
 
 impl<'syntax> StructurallyValidatedCoreClaims<'syntax> {
@@ -323,6 +391,10 @@ impl<'syntax> StructurallyValidatedCoreClaims<'syntax> {
 
     pub(crate) fn byte(&self) -> StructurallyValidatedCoreByteClaim<'syntax> {
         self.byte
+    }
+
+    pub(crate) fn string(&self) -> StructurallyValidatedCoreStringClaim<'syntax> {
+        self.string
     }
 }
 
@@ -348,6 +420,14 @@ pub(crate) struct StructurallyValidatedCoreByteClaim<'syntax> {
     declaration: &'syntax CoreTypeDeclarationSyntax,
 }
 
+/// A source-shaped String claim whose role, name, shape, and Core provenance hold.
+#[derive(Clone, Copy)]
+pub(crate) struct StructurallyValidatedCoreStringClaim<'syntax> {
+    module: ModuleID,
+    code_block_index: usize,
+    declaration: &'syntax CoreTypeDeclarationSyntax,
+}
+
 impl<'syntax> StructurallyValidatedCoreByteClaim<'syntax> {
     pub(crate) fn module(self) -> ModuleID {
         self.module
@@ -363,6 +443,24 @@ impl<'syntax> StructurallyValidatedCoreByteClaim<'syntax> {
 
     pub(crate) fn authenticate(self) -> AuthenticatedCoreByteClaim<'syntax> {
         AuthenticatedCoreByteClaim { validated: self }
+    }
+}
+
+impl<'syntax> StructurallyValidatedCoreStringClaim<'syntax> {
+    pub(crate) fn module(self) -> ModuleID {
+        self.module
+    }
+
+    pub(crate) fn code_block_index(self) -> usize {
+        self.code_block_index
+    }
+
+    pub(crate) fn declaration(self) -> &'syntax CoreTypeDeclarationSyntax {
+        self.declaration
+    }
+
+    pub(crate) fn authenticate(self) -> AuthenticatedCoreStringClaim<'syntax> {
+        AuthenticatedCoreStringClaim { validated: self }
     }
 }
 
@@ -428,7 +526,27 @@ pub(crate) struct AuthenticatedCoreByteClaim<'syntax> {
     validated: StructurallyValidatedCoreByteClaim<'syntax>,
 }
 
+/// A complete Core String claim authorized for declaration binding.
+#[derive(Clone, Copy)]
+pub(crate) struct AuthenticatedCoreStringClaim<'syntax> {
+    validated: StructurallyValidatedCoreStringClaim<'syntax>,
+}
+
 impl<'syntax> AuthenticatedCoreByteClaim<'syntax> {
+    pub(crate) fn module(self) -> ModuleID {
+        self.validated.module()
+    }
+
+    pub(crate) fn code_block_index(self) -> usize {
+        self.validated.code_block_index()
+    }
+
+    pub(crate) fn declaration(self) -> &'syntax CoreTypeDeclarationSyntax {
+        self.validated.declaration()
+    }
+}
+
+impl<'syntax> AuthenticatedCoreStringClaim<'syntax> {
     pub(crate) fn module(self) -> ModuleID {
         self.validated.module()
     }
@@ -817,8 +935,10 @@ pub(crate) fn validate_core_type_claims<'syntax>(
         .expect("an activated Core component has one preallocated module identity");
     let mut first_array_claim_span = None;
     let mut first_byte_claim_span = None;
+    let mut first_string_claim_span = None;
     let mut validated_array = None;
     let mut validated_byte = None;
+    let mut validated_string = None;
     let mut diagnostics = Vec::new();
 
     for chunk in environment.module().chunks() {
@@ -867,13 +987,33 @@ pub(crate) fn validate_core_type_claims<'syntax>(
                         declaration,
                     });
                 }
+            } else if role_name == "string_type" {
+                if let Some(first) = first_string_claim_span {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            Severity::Error,
+                            "duplicate Core value type role `string_type`",
+                            Label::new(declaration.span(), "this role was already claimed"),
+                        )
+                        .with_secondary_label(Label::new(first, "the first claim is here")),
+                    );
+                    continue;
+                }
+                first_string_claim_span = Some(declaration.span());
+                if validate_string_claim_shape(declaration, &mut diagnostics) {
+                    validated_string = Some(StructurallyValidatedCoreStringClaim {
+                        module,
+                        code_block_index: chunk.code_block_index(),
+                        declaration,
+                    });
+                }
             } else {
                 diagnostics.push(Diagnostic::new(
                     Severity::Error,
                     format!("unknown Core type role `{role_name}`"),
                     Label::new(
                         declaration.prefix().role().span(),
-                        "the Core vocabulary admits `array_type` and `byte_type`",
+                        "the Core vocabulary admits `array_type`, `byte_type`, and `string_type`",
                     ),
                 ));
             }
@@ -909,15 +1049,52 @@ pub(crate) fn validate_core_type_claims<'syntax>(
             ),
         ));
     }
+    if first_string_claim_span.is_none() {
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "compiler Core component is missing value type role `string_type`",
+            Label::new(
+                component_span(),
+                "this component must declare `core(string_type) type String;`",
+            ),
+        ));
+    }
 
     if diagnostics.is_empty() {
         Ok(Some(StructurallyValidatedCoreClaims {
             array: validated_array.expect("a diagnostic-free Core has a valid Array claim"),
             byte: validated_byte.expect("a diagnostic-free Core has a valid Byte claim"),
+            string: validated_string.expect("a diagnostic-free Core has a valid String claim"),
         }))
     } else {
         Err(diagnostics)
     }
+}
+
+/// Validates the source-exact contract owned by the String value role.
+fn validate_string_claim_shape(
+    declaration: &CoreTypeDeclarationSyntax,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let mut valid = true;
+    let type_claim = declaration.type_claim();
+    if type_claim.name().text() != "String" {
+        valid = false;
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "Core value type role `string_type` must declare `String`",
+            Label::new(type_claim.name().span(), "expected `String` for this role"),
+        ));
+    }
+    if let Some(parameters) = type_claim.generic_parameters() {
+        valid = false;
+        diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "Core.String cannot declare generic parameters",
+            Label::new(parameters.span(), "remove this generic binder"),
+        ));
+    }
+    valid
 }
 
 /// Validates the source-exact contract owned by the Byte scalar role.

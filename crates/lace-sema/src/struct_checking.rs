@@ -405,7 +405,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
 
         match self.types.data(checked_type.type_id()) {
-            Some(TypeData::CoreByte) => true,
+            Some(TypeData::CoreByte | TypeData::CoreString) => true,
             Some(TypeData::TargetCarrier(_) | TypeData::TargetPointer(_)) => true,
             Some(TypeData::Struct(application)) => {
                 let entry = ActiveCopyabilityNominal {
@@ -1423,7 +1423,9 @@ fn classify_copyable_type(
     }
 
     match types.data(checked_type.type_id()) {
-        Some(TypeData::CoreByte | TypeData::Enum(_)) => CopyableTypeMembership::Member,
+        Some(TypeData::CoreByte | TypeData::CoreString | TypeData::Enum(_)) => {
+            CopyableTypeMembership::Member
+        }
         Some(TypeData::TargetCarrier(_) | TypeData::TargetPointer(_)) => {
             // Copying the pointer carrier copies no pointee storage and grants
             // no ownership of the foreign object.
