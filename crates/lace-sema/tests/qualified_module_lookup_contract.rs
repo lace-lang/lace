@@ -15,12 +15,12 @@ use lace_frontend_test_support::parse_plain_module;
 use lace_literate::DocumentCodeBlock;
 use lace_sema::{
     check_semantic_program, CheckedModuleImportProvenance, CheckedProgram, CheckedTypeTerm,
-    DeclRef, EnvironmentModuleRole, EnvironmentModuleSyntaxInput, FieldID, HIRCallExpression,
-    HIRDeclaration, HIRExpression, HIRFunction, HIRGenericDeclaration, HIRModule, HIRPlace,
-    HIRStatement, KernelSyntaxInput, KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleID,
-    ModuleSyntaxInput, ParsedScrapSyntaxInput, PreludeSyntaxInput, SemanticError,
-    SemanticProgramCheckError, SemanticProgramInput, StructID, TypeConvertibilityWitness,
-    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
+    CompileTimeNormalForm, DeclRef, EnvironmentModuleRole, EnvironmentModuleSyntaxInput, FieldID,
+    HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction, HIRGenericDeclaration,
+    HIRModule, HIRPlace, HIRStatement, KernelSyntaxInput, KnownEnvironmentModule,
+    LogicalModuleSyntaxInput, ModuleID, ModuleSyntaxInput, ParsedScrapSyntaxInput,
+    PreludeSyntaxInput, SemanticError, SemanticProgramCheckError, SemanticProgramInput, StructID,
+    TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::{BytePosition, SourceManager, Span};
 use lace_syntax::{parse_resolved_declaration_scrap_reference, DeclarationSyntax};
@@ -455,21 +455,179 @@ fn unknown_and_wrong_kind_module_members_point_at_the_member_token() {
 }
 
 #[test]
-fn explicit_generic_application_to_a_qualified_function_is_an_explicit_capability_error() {
-    let c_source = "struct Item {}\nfunc retain<T>(value: T) -> T { return value }\n";
+fn qualified_explicit_type_and_value_arguments_retain_exact_module_identity() {
+    let c_source = "struct Item {}\n\
+         func retain<T>(value: T) -> T { return value }\n\
+         func tag<N: Int32>(value: Int32) -> Int32 { return value }\n";
+    let posix_source = "struct Item {}\n\
+         func retain<T>(value: T) -> T { return value }\n";
     let primary_source = "import C\n\
-         func bad(value: C.Item) -> C.Item { return C.retain<C.Item>(value) }\n";
+         import POSIX\n\
+         func identity<T>(value: T) -> T { return value }\n\
+         func retain_c(value: C.Item) -> C.Item { return C.retain<C.Item>(value) }\n\
+         func retain_posix(value: POSIX.Item) -> POSIX.Item\n\
+         {\n\
+             return POSIX.retain<POSIX.Item>(value)\n\
+         }\n\
+         func tag_c(value: Int32) -> Int32 { return C.tag<4>(value) }\n\
+         func retain_local(value: C.Item) -> C.Item { return identity<C.Item>(value) }\n";
+    let checked = check_fixture(c_source, posix_source, primary_source, "").expect(
+        "qualified and unqualified explicit applications should share specialization rules",
+    );
+    let c = checked
+        .environment_module(EnvironmentModuleRole::C)
+        .expect("C should be active");
+    let posix = checked
+        .environment_module(EnvironmentModuleRole::POSIX)
+        .expect("POSIX should be active");
+    let primary = checked
+        .primary_module()
+        .hir()
+        .expect("primary HIR should exist");
+    let c_hir = c.hir().expect("C HIR should exist");
+    let posix_hir = posix.hir().expect("POSIX HIR should exist");
+
+    for (caller_name, generic, owner) in [
+        ("retain_c", generic_named(c_hir, "retain"), c.id()),
+        (
+            "retain_posix",
+            generic_named(posix_hir, "retain"),
+            posix.id(),
+        ),
+        ("tag_c", generic_named(c_hir, "tag"), c.id()),
+        (
+            "retain_local",
+            generic_named(primary, "identity"),
+            primary.module(),
+        ),
+    ] {
+        let call = returned_call(function_named(primary, caller_name));
+        assert_eq!(
+            call.callee().content(),
+            inner_function(generic).declaration_content(),
+        );
+        assert_eq!(declaration_owner(&checked, call.callee()), owner);
+    }
+
+    let tag_call = returned_call(function_named(primary, "tag_c"));
+    let tag_frame = checked
+        .declarations()
+        .substitution_environment(tag_call.callee().substitutions())
+        .expect("the value-specialized call should retain its exact environment");
+    assert_eq!(
+        tag_frame.arguments(),
+        &[CompileTimeNormalForm::Concrete(
+            checked.types().int32_value(4),
+        )],
+    );
+}
+
+#[test]
+fn qualified_explicit_generic_overloads_use_runtime_argument_evidence() {
+    let c_source = "func choose<T>(value: Int32) -> Int32 { return value }\n\
+         func choose<T>(value: Bool) -> Bool { return value }\n";
+    let primary_source = "import C\n\
+         func choose_int(value: Int32) -> Int32 { return C.choose<Int32>(value) }\n\
+         func choose_bool(value: Bool) -> Bool { return C.choose<Int32>(value) }\n";
+    let checked = check_fixture(c_source, "", primary_source, "")
+        .expect("qualified overloads should retain ordinary candidate selection");
+    let c = checked
+        .environment_module(EnvironmentModuleRole::C)
+        .expect("C should be active");
+    let c_hir = c.hir().expect("C HIR should exist");
+    let primary = checked
+        .primary_module()
+        .hir()
+        .expect("primary HIR should exist");
+
+    for (caller_name, parameter_type) in [
+        ("choose_int", checked.types().int32()),
+        ("choose_bool", checked.types().bool_type()),
+    ] {
+        let selected = generic_with_parameter_type(c_hir, "choose", parameter_type);
+        let call = returned_call(function_named(primary, caller_name));
+        assert_eq!(
+            call.callee().content(),
+            inner_function(selected).declaration_content(),
+        );
+        assert_eq!(declaration_owner(&checked, call.callee()), c.id());
+    }
+}
+
+#[test]
+fn qualified_explicit_application_cannot_reach_a_private_module_member() {
+    let primary_source = "import C\nfunc bad() -> Int32 { return C.hidden<Int32>() }\n";
     let error = semantic_error(
-        check_fixture(c_source, "", primary_source, "")
-            .expect_err("qualified explicit generic application remains outside later implementation"),
+        check_fixture_with_private_c(
+            "",
+            "func hidden<T>() -> Int32 { return 0 }\n",
+            "",
+            primary_source,
+            "",
+        )
+        .expect_err("qualified application must project the target to exported declarations"),
     );
     let diagnostic = only_diagnostic(&error);
 
     assert_eq!(
         diagnostic.message(),
-        "this generic-application base is not implemented yet",
+        "module `C` has no direct member `hidden`"
     );
-    assert_span_text(diagnostic.primary().span(), primary_source, "C.retain");
+    assert_span_text(diagnostic.primary().span(), primary_source, "hidden");
+}
+
+#[test]
+fn qualified_explicit_application_diagnoses_wrong_kind_and_arity() {
+    let cases = [
+        (
+            "func helper() -> Unit { return }\n",
+            "import C\nfunc bad() -> Unit { return C.helper<Int32>() }\n",
+            "`C.helper` does not accept explicit generic arguments",
+            "C.helper<Int32>",
+        ),
+        (
+            "func pair<T, U>() -> Unit { return }\n",
+            "import C\nfunc bad() -> Unit { return C.pair<Int32>() }\n",
+            "generic `C.pair` expects 2 arguments, but 1 was provided",
+            "<Int32>",
+        ),
+    ];
+
+    for (c_source, primary_source, expected_message, expected_span) in cases {
+        let error = semantic_error(
+            check_fixture(c_source, "", primary_source, "")
+                .expect_err("the malformed qualified application should be rejected"),
+        );
+        let diagnostic = only_diagnostic(&error);
+        assert_eq!(diagnostic.message(), expected_message);
+        assert_span_text(diagnostic.primary().span(), primary_source, expected_span);
+    }
+}
+
+#[test]
+fn a_local_binding_shadows_a_module_in_qualified_explicit_application() {
+    let c_source = "func retain<T>(value: T) -> T { return value }\n";
+    let primary_source = "import C\n\
+         struct Holder {}\n\
+         func bad(holder: Holder, value: Int32) -> Int32 {\n\
+             let C = holder\n\
+             return C.retain<Int32>(value)\n\
+         }\n";
+    let error = semantic_error(
+        check_fixture(c_source, "", primary_source, "")
+            .expect_err("a nearer local value must prevent module-namespace fallback"),
+    );
+    let diagnostic = only_diagnostic(&error);
+
+    assert_eq!(
+        diagnostic.message(),
+        "local binding `C` does not denote a type"
+    );
+    let shadowed_call = primary_source
+        .rfind("C.retain")
+        .expect("the fixture should contain its shadowed qualified call");
+    assert_eq!(diagnostic.primary().span().start().offset(), shadowed_call);
+    assert_eq!(diagnostic.primary().span().len(), 1);
 }
 
 #[test]
@@ -651,6 +809,16 @@ fn check_fixture(
     primary_source: &str,
     prelude_suffix: &str,
 ) -> Result<CheckedProgram, SemanticProgramCheckError> {
+    check_fixture_with_private_c(c_source, "", posix_source, primary_source, prelude_suffix)
+}
+
+fn check_fixture_with_private_c(
+    c_source: &str,
+    c_private_source: &str,
+    posix_source: &str,
+    primary_source: &str,
+    prelude_suffix: &str,
+) -> Result<CheckedProgram, SemanticProgramCheckError> {
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
     let prelude_text = format!("{EMBEDDED_PRELUDE_SOURCE}\n{prelude_suffix}");
@@ -662,6 +830,8 @@ fn check_fixture(
         format!("{C_CARRIERS}{c_source}"),
     )
     .expect("the C fixture should parse");
+    let c_private = parse_plain_module(&mut sources, "qualified-c-private.lace", c_private_source)
+        .expect("the private C fixture should parse");
     let posix = parse_plain_module(
         &mut sources,
         "qualified-posix.lace",
@@ -671,13 +841,15 @@ fn check_fixture(
     let primary = parse_plain_module(&mut sources, "qualified-primary.lace", primary_source)
         .expect("the primary fixture should parse");
     let c_chunks = [ModuleSyntaxInput::new(3, c.module())];
+    let c_private_chunks = [ModuleSyntaxInput::new(5, c_private.module())];
     let posix_chunks = [ModuleSyntaxInput::new(4, posix.module())];
     let primary_chunks = [ModuleSyntaxInput::new(7, primary.module())];
     let environments = [
         EnvironmentModuleSyntaxInput::new(
             EnvironmentModuleRole::C,
             LogicalModuleSyntaxInput::new("C", &c_chunks),
-        ),
+        )
+        .with_private_implementation_chunks(&c_private_chunks),
         EnvironmentModuleSyntaxInput::new(
             EnvironmentModuleRole::POSIX,
             LogicalModuleSyntaxInput::new("POSIX", &posix_chunks),
@@ -746,6 +918,28 @@ fn inner_function(generic: &HIRGenericDeclaration) -> &HIRFunction {
         panic!("the generic fixture should wrap a function");
     };
     function
+}
+
+fn generic_with_parameter_type<'module>(
+    module: &'module HIRModule,
+    name: &str,
+    parameter_type: CheckedTypeTerm,
+) -> &'module HIRGenericDeclaration {
+    module
+        .declarations()
+        .iter()
+        .find_map(|declaration| match declaration {
+            HIRDeclaration::Generic(generic) if generic.name() == name => {
+                let function = inner_function(generic);
+                (function.parameters().len() == 1
+                    && function.parameters()[0].checked_type() == parameter_type)
+                    .then_some(generic)
+            }
+            HIRDeclaration::Generic(_) | HIRDeclaration::Function(_) => None,
+        })
+        .unwrap_or_else(|| {
+            panic!("expected generic `{name}` overload with parameter type {parameter_type:?}")
+        })
 }
 
 fn function_with_parameter_type<'module>(

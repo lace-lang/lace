@@ -340,6 +340,7 @@ use solver::{
 use specialization::SourceSpecializationArgument;
 use type_presentation::NominalTypePresentation;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{self, Write};
@@ -5206,6 +5207,8 @@ impl<'syntax> DirectCallSyntax<'syntax> {
 /// [`DirectCallSyntax`] record.
 struct ExplicitGenericCallSource<'syntax, 'candidate> {
     application: &'syntax GenericApplicationExpressionSyntax,
+    spelling: Cow<'syntax, str>,
+    source_span: Span,
     candidates: &'candidate [LookupCandidate],
     written_arguments: &'syntax ValidatedWrittenArguments,
 }
@@ -16447,6 +16450,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                                 source,
                                 ExplicitGenericCallSource {
                                     application,
+                                    spelling: Cow::Borrowed(base.name().text()),
+                                    source_span: base.span(),
                                     candidates: &candidates,
                                     written_arguments: &written_arguments,
                                 },
@@ -16527,6 +16532,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                                     source,
                                     ExplicitGenericCallSource {
                                         application,
+                                        spelling: Cow::Borrowed(base.name().text()),
+                                        source_span: base.span(),
                                         candidates: &[candidate],
                                         written_arguments: &written_arguments,
                                     },
@@ -16539,6 +16546,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                 }
                 if let ExpressionSyntax::MemberAccess(member) = application.base().unparenthesized()
                 {
+                    if let Some(call) = self.precheck_qualified_explicit_generic_call(
+                        inference_root,
+                        source,
+                        application,
+                        member,
+                        &written_arguments,
+                        environment,
+                    ) {
+                        return call;
+                    }
                     let type_environment = TypeExpressionResolutionEnvironment::Body {
                         starting_scope: environment.body_scope,
                         generic_parameters: environment.generic_parameters,
@@ -16642,6 +16659,110 @@ impl<'syntax> SemanticChecker<'syntax> {
             resolved_callee,
             environment,
         )
+    }
+
+    /// Applies one explicit clause to an exact imported-module function set.
+    ///
+    /// This operation claims only a proven imported namespace whose exact
+    /// declaration bucket denotes callable candidates. A local base remains
+    /// authoritative, a private member is absent from exported lookup, and a
+    /// type-valued member continues through the existing construction path. A
+    /// known nongeneric callable receives its focused diagnostic here. Generic
+    /// candidates enter the same deferred telescope and overload transaction
+    /// as an unqualified explicit application.
+    fn precheck_qualified_explicit_generic_call(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        source: DirectCallSyntax<'_>,
+        application: &GenericApplicationExpressionSyntax,
+        member: &MemberAccessExpressionSyntax,
+        written_arguments: &ValidatedWrittenArguments,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> Option<PrecheckedExpression> {
+        let ExpressionSyntax::Identifier(base) = member.base().unparenthesized() else {
+            return None;
+        };
+        if environment
+            .resolve_active_local(base.name().text(), base.span())
+            .is_some()
+        {
+            return None;
+        }
+        let module = self.visible_module_namespace(environment.body_scope, base.name().text())?;
+        let member_name = member.member().text();
+        let spelling = format!("{}.{member_name}", base.name().text());
+
+        match self.lookup_direct_module_member(module, member_name) {
+            NameLookup::Overloaded(overloads) => {
+                let OverloadCandidateValidation::Valid(candidates) =
+                    self.validated_overload_candidates(inference_root, &overloads)
+                else {
+                    return Some(PrecheckedExpression::Checked(HIRExpression::Error(
+                        HIRErrorExpression::new(source.expression.span(), self.types.error()),
+                    )));
+                };
+                Some(self.precheck_explicit_generic_call(
+                    inference_root,
+                    source,
+                    ExplicitGenericCallSource {
+                        application,
+                        spelling: Cow::Owned(spelling),
+                        source_span: member.span(),
+                        candidates: &candidates,
+                        written_arguments,
+                    },
+                    environment,
+                ))
+            }
+            NameLookup::Unique(candidate)
+                if self.declaration_is_generic_function(candidate.declaration()) =>
+            {
+                Some(self.precheck_explicit_generic_call(
+                    inference_root,
+                    source,
+                    ExplicitGenericCallSource {
+                        application,
+                        spelling: Cow::Owned(spelling),
+                        source_span: member.span(),
+                        candidates: &[candidate],
+                        written_arguments,
+                    },
+                    environment,
+                ))
+            }
+            NameLookup::Unique(candidate)
+                if self
+                    .declarations
+                    .content(candidate.declaration().content())
+                    .is_some_and(|content| {
+                        matches!(
+                            content.kind(),
+                            DeclContentKind::Function(_)
+                                | DeclContentKind::ForeignFunction(_)
+                                | DeclContentKind::KernelIntrinsic(_)
+                                | DeclContentKind::CompilerOperation(_)
+                        )
+                    }) =>
+            {
+                let diagnostic = Diagnostic::new(
+                    Severity::Error,
+                    format!("`{spelling}` does not accept explicit generic arguments"),
+                    Label::new(application.span(), "this qualified callable is not generic"),
+                );
+                let diagnostic = if let Some(span) =
+                    self.diagnostic_name_span_for_declaration(candidate.declaration())
+                {
+                    diagnostic.with_secondary_label(Label::new(span, "callable declared here"))
+                } else {
+                    diagnostic
+                };
+                self.emit_inference_diagnostic(inference_root, diagnostic);
+                Some(PrecheckedExpression::Checked(HIRExpression::Error(
+                    HIRErrorExpression::new(source.expression.span(), self.types.error()),
+                )))
+            }
+            NameLookup::NotFound | NameLookup::Unique(_) => None,
+        }
     }
 
     /// Resolves and checks one exact `Module.member(...)` direct call.
@@ -18270,12 +18391,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         } = source_syntax;
         let ExplicitGenericCallSource {
             application,
+            spelling,
+            source_span,
             candidates,
             written_arguments,
         } = source;
-        let ExpressionSyntax::Identifier(base) = application.base().unparenthesized() else {
-            unreachable!("explicit generic call preparation receives an identifier base")
-        };
         // Every arity-compatible generic candidate may contribute context for
         // a source argument only when their telescopes unanimously normalize
         // to the same type at that slot. Each candidate owns an independent
@@ -18397,8 +18517,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             })
             .collect::<Vec<_>>();
         let callee = DeferredOverloadSet::new(
-            base.name().text(),
-            base.span(),
+            spelling.as_ref(),
+            source_span,
             candidates
                 .iter()
                 .map(|candidate| candidate.declaration())

@@ -1295,13 +1295,17 @@ declaration of `collections`, but it cannot accidentally select a prelude
 declaration or a declaration belonging only to `ordering`.
 
 The current prototype elaborates direct qualified type-valued declarations
-(including transparent aliases) and direct qualified function calls. Unique,
-overloaded, and inferred-generic functions all retain their exact module-owned
-declaration identity through HIR. Qualified module members used as standalone
-runtime values, qualified struct construction, explicit generic application to
-a qualified function such as `collections.make<Int32>()`, and longer dotted
-paths remain explicit capability errors rather than falling back to value
-member lookup or spelling-based module discovery.
+(including transparent aliases), direct qualified function calls, and explicit
+generic application to a qualified function such as
+`collections.make<Int32>()`. Unique, overloaded, inferred-generic, and
+explicitly specialized functions all retain their exact module-owned
+declaration identity through HIR. A local binding for the qualifier shadows the
+module namespace before this lookup. Private module members are absent from
+the candidate set, and a known nongeneric qualified callable diagnoses that it
+does not accept explicit generic arguments rather than falling back to type or
+value-member lookup. Qualified module members used as standalone runtime
+values, qualified construction of nongeneric structs, and longer dotted paths
+remain explicit capability errors.
 
 Child or dotted module paths, package-loading and package-discovery rules,
 selective forms such as `from collections import SortedMap`, import aliases,
