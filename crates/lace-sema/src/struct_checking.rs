@@ -16,11 +16,15 @@
 //! a complete graph for one deterministic strongly-connected-component pass.
 //! Runtime readiness diagnoses graph cycles because infinitely nested by-value
 //! storage is invalid source. Generic template nodes and edges stop before that
-//! source-keyed pass: only a later reachable-instance planner can decide their
-//! closed containment, layout, and copyability without erasing substitutions.
+//! source-keyed pass: later instance planning decides closed containment and
+//! layout, while source semantics may derive an application-specific signature
+//! to prove recursive value properties such as copyability without erasing
+//! substitutions.
 //! Valid types outside the current backend closure remain checked knowledge and
 //! are diagnosed only if Generic LIR is requested.
 //!
+
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 use crate::nominal_instantiation::{
@@ -38,6 +42,20 @@ use crate::nominal_instantiation::{
 struct StructContainmentEdge {
     field: FieldID,
     target: StructID,
+}
+
+/// Source identity used to bound application-changing copyability recursion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CopyabilityNominalSource {
+    Struct(StructID),
+    Enum(EnumID),
+}
+
+/// One active nominal application on a recursive copyability proof path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ActiveCopyabilityNominal {
+    source: CopyabilityNominalSource,
+    checked_type: CheckedTypeTerm,
 }
 
 /// Complete alias-normalized graph paired with every checked signature fact.
@@ -313,6 +331,289 @@ fn find_cycle_from(
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
+    /// Proves membership in the currently specified copyable-value closure.
+    ///
+    /// Whole-program struct membership intentionally classifies rigid generic
+    /// templates rather than their applications. This query instead follows an
+    /// exact checked type: nominal applications first derive their substituted
+    /// signature, then products recursively prove their closed children. Enum
+    /// alternatives proven uninhabited impose no copy obligation. An exact
+    /// recursive type edge is conservatively outside the closure rather than
+    /// assuming an unproved recursive copy operation.
+    ///
+    /// A zero-count Array is itself copyable because copying it copies no
+    /// element, but `[element; 0]` still calls this operation on `element` and
+    /// consequently requires the source element type itself to be copyable.
+    pub(super) fn checked_type_is_copyable(&mut self, checked_type: CheckedTypeTerm) -> bool {
+        let mut completed = HashMap::new();
+        let mut active = HashSet::new();
+        let mut nominal_path = Vec::new();
+        self.prove_checked_type_is_copyable(
+            checked_type,
+            &mut completed,
+            &mut active,
+            &mut nominal_path,
+        )
+    }
+
+    /// Recursively proves one exact type while memoizing shared nominal products.
+    fn prove_checked_type_is_copyable(
+        &mut self,
+        checked_type: CheckedTypeTerm,
+        completed: &mut HashMap<CheckedTypeTerm, bool>,
+        active: &mut HashSet<CheckedTypeTerm>,
+        nominal_path: &mut Vec<ActiveCopyabilityNominal>,
+    ) -> bool {
+        if let Some(result) = completed.get(&checked_type) {
+            return *result;
+        }
+        if !active.insert(checked_type) {
+            return false;
+        }
+
+        let result = self.prove_fresh_checked_type_is_copyable(
+            checked_type,
+            completed,
+            active,
+            nominal_path,
+        );
+        assert!(
+            active.remove(&checked_type),
+            "copyability completion removes its exact active type",
+        );
+        completed.insert(checked_type, result);
+        result
+    }
+
+    /// Interprets one previously unseen exact type under the active proof path.
+    fn prove_fresh_checked_type_is_copyable(
+        &mut self,
+        checked_type: CheckedTypeTerm,
+        completed: &mut HashMap<CheckedTypeTerm, bool>,
+        active: &mut HashSet<CheckedTypeTerm>,
+        nominal_path: &mut Vec<ActiveCopyabilityNominal>,
+    ) -> bool {
+        if checked_type.contains_error() {
+            return false;
+        }
+        if self.types.is_builtin(checked_type, BuiltinType::Unit)
+            || self.types.is_builtin(checked_type, BuiltinType::Bool)
+            || self.types.is_builtin(checked_type, BuiltinType::Int)
+            || self.types.is_builtin(checked_type, BuiltinType::Int32)
+        {
+            return true;
+        }
+
+        match self.types.data(checked_type.type_id()) {
+            Some(TypeData::CoreByte) => true,
+            Some(TypeData::TargetCarrier(_) | TypeData::TargetPointer(_)) => true,
+            Some(TypeData::Struct(application)) => {
+                let entry = ActiveCopyabilityNominal {
+                    source: CopyabilityNominalSource::Struct(application.structure()),
+                    checked_type,
+                };
+                if !self.copyability_nominal_descent_is_finite(entry, nominal_path) {
+                    return false;
+                }
+                nominal_path.push(entry);
+                let result = match self.instantiate_struct_signature(None, checked_type) {
+                    Ok(signature) => signature.fields().iter().all(|field| {
+                        self.prove_checked_type_is_copyable(
+                            field.checked_type(),
+                            completed,
+                            active,
+                            nominal_path,
+                        )
+                    }),
+                    Err(_) => false,
+                };
+                assert_eq!(
+                    nominal_path.pop(),
+                    Some(entry),
+                    "struct copyability closes its exact nominal proof frame",
+                );
+                result
+            }
+            Some(TypeData::Enum(application)) => {
+                let entry = ActiveCopyabilityNominal {
+                    source: CopyabilityNominalSource::Enum(application.enum_id()),
+                    checked_type,
+                };
+                if !self.copyability_nominal_descent_is_finite(entry, nominal_path) {
+                    return false;
+                }
+                nominal_path.push(entry);
+                let result = match self.instantiate_enum_signature(None, checked_type) {
+                    Ok(signature) => {
+                        let inhabited = {
+                            let analysis =
+                                crate::inhabitation::InhabitationAnalysis::with_applications(
+                                    &self.types,
+                                    &self.declarations,
+                                    &self.enums,
+                                    &self.structs,
+                                    &self.protocols,
+                                    &self.semantic_database,
+                                    &self.compile_time_terms,
+                                );
+                            signature
+                                .cases()
+                                .iter()
+                                .map(|case| {
+                                    analysis.enum_case_may_be_inhabited(checked_type, case.case())
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        signature
+                            .cases()
+                            .iter()
+                            .zip(inhabited)
+                            .filter(|(_, inhabited)| *inhabited)
+                            .all(|(case, _)| {
+                                case.payload().iter().all(|slot| {
+                                    self.prove_checked_type_is_copyable(
+                                        slot.checked_type(),
+                                        completed,
+                                        active,
+                                        nominal_path,
+                                    )
+                                })
+                            })
+                    }
+                    Err(_) => false,
+                };
+                assert_eq!(
+                    nominal_path.pop(),
+                    Some(entry),
+                    "enum copyability closes its exact nominal proof frame",
+                );
+                result
+            }
+            Some(TypeData::Array(array)) => {
+                let array = self
+                    .types
+                    .array_type(array)
+                    .expect("copyability follows a program-owned Array");
+                let is_empty = matches!(
+                    array.count(),
+                    CompileTimeNormalForm::Concrete(value)
+                        if value
+                            .as_signed_integer()
+                            .is_some_and(|(_, _, count)| count == 0)
+                );
+                let element = array.element();
+                is_empty
+                    || self.prove_checked_type_is_copyable(element, completed, active, nominal_path)
+            }
+            Some(TypeData::Tuple(tuple)) => {
+                let elements = self
+                    .types
+                    .tuple_type(tuple)
+                    .expect("copyability follows a program-owned tuple")
+                    .elements()
+                    .to_vec();
+                elements.into_iter().all(|element| {
+                    self.prove_checked_type_is_copyable(element, completed, active, nominal_path)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// Admits repeated nominal sources only when the application gets smaller.
+    ///
+    /// A finite nested value such as `Box<Box<Int32>>` revisits `Box` while
+    /// descending into a type argument of its ancestor and is therefore safe.
+    /// A recursive declaration such as `Expand<T> -> Expand<(T, Unit)>` revisits
+    /// the source under a type not contained by the ancestor's written
+    /// arguments. Rejecting that edge prevents an unbounded family of nominal
+    /// applications without mistaking ordinary finite nesting for a cycle.
+    fn copyability_nominal_descent_is_finite(
+        &self,
+        current: ActiveCopyabilityNominal,
+        path: &[ActiveCopyabilityNominal],
+    ) -> bool {
+        path.iter()
+            .rev()
+            .find(|ancestor| ancestor.source == current.source)
+            .is_none_or(|ancestor| {
+                self.nominal_arguments_contain(ancestor.checked_type, current.checked_type)
+            })
+    }
+
+    /// Tests strict structural containment within nominal specialization arguments.
+    fn nominal_arguments_contain(&self, nominal: CheckedTypeTerm, needle: CheckedTypeTerm) -> bool {
+        let declaration = match self.types.data(nominal.type_id()) {
+            Some(TypeData::Struct(application)) => application.declaration(),
+            Some(TypeData::Enum(application)) => application.declaration(),
+            _ => return false,
+        };
+        let Some(environment) = self
+            .declarations
+            .substitution_environment(declaration.substitutions())
+        else {
+            return false;
+        };
+        let mut visited = HashSet::new();
+        environment.arguments().iter().any(|argument| {
+            self.types
+                .project_type_normal_form(argument)
+                .is_some_and(|argument| self.checked_type_contains(argument, needle, &mut visited))
+        })
+    }
+
+    /// Searches type-argument structure without expanding nominal fields.
+    fn checked_type_contains(
+        &self,
+        candidate: CheckedTypeTerm,
+        needle: CheckedTypeTerm,
+        visited: &mut HashSet<CheckedTypeTerm>,
+    ) -> bool {
+        if candidate == needle {
+            return true;
+        }
+        if !visited.insert(candidate) {
+            return false;
+        }
+        match self.types.data(candidate.type_id()) {
+            Some(TypeData::Array(array)) => self
+                .types
+                .array_type(array)
+                .is_some_and(|array| self.checked_type_contains(array.element(), needle, visited)),
+            Some(TypeData::Tuple(tuple)) => self.types.tuple_type(tuple).is_some_and(|tuple| {
+                tuple
+                    .elements()
+                    .iter()
+                    .any(|element| self.checked_type_contains(*element, needle, visited))
+            }),
+            Some(TypeData::Struct(application)) => self
+                .declarations
+                .substitution_environment(application.declaration().substitutions())
+                .is_some_and(|environment| {
+                    environment.arguments().iter().any(|argument| {
+                        self.types
+                            .project_type_normal_form(argument)
+                            .is_some_and(|argument| {
+                                self.checked_type_contains(argument, needle, visited)
+                            })
+                    })
+                }),
+            Some(TypeData::Enum(application)) => self
+                .declarations
+                .substitution_environment(application.declaration().substitutions())
+                .is_some_and(|environment| {
+                    environment.arguments().iter().any(|argument| {
+                        self.types
+                            .project_type_normal_form(argument)
+                            .is_some_and(|argument| {
+                                self.checked_type_contains(argument, needle, visited)
+                            })
+                    })
+                }),
+            _ => false,
+        }
+    }
+
     /// Demands one complete checked struct signature without forcing layout.
     ///
     pub(super) fn query_struct_signature(

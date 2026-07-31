@@ -285,6 +285,14 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         writeln!(output, "    %{result} = array({elements}) : {type_}")
                             .expect("writing to a string cannot fail");
                     }
+                    MonomorphicLIRInstructionKind::RepeatArray { element, count } => {
+                        writeln!(
+                            output,
+                            "    %{result} = repeat array %{}; {count} : {type_}",
+                            element.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     MonomorphicLIRInstructionKind::ArrayCount { array, .. } => {
                         let array_type = format_type(program, MonomorphicLIRType::Array(*array));
                         writeln!(output, "    %{result} = array count {array_type} : {type_}")

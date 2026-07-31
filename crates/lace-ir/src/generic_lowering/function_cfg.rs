@@ -90,8 +90,8 @@ use lace_sema::{
     HIRConditionalStatement, HIRControlTransferTargetID, HIRExpression, HIRFunctionCompletion,
     HIRIntegerLiteralExpression, HIRLocalBinding, HIRMatchDecisionPlan, HIRMatchExpression,
     HIRMatchPattern, HIRMatchStatement, HIRParameterReferenceExpression, HIRPlace,
-    HIRPlaceProjection, HIRPlaceReadExpression, HIRPlaceRootIdentity, HIRStatement,
-    HIRStoredFieldPlaceProjection, HIRTupleElementPlaceProjection,
+    HIRPlaceProjection, HIRPlaceReadExpression, HIRPlaceRootIdentity, HIRRepeatedArrayExpression,
+    HIRStatement, HIRStoredFieldPlaceProjection, HIRTupleElementPlaceProjection,
     HIRTupleElementProjectionExpression, HIRTupleExpression, HIRUnitExpression, LocalBindingID,
     NormalizationEnvironment, TypeConvertibilityWitness,
 };
@@ -1539,6 +1539,7 @@ impl CheckedFunctionCFGLowerer {
             }
             HIRExpression::Tuple(tuple) => self.lower_tuple(tuple, lowerer),
             HIRExpression::Array(array) => self.lower_array(array, lowerer),
+            HIRExpression::RepeatedArray(array) => self.lower_repeated_array(array, lowerer),
             HIRExpression::ArrayCount(count) => self.lower_array_count(count, lowerer),
             HIRExpression::ArrayIndex(index) => self.lower_array_index(index, lowerer),
         };
@@ -1610,6 +1611,27 @@ impl CheckedFunctionCFGLowerer {
             result_type,
             Some(array.span()),
             GenericLIRInstructionKind::ConstructArray { elements },
+        ))
+    }
+
+    /// Lowers one element before retaining a compact compile-time repeat.
+    fn lower_repeated_array(
+        &mut self,
+        array: &HIRRepeatedArrayExpression,
+        lowerer: &mut Lowerer<'_>,
+    ) -> LoweredExpression {
+        let LoweredExpression::Continues(element) = self.lower_expression(array.element(), lowerer)
+        else {
+            return LoweredExpression::DoesNotContinue;
+        };
+        let count_type =
+            lowerer.lower_checked_type(lowerer.program.types().int(), &self.normalization);
+        let count = lowerer.lower_normal(array.count(), count_type, &self.normalization);
+        let result_type = lowerer.lower_checked_type(array.checked_type(), &self.normalization);
+        LoweredExpression::Continues(self.emit_instruction(
+            result_type,
+            Some(array.span()),
+            GenericLIRInstructionKind::RepeatArray { element, count },
         ))
     }
 

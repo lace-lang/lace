@@ -127,6 +127,40 @@ fn array_literals_and_count_have_compact_generic_and_monomorphic_operations() {
 }
 
 #[test]
+fn repeated_arrays_preserve_one_operand_and_close_their_count_without_expansion() {
+    let source = "func repeat<N: Int>(value: Int32) -> Array<N, Int32> { return [value; N] }\n\
+         func use(value: Int32) -> Array<256, Int32> { return repeat<256>(value) }\n";
+    let generic = lower(source);
+    let generic_dump = dump_lir_program(&generic);
+    assert!(
+        generic_dump.contains("repeat array %0; N"),
+        "generic LIR should retain one operand and its symbolic count:\n{generic_dump}",
+    );
+
+    let program = monomorphize_lir(&generic)
+        .expect("the reachable repeated Array should specialize to a concrete count");
+    let repeat = function_named(&program, "repeat");
+    let instruction = only_instruction_matching(repeat, |kind| {
+        matches!(kind, MonomorphicLIRInstructionKind::RepeatArray { .. })
+    });
+    let MonomorphicLIRInstructionKind::RepeatArray { element, count } = instruction.kind() else {
+        unreachable!("the selected instruction should be repeated Array construction")
+    };
+    assert_eq!(*element, repeat.parameters()[0].value());
+    assert_eq!(*count, 256);
+    let MonomorphicLIRType::Array(array) = instruction.result_type() else {
+        panic!("a repeated Array instruction should produce one Array type")
+    };
+    assert_eq!(
+        program
+            .array_type(array)
+            .expect("the repeated result should belong to this program")
+            .count(),
+        256,
+    );
+}
+
+#[test]
 fn specialization_closes_symbolic_count_and_element_without_expansion() {
     let program = monomorphize(
         "func identity<N: Int, T: Type>(value: Array<N, T>) -> Array<N, T> {\n\

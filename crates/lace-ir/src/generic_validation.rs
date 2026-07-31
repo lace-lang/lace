@@ -548,6 +548,13 @@ impl<'program> FunctionValidator<'program> {
             GenericLIRInstructionKind::ConstructArray { elements } => {
                 self.validate_array_construction(instruction.result_type(), elements, use_location)
             }
+            GenericLIRInstructionKind::RepeatArray { element, count } => self
+                .validate_repeated_array_construction(
+                    instruction.result_type(),
+                    *element,
+                    *count,
+                    use_location,
+                ),
             GenericLIRInstructionKind::ArrayCount {
                 array_type,
                 evaluated_base,
@@ -723,6 +730,46 @@ impl<'program> FunctionValidator<'program> {
                 "every Array construction element has the exact structural element type",
             );
         }
+    }
+
+    /// Proves one evaluated element and an exact retained structural count.
+    fn validate_repeated_array_construction(
+        &self,
+        result_type: GenericLIRType,
+        element: GenericLIRValueID,
+        count: GenericLIRCompileTimeTermID,
+        use_location: ValueUseLocation,
+    ) {
+        let result = self
+            .program
+            .term(result_type.term())
+            .expect("a repeated Array result type belongs to its program");
+        let GenericLIRCompileTimeTermKind::ArrayType {
+            count: result_count,
+            element: result_element,
+            ..
+        } = result.kind()
+        else {
+            panic!("a repeated Array construction result has a structural Array type")
+        };
+        assert_eq!(
+            *result_count, count,
+            "a repeated Array operation retains its structural count term",
+        );
+        assert_eq!(
+            self.type_shape(self.compile_time_term_type(
+                count,
+                "a repeated count belongs to its program",
+                "a repeated count has an ordinary classifier",
+            )),
+            RuntimeType::builtin(GenericLIRBuiltinType::Int),
+            "a repeated Array count has canonical Lace Int type",
+        );
+        self.assert_same_type(
+            self.require_available_value(element, use_location),
+            *result_element,
+            "a repeated Array operand has its structural element type",
+        );
     }
 
     /// Proves type-derived count and optional value-base provenance.

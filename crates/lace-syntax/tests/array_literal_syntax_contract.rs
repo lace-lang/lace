@@ -66,6 +66,42 @@ fn nested_literals_and_tuples_stop_at_their_own_delimiters() {
 }
 
 #[test]
+fn repeated_literals_retain_one_element_one_count_and_their_separator() {
+    let module = parse_module(
+        "func fixture() {\n\
+             let zero = [make(); 0]\n\
+             let matrix = [[1; columns]; rows]\n\
+         }\n",
+    );
+    let [StatementSyntax::Binding(zero), StatementSyntax::Binding(matrix)] =
+        only_function(&module).body().statements()
+    else {
+        panic!("the module should retain both repeated-array bindings");
+    };
+    let ExpressionSyntax::RepeatedArray(zero) = zero.initializer() else {
+        panic!("a semicolon-delimited initializer should be a repeated array");
+    };
+    let ExpressionSyntax::RepeatedArray(matrix) = matrix.initializer() else {
+        panic!("the outer semicolon-delimited initializer should be a repeated array");
+    };
+    let ExpressionSyntax::RepeatedArray(inner) = matrix.element() else {
+        panic!("a repeated array may itself be the copied element");
+    };
+
+    assert!(matches!(zero.element(), ExpressionSyntax::Call(_)));
+    assert!(matches!(zero.count(), ExpressionSyntax::IntegerLiteral(_)));
+    assert_eq!(zero.semicolon_token().text(), ";");
+    assert_eq!(zero.left_bracket().text(), "[");
+    assert_eq!(zero.right_bracket().text(), "]");
+    assert!(matches!(
+        inner.element(),
+        ExpressionSyntax::IntegerLiteral(_)
+    ));
+    assert!(matches!(inner.count(), ExpressionSyntax::Identifier(_)));
+    assert!(matches!(matrix.count(), ExpressionSyntax::Identifier(_)));
+}
+
+#[test]
 fn trailing_comma_is_retained_without_creating_an_element() {
     let text = "func fixture() { let values = [one, two,] }\n";
     let module = parse_module(text);
@@ -113,6 +149,15 @@ fn dictionary_and_unclosed_forms_receive_focused_diagnostics() {
         empty_unclosed.diagnostic().message(),
         "expected `]` to close array literal"
     );
+
+    for source in [
+        "func fixture() { let values = [; 3] }\n",
+        "func fixture() { let values = [one;] }\n",
+        "func fixture() { let values = [one; 2, three] }\n",
+    ] {
+        parse_module_result(source)
+            .expect_err("a repeated array requires exactly one element and one count");
+    }
 }
 
 fn only_initializer(module: &ModuleSyntax) -> &ExpressionSyntax {

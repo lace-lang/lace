@@ -1849,6 +1849,11 @@ pub enum MonomorphicLIRInstructionKind {
     ConstructArray {
         elements: Vec<MonomorphicLIRValueID>,
     },
+    /// Copies one evaluated value into a known number of logical Array places.
+    RepeatArray {
+        element: MonomorphicLIRValueID,
+        count: usize,
+    },
     /// Produces one Array descriptor's cardinality as runtime `Int`.
     ArrayCount {
         array: MonomorphicLIRArrayID,
@@ -2803,6 +2808,12 @@ fn seal_instruction(
                     .iter()
                     .map(|element| identities.get_value(*element))
                     .collect(),
+            }
+        }
+        TypeSpecializedInstructionKind::RepeatArray { element, count } => {
+            MonomorphicLIRInstructionKind::RepeatArray {
+                element: identities.get_value(*element),
+                count: *count,
             }
         }
         TypeSpecializedInstructionKind::ArrayCount {

@@ -360,6 +360,9 @@ fn collect_expression_mutations(
                 collect_expression_mutations(element, mutated);
             }
         }
+        HIRExpression::RepeatedArray(array) => {
+            collect_expression_mutations(array.element(), mutated);
+        }
         HIRExpression::ArrayCount(count) => match count.base() {
             HIRArrayCountBase::Value(base) => {
                 collect_expression_mutations(base, mutated);

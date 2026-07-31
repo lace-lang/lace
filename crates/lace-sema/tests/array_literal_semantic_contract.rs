@@ -237,6 +237,156 @@ fn contextual_literals_check_exact_count_and_each_element_type() {
 }
 
 #[test]
+fn repeated_arrays_retain_one_checked_element_and_one_compile_time_count() {
+    let checked = check(
+        "func zero() -> Array<0, Int32> { return [1; 0] }\n\
+         func one() -> Array<1, Int32> { return [2; 1] }\n\
+         func large() -> Array<256, Int> { return [3; 256] }\n\
+         func nested() -> Array<3, Array<2, Int>> { return [[4; 2]; 3] }\n\
+         func generic<N: Int>(value: Int32) -> Array<N, Int32> { return [value; N] }\n",
+    );
+
+    for (name, count, element_type) in [
+        ("zero", 0, checked.types().int32()),
+        ("one", 1, checked.types().int32()),
+        ("large", 256, checked.types().int()),
+    ] {
+        let HIRExpression::RepeatedArray(array) =
+            strip_identity_coercions(returned_expression(function_named(&checked, name)))
+        else {
+            panic!("`{name}` should retain dedicated repeated-Array HIR");
+        };
+        assert_array_type(&checked, array.checked_type(), count, element_type);
+        assert_eq!(normal_count(array.count()), count);
+        assert_eq!(array.element().checked_type(), element_type);
+    }
+
+    let HIRExpression::RepeatedArray(outer) =
+        strip_identity_coercions(returned_expression(function_named(&checked, "nested")))
+    else {
+        panic!("the nested fixture should retain the outer repeated-Array operation");
+    };
+    let HIRExpression::RepeatedArray(inner) = strip_identity_coercions(outer.element()) else {
+        panic!("the copied element should retain its own repeated-Array operation");
+    };
+    assert_eq!(normal_count(outer.count()), 3);
+    assert_eq!(normal_count(inner.count()), 2);
+
+    let HIRExpression::RepeatedArray(generic) =
+        strip_identity_coercions(returned_expression(function_named(&checked, "generic")))
+    else {
+        panic!("a rigid count should retain repeated-Array HIR");
+    };
+    assert!(matches!(generic.count(), CompileTimeNormalForm::Neutral(_)));
+}
+
+#[test]
+fn repeated_array_counts_and_copyability_are_checked_before_hir_publication() {
+    for (source, expected_message) in [
+        (
+            "func bad() -> Array<2, Int> { return [0; 3] }\n",
+            "repeated Array count does not match its destination",
+        ),
+        (
+            "func bad() -> Array<1, Int> { return [0; -1] }\n",
+            "Core.Array count must be non-negative",
+        ),
+        (
+            "func bad(count: Int) -> Array<1, Int> { return [0; count] }\n",
+            "Core.Array count must be a compile-time `Int`",
+        ),
+        (
+            "func bad<T: Type>(value: T) -> Array<1, T> { return [value; 1] }\n",
+            "repeated Array elements must be copyable",
+        ),
+    ] {
+        let error = check_error(source);
+        let [diagnostic] = error.diagnostics() else {
+            panic!("one invalid repeated Array should produce one focused diagnostic");
+        };
+        assert_eq!(diagnostic.message(), expected_message);
+    }
+}
+
+#[test]
+fn repeated_array_copyability_follows_instantiated_nominal_payloads() {
+    let checked = check(
+        "struct Box<Value> { let value: Value }\n\
+         enum Optional<Value> { case Some(Value); case None }\n\
+         enum Impossible {}\n\
+         enum Selective<Value, Hidden> {\n\
+             case Present(Value)\n\
+             case Impossible(Impossible, Hidden)\n\
+         }\n\
+         func boxes(value: Box<Int32>) -> Array<2, Box<Int32>> { return [value; 2] }\n\
+         func bytes(value: Byte) -> Array<2, Byte> { return [value; 2] }\n\
+         func nested_boxes(value: Box<Box<Int32>>) -> Array<2, Box<Box<Int32>>> {\n\
+             return [value; 2]\n\
+         }\n\
+         func options(value: Optional<Int32>) -> Array<2, Optional<Int32>> {\n\
+             return [value; 2]\n\
+         }\n\
+         func selective<Hidden: Type>(\n\
+             value: Selective<Int32, Hidden>\n\
+         ) -> Array<2, Selective<Int32, Hidden>> {\n\
+             return [value; 2]\n\
+         }\n",
+    );
+    for name in ["boxes", "bytes", "nested_boxes", "options", "selective"] {
+        let HIRExpression::RepeatedArray(array) =
+            strip_identity_coercions(returned_expression(function_named(&checked, name)))
+        else {
+            panic!("`{name}` should publish repeated-Array HIR");
+        };
+        assert_eq!(normal_count(array.count()), 2);
+        assert_eq!(
+            array.element().checked_type(),
+            checked
+                .types()
+                .array_type_data(array.checked_type())
+                .expect("the result should retain authenticated Array structure")
+                .element(),
+        );
+    }
+
+    for source in [
+        "struct Box<Value> { let value: Value }\n\
+         func bad<Value: Type>(value: Box<Value>) -> Array<2, Box<Value>> {\n\
+             return [value; 2]\n\
+         }\n",
+        "enum Optional<Value> { case Some(Value); case None }\n\
+         func bad<Value: Type>(value: Optional<Value>) -> Array<2, Optional<Value>> {\n\
+             return [value; 2]\n\
+         }\n",
+        "struct Recursive<Value> { let next: Recursive<Value> }\n\
+         func bad(value: Recursive<Int32>) -> Array<2, Recursive<Int32>> {\n\
+             return [value; 2]\n\
+         }\n",
+        "enum List<Value> { case Cons(Value, List<Value>); case Nil }\n\
+         func bad(value: List<Int32>) -> Array<2, List<Int32>> {\n\
+             return [value; 2]\n\
+         }\n",
+        "struct Expanding<Value> { let next: Expanding<(Value, Value)> }\n\
+         func bad(value: Expanding<Int32>) -> Array<2, Expanding<Int32>> {\n\
+             return [value; 2]\n\
+         }\n",
+        "enum Expand<Value> { case Stop; case Next(Expand<(Value, Unit)>) }\n\
+         func bad(value: Expand<Int32>) -> Array<2, Expand<Int32>> {\n\
+             return [value; 2]\n\
+         }\n",
+    ] {
+        let error = check_error(source);
+        let [diagnostic] = error.diagnostics() else {
+            panic!("one unproved nominal payload should produce one focused diagnostic");
+        };
+        assert_eq!(
+            diagnostic.message(),
+            "repeated Array elements must be copyable",
+        );
+    }
+}
+
+#[test]
 fn singleton_and_generic_element_literals_preserve_their_context() {
     let checked = check(
         "func singleton(value: Int32) -> Array<1, Int32> { return [value] }\n\

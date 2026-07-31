@@ -3098,6 +3098,9 @@ impl<'program> Lowerer<'program> {
                     self.discover_expression(element);
                 }
             }
+            HIRExpression::RepeatedArray(array) => {
+                self.discover_expression(array.element());
+            }
             HIRExpression::ArrayCount(count) => match count.base() {
                 HIRArrayCountBase::Value(base) => self.discover_expression(base),
                 HIRArrayCountBase::Place(place) => self.discover_place(place),

@@ -642,6 +642,7 @@ impl ConversionQuality {
             PreparedCoercion::IntegerLiteral { .. }
             | PreparedCoercion::Tuple { .. }
             | PreparedCoercion::Array { .. }
+            | PreparedCoercion::RepeatedArray { .. }
             | PreparedCoercion::Match { .. } => Self::ContextualMaterialization,
         }
     }
@@ -3267,6 +3268,9 @@ impl<'syntax> SemanticChecker<'syntax> {
                 elements,
                 ..
             }) => format!("{}-element array literal", elements.len()),
+            PrecheckedExpression::Deferred(
+                super::elaboration::DeferredExpression::RepeatedArray { .. },
+            ) => "repeated Array construction".to_owned(),
             PrecheckedExpression::Deferred(
                 super::elaboration::DeferredExpression::OverloadSet(overloads),
             ) => format!("overload set `{}`", overloads.name()),

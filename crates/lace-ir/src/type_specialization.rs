@@ -742,6 +742,11 @@ pub(crate) enum TypeSpecializedInstructionKind {
     ConstructArray {
         elements: Vec<TypeSpecializedValueID>,
     },
+    /// Copies one evaluated element into a closed number of Array places.
+    RepeatArray {
+        element: TypeSpecializedValueID,
+        count: usize,
+    },
     /// Produces one closed Array type's cardinality as runtime `Int`.
     ArrayCount {
         array_type: TypeSpecializedType,
@@ -1569,6 +1574,15 @@ fn materialize_instruction(
                     .collect(),
             }
         }
+        GenericLIRInstructionKind::RepeatArray { element, .. } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            assert!(closed.array_count_type.is_none());
+            TypeSpecializedInstructionKind::RepeatArray {
+                element: identities.get_value(*element),
+                count: closed_array_count(materialization.plan, closed.result_type),
+            }
+        }
         GenericLIRInstructionKind::ArrayCount { evaluated_base, .. } => {
             assert!(closed.materialization.is_none());
             assert!(closed.aggregate.is_none());
@@ -1831,6 +1845,31 @@ fn materialize_instruction(
         source_span: instruction.source_span(),
         kind,
     }
+}
+
+/// Projects the nonnegative host cardinality from one closed Array type.
+fn closed_array_count(
+    plan: &MonomorphizationPlan,
+    array_type: CanonicalSpecializationTermID,
+) -> usize {
+    let CanonicalSpecializationTermKind::ArrayType { count, .. } = plan
+        .term(array_type)
+        .expect("a repeated Array result type belongs to its plan")
+        .kind()
+    else {
+        panic!("a repeated Array result has a structural Array type")
+    };
+    let CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::SignedInteger {
+        value,
+        ..
+    }) = plan
+        .term(*count)
+        .expect("a closed repeated Array count belongs to its plan")
+        .kind()
+    else {
+        panic!("a reachable repeated Array has a concrete count")
+    };
+    usize::try_from(*value).expect("a planned Array count is nonnegative and host-representable")
 }
 
 // Ordinary terminators contain no type-level work after planning. Enum switches
@@ -2849,6 +2888,20 @@ impl TypeSpecializationDraft<'_> {
                                 panic!("a reachable Array construction has a concrete count")
                             };
                             assert_eq!(usize::try_from(*value).ok(), Some(elements.len()));
+                        }
+                        TypeSpecializedInstructionKind::RepeatArray { element, count } => {
+                            let GenericLIRInstructionKind::RepeatArray {
+                                element: source_element,
+                                ..
+                            } = source_instruction.kind()
+                            else {
+                                panic!("a specialized repeated Array retains its source operation")
+                            };
+                            assert_eq!(*element, identities.get_value(*source_element));
+                            assert_eq!(
+                                *count,
+                                closed_array_count(self.plan, instruction.result_type.term()),
+                            );
                         }
                         TypeSpecializedInstructionKind::ArrayCount {
                             array_type,

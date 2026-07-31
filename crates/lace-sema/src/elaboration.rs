@@ -47,11 +47,12 @@ use super::{
         InferenceDraftOwner, InferenceTerm, RelationEnforcement, SolvedInferenceRoot, SolverError,
         TypeConvertibilityEvidence,
     },
-    BuiltinType, CheckedTypeTerm, DeclRef, DirectCallSyntax, FunctionBodyEnvironment,
-    HIRBooleanLiteralExpression, HIRCallAuthorization, HIRCoercionExpression, HIRErrorExpression,
-    HIRExpression, HIRIntegerLiteralExpression, HIRPlace, HIRPlaceReadExpression,
-    HIRUnitExpression, ProviderVisibilityContext, SemanticChecker, TargetIntegerLiteralContract,
-    TypeConvertibilityClassification, TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
+    BuiltinType, CheckedTypeTerm, CompileTimeNormalForm, DeclRef, DirectCallSyntax,
+    FunctionBodyEnvironment, HIRBooleanLiteralExpression, HIRCallAuthorization,
+    HIRCoercionExpression, HIRErrorExpression, HIRExpression, HIRIntegerLiteralExpression,
+    HIRPlace, HIRPlaceReadExpression, HIRUnitExpression, ProviderVisibilityContext,
+    SemanticChecker, TargetIntegerLiteralContract, TypeConvertibilityClassification,
+    TypeConvertibilityWitness, UserDefinedTypeConversionWitness,
 };
 
 /// Exact integer range selected by contextual semantic meaning.
@@ -459,6 +460,13 @@ pub(super) enum ContextFreeSynthesisRejection {
         /// Zero-based source ordinal of the different element.
         different_ordinal: usize,
     },
+    /// One repeated-Array element type lacks value-copy semantics.
+    NonCopyableRepeatedArrayElement {
+        /// Source extent of the sole evaluated element.
+        span: Span,
+        /// Canonical type whose copyability could not be proved.
+        checked_type: CheckedTypeTerm,
+    },
 }
 
 impl PrecheckedExpression {
@@ -505,6 +513,12 @@ pub(super) enum DeferredExpression {
         elements: Vec<PrecheckedExpression>,
         element_type_question: Option<InferenceTerm>,
     },
+    /// One evaluated element awaiting contextual typing before repeated copies.
+    RepeatedArray {
+        span: Span,
+        element: Box<PrecheckedExpression>,
+        count: CompileTimeNormalForm,
+    },
     /// An integer literal waiting for a contextual integer type or defaulting
     /// to Lace's platform integer type during synthesis.
     Integer {
@@ -543,6 +557,7 @@ impl DeferredExpression {
     fn span(&self) -> Span {
         match self {
             Self::Array { span, .. }
+            | Self::RepeatedArray { span, .. }
             | Self::Integer { span, .. }
             | Self::String { span, .. }
             | Self::Tuple { span, .. } => *span,
@@ -586,6 +601,11 @@ pub(super) enum PreparedCoercion {
     Array {
         checked_type: PreparedMaterializationType,
         elements: Vec<PreparedCoercion>,
+    },
+    /// Contextually checks the sole element of one repeated Array.
+    RepeatedArray {
+        checked_type: PreparedMaterializationType,
+        element: Box<PreparedCoercion>,
     },
     /// Materialize context-free structural meaning, then adapt the whole value.
     ///
@@ -695,6 +715,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             PrecheckedExpression::Deferred(DeferredExpression::Array { elements, .. }) => {
                 self.prepare_context_free_array_synthesis(elements)
             }
+            PrecheckedExpression::Deferred(DeferredExpression::RepeatedArray {
+                element,
+                count,
+                ..
+            }) => self.prepare_context_free_repeated_array_synthesis(element, count),
             PrecheckedExpression::Deferred(DeferredExpression::Tuple { elements, .. }) => {
                 let mut element_types = Vec::with_capacity(elements.len());
                 let mut provenance = ContextFreeSourceTypeProvenance::NonDefault;
@@ -799,6 +824,23 @@ impl<'syntax> SemanticChecker<'syntax> {
                     "add an Array type annotation to select one element type and its contextual conversions",
                 )
             }
+            ContextFreeSynthesisRejection::NonCopyableRepeatedArrayElement {
+                span,
+                checked_type,
+            } => {
+                let name = format_diagnostic_display(&self.types.display(checked_type));
+                Diagnostic::new(
+                    Severity::Error,
+                    "repeated Array elements must be copyable",
+                    Label::new(
+                        span,
+                        format!("a value of `{name}` cannot be copied by this operation"),
+                    ),
+                )
+                .with_note(
+                    "write the elements individually when their type does not provide copy semantics",
+                )
+            }
         };
         self.emit_inference_diagnostic(inference_root, diagnostic);
         true
@@ -889,6 +931,9 @@ impl<'syntax> SemanticChecker<'syntax> {
             }
             ExpressionSyntax::ArrayLiteral(expression) => {
                 self.precheck_array_literal(inference_root, expression, environment)
+            }
+            ExpressionSyntax::RepeatedArray(expression) => {
+                self.precheck_repeated_array(inference_root, expression, environment)
             }
             ExpressionSyntax::IntegerLiteral(expression) => {
                 PrecheckedExpression::Deferred(DeferredExpression::Integer {
@@ -1254,6 +1299,20 @@ impl<'syntax> SemanticChecker<'syntax> {
                     visibility,
                 );
             }
+            PrecheckedExpression::Deferred(DeferredExpression::RepeatedArray {
+                span,
+                element,
+                count,
+            }) => {
+                return self.coerce_repeated_array_expression(
+                    inference_root,
+                    span,
+                    *element,
+                    count,
+                    expected_type,
+                    visibility,
+                );
+            }
             PrecheckedExpression::Deferred(DeferredExpression::Tuple { span, elements }) => {
                 return self.coerce_tuple_expression(
                     inference_root,
@@ -1406,6 +1465,11 @@ impl<'syntax> SemanticChecker<'syntax> {
             }) => {
                 self.recover_array_questions(inference_root, elements, *element_type_question);
             }
+            PrecheckedExpression::Deferred(DeferredExpression::RepeatedArray {
+                element, ..
+            }) => {
+                self.recover_deferred_expression_questions(inference_root, element);
+            }
             PrecheckedExpression::Deferred(DeferredExpression::Call(call)) => {
                 self.recover_deferred_argument_questions(inference_root, call.arguments());
             }
@@ -1476,6 +1540,21 @@ impl<'syntax> SemanticChecker<'syntax> {
                 candidate,
                 expression.span(),
                 elements,
+                expected,
+                visibility,
+            ),
+            (
+                PrecheckedExpression::Deferred(DeferredExpression::RepeatedArray {
+                    element,
+                    count,
+                    ..
+                }),
+                PreparedCheckedType::Array(expected),
+            ) => self.prepare_candidate_repeated_array_coercion_for_expected(
+                inference_root,
+                candidate,
+                element,
+                count,
                 expected,
                 visibility,
             ),
@@ -1559,6 +1638,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                 inference_root,
                 candidate,
                 elements,
+                context_free_source,
+                expected_type,
+                visibility,
+            );
+        }
+        if matches!(
+            expression,
+            PrecheckedExpression::Deferred(DeferredExpression::RepeatedArray { .. })
+        ) {
+            return self.prepare_candidate_repeated_array_coercion(
+                inference_root,
+                candidate,
+                expression,
                 context_free_source,
                 expected_type,
                 visibility,
@@ -1938,6 +2030,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 CoercionPreparation::Refuted
             }
             PrecheckedExpression::Deferred(DeferredExpression::Array { .. })
+            | PrecheckedExpression::Deferred(DeferredExpression::RepeatedArray { .. })
             | PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(_))
             | PrecheckedExpression::Deferred(DeferredExpression::Call(_))
             | PrecheckedExpression::Deferred(DeferredExpression::Tuple { .. })
@@ -2096,6 +2189,48 @@ impl<'syntax> SemanticChecker<'syntax> {
                     checked_type,
                     plans,
                 )
+            }
+            (
+                PrecheckedExpression::Deferred(DeferredExpression::RepeatedArray {
+                    span,
+                    element,
+                    count,
+                }),
+                PreparedCoercion::RepeatedArray {
+                    checked_type,
+                    element: plan,
+                },
+            ) => {
+                let checked_type = checked_type.resolve(selected_endpoint);
+                let array = self
+                    .types
+                    .array_type_data(checked_type)
+                    .expect("a selected repeated-Array plan resolves to an Array");
+                assert_eq!(
+                    array.count(),
+                    &count,
+                    "candidate preparation preserves the written repeated count",
+                );
+                if !self.validate_repeated_array_element(
+                    inference_root,
+                    element.span(),
+                    array.element(),
+                ) {
+                    self.recover_deferred_expression_questions(inference_root, &element);
+                    return CheckedExpressionDraft::durable(
+                        owner,
+                        HIRExpression::Error(HIRErrorExpression::new(span, checked_type)),
+                    );
+                }
+                let checked_element = self
+                    .apply_prepared_coercion_at_endpoint(
+                        inference_root,
+                        *element,
+                        *plan,
+                        Some(array.element()),
+                    )
+                    .into_subexpression(self, inference_root);
+                self.publish_repeated_array_expression(span, checked_element, count, checked_type)
             }
             (
                 PrecheckedExpression::Deferred(DeferredExpression::Tuple { span, elements }),
@@ -2405,6 +2540,19 @@ impl<'syntax> SemanticChecker<'syntax> {
                     "the destination is not a fixed Array with a matching count",
                 )
             }
+            PrecheckedExpression::Deferred(DeferredExpression::RepeatedArray {
+                element,
+                ..
+            }) => {
+                self.recover_deferred_expression_questions(inference_root, element);
+                (
+                    format!(
+                        "cannot check this repeated Array against `{}`",
+                        format_diagnostic_display(&self.types.display(expected_type))
+                    ),
+                    "the destination is not a fixed Array with the same count",
+                )
+            }
             PrecheckedExpression::Deferred(DeferredExpression::OverloadSet(_)) => (
                 "function values are not implemented yet".to_owned(),
                 "this name denotes overloaded function declarations, but only direct calls can use it yet",
@@ -2471,6 +2619,11 @@ impl<'syntax> SemanticChecker<'syntax> {
                 elements,
                 element_type_question,
             ),
+            PrecheckedExpression::Deferred(DeferredExpression::RepeatedArray {
+                span,
+                element,
+                count,
+            }) => self.synthesize_repeated_array_expression(inference_root, span, *element, count),
             PrecheckedExpression::Deferred(DeferredExpression::Integer {
                 span,
                 magnitude_text,

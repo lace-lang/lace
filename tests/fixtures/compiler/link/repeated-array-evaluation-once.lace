@@ -1,0 +1,43 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// Each repeated element-producing call must execute once, including when no
+// element place exists. The C sidecar observes invocation count independently
+// of the aggregate result, while indexing keeps the positive Arrays live.
+
+import C
+
+foreign("C", symbol: "lace_fixture_repeated_value")
+unsafe func repeated_value(position expected_position: C.Int, value result: C.Int) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_repeated_unit")
+unsafe func repeated_unit(position expected_position: C.Int);
+
+foreign("C", symbol: "lace_fixture_repeated_status")
+unsafe func repeated_status() -> C.Int;
+
+func main() -> Int32
+{
+    let empty = [unsafe repeated_value(position: 0, value: 3); 0]
+    let singleton = [unsafe repeated_value(position: 1, value: 5); 1]
+    let large = [unsafe repeated_value(position: 2, value: 7); 256]
+    let units = [unsafe repeated_unit(position: 3); 256]
+
+    if empty.count < 1 {} else { return 1 }
+    if C.equal(left: singleton[0], right: 5) {} else { return 2 }
+    if C.equal(left: large[255], right: 7) {} else { return 3 }
+    if units.count < 257 {} else { return 4 }
+    if C.equal(left: unsafe repeated_status(), right: 0) { return 0 }
+    return 5
+}

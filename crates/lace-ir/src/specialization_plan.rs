@@ -3249,6 +3249,7 @@ impl<'program> Planner<'program> {
                     | GenericLIRInstructionKind::Call { .. }
                     | GenericLIRInstructionKind::ConstructTuple { .. }
                     | GenericLIRInstructionKind::ConstructArray { .. }
+                    | GenericLIRInstructionKind::RepeatArray { .. }
                     | GenericLIRInstructionKind::ProjectTupleElement { .. }
                     | GenericLIRInstructionKind::UpdateTupleElement { .. } => {}
                     GenericLIRInstructionKind::ArrayCount { array_type, .. } => {

@@ -68,6 +68,9 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                             .iter()
                             .all(|element| element.function() == function.id()));
                     }
+                    MonomorphicLIRInstructionKind::RepeatArray { element, .. } => {
+                        assert_eq!(element.function(), function.id());
+                    }
                     MonomorphicLIRInstructionKind::ArrayCount { evaluated_base, .. } => {
                         assert!(evaluated_base.is_none_or(|base| base.function() == function.id()));
                     }

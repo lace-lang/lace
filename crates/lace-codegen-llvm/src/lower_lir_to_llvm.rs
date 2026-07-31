@@ -957,6 +957,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRInstructionKind::ConstructArray { elements } => {
                 self.lower_array_construction(instruction, elements, values_by_id)
             }
+            MonomorphicLIRInstructionKind::RepeatArray { element, count } => {
+                self.lower_repeated_array_construction(instruction, *element, *count, values_by_id)
+            }
             MonomorphicLIRInstructionKind::ArrayCount {
                 array,
                 evaluated_base,
@@ -1172,6 +1175,69 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             }
         }
 
+        LoweredRuntimeValue::Materialized(aggregate.as_basic_value_enum())
+    }
+
+    /// Builds one fixed Array by inserting the same evaluated value repeatedly.
+    ///
+    /// Repetition reaches LLVM only after specialization closes its count. The
+    /// operand records one lowered element expression regardless of
+    /// cardinality, including zero, so any call or other effect that produced
+    /// it remains exactly once in the instruction stream. A materialized
+    /// element reuses one immutable SSA value, while Unit carries the same
+    /// one-evaluation contract through its erased representation. Both forms
+    /// initialize disjoint logical elements; later functional updates rebuild
+    /// one ordinal without aliasing the others.
+    fn lower_repeated_array_construction(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        element: MonomorphicLIRValueID,
+        repeated_count: usize,
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        let MonomorphicLIRType::Array(array) = instruction.result_type() else {
+            panic!("a sealed repeated Array has a structural Array result")
+        };
+        let (count, element_type) = self.aggregates.array_layout_shape(array);
+        assert_eq!(
+            usize::try_from(count).ok(),
+            Some(repeated_count),
+            "a sealed repeated operation agrees with its Array descriptor",
+        );
+        let llvm_type = self.aggregates.array_type(array);
+        if count == 0 {
+            return LoweredRuntimeValue::Materialized(llvm_type.const_zero());
+        }
+
+        let value = *values_by_id
+            .get(&element)
+            .expect("the repeated Array operand is already defined");
+        let mut aggregate = llvm_type.into_array_type().const_zero();
+        match (element_type, value) {
+            (MonomorphicLIRType::Unit, LoweredRuntimeValue::ErasedUnit) => {}
+            (
+                MonomorphicLIRType::Bool
+                | MonomorphicLIRType::Byte
+                | MonomorphicLIRType::Int
+                | MonomorphicLIRType::Int32
+                | MonomorphicLIRType::TargetInteger(_)
+                | MonomorphicLIRType::TargetPointer(_)
+                | MonomorphicLIRType::Tuple(_)
+                | MonomorphicLIRType::Array(_)
+                | MonomorphicLIRType::Enum(_)
+                | MonomorphicLIRType::Struct(_),
+                LoweredRuntimeValue::Materialized(value),
+            ) => {
+                for ordinal in 0..count {
+                    aggregate = self
+                        .builder
+                        .build_insert_value(aggregate, value, ordinal, "array.repeat")
+                        .expect("a repeated Array insertion has a valid aggregate ordinal")
+                        .into_array_value();
+                }
+            }
+            _ => panic!("a repeated Array element follows its sealed logical representation"),
+        }
         LoweredRuntimeValue::Materialized(aggregate.as_basic_value_enum())
     }
 

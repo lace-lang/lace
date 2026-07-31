@@ -1,0 +1,57 @@
+// PROFILE: minimal-host-test
+// RUN: not %{lace} compile %s --environment-profile %{profile} --emit hir 2>&1 | %{filecheck} %s
+
+// Count validity, contextual cardinality, and element copyability are source
+// contracts. None may be postponed to specialization or LLVM layout.
+
+func mismatched() -> Array<2, Int>
+{
+    return [0; 3]
+}
+
+func negative() -> Array<1, Int>
+{
+    return [0; -1]
+}
+
+func runtime_count(count: Int) -> Array<1, Int>
+{
+    return [0; count]
+}
+
+func noncopyable<T: Type>(value: T) -> Array<1, T>
+{
+    return [value; 1]
+}
+
+struct Box<Value>
+{
+    let value: Value
+}
+
+func unproved_struct<Value: Type>(
+    value: Box<Value>
+) -> Array<1, Box<Value>>
+{
+    return [value; 1]
+}
+
+enum Optional<Value>
+{
+    case Some(Value)
+    case None
+}
+
+func unproved_enum<Value: Type>(
+    value: Optional<Value>
+) -> Array<1, Optional<Value>>
+{
+    return [value; 1]
+}
+
+// CHECK: error: repeated Array count does not match its destination
+// CHECK: error: Core.Array count must be non-negative
+// CHECK: error: Core.Array count must be a compile-time `Int`
+// CHECK: error: repeated Array elements must be copyable
+// CHECK: error: repeated Array elements must be copyable
+// CHECK: error: repeated Array elements must be copyable

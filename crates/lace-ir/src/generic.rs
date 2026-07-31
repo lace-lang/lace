@@ -4011,6 +4011,17 @@ pub enum GenericLIRInstructionKind {
         /// Ordered logical element values.
         elements: Vec<GenericLIRValueID>,
     },
+    /// Produces a fixed Array by copying one already-evaluated value.
+    ///
+    /// The count remains a compile-time term rather than an expanded operand
+    /// list, preserving both symbolic generic identity and the source
+    /// guarantee that the element executes once.
+    RepeatArray {
+        /// Sole evaluated value copied into every logical element place.
+        element: GenericLIRValueID,
+        /// Normalized count, definitionally equal to the result Array count.
+        count: GenericLIRCompileTimeTermID,
+    },
     /// Produces an Array type's compile-time cardinality as runtime `Int`.
     ///
     /// A value base is evaluated exactly once and retained to prove that

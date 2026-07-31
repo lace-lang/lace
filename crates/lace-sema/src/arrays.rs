@@ -1,13 +1,21 @@
 //! Checked meaning for fixed-array values and structural operations.
 //!
-//! Array syntax has two elaboration modes. An expected `Array<N, T>` fixes both
-//! cardinality and element contract: the written initializer count must equal
-//! `N`, and every element is checked against `T` in source order. Without an
-//! expected type, a nonempty literal synthesizes every child independently and
-//! admits the result only when all children have one canonical data type. This
-//! avoids making the first element silently dictate conversions for its peers.
-//! Empty literals retain their existing element-type question until context
-//! supplies `T`.
+//! Ordinary Array literals have two elaboration modes. An expected
+//! `Array<N, T>` fixes both cardinality and element contract: the written
+//! initializer count must equal `N`, and every element is checked against `T`
+//! in source order. Without an expected type, a nonempty literal synthesizes
+//! every child independently and admits the result only when all children have
+//! one canonical data type. This avoids making the first element silently
+//! dictate conversions for its peers. Empty literals retain their existing
+//! element-type question until context supplies `T`.
+//!
+//! Repeated construction `[element; N]` is a deliberately different operation.
+//! It checks and evaluates one element, requires that element type to be
+//! copyable, and initializes `N` pairwise-disjoint logical places from the one
+//! value. `N` uses the same normalized nonnegative compile-time language as an
+//! Array type and must equal a contextual count definitionally. The operation
+//! remains compact in HIR, including for zero and symbolic counts, so no phase
+//! can accidentally reinterpret it as repeated source evaluation.
 //!
 //! HIR keeps the ordered checked children and compact authenticated Array type.
 //! It neither expands the type into `N` fields nor selects storage layout.
@@ -23,7 +31,8 @@
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
 use lace_syntax::{
-    ArrayLiteralExpressionSyntax, MemberAccessExpressionSyntax, SubscriptAccessExpressionSyntax,
+    ArrayLiteralExpressionSyntax, MemberAccessExpressionSyntax, RepeatedArrayExpressionSyntax,
+    SubscriptAccessExpressionSyntax,
 };
 
 use super::{
@@ -39,7 +48,7 @@ use super::{
     },
     CheckedTypeTerm, CompileTimeNormalForm, DeclContentKind, FunctionBodyEnvironment,
     HIRErrorExpression, HIRExpression, HIRPlace, NeutralCompileTimeTerm, ProviderVisibilityContext,
-    SemanticChecker, TypeStore,
+    SemanticChecker, TypeExpressionResolutionEnvironment, TypeStore,
 };
 
 /// One checked fixed-array value.
@@ -51,6 +60,20 @@ use super::{
 pub struct HIRArrayExpression {
     span: Span,
     elements: Vec<HIRExpression>,
+    checked_type: CheckedTypeTerm,
+}
+
+/// One checked `[element; count]` fixed-array value.
+///
+/// Unlike an ordinary literal, the source contributes one evaluation followed
+/// by value copies. The normalized count remains explicit even though it also
+/// appears in `checked_type`: downstream lowering can preserve the operation
+/// without expanding it into `count` independent initializer evaluations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HIRRepeatedArrayExpression {
+    span: Span,
+    element: HIRExpression,
+    count: CompileTimeNormalForm,
     checked_type: CheckedTypeTerm,
 }
 
@@ -113,6 +136,57 @@ impl HIRArrayExpression {
     }
 
     /// Returns the compact canonical fixed-array type.
+    pub fn checked_type(&self) -> CheckedTypeTerm {
+        self.checked_type
+    }
+}
+
+impl HIRRepeatedArrayExpression {
+    /// Forms one repeated Array after count, element, and copyability checking.
+    pub(super) fn new(
+        types: &TypeStore,
+        span: Span,
+        element: HIRExpression,
+        count: CompileTimeNormalForm,
+        checked_type: CheckedTypeTerm,
+    ) -> Self {
+        let array = types
+            .array_type_data(checked_type)
+            .expect("a repeated Array has an authenticated Array type");
+        assert_eq!(
+            array.count(),
+            &count,
+            "the repeated operation count agrees with its Array type",
+        );
+        assert_eq!(
+            array.element(),
+            element.checked_type(),
+            "the sole evaluated element has the Array element type",
+        );
+        Self {
+            span,
+            element,
+            count,
+            checked_type,
+        }
+    }
+
+    /// Returns the complete source extent of the repeated construction.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the expression evaluated exactly once before any copies.
+    pub fn element(&self) -> &HIRExpression {
+        &self.element
+    }
+
+    /// Returns the normalized number of pairwise-disjoint element places.
+    pub fn count(&self) -> &CompileTimeNormalForm {
+        &self.count
+    }
+
+    /// Returns the authenticated fixed-Array result type.
     pub fn checked_type(&self) -> CheckedTypeTerm {
         self.checked_type
     }
@@ -469,6 +543,269 @@ impl HIRArrayCountExpression {
 }
 
 impl<'syntax> SemanticChecker<'syntax> {
+    /// Prechecks count meaning while retaining contextual element syntax.
+    pub(super) fn precheck_repeated_array(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        expression: &RepeatedArrayExpressionSyntax,
+        environment: &FunctionBodyEnvironment<'_>,
+    ) -> PrecheckedExpression {
+        let count_environment = TypeExpressionResolutionEnvironment::Body {
+            starting_scope: environment.body_scope,
+            generic_parameters: environment.generic_parameters,
+            local_bindings: environment.local_bindings,
+            match_pattern_bindings: environment.match_pattern_bindings,
+        };
+        let Some(count) = self.resolve_array_count_argument(
+            inference_root,
+            expression.count(),
+            count_environment,
+        ) else {
+            return PrecheckedExpression::Checked(HIRExpression::Error(HIRErrorExpression::new(
+                expression.span(),
+                self.types.error(),
+            )));
+        };
+        let element = self.precheck_expression(inference_root, expression.element(), environment);
+        PrecheckedExpression::Deferred(DeferredExpression::RepeatedArray {
+            span: expression.span(),
+            element: Box::new(element),
+            count,
+        })
+    }
+
+    /// Prepares context-free repeated-Array type evidence for overload probing.
+    pub(super) fn prepare_context_free_repeated_array_synthesis(
+        &mut self,
+        element: &PrecheckedExpression,
+        count: &CompileTimeNormalForm,
+    ) -> ContextFreeSynthesis {
+        let source = match self.prepare_context_free_synthesis(element) {
+            ContextFreeSynthesis::Known(source) => source,
+            outcome => return outcome,
+        };
+        let element_type = source.checked_type();
+        if !self.types.is_data_type(element_type) {
+            return ContextFreeSynthesis::Rejected(ContextFreeSynthesisRejection::NonDataElement {
+                collection: "repeated Array values",
+                span: element.span(),
+                checked_type: element_type,
+            });
+        }
+        if !self.checked_type_is_copyable(element_type) {
+            return ContextFreeSynthesis::Rejected(
+                ContextFreeSynthesisRejection::NonCopyableRepeatedArrayElement {
+                    span: element.span(),
+                    checked_type: element_type,
+                },
+            );
+        }
+        if self.checked_core.array_constructor().is_none() {
+            return ContextFreeSynthesis::NoEvidence;
+        }
+        let checked_type = self.intern_authenticated_array_type(count.clone(), element_type);
+        ContextFreeSynthesis::Known(match source.provenance() {
+            ContextFreeSourceTypeProvenance::NonDefault => {
+                ContextFreeSourceType::nondefault(checked_type)
+            }
+            ContextFreeSourceTypeProvenance::DefaultDerived => {
+                ContextFreeSourceType::default_derived(checked_type)
+            }
+        })
+    }
+
+    /// Synthesizes `[element; count]` without an expected Array type.
+    pub(super) fn synthesize_repeated_array_expression(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        span: Span,
+        element: PrecheckedExpression,
+        count: CompileTimeNormalForm,
+    ) -> CheckedExpressionDraft {
+        let owner = self
+            .solver
+            .draft_owner(inference_root)
+            .expect("repeated Array synthesis occurs inside the active root");
+        let checked = self.synthesize_expression(inference_root, element);
+        let Some(checked_element) = checked.known_expression() else {
+            return CheckedExpressionDraft::UnresolvedArray {
+                owner,
+                span,
+                element_type_question: None,
+            };
+        };
+        if checked_element.contains_error() {
+            return CheckedExpressionDraft::durable(
+                owner,
+                HIRExpression::Error(HIRErrorExpression::new(span, self.types.error())),
+            );
+        }
+        let element_type = checked_element.checked_type();
+        if !self.validate_repeated_array_element(
+            inference_root,
+            checked_element.span(),
+            element_type,
+        ) {
+            return CheckedExpressionDraft::durable(
+                owner,
+                HIRExpression::Error(HIRErrorExpression::new(span, self.types.error())),
+            );
+        }
+        if self.checked_core.array_constructor().is_none() {
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "repeated arrays require the authenticated Core.Array family",
+                    Label::new(
+                        span,
+                        "the active environment provides no fixed-Array authority",
+                    ),
+                ),
+            );
+            return CheckedExpressionDraft::durable(
+                owner,
+                HIRExpression::Error(HIRErrorExpression::new(span, self.types.error())),
+            );
+        }
+        let checked_type = self.intern_authenticated_array_type(count.clone(), element_type);
+        let checked_element = checked.into_subexpression(self, inference_root);
+        CheckedExpressionDraft::durable(
+            owner,
+            self.publish_repeated_array_expression(span, checked_element, count, checked_type),
+        )
+    }
+
+    /// Checks `[element; count]` against one contextual destination.
+    pub(super) fn coerce_repeated_array_expression(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        span: Span,
+        element: PrecheckedExpression,
+        count: CompileTimeNormalForm,
+        expected_type: CheckedTypeTerm,
+        visibility: ProviderVisibilityContext,
+    ) -> CheckedExpressionDraft {
+        let Some(expected_array) = self.types.array_type_data(expected_type) else {
+            let synthesized =
+                self.synthesize_repeated_array_expression(inference_root, span, element, count);
+            let Some(_) = synthesized.known_expression() else {
+                return synthesized;
+            };
+            return self.coerce_expression(
+                inference_root,
+                PrecheckedExpression::Checked(synthesized.into_subexpression(self, inference_root)),
+                expected_type,
+                visibility,
+            );
+        };
+
+        if expected_array.count() != &count {
+            self.recover_deferred_expression_questions(inference_root, &element);
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "repeated Array count does not match its destination",
+                    Label::new(
+                        span,
+                        "the written count is not definitionally equal to the expected Array count",
+                    ),
+                ),
+            );
+            let owner = self
+                .solver
+                .draft_owner(inference_root)
+                .expect("count mismatch recovery belongs to the active root");
+            return CheckedExpressionDraft::durable(
+                owner,
+                HIRExpression::Error(HIRErrorExpression::new(span, expected_type)),
+            );
+        }
+        if !self.validate_repeated_array_element(
+            inference_root,
+            element.span(),
+            expected_array.element(),
+        ) {
+            self.recover_deferred_expression_questions(inference_root, &element);
+            let owner = self
+                .solver
+                .draft_owner(inference_root)
+                .expect("copyability recovery belongs to the active root");
+            return CheckedExpressionDraft::durable(
+                owner,
+                HIRExpression::Error(HIRErrorExpression::new(span, expected_type)),
+            );
+        }
+
+        let checked = self.coerce_expression(
+            inference_root,
+            element,
+            expected_array.element(),
+            visibility,
+        );
+        let Some(_) = checked.known_expression() else {
+            let owner = self
+                .solver
+                .draft_owner(inference_root)
+                .expect("repeated Array coercion belongs to the active root");
+            return CheckedExpressionDraft::UnresolvedArray {
+                owner,
+                span,
+                element_type_question: None,
+            };
+        };
+        let checked_element = checked.into_subexpression(self, inference_root);
+        let owner = self
+            .solver
+            .draft_owner(inference_root)
+            .expect("repeated Array coercion belongs to the active root");
+        CheckedExpressionDraft::durable(
+            owner,
+            self.publish_repeated_array_expression(span, checked_element, count, expected_type),
+        )
+    }
+
+    /// Requires one data-valued element whose value may be copied.
+    pub(super) fn validate_repeated_array_element(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        span: Span,
+        checked_type: CheckedTypeTerm,
+    ) -> bool {
+        if !self.types.is_data_type(checked_type) {
+            let name = format_diagnostic_display(&self.types.display(checked_type));
+            self.emit_inference_diagnostic(
+                inference_root,
+                Diagnostic::new(
+                    Severity::Error,
+                    "repeated Array values require a data-valued element",
+                    Label::new(span, format!("`{name}` does not classify runtime data")),
+                ),
+            );
+            return false;
+        }
+        if self.checked_type_is_copyable(checked_type) {
+            return true;
+        }
+        let name = format_diagnostic_display(&self.types.display(checked_type));
+        self.emit_inference_diagnostic(
+            inference_root,
+            Diagnostic::new(
+                Severity::Error,
+                "repeated Array elements must be copyable",
+                Label::new(
+                    span,
+                    format!("a value of `{name}` cannot be copied by this operation"),
+                ),
+            )
+            .with_note(
+                "write the elements individually when their type does not provide copy semantics",
+            ),
+        );
+        false
+    }
+
     /// Prepares one canonical nonempty Array type without candidate-local work.
     ///
     /// Each child synthesizes independently, including use of the ordinary
@@ -1239,6 +1576,38 @@ impl<'syntax> SemanticChecker<'syntax> {
         }))
     }
 
+    /// Probes a repeated Array against one unpublished specialized endpoint.
+    pub(super) fn prepare_candidate_repeated_array_coercion_for_expected(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        candidate: &GroundCandidateInferenceWorld,
+        element: &PrecheckedExpression,
+        count: &CompileTimeNormalForm,
+        expected: &PreparedArrayType,
+        visibility: ProviderVisibilityContext,
+    ) -> Result<CoercionPreparation, super::solver::SolverError> {
+        if expected.count() != count {
+            return Ok(CoercionPreparation::Refuted);
+        }
+        let element = self.prepare_candidate_coercion_for_expected(
+            inference_root,
+            candidate,
+            element,
+            None,
+            expected.element(),
+            visibility,
+        )?;
+        Ok(match element {
+            CoercionPreparation::Ready(element) => {
+                CoercionPreparation::Ready(PreparedCoercion::RepeatedArray {
+                    checked_type: PreparedMaterializationType::SelectedEndpoint,
+                    element: Box::new(element),
+                })
+            }
+            failure => failure,
+        })
+    }
+
     /// Probes one already-canonical contextual Array shape.
     pub(super) fn prepare_candidate_array_coercion(
         &mut self,
@@ -1331,6 +1700,86 @@ impl<'syntax> SemanticChecker<'syntax> {
             ));
         }
         Ok(CoercionPreparation::Ready(materialization))
+    }
+
+    /// Probes a repeated Array against one canonical candidate endpoint.
+    pub(super) fn prepare_candidate_repeated_array_coercion(
+        &mut self,
+        inference_root: &ActiveInferenceRoot,
+        candidate: &GroundCandidateInferenceWorld,
+        expression: &PrecheckedExpression,
+        context_free_source: Option<CheckedTypeTerm>,
+        expected_type: CheckedTypeTerm,
+        visibility: ProviderVisibilityContext,
+    ) -> Result<CoercionPreparation, super::solver::SolverError> {
+        let PrecheckedExpression::Deferred(DeferredExpression::RepeatedArray {
+            element,
+            count,
+            ..
+        }) = expression
+        else {
+            unreachable!("repeated-Array candidate probing receives its matched source form")
+        };
+        let Some(expected_array) = self.types.array_type_data(expected_type) else {
+            let Some(source_type) = context_free_source else {
+                return Ok(CoercionPreparation::Refuted);
+            };
+            let Some(source_array) = self.types.array_type_data(source_type) else {
+                return Ok(CoercionPreparation::Refuted);
+            };
+            let element_plan = self.prepare_candidate_coercion(
+                inference_root,
+                candidate,
+                element,
+                None,
+                source_array.element(),
+                visibility,
+            )?;
+            let CoercionPreparation::Ready(element_plan) = element_plan else {
+                return Ok(element_plan);
+            };
+            let conversion = self.prepare_candidate_context_free_source_coercion(
+                inference_root,
+                candidate,
+                source_type,
+                expected_type,
+                visibility,
+            )?;
+            return Ok(match conversion {
+                CoercionPreparation::Ready(conversion) => {
+                    CoercionPreparation::Ready(PreparedCoercion::SynthesizedThenConverted {
+                        materialization: Box::new(PreparedCoercion::RepeatedArray {
+                            checked_type: PreparedMaterializationType::Canonical(source_type),
+                            element: Box::new(element_plan),
+                        }),
+                        conversion: Box::new(conversion),
+                    })
+                }
+                failure => failure,
+            });
+        };
+        if expected_array.count() != count
+            || !self.checked_type_is_copyable(expected_array.element())
+        {
+            return Ok(CoercionPreparation::Refuted);
+        }
+        let element = self.prepare_candidate_coercion(
+            inference_root,
+            candidate,
+            element,
+            None,
+            expected_array.element(),
+            visibility,
+        )?;
+        Ok(match element {
+            CoercionPreparation::Ready(element) => {
+                CoercionPreparation::Ready(PreparedCoercion::RepeatedArray {
+                    checked_type: PreparedMaterializationType::Canonical(expected_type),
+                    element: Box::new(element),
+                })
+            }
+            failure => failure,
+        })
     }
 
     /// Applies one selected contextual plan and publishes exact Array HIR.
@@ -1551,6 +2000,23 @@ impl<'syntax> SemanticChecker<'syntax> {
             &self.types,
             span,
             elements,
+            checked_type,
+        )))
+    }
+
+    /// Publishes the compact one-evaluation-plus-copies operation.
+    pub(super) fn publish_repeated_array_expression(
+        &mut self,
+        span: Span,
+        element: HIRExpression,
+        count: CompileTimeNormalForm,
+        checked_type: CheckedTypeTerm,
+    ) -> HIRExpression {
+        HIRExpression::RepeatedArray(Box::new(HIRRepeatedArrayExpression::new(
+            &self.types,
+            span,
+            element,
+            count,
             checked_type,
         )))
     }

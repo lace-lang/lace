@@ -293,6 +293,14 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         writeln!(output, "    %{result} = array({elements}) : {type_}")
                             .expect("writing to a string cannot fail");
                     }
+                    TypeSpecializedInstructionKind::RepeatArray { element, count } => {
+                        writeln!(
+                            output,
+                            "    %{result} = repeat array %{}; {count} : {type_}",
+                            element.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     TypeSpecializedInstructionKind::ArrayCount { array_type, .. } => {
                         let array_type = format_term(draft.source, draft.plan, array_type.term());
                         writeln!(output, "    %{result} = array count {array_type} : {type_}")

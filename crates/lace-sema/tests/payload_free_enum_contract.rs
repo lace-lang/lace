@@ -1001,6 +1001,7 @@ fn count_expression_calls(expression: &HIRExpression) -> usize {
             .sum(),
         HIRExpression::Tuple(tuple) => tuple.elements().iter().map(count_expression_calls).sum(),
         HIRExpression::Array(array) => array.elements().iter().map(count_expression_calls).sum(),
+        HIRExpression::RepeatedArray(array) => count_expression_calls(array.element()),
         HIRExpression::ArrayCount(projection) => projection
             .base()
             .as_value()

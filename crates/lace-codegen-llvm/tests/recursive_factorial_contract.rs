@@ -203,6 +203,7 @@ fn generic_function_calls(function: &GenericLIRFunction) -> Vec<GenericLIRFuncti
             | GenericLIRInstructionKind::IntegerConstant(_)
             | GenericLIRInstructionKind::ConstructTuple { .. }
             | GenericLIRInstructionKind::ConstructArray { .. }
+            | GenericLIRInstructionKind::RepeatArray { .. }
             | GenericLIRInstructionKind::ArrayCount { .. }
             | GenericLIRInstructionKind::CheckArrayIndex { .. }
             | GenericLIRInstructionKind::SelectArrayElement { .. }
@@ -253,6 +254,7 @@ fn monomorphic_function_calls(function: &MonomorphicLIRFunction) -> Vec<Monomorp
             | MonomorphicLIRInstructionKind::IntegerConstant(_)
             | MonomorphicLIRInstructionKind::ConstructTuple { .. }
             | MonomorphicLIRInstructionKind::ConstructArray { .. }
+            | MonomorphicLIRInstructionKind::RepeatArray { .. }
             | MonomorphicLIRInstructionKind::ArrayCount { .. }
             | MonomorphicLIRInstructionKind::CheckArrayIndex { .. }
             | MonomorphicLIRInstructionKind::SelectArrayElement { .. }

@@ -1313,6 +1313,26 @@ impl<'program> FunctionValidator<'program> {
                     );
                 }
             }
+            MonomorphicLIRInstructionKind::RepeatArray { element, count } => {
+                let MonomorphicLIRType::Array(array) = instruction.result_type else {
+                    panic!("a repeated Array has a structural Array result type")
+                };
+                let array = self
+                    .program
+                    .array_type(array)
+                    .expect("a repeated Array result belongs to its sealed program");
+                assert_eq!(
+                    *count,
+                    usize::try_from(array.count)
+                        .expect("a sealed Array count is host-representable"),
+                    "a repeated Array operation retains its structural count",
+                );
+                assert_eq!(
+                    self.require_available_value(*element, use_location),
+                    array.element,
+                    "a repeated Array operand has its structural element type",
+                );
+            }
             MonomorphicLIRInstructionKind::ArrayCount {
                 array,
                 evaluated_base,

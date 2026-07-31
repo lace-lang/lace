@@ -670,6 +670,13 @@ impl<'program> GenericLIRTreeDumper<'program> {
                     .join(", ");
                 self.line(format_args!("{result} = array({elements}) : {result_type}"));
             }
+            GenericLIRInstructionKind::RepeatArray { element, count } => {
+                let element = value_name(*element);
+                let count = self.render_term(*count);
+                self.line(format_args!(
+                    "{result} = repeat array {element}; {count} : {result_type}"
+                ));
+            }
             GenericLIRInstructionKind::ArrayCount { array_type, .. } => {
                 let array_type = self.render_type(*array_type);
                 self.line(format_args!(

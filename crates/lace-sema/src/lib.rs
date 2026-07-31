@@ -144,7 +144,7 @@ mod while_checking;
 
 pub use arrays::{
     HIRArrayBoundsEvidence, HIRArrayCountBase, HIRArrayCountExpression, HIRArrayElementSelection,
-    HIRArrayExpression, HIRArrayIndexExpression,
+    HIRArrayExpression, HIRArrayIndexExpression, HIRRepeatedArrayExpression,
 };
 pub use compile_time::{
     CheckedTypeTerm, CompileTimeIntrinsic, CompileTimeNormalForm, CompileTimeNormalizationError,
@@ -2269,6 +2269,8 @@ pub enum HIRExpression {
     Tuple(Box<HIRTupleExpression>),
     /// A fixed-array value whose initializers remain in evaluation order.
     Array(Box<HIRArrayExpression>),
+    /// A fixed-array value formed by one evaluation followed by value copies.
+    RepeatedArray(Box<HIRRepeatedArrayExpression>),
     /// An Array count projection that retains evaluation of its base.
     ArrayCount(Box<HIRArrayCountExpression>),
     /// A bounds-checked fixed-Array value selection with retained provenance.
@@ -2295,6 +2297,7 @@ impl HIRExpression {
             HIRExpression::EnumCaseConstruction(expression) => expression.span(),
             HIRExpression::Tuple(expression) => expression.span(),
             HIRExpression::Array(expression) => expression.span(),
+            HIRExpression::RepeatedArray(expression) => expression.span(),
             HIRExpression::ArrayCount(expression) => expression.span(),
             HIRExpression::ArrayIndex(expression) => expression.span(),
             HIRExpression::Match(expression) => expression.span(),
@@ -2318,6 +2321,7 @@ impl HIRExpression {
             HIRExpression::EnumCaseConstruction(expression) => expression.checked_type(),
             HIRExpression::Tuple(expression) => expression.checked_type(),
             HIRExpression::Array(expression) => expression.checked_type(),
+            HIRExpression::RepeatedArray(expression) => expression.checked_type(),
             HIRExpression::ArrayCount(expression) => expression.checked_type(),
             HIRExpression::ArrayIndex(expression) => expression.checked_type(),
             HIRExpression::Match(expression) => expression.checked_type(),
@@ -2349,6 +2353,7 @@ impl HIRExpression {
                 .any(|initializer| initializer.value().contains_error()),
             Self::Tuple(expression) => expression.elements().iter().any(Self::contains_error),
             Self::Array(expression) => expression.elements().iter().any(Self::contains_error),
+            Self::RepeatedArray(expression) => expression.element().contains_error(),
             Self::ArrayCount(expression) => expression.base().contains_error(),
             Self::ArrayIndex(expression) => {
                 expression.base().contains_error() || expression.index().contains_error()
@@ -2431,6 +2436,9 @@ impl HIRExpression {
                 for element in expression.elements() {
                     element.collect_accessed_places(accesses);
                 }
+            }
+            Self::RepeatedArray(expression) => {
+                expression.element().collect_accessed_places(accesses);
             }
             Self::ArrayCount(expression) => match expression.base() {
                 HIRArrayCountBase::Value(base) => base.collect_accessed_places(accesses),
@@ -2622,6 +2630,15 @@ fn summarize_hir_expression_control_flow(
                 ))
             })
             .then(&result_flow(expression.checked_type())),
+        HIRExpression::RepeatedArray(expression) => summarize_hir_expression_control_flow(
+            types,
+            enums,
+            structs,
+            declarations,
+            semantic_database,
+            expression.element(),
+        )
+        .then(&result_flow(expression.checked_type())),
         HIRExpression::ArrayCount(expression) => {
             let base_flow = match expression.base() {
                 HIRArrayCountBase::Value(base) => summarize_hir_expression_control_flow(
@@ -12507,6 +12524,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 "array literals in type annotations are not implemented yet",
                 "the syntax is valid, but this collection literal does not denote a type here",
             ),
+            ExpressionSyntax::RepeatedArray(_) => (
+                "repeated arrays in type annotations are not implemented yet",
+                "this value construction does not denote a type here",
+            ),
             ExpressionSyntax::IntegerLiteral(_) | ExpressionSyntax::PrefixOperator(_) => (
                 "expected a type, found an integer literal",
                 "this concrete value does not denote a type",
@@ -15678,6 +15699,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | ExpressionSyntax::StringLiteral(_)
             | ExpressionSyntax::Tuple(_)
             | ExpressionSyntax::ArrayLiteral(_)
+            | ExpressionSyntax::RepeatedArray(_)
             | ExpressionSyntax::Call(_)
             | ExpressionSyntax::SubscriptAccess(_)
             | ExpressionSyntax::UnsafeCall(_)
@@ -15968,6 +15990,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             | HIRExpression::EnumCaseConstruction(_)
             | HIRExpression::Tuple(_)
             | HIRExpression::Array(_)
+            | HIRExpression::RepeatedArray(_)
             | HIRExpression::ArrayCount(_)
             | HIRExpression::ArrayIndex(_)
             | HIRExpression::Match(_)
@@ -16906,6 +16929,14 @@ impl<'program> HIRTreeDumper<'program> {
                         dumper.dump_expression(element);
                     }
                 });
+            }
+            HIRExpression::RepeatedArray(expression) => {
+                self.line(format_args!(
+                    "repeat array {} : {}",
+                    self.format_compile_time_normal_form(expression.count()),
+                    format_diagnostic_display(&self.types.display(expression.checked_type()))
+                ));
+                self.indented(|dumper| dumper.dump_expression(expression.element()));
             }
             HIRExpression::ArrayCount(expression) => {
                 self.line(format_args!(

@@ -3704,6 +3704,8 @@ pub enum ExpressionSyntax {
     Tuple(Box<TupleExpressionSyntax>),
     /// An array literal whose elements remain in written evaluation order.
     ArrayLiteral(Box<ArrayLiteralExpressionSyntax>),
+    /// A fixed Array that evaluates one element and copies it a known number of times.
+    RepeatedArray(Box<RepeatedArrayExpressionSyntax>),
     /// An integer literal expression.
     IntegerLiteral(LiteralExpressionSyntax),
     /// A reserved `true` or `false` literal classified in expression context.
@@ -3752,6 +3754,7 @@ impl ExpressionSyntax {
             ExpressionSyntax::Parenthesized(expression) => expression.span(),
             ExpressionSyntax::Tuple(expression) => expression.span(),
             ExpressionSyntax::ArrayLiteral(expression) => expression.span(),
+            ExpressionSyntax::RepeatedArray(expression) => expression.span(),
             ExpressionSyntax::IntegerLiteral(expression)
             | ExpressionSyntax::StringLiteral(expression) => expression.span(),
             ExpressionSyntax::BooleanLiteral(expression) => expression.span(),
@@ -4308,6 +4311,55 @@ pub struct ArrayLiteralExpressionSyntax {
     elements: Vec<ExpressionSyntax>,
     comma_tokens: Vec<SyntaxToken>,
     right_bracket: SyntaxToken,
+}
+
+/// Concrete syntax for `[element; count]` repeated fixed-Array construction.
+///
+/// The semicolon distinguishes one evaluated element from the compile-time
+/// repetition count. Keeping those expressions in named roles, rather than
+/// manufacturing an ordinary initializer list, preserves the language
+/// contract that the element is evaluated exactly once even when the count is
+/// zero.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepeatedArrayExpressionSyntax {
+    span: Span,
+    left_bracket: SyntaxToken,
+    element: ExpressionSyntax,
+    semicolon_token: SyntaxToken,
+    count: ExpressionSyntax,
+    right_bracket: SyntaxToken,
+}
+
+impl RepeatedArrayExpressionSyntax {
+    /// Returns the source span from the opening through the closing bracket.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the opening `[` token.
+    pub fn left_bracket(&self) -> &SyntaxToken {
+        &self.left_bracket
+    }
+
+    /// Returns the sole expression that will be evaluated before copying.
+    pub fn element(&self) -> &ExpressionSyntax {
+        &self.element
+    }
+
+    /// Returns the semicolon that distinguishes element from count.
+    pub fn semicolon_token(&self) -> &SyntaxToken {
+        &self.semicolon_token
+    }
+
+    /// Returns the expression required to normalize to a compile-time count.
+    pub fn count(&self) -> &ExpressionSyntax {
+        &self.count
+    }
+
+    /// Returns the closing `]` token.
+    pub fn right_bracket(&self) -> &SyntaxToken {
+        &self.right_bracket
+    }
 }
 
 impl ArrayLiteralExpressionSyntax {
@@ -8595,10 +8647,7 @@ impl<'code> Parser<'code> {
                     token,
                 }))
             }
-            Some(TokenKind::LeftBracket) => self
-                .parse_array_literal_expression()
-                .map(Box::new)
-                .map(ExpressionSyntax::ArrayLiteral),
+            Some(TokenKind::LeftBracket) => self.parse_array_literal_expression(),
             Some(TokenKind::Identifier) => {
                 let name = self.consume_current_token()?;
                 if matches!(name.text(), "true" | "false") {
@@ -8914,9 +8963,7 @@ impl<'code> Parser<'code> {
     /// by their element. A colon in either the empty-dictionary position or
     /// after one element diagnoses dictionary syntax explicitly rather than
     /// misreporting an expression or missing array delimiter.
-    fn parse_array_literal_expression(
-        &mut self,
-    ) -> Result<ArrayLiteralExpressionSyntax, ParseError> {
+    fn parse_array_literal_expression(&mut self) -> Result<ExpressionSyntax, ParseError> {
         let left_bracket =
             self.expect_token_kind(TokenKind::LeftBracket, "opening array bracket")?;
         let mut elements = Vec::new();
@@ -8935,7 +8982,36 @@ impl<'code> Parser<'code> {
                     "this array initializer sequence has no closing delimiter",
                 ));
             }
-            elements.push(self.parse_expression()?);
+            let element = self.parse_expression()?;
+            if elements.is_empty() && self.current_token_kind() == Some(&TokenKind::Semicolon) {
+                let semicolon_token = self.consume_current_token()?;
+                if self.current_token_kind() == Some(&TokenKind::RightBracket) || self.is_at_end() {
+                    return Err(self.error_at_current(
+                        "expected a compile-time count after `;`",
+                        "this repeated Array has no count expression",
+                    ));
+                }
+                let count = self.parse_expression()?;
+                if self.current_token_kind() != Some(&TokenKind::RightBracket) {
+                    return Err(self.error_at_current(
+                        "expected `]` after repeated Array count",
+                        "a repeated Array contains exactly one element and one count",
+                    ));
+                }
+                let right_bracket = self.consume_current_token()?;
+                let span = span_between(left_bracket.span(), right_bracket.span());
+                return Ok(ExpressionSyntax::RepeatedArray(Box::new(
+                    RepeatedArrayExpressionSyntax {
+                        span,
+                        left_bracket,
+                        element,
+                        semicolon_token,
+                        count,
+                        right_bracket,
+                    },
+                )));
+            }
+            elements.push(element);
             if self.current_token_kind() == Some(&TokenKind::Colon) {
                 return Err(self.error_at_current(
                     "dictionary literals are not implemented yet",
@@ -8960,13 +9036,15 @@ impl<'code> Parser<'code> {
         let right_bracket = self.consume_current_token()?;
         let span = span_between(left_bracket.span(), right_bracket.span());
 
-        Ok(ArrayLiteralExpressionSyntax {
-            span,
-            left_bracket,
-            elements,
-            comma_tokens,
-            right_bracket,
-        })
+        Ok(ExpressionSyntax::ArrayLiteral(Box::new(
+            ArrayLiteralExpressionSyntax {
+                span,
+                left_bracket,
+                elements,
+                comma_tokens,
+                right_bracket,
+            },
+        )))
     }
 
     fn parse_call_expression(
