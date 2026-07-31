@@ -543,6 +543,76 @@ impl<'program> FunctionValidator<'program> {
                 result_type.is_integer_carrier(),
                 "an integer constant has a language or target integer-carrier type"
             ),
+            GenericLIRInstructionKind::StringLiteral(value) => {
+                assert_eq!(
+                    result_type,
+                    RuntimeType::core_string(),
+                    "a String literal has the authenticated Core.String type",
+                );
+                assert_eq!(
+                    value.utf8_code_units().len(),
+                    value.utf8_code_unit_count(),
+                    "a String literal retains an exact explicit byte count",
+                );
+            }
+            GenericLIRInstructionKind::StringCodeUnitCount { operand } => {
+                assert_eq!(
+                    self.type_shape(self.require_available_value(*operand, use_location)),
+                    RuntimeType::core_string(),
+                    "a String count observes one Core.String value",
+                );
+                assert_eq!(
+                    result_type,
+                    RuntimeType::builtin(GenericLIRBuiltinType::Int),
+                    "a String code-unit count produces Lace Int",
+                );
+            }
+            GenericLIRInstructionKind::StringCodeUnit {
+                operand,
+                index,
+                bounds_evidence,
+            } => {
+                assert_eq!(
+                    self.type_shape(self.require_available_value(*operand, use_location)),
+                    RuntimeType::core_string(),
+                    "a String code-unit observation consumes Core.String",
+                );
+                assert_eq!(
+                    self.type_shape(self.require_available_value(*index, use_location)),
+                    RuntimeType::builtin(GenericLIRBuiltinType::Int),
+                    "a String code-unit index is Lace Int",
+                );
+                assert_eq!(
+                    result_type,
+                    RuntimeType::core_byte(),
+                    "a String code-unit observation produces Core.Byte",
+                );
+                if let crate::LIRStringBoundsEvidence::KnownInBounds { index: known_index } =
+                    bounds_evidence
+                {
+                    let Some(GenericLIRInstructionKind::StringLiteral(value)) = self
+                        .defining_instruction(*operand)
+                        .map(GenericLIRInstruction::kind)
+                    else {
+                        panic!("known String bounds require a direct static String operand")
+                    };
+                    let Some(GenericLIRInstructionKind::IntegerConstant(value_index)) = self
+                        .defining_instruction(*index)
+                        .map(GenericLIRInstruction::kind)
+                    else {
+                        panic!("known String bounds require a direct integer-constant index")
+                    };
+                    assert_eq!(
+                        usize::try_from(*value_index).ok(),
+                        Some(*known_index),
+                        "known String evidence matches the evaluated index constant",
+                    );
+                    assert!(
+                        *known_index < value.utf8_code_unit_count(),
+                        "known String evidence proves the exact index is in range",
+                    );
+                }
+            }
             GenericLIRInstructionKind::ConstructTuple { elements } => {
                 self.validate_tuple_construction(instruction.result_type(), elements, use_location)
             }
@@ -2298,6 +2368,16 @@ impl RuntimeType {
         Self(TermShape::Concrete(ConcreteShape::BuiltinType(type_)))
     }
 
+    fn core_byte() -> Self {
+        Self(TermShape::Concrete(ConcreteShape::CoreScalarType(
+            crate::GenericLIRCoreScalar::Byte,
+        )))
+    }
+
+    fn core_string() -> Self {
+        Self(TermShape::Concrete(ConcreteShape::CoreStringType))
+    }
+
     /// Reports whether this logical type admits a checked integer constant.
     fn is_integer_carrier(&self) -> bool {
         matches!(
@@ -2386,6 +2466,7 @@ enum ConcreteShape {
     },
     BuiltinType(GenericLIRBuiltinType),
     CoreScalarType(crate::GenericLIRCoreScalar),
+    CoreStringType,
     TargetCarrierType(crate::GenericLIRTargetCarrier),
     NominalEnumType(crate::GenericLIREnumID),
     NominalStructType(crate::GenericLIRStructID),
@@ -2979,6 +3060,7 @@ impl<'program, 'substitutions> TermInstantiator<'program, 'substitutions> {
             GenericLIRConcreteValue::CoreScalarType(scalar) => {
                 ConcreteShape::CoreScalarType(*scalar)
             }
+            GenericLIRConcreteValue::CoreStringType => ConcreteShape::CoreStringType,
             GenericLIRConcreteValue::TargetCarrierType(carrier) => {
                 ConcreteShape::TargetCarrierType(*carrier)
             }
@@ -3015,6 +3097,8 @@ mod external_witness_contract;
 
 #[cfg(test)]
 mod foreign_byte_region_contract;
+#[cfg(test)]
+mod string_contract;
 
 #[cfg(test)]
 mod tests {

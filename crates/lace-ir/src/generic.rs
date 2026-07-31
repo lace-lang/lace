@@ -36,10 +36,15 @@
 //! no physical product layout: a symbolic Array count remains available for
 //! specialization, and later phases decide whether a closed shape needs
 //! storage at all.
-//! Authenticated Core scalar identity follows the same logical-only rule:
-//! `Core.Byte` crosses as one closed target-independent compile-time value,
-//! without acquiring a target carrier identity, C ABI meaning, or physical
-//! layout at this boundary.
+//! Authenticated Core leaves follow the same logical-only rule. `Core.Byte`
+//! crosses as one closed target-independent scalar without acquiring a target
+//! carrier identity or C ABI meaning. `Core.String` remains distinct from both
+//! scalars and pointers: its literal instruction owns exact immutable UTF-8
+//! bytes and an explicit code-unit count, while count and code-unit
+//! observations preserve the checked operand order and complete bounds
+//! evidence. Calls, CFG parameters, and aggregate members transport that same
+//! logical value without selecting a descriptor layout, exposing storage
+//! identity, appending a terminator, or granting a foreign projection.
 //! Call-scoped C byte regions deliberately avoid both the runtime type and
 //! ordinary-call vocabularies. A dedicated foreign-call argument joins one
 //! whole `Array<N, Byte>` SSA source with its start/count operands and the
@@ -1835,6 +1840,7 @@ impl GenericLIRProgram {
                 }
                 GenericLIRConcreteValue::BuiltinType(_)
                 | GenericLIRConcreteValue::CoreScalarType(_)
+                | GenericLIRConcreteValue::CoreStringType
                 | GenericLIRConcreteValue::TargetCarrierType(_)
                 | GenericLIRConcreteValue::Universe(_) => {}
             },
@@ -3022,6 +3028,11 @@ pub enum GenericLIRConcreteValue {
     BuiltinType(GenericLIRBuiltinType),
     /// One authenticated ordinary scalar from the Core environment.
     CoreScalarType(GenericLIRCoreScalar),
+    /// The authenticated immutable `Core.String` runtime type.
+    ///
+    /// String is intentionally not a scalar: its logical value carries both
+    /// an immutable UTF-8 storage identity and an explicit code-unit count.
+    CoreStringType,
     /// The compile-time type value for one target-owned carrier identity.
     ///
     /// This logical identity deliberately contains no physical ABI layout.
@@ -3054,6 +3065,60 @@ pub enum GenericLIRBuiltinType {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GenericLIRCoreScalar {
     Byte,
+}
+
+/// Exact immutable UTF-8 payload retained by a static String instruction.
+///
+/// The explicit count is part of the language value contract. It is repeated
+/// here, rather than inferred by later consumers, so every phase preserves the
+/// fact that String observation never scans for a terminator.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LIRStaticUTF8Value {
+    pub(crate) utf8_code_units: Box<[u8]>,
+    pub(crate) utf8_code_unit_count: usize,
+}
+
+impl LIRStaticUTF8Value {
+    pub(crate) fn new(utf8_code_units: Box<[u8]>, utf8_code_unit_count: usize) -> Self {
+        assert_eq!(
+            utf8_code_units.len(),
+            utf8_code_unit_count,
+            "a static UTF-8 value's explicit count equals its payload extent",
+        );
+        Self {
+            utf8_code_units,
+            utf8_code_unit_count,
+        }
+    }
+
+    /// Returns the exact immutable UTF-8 bytes, including embedded NUL.
+    pub fn utf8_code_units(&self) -> &[u8] {
+        &self.utf8_code_units
+    }
+
+    /// Returns the exact number of UTF-8 code units in the value.
+    pub const fn utf8_code_unit_count(&self) -> usize {
+        self.utf8_code_unit_count
+    }
+}
+
+/// Complete bounds evidence for one String code-unit observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LIRStringBoundsEvidence {
+    /// A direct static String and direct integer constant prove one exact index.
+    ///
+    /// The String operand must be defined directly by `StringLiteral`, the
+    /// index operand directly by `IntegerConstant`, this stored index must
+    /// equal that integer exactly, and it must be less than the literal's
+    /// explicit code-unit count. Generic and monomorphic validation
+    /// reauthenticate all four facts before native lowering may omit a dynamic
+    /// guard.
+    KnownInBounds {
+        /// The exact normalized nonnegative index proved by checking.
+        index: usize,
+    },
+    /// Native lowering must guard `0 <= index < count` before addressing.
+    RuntimeGuardRequired,
 }
 
 /// Target-carrier identities preserved without semantic-arena ownership.
@@ -4641,6 +4706,16 @@ pub enum GenericLIRInstructionKind {
     BooleanConstant(bool),
     /// Defines a mathematical integer interpreted by its exact logical result type.
     IntegerConstant(i128),
+    /// Defines one immutable length-bearing String from exact UTF-8 code units.
+    StringLiteral(LIRStaticUTF8Value),
+    /// Observes a String value's explicit UTF-8 code-unit count as Lace `Int`.
+    StringCodeUnitCount { operand: GenericLIRValueID },
+    /// Observes one exact UTF-8 code unit after complete bounds checking.
+    StringCodeUnit {
+        operand: GenericLIRValueID,
+        index: GenericLIRValueID,
+        bounds_evidence: LIRStringBoundsEvidence,
+    },
     /// Produces one complete nonempty structural tuple after its operands.
     ///
     /// Elements retain source evaluation order. Their result type carries the

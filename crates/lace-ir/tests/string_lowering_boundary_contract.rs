@@ -1,19 +1,21 @@
-//! Static String stops cleanly at the checked-HIR publication boundary.
+//! Public Generic-LIR contracts for authenticated static String values.
 //!
-//! later implementation establishes permanent value and observation semantics without
-//! selecting native storage. Generic LIR must therefore reject both evaluated
-//! String expressions and every declaration-only String signature as an
-//! explicit compiler capability gap. Function bodies, interface requirements,
-//! and generic binders take different checked representation routes; these
-//! black-box contracts keep all of them from accidentally stealing storage
-//! work assigned to the next increment.
+//! Semantic checking has already decoded literal text, selected the exact Core
+//! observations, and classified every indexed access as statically proven or
+//! dynamically guarded. Generic lowering must preserve those facts while
+//! replacing semantic-arena identities with LIR-owned types and SSA values.
+//! The resulting representation is ordinary by-value data: signatures,
+//! generic contracts, and aggregate containment all use the same String leaf.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
 
 use kernel_environment::parse_standard_kernel;
 use lace_frontend_test_support::parse_plain_module;
-use lace_ir::lower_checked_program;
+use lace_ir::{
+    dump_lir_program, lower_checked_program, GenericLIRInstructionKind, GenericLIRProgram,
+    LIRStringBoundsEvidence,
+};
 use lace_sema::{
     check_semantic_program, CheckedProgram, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
     KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput,
@@ -24,107 +26,118 @@ use lace_source::SourceManager;
 const CORE_SOURCE: &str = include_str!("../../../stdlib/core.lace");
 
 #[test]
-fn an_evaluated_static_string_reports_the_deferred_storage_boundary() {
-    let source = "func observe() -> Int {\n\
-                      return Core.utf8_code_unit_count(of: \"hello\")\n\
-                  }\n";
-    assert_lowering_gap(
-        source,
-        "\"hello\"",
-        "generic LIR cannot yet represent `Core.String` runtime values",
+fn exact_static_utf8_and_both_observations_enter_generic_lir() {
+    let program = lower(
+        "func empty() -> String { return \"\" }\n\
+         func nul() -> String { return \"a\\0b\" }\n\
+         func non_ascii() -> String { return \"\\u{e9}\" }\n\
+         func count(value: String) -> Int {\n\
+             return Core.utf8_code_unit_count(of: value)\n\
+         }\n\
+         func known() -> Byte {\n\
+             return Core.utf8_code_unit(of: \"A\\u{e9}\", at: 2)\n\
+         }\n\
+         func dynamic(value: String, index: Int) -> Byte {\n\
+             return Core.utf8_code_unit(of: value, at: index)\n\
+         }\n",
     );
-}
 
-#[test]
-fn a_signature_only_string_reports_the_same_boundary() {
-    let source = "func preserve(value: String) -> String { return value }\n";
-    assert_lowering_gap(
-        source,
-        "value: String",
-        "generic LIR cannot yet represent `Core.String` runtime values",
-    );
-}
-
-#[test]
-fn an_interface_requirement_parameter_reports_the_same_boundary() {
-    let source = "interface Consumer { func consume(value: String) -> Unit }\n\
-                  func retain<T: Consumer>(value: T) -> T { return value }\n";
-    assert_lowering_gap(
-        source,
-        "String",
-        "generic LIR cannot yet represent `Core.String` runtime values",
-    );
-}
-
-#[test]
-fn an_interface_requirement_result_reports_the_same_boundary() {
-    let source = "interface Producer { func produce() -> String }\n\
-                  func retain<T: Producer>(value: T) -> T { return value }\n";
-    assert_lowering_gap(
-        source,
-        "String",
-        "generic LIR cannot yet represent `Core.String` runtime values",
-    );
-}
-
-#[test]
-fn a_generic_parameter_value_type_cannot_bypass_the_string_boundary() {
-    let source = "func classify<Tag: String>() -> Unit { return }\n";
-    assert_lowering_gap(
-        source,
-        "String",
-        "generic LIR cannot yet represent `Core.String` runtime values",
-    );
-}
-
-#[test]
-fn generic_struct_fields_do_not_bypass_the_string_boundary() {
-    let source = "struct Envelope<T> { let text: String }\n\
-                  func preserve(value: Envelope<Int32>) -> Unit { return }\n";
-    assert_lowering_gap(
-        source,
-        "String",
-        "generic LIR cannot represent a runtime type contained by a struct field",
-    );
-}
-
-#[test]
-fn enum_payloads_do_not_bypass_the_string_boundary() {
-    let source = "enum Message { case Text(String) }\n";
-    assert_lowering_gap(
-        source,
-        "String",
-        "generic LIR cannot yet represent `Core.String` in an enum payload",
-    );
-}
-
-fn assert_lowering_gap(source: &str, expected_label_text: &str, expected_message: &str) {
-    let checked = check(source);
-    let failure = lower_checked_program(&checked)
-        .expect_err("String runtime representation is intentionally not part of later implementation");
-    let [diagnostic] = failure.diagnostics() else {
-        panic!(
-            "one focused capability diagnostic was expected: {:#?}",
-            failure.diagnostics()
+    let instructions = program
+        .functions()
+        .iter()
+        .flat_map(|function| function.blocks())
+        .flat_map(|block| block.instructions())
+        .collect::<Vec<_>>();
+    let literals = instructions
+        .iter()
+        .filter_map(|instruction| match instruction.kind() {
+            GenericLIRInstructionKind::StringLiteral(value) => Some((
+                value.utf8_code_units().to_vec(),
+                value.utf8_code_unit_count(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for expected in [
+        Vec::new(),
+        b"a\0b".to_vec(),
+        "\u{e9}".as_bytes().to_vec(),
+        "A\u{e9}".as_bytes().to_vec(),
+    ] {
+        assert!(
+            literals
+                .iter()
+                .any(|(bytes, count)| bytes == &expected && *count == expected.len()),
+            "missing exact payload {expected:?}: {literals:?}",
         );
-    };
-    assert_eq!(diagnostic.message(), expected_message);
-    let expected_start = source
-        .find(expected_label_text)
-        .expect("the expected diagnostic source should occur");
-    let primary = diagnostic.primary().span();
-    assert!(
-        primary.start().offset() <= expected_start
-            && primary.end().offset() >= expected_start + expected_label_text.len(),
-        "{diagnostic:#?}"
+    }
+    assert!(instructions.iter().any(|instruction| matches!(
+        instruction.kind(),
+        GenericLIRInstructionKind::StringCodeUnitCount { .. }
+    )));
+    assert!(instructions.iter().any(|instruction| matches!(
+        instruction.kind(),
+        GenericLIRInstructionKind::StringCodeUnit {
+            bounds_evidence: LIRStringBoundsEvidence::KnownInBounds { index: 2 },
+            ..
+        }
+    )));
+    assert!(instructions.iter().any(|instruction| matches!(
+        instruction.kind(),
+        GenericLIRInstructionKind::StringCodeUnit {
+            bounds_evidence: LIRStringBoundsEvidence::RuntimeGuardRequired,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn string_is_ordinary_by_value_data_across_signatures_and_containment() {
+    let program = lower(
+        "interface Consumer { func consume(value: String) -> Unit }\n\
+         interface Producer { func produce() -> String }\n\
+         struct Envelope<Value> {\n\
+             let text: String\n\
+             let value: Value\n\
+         }\n\
+         enum Message { case Text(String); case Empty }\n\
+         func identity<Value>(value: Value) -> Value { return value }\n\
+         func preserve(value: String) -> String { return identity<String>(value) }\n\
+         func tuple(value: String) -> (String, Int32) { return (value, 7) }\n\
+         func array(value: String) -> Array<1, String> { return [value] }\n\
+         func envelope(value: String) -> Envelope<Int32> {\n\
+             return Envelope<Int32>(text: value, value: 11)\n\
+         }\n\
+         func message(value: String) -> Message { return Message.Text(value) }\n",
     );
-    assert!(
-        diagnostic.notes().iter().any(|note| {
-            note.message().contains("intentionally deferred")
-                || note.message().contains("capability limitation")
-        }),
-        "{diagnostic:#?}"
-    );
+
+    let dump = dump_lir_program(&program);
+    for name in [
+        "Envelope", "Message", "identity", "preserve", "tuple", "array", "envelope", "message",
+    ] {
+        assert!(dump.contains(name), "missing `{name}`:\n{dump}");
+    }
+    assert!(dump.contains("let text: Core.String"), "{dump}");
+    assert!(dump.contains("case Text(Core.String)"), "{dump}");
+    assert!(dump.contains("Array<1, Core.String>"), "{dump}");
+}
+
+#[test]
+fn a_string_typed_compile_time_binder_has_a_representable_contract() {
+    let program = lower("func classify<Tag: String>() -> Unit { return }\n");
+    let dump = dump_lir_program(&program);
+    assert!(dump.contains("classify"), "{dump}");
+    assert!(dump.contains("Core.String"), "{dump}");
+}
+
+fn lower(source: &str) -> GenericLIRProgram {
+    let checked = check(source);
+    lower_checked_program(&checked).unwrap_or_else(|failure| {
+        panic!(
+            "authenticated String values should cross the Generic-LIR boundary: {:#?}",
+            failure.diagnostics()
+        )
+    })
 }
 
 fn check(source: &str) -> CheckedProgram {

@@ -397,6 +397,7 @@ pub(crate) fn format_term(
             CanonicalSpecializationValue::CoreScalarType(crate::GenericLIRCoreScalar::Byte) => {
                 "Core.Byte".to_owned()
             }
+            CanonicalSpecializationValue::CoreStringType => "Core.String".to_owned(),
             CanonicalSpecializationValue::TargetCarrierType(carrier) => {
                 carrier.qualified_name().to_owned()
             }

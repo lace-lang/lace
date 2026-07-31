@@ -58,6 +58,14 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                     MonomorphicLIRInstructionKind::BooleanConstant(_) => {}
                     MonomorphicLIRInstructionKind::UnitConstant => {}
                     MonomorphicLIRInstructionKind::IntegerConstant(_) => {}
+                    MonomorphicLIRInstructionKind::StringLiteral(_) => {}
+                    MonomorphicLIRInstructionKind::StringCodeUnitCount { operand } => {
+                        assert_eq!(operand.function(), function.id());
+                    }
+                    MonomorphicLIRInstructionKind::StringCodeUnit { operand, index, .. } => {
+                        assert_eq!(operand.function(), function.id());
+                        assert_eq!(index.function(), function.id());
+                    }
                     MonomorphicLIRInstructionKind::ConstructTuple { elements } => {
                         assert!(elements
                             .iter()
@@ -584,6 +592,7 @@ fn assert_runtime_type(type_: MonomorphicLIRType) {
     match type_ {
         MonomorphicLIRType::Bool => {}
         MonomorphicLIRType::Byte => {}
+        MonomorphicLIRType::String => {}
         MonomorphicLIRType::Unit => {}
         MonomorphicLIRType::Int => {}
         MonomorphicLIRType::Int32 => {}

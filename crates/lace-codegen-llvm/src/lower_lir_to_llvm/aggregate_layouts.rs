@@ -1,15 +1,25 @@
-//! Physical LLVM layouts for sealed structural and nominal values.
+//! Reusable physical LLVM layouts for sealed values.
 //!
-//! Monomorphic LIR has already established canonical tuple and Array shapes,
-//! nominal enum and struct ownership, complete ordered cases and fields, and
-//! acyclic by-value containment. This module consumes those facts without
-//! rediscovering source meaning. It creates opaque identified LLVM types only
-//! for definitions carrying explicit runtime-layout evidence, forms tuples and
-//! Arrays in the seal's combined child-before-parent order, and then fills enum
-//! and struct bodies. Metadata retained solely to type an impossible payload
-//! receives no physical carrier. Forward acyclic containment therefore works
-//! independently of definition order, equal-shaped nominal definitions remain
-//! distinct, and equal structural shapes share one physical type.
+//! Monomorphic LIR has already established the target capabilities, logical
+//! leaf identities, canonical tuple and Array shapes, nominal enum and struct
+//! ownership, complete ordered cases and fields, and acyclic by-value
+//! containment. This module consumes those facts without rediscovering source
+//! meaning. It creates the one reusable String descriptor, creates opaque
+//! identified LLVM types only for definitions carrying explicit runtime-layout
+//! evidence, forms tuples and Arrays in the seal's combined
+//! child-before-parent order, and then fills enum and struct bodies. Metadata
+//! retained solely to type an impossible payload receives no physical carrier.
+//! Forward acyclic containment therefore works independently of definition
+//! order, equal-shaped nominal definitions remain distinct, and equal
+//! structural shapes share one physical type.
+//!
+//! `Core.String` uses one literal `{ptr, Lace Int}` descriptor everywhere a
+//! direct or stored value appears. Specialization has already proved that the
+//! selected target supplies the count carrier. The pointer names immutable
+//! literal storage created by instruction lowering; this inventory neither
+//! owns that storage nor exposes address identity, termination, lifetime, or a
+//! foreign ABI. Centralizing the descriptor here makes calls, CFG phis, tuples,
+//! Arrays, fields, and enum payloads agree on one backend-private shape.
 //!
 //! A **physical enum tag** is the private integer assigned to one sealed enum
 //! case. Tags are packed densely over the source-ordered runtime-possible case
@@ -59,9 +69,11 @@ use lace_ir::{
 
 use crate::backend_target::LLVMBackendTarget;
 
-/// The complete physical aggregate inventory for one sealed LIR program.
+/// The reusable physical value-layout inventory for one sealed LIR program.
 pub(super) struct LLVMAggregateLayouts<'ctx> {
     unit_storage_type: StructType<'ctx>,
+    /// Backend-private `{ ptr, Lace Int }` String descriptor.
+    string_descriptor_type: StructType<'ctx>,
     enums: HashMap<MonomorphicLIREnumID, LLVMEnumLayout<'ctx>>,
     tuples: HashMap<MonomorphicLIRTupleID, LLVMTupleLayout<'ctx>>,
     arrays: HashMap<MonomorphicLIRArrayID, LLVMArrayLayout<'ctx>>,
@@ -169,6 +181,13 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
         backend_target: &LLVMBackendTarget<'ctx>,
     ) -> Self {
         let unit_storage_type = context.struct_type(&[], false);
+        let string_descriptor_type = context.struct_type(
+            &[
+                context.ptr_type(inkwell::AddressSpace::default()).into(),
+                backend_target.lace_int_type().into(),
+            ],
+            false,
+        );
         let mut enums = HashMap::with_capacity(program.enum_definitions().len());
         let mut structs = HashMap::with_capacity(program.struct_definitions().len());
 
@@ -219,6 +238,7 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
 
         let mut layouts = Self {
             unit_storage_type,
+            string_descriptor_type,
             enums,
             tuples: HashMap::with_capacity(program.tuple_types().len()),
             arrays: HashMap::with_capacity(program.array_types().len()),
@@ -229,6 +249,11 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
         layouts.define_struct_bodies(context, program, backend_target);
         layouts.validate_completed_layouts(program);
         layouts
+    }
+
+    /// Returns the backend-private immutable String descriptor carrier.
+    pub(super) const fn string_type(&self) -> StructType<'ctx> {
+        self.string_descriptor_type
     }
 
     /// Returns the identified LLVM value type for one exact nominal enum.
@@ -641,6 +666,7 @@ impl<'ctx> LLVMAggregateLayouts<'ctx> {
             MonomorphicLIRType::Unit => self.unit_storage_type.into(),
             MonomorphicLIRType::Bool => context.bool_type().into(),
             MonomorphicLIRType::Byte => context.i8_type().into(),
+            MonomorphicLIRType::String => self.string_descriptor_type.into(),
             MonomorphicLIRType::Int => backend_target.lace_int_type().into(),
             MonomorphicLIRType::Int32 => context.i32_type().into(),
             MonomorphicLIRType::TargetInteger(type_) => backend_target.integer_type(type_).into(),

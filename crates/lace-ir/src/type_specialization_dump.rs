@@ -280,6 +280,49 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                         writeln!(output, "    %{result} = integer {value} : {type_}")
                             .expect("writing to a string cannot fail");
                     }
+                    TypeSpecializedInstructionKind::StringLiteral(value) => {
+                        let bytes = value
+                            .utf8_code_units()
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        writeln!(
+                            output,
+                            "    %{result} = string utf8 [{bytes}] count {} : {type_}",
+                            value.utf8_code_unit_count(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                    TypeSpecializedInstructionKind::StringCodeUnitCount { operand } => {
+                        writeln!(
+                            output,
+                            "    %{result} = string utf8 count %{} : {type_}",
+                            operand.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                    TypeSpecializedInstructionKind::StringCodeUnit {
+                        operand,
+                        index,
+                        bounds_evidence,
+                    } => {
+                        let bounds = match bounds_evidence {
+                            crate::LIRStringBoundsEvidence::KnownInBounds { index } => {
+                                format!("known({index})")
+                            }
+                            crate::LIRStringBoundsEvidence::RuntimeGuardRequired => {
+                                "runtime".to_owned()
+                            }
+                        };
+                        writeln!(
+                            output,
+                            "    %{result} = string utf8 code-unit %{}, %{} [bounds: {bounds}] : {type_}",
+                            operand.index(),
+                            index.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     TypeSpecializedInstructionKind::ConstructTuple { elements } => {
                         let elements = elements
                             .iter()

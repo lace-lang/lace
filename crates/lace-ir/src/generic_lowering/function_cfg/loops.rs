@@ -315,10 +315,13 @@ fn collect_expression_mutations(
         | HIRExpression::BooleanLiteral(_)
         | HIRExpression::IntegerLiteral(_)
         | HIRExpression::ParameterReference(_) => {}
-        HIRExpression::StringLiteral(_)
-        | HIRExpression::StringCodeUnitCount(_)
-        | HIRExpression::StringCodeUnit(_) => {
-            unreachable!("generic-LIR readiness rejects String HIR before loop analysis")
+        HIRExpression::StringLiteral(_) => {}
+        HIRExpression::StringCodeUnitCount(count) => {
+            collect_expression_mutations(count.operand(), mutated);
+        }
+        HIRExpression::StringCodeUnit(code_unit) => {
+            collect_expression_mutations(code_unit.operand(), mutated);
+            collect_expression_mutations(code_unit.index(), mutated);
         }
         HIRExpression::PlaceRead(read) => {
             collect_place_preparation_mutations(read.place(), mutated);

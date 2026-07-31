@@ -212,6 +212,7 @@ fn assert_monomorphic_cycle(program: &MonomorphicLIRProgram, value_type: Monomor
         MonomorphicLIRType::Unit => "Marker<Unit> via <anonymous implementation> {}",
         MonomorphicLIRType::Bool
         | MonomorphicLIRType::Byte
+        | MonomorphicLIRType::String
         | MonomorphicLIRType::Int
         | MonomorphicLIRType::TargetInteger(_)
         | MonomorphicLIRType::TargetPointer(_)

@@ -1,0 +1,15 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// An index equal to the explicit byte count traps before address calculation.
+
+func select(value: String, index: Int) -> Byte
+{
+    return Core.utf8_code_unit(of: value, at: index)
+}
+
+func main() -> Int32
+{
+    return Core.int32(select("x", 1))
+}

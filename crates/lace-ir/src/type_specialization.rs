@@ -46,6 +46,10 @@
 //! explicitly requires a runtime guard. Element selection and functional
 //! update then reuse that checked SSA value instead of duplicating the bounds
 //! decision.
+//! Static String values follow the same evidence-preserving path without
+//! compile-time evaluation: exact UTF-8 payload/count records and index-bearing
+//! bounds evidence are rehomed with their SSA operands. Immutable storage
+//! remains an LLVM responsibility.
 //!
 //! Foreign byte regions follow the same evidence-preserving translation while
 //! remaining outside the ordinary value/type vocabulary. Materialization
@@ -82,14 +86,15 @@ use crate::{
     GenericLIRScalarBoundaryOutcomeEvidence, GenericLIRScalarBoundaryRangeEvidence,
     GenericLIRStoredFieldMutability, GenericLIRStructID, GenericLIRTerminatorKind,
     GenericLIRValueID, LIRCallAuthorization, LIRCallableEffects, LIRForeignABILoweringSignature,
-    LIRForeignSymbolContract, LIRParameterPassingMode, MonomorphizationPlan,
-    PlannedAggregateOperation, PlannedArrayBoundsEvidence, PlannedBlockClosure, PlannedCallable,
-    PlannedCompilerOperationID, PlannedEnumInstanceID, PlannedEnumSwitchCaseGroup,
-    PlannedExternalCallable, PlannedExternalCallableOrigin, PlannedForeignByteRegionBoundsEvidence,
-    PlannedForeignFunctionID, PlannedForeignParameterType, PlannedForeignSymbolContractID,
-    PlannedFunctionClosure, PlannedFunctionInstance, PlannedFunctionInstanceID,
-    PlannedFunctionOrigin, PlannedIncomingOperand, PlannedInstructionClosure,
-    PlannedRuntimeMaterialization, PlannedStructInstanceID, PlannedTerminatorClosure,
+    LIRForeignSymbolContract, LIRParameterPassingMode, LIRStaticUTF8Value, LIRStringBoundsEvidence,
+    MonomorphizationPlan, PlannedAggregateOperation, PlannedArrayBoundsEvidence,
+    PlannedBlockClosure, PlannedCallable, PlannedCompilerOperationID, PlannedEnumInstanceID,
+    PlannedEnumSwitchCaseGroup, PlannedExternalCallable, PlannedExternalCallableOrigin,
+    PlannedForeignByteRegionBoundsEvidence, PlannedForeignFunctionID, PlannedForeignParameterType,
+    PlannedForeignSymbolContractID, PlannedFunctionClosure, PlannedFunctionInstance,
+    PlannedFunctionInstanceID, PlannedFunctionOrigin, PlannedIncomingOperand,
+    PlannedInstructionClosure, PlannedRuntimeMaterialization, PlannedStructInstanceID,
+    PlannedTerminatorClosure,
 };
 
 #[cfg(test)]
@@ -805,6 +810,16 @@ pub(crate) enum TypeSpecializedInstructionKind {
     BooleanConstant(bool),
     /// Materializes a mathematical integer under its exact logical result type.
     IntegerConstant(i128),
+    /// Materializes one exact immutable static UTF-8 String value.
+    StringLiteral(LIRStaticUTF8Value),
+    /// Observes a String descriptor's explicit code-unit count.
+    StringCodeUnitCount { operand: TypeSpecializedValueID },
+    /// Observes one code unit under complete checked bounds evidence.
+    StringCodeUnit {
+        operand: TypeSpecializedValueID,
+        index: TypeSpecializedValueID,
+        bounds_evidence: LIRStringBoundsEvidence,
+    },
     /// Produces one complete structural tuple from ordered element values.
     ConstructTuple {
         elements: Vec<TypeSpecializedValueID>,
@@ -1658,6 +1673,31 @@ fn materialize_instruction(
             assert!(closed.materialization.is_none());
             assert!(closed.aggregate.is_none());
             TypeSpecializedInstructionKind::IntegerConstant(*value)
+        }
+        GenericLIRInstructionKind::StringLiteral(value) => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            TypeSpecializedInstructionKind::StringLiteral(value.clone())
+        }
+        GenericLIRInstructionKind::StringCodeUnitCount { operand } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            TypeSpecializedInstructionKind::StringCodeUnitCount {
+                operand: identities.get_value(*operand),
+            }
+        }
+        GenericLIRInstructionKind::StringCodeUnit {
+            operand,
+            index,
+            bounds_evidence,
+        } => {
+            assert!(closed.materialization.is_none());
+            assert!(closed.aggregate.is_none());
+            TypeSpecializedInstructionKind::StringCodeUnit {
+                operand: identities.get_value(*operand),
+                index: identities.get_value(*index),
+                bounds_evidence: *bounds_evidence,
+            }
         }
         GenericLIRInstructionKind::ConstructTuple { elements } => {
             assert!(closed.materialization.is_none());
@@ -3058,6 +3098,42 @@ impl TypeSpecializationDraft<'_> {
                         .term(instruction.result_type.term())
                         .expect("a draft result type belongs to its specialization plan");
                     match &instruction.kind {
+                        TypeSpecializedInstructionKind::StringLiteral(value) => {
+                            let GenericLIRInstructionKind::StringLiteral(source_value) =
+                                source_instruction.kind()
+                            else {
+                                panic!("a specialized String literal retains its source operation")
+                            };
+                            assert_eq!(value, source_value);
+                        }
+                        TypeSpecializedInstructionKind::StringCodeUnitCount { operand } => {
+                            let GenericLIRInstructionKind::StringCodeUnitCount {
+                                operand: source_operand,
+                            } = source_instruction.kind()
+                            else {
+                                panic!("a specialized String count retains its source operation")
+                            };
+                            assert_eq!(*operand, identities.get_value(*source_operand));
+                        }
+                        TypeSpecializedInstructionKind::StringCodeUnit {
+                            operand,
+                            index,
+                            bounds_evidence,
+                        } => {
+                            let GenericLIRInstructionKind::StringCodeUnit {
+                                operand: source_operand,
+                                index: source_index,
+                                bounds_evidence: source_evidence,
+                            } = source_instruction.kind()
+                            else {
+                                panic!(
+                                    "a specialized String observation retains its source operation"
+                                )
+                            };
+                            assert_eq!(*operand, identities.get_value(*source_operand));
+                            assert_eq!(*index, identities.get_value(*source_index));
+                            assert_eq!(bounds_evidence, source_evidence);
+                        }
                         TypeSpecializedInstructionKind::ConstructTuple { elements } => {
                             let GenericLIRInstructionKind::ConstructTuple {
                                 elements: source_elements,
@@ -3862,6 +3938,7 @@ impl LinkageEncoder<'_> {
                 CanonicalSpecializationValue::CoreScalarType(crate::GenericLIRCoreScalar::Byte) => {
                     fields("core_scalar", ["byte".to_owned()])
                 }
+                CanonicalSpecializationValue::CoreStringType => fields("core_string", []),
                 CanonicalSpecializationValue::TargetCarrierType(carrier) => {
                     fields("t", [target_carrier_code(*carrier).to_owned()])
                 }

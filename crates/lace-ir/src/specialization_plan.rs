@@ -61,6 +61,16 @@
 //! ordinary positional SSA operands and results, so planning needs no pointer
 //! representation or aliasing contract.
 //!
+//! Authenticated `Core.String` remains one closed logical leaf, but its native
+//! descriptor contains a Lace `Int` code-unit count. Runtime-type reachability
+//! therefore requires the selected Lace data layout at every String signature,
+//! block parameter, instruction result, and containing aggregate—even when no
+//! literal occurs. This source-anchored planning check prevents a missing
+//! target capability from reaching monomorphic sealing or LLVM layout.
+//! Planning otherwise preserves each literal's exact payload/count pair and
+//! each code-unit bounds obligation without choosing byte storage, exposing an
+//! address, or creating a foreign projection.
+//!
 //! Structural tuples and fixed Arrays remain recursive canonical terms. Closing
 //! a term is independent from runtime reachability because the same shape can
 //! appear only as generic specialization data or payload metadata for an
@@ -958,6 +968,8 @@ pub enum CanonicalSpecializationValue {
     BuiltinType(GenericLIRBuiltinType),
     /// One authenticated ordinary Core scalar type identity.
     CoreScalarType(crate::GenericLIRCoreScalar),
+    /// The authenticated immutable Core.String runtime type identity.
+    CoreStringType,
     /// One closed target-carrier type identity with no copied ABI layout.
     TargetCarrierType(crate::GenericLIRTargetCarrier),
     /// A closed enum type retaining its nominal generic-LIR identity.
@@ -2021,8 +2033,9 @@ impl<'program> Planner<'program> {
     /// where a tuple-shaped term must not make runtime definitions reachable.
     /// This separate traversal applies only at runtime type sites and follows
     /// structural tuple elements until it reaches nominal leaves. It is also
-    /// the source-anchored capability gate for target-resolved Lace `Int`, so
-    /// no tuple or aggregate can defer a missing-layout failure to sealing.
+    /// the source-anchored capability gate for target-resolved Lace `Int` and
+    /// the Lace-`Int` count inside `Core.String`, so no signature, tuple, or
+    /// aggregate can defer a missing-layout failure to sealing.
     fn close_runtime_type_reachability(
         &mut self,
         closed: CanonicalSpecializationTermID,
@@ -2041,10 +2054,10 @@ impl<'program> Planner<'program> {
     /// Applies runtime reachability under one retained Lace `Int` capability.
     ///
     /// The ordinary entry point supplies the selected target's immutable
-    /// evidence. Keeping the option explicit through structural recursion lets
-    /// the absent-capability contract exercise a nested runtime type without
-    /// manufacturing a [`TargetDescription`] that `lace-target` did not
-    /// authenticate.
+    /// evidence for direct `Int` values and String descriptor counts. Keeping
+    /// the option explicit through structural recursion lets absent-capability
+    /// contracts exercise nested runtime types without manufacturing a
+    /// [`TargetDescription`] that `lace-target` did not authenticate.
     fn close_runtime_type_reachability_with_lace_int_layout(
         &mut self,
         closed: CanonicalSpecializationTermID,
@@ -2870,6 +2883,7 @@ impl<'program> Planner<'program> {
                     | GenericLIRBuiltinType::Int32,
                 )
                 | CanonicalSpecializationValue::CoreScalarType(_)
+                | CanonicalSpecializationValue::CoreStringType
                 | CanonicalSpecializationValue::TargetCarrierType(_),
             )
             | CanonicalSpecializationTermKind::TargetPointerType { .. } => Ok(()),
@@ -2985,28 +2999,28 @@ impl<'program> Planner<'program> {
         )
     }
 
-    /// Proves that one closed `Int` type has selected native layout evidence.
+    /// Proves that a closed runtime leaf has its selected target capability.
     ///
-    /// The term check remains beside runtime reachability rather than semantic
-    /// type classification: `Int` is always logical data, but it enters no
-    /// native plan unless the retained target has independently published its
-    /// physical carrier. Metadata-only types deliberately bypass this check:
-    /// their logical identities remain useful even when no native carrier is
-    /// required.
+    /// The check remains beside runtime reachability rather than semantic type
+    /// classification: `Int` and String are always logical data, but neither
+    /// enters a native plan unless the retained target has independently
+    /// published the physical carrier needed by an `Int` value or String
+    /// count. Metadata-only types deliberately bypass this check because their
+    /// logical identities require no native carrier.
     fn require_runtime_type_target_capability(
         &self,
         closed: CanonicalSpecializationTermID,
         lace_int_layout: Option<LaceIntegerLayout>,
         span: Option<Span>,
     ) -> Result<(), MonomorphizationPlanningError> {
-        let is_lace_int = matches!(
-            self.terms[closed.index].kind,
-            CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
-                GenericLIRBuiltinType::Int
-            ))
-        );
-        if is_lace_int {
-            require_lace_int_runtime_layout(lace_int_layout, span)?;
+        match self.terms[closed.index].kind {
+            CanonicalSpecializationTermKind::Concrete(
+                CanonicalSpecializationValue::BuiltinType(GenericLIRBuiltinType::Int),
+            ) => require_lace_int_runtime_layout(lace_int_layout, span)?,
+            CanonicalSpecializationTermKind::Concrete(
+                CanonicalSpecializationValue::CoreStringType,
+            ) => require_string_runtime_layout(lace_int_layout, span)?,
+            _ => {}
         }
         Ok(())
     }
@@ -3416,6 +3430,9 @@ impl<'program> Planner<'program> {
                     GenericLIRInstructionKind::UnitConstant
                     | GenericLIRInstructionKind::BooleanConstant(_)
                     | GenericLIRInstructionKind::IntegerConstant(_)
+                    | GenericLIRInstructionKind::StringLiteral(_)
+                    | GenericLIRInstructionKind::StringCodeUnitCount { .. }
+                    | GenericLIRInstructionKind::StringCodeUnit { .. }
                     | GenericLIRInstructionKind::Call { .. }
                     | GenericLIRInstructionKind::ConstructTuple { .. }
                     | GenericLIRInstructionKind::ConstructArray { .. }
@@ -3977,6 +3994,9 @@ impl<'program> Planner<'program> {
                         }
                         GenericLIRConcreteValue::CoreScalarType(scalar) => {
                             CanonicalSpecializationValue::CoreScalarType(*scalar)
+                        }
+                        GenericLIRConcreteValue::CoreStringType => {
+                            CanonicalSpecializationValue::CoreStringType
                         }
                         GenericLIRConcreteValue::TargetCarrierType(carrier) => {
                             CanonicalSpecializationValue::TargetCarrierType(*carrier)
@@ -5708,6 +5728,24 @@ fn require_lace_int_runtime_layout(
     })
 }
 
+/// Requires the Lace `Int` carrier embedded in a reachable String descriptor.
+///
+/// The String-specific diagnostic keeps a signature-only capability failure at
+/// the source type that demands the layout, rather than presenting it as a
+/// later literal, monomorphic-seal, or LLVM failure.
+fn require_string_runtime_layout(
+    layout: Option<LaceIntegerLayout>,
+    span: Option<Span>,
+) -> Result<(), MonomorphizationPlanningError> {
+    layout.map(|_| ()).ok_or_else(|| {
+        planning_readiness_error(
+            "native specialization cannot represent `Core.String` for the selected target",
+            "this reachable String type requires an audited target layout for its Lace `Int` count",
+            span,
+        )
+    })
+}
+
 /// Builds one source-anchored failure at the native-planning boundary.
 ///
 fn planning_readiness_error(
@@ -5845,6 +5883,48 @@ mod tests {
         assert_eq!(
             diagnostic.primary().message(),
             "this reachable runtime type requires an audited target layout for Lace `Int`"
+        );
+        assert_eq!(diagnostic.primary().span(), span);
+    }
+
+    #[test]
+    fn string_signature_without_layout_fails_during_runtime_reachability() {
+        let program = lower_with_core(
+            "func relay(value: String) -> String {\n\
+                 return value\n\
+             }\n",
+        );
+        let (_, function) = direct_function_named(&program, "relay");
+        let span = function
+            .source_span()
+            .expect("the reachable String signature has a declaration span");
+        let mut planner = Planner::new(&program);
+        let closed = planner
+            .close_term(
+                function.parameters()[0].type_().term(),
+                &ClosingContext::default(),
+                Some(span),
+            )
+            .expect("the authenticated String type is a closed compile-time term");
+        let error = planner
+            .close_runtime_type_reachability_with_lace_int_layout(
+                closed,
+                Some(span),
+                &mut Vec::new(),
+                None,
+            )
+            .expect_err("a String descriptor requires selected Lace Int layout evidence");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("missing String count layout should produce one focused diagnostic")
+        };
+
+        assert_eq!(
+            diagnostic.message(),
+            "native specialization cannot represent `Core.String` for the selected target"
+        );
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this reachable String type requires an audited target layout for its Lace `Int` count"
         );
         assert_eq!(diagnostic.primary().span(), span);
     }
@@ -6521,6 +6601,18 @@ mod tests {
             .expect("the specialization-planning fixture should pass semantic checking");
         crate::lower_checked_program(&checked)
             .expect("the struct-free planning fixture should lower to generic LIR")
+    }
+
+    fn lower_with_core(text: &str) -> GenericLIRProgram {
+        let fixture = crate::semantic_test_support::StandardCoreModule::parse(
+            "specialization-plan-core-unit.lace",
+            text,
+        );
+        let checked = fixture
+            .check()
+            .expect("the Core specialization-planning fixture should pass semantic checking");
+        crate::lower_checked_program(&checked)
+            .expect("the Core specialization-planning fixture should lower to generic LIR")
     }
 
     fn test_span(text: &str) -> Span {

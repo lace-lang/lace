@@ -665,6 +665,41 @@ impl<'program> GenericLIRTreeDumper<'program> {
             GenericLIRInstructionKind::IntegerConstant(value) => {
                 self.line(format_args!("{result} = integer {value} : {result_type}"))
             }
+            GenericLIRInstructionKind::StringLiteral(value) => {
+                let bytes = value
+                    .utf8_code_units()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.line(format_args!(
+                    "{result} = string utf8 [{bytes}] count {} : {result_type}",
+                    value.utf8_code_unit_count(),
+                ));
+            }
+            GenericLIRInstructionKind::StringCodeUnitCount { operand } => {
+                self.line(format_args!(
+                    "{result} = string utf8 count {} : {result_type}",
+                    value_name(*operand),
+                ));
+            }
+            GenericLIRInstructionKind::StringCodeUnit {
+                operand,
+                index,
+                bounds_evidence,
+            } => {
+                let bounds = match bounds_evidence {
+                    crate::LIRStringBoundsEvidence::KnownInBounds { index } => {
+                        format!("known({index})")
+                    }
+                    crate::LIRStringBoundsEvidence::RuntimeGuardRequired => "runtime".to_owned(),
+                };
+                self.line(format_args!(
+                    "{result} = string utf8 code-unit {}, {} [bounds: {bounds}] : {result_type}",
+                    value_name(*operand),
+                    value_name(*index),
+                ));
+            }
             GenericLIRInstructionKind::ConstructTuple { elements } => {
                 let elements = elements
                     .iter()
@@ -1168,6 +1203,7 @@ impl<'program> GenericLIRTreeDumper<'program> {
             GenericLIRConcreteValue::CoreScalarType(crate::GenericLIRCoreScalar::Byte) => {
                 "Core.Byte".to_owned()
             }
+            GenericLIRConcreteValue::CoreStringType => "Core.String".to_owned(),
             GenericLIRConcreteValue::TargetCarrierType(carrier) => {
                 carrier.qualified_name().to_owned()
             }

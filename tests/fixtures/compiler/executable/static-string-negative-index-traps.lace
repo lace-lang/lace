@@ -1,0 +1,15 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// The signed lower-bound trap must run before any String byte address or load.
+
+func select(value: String, index: Int) -> Byte
+{
+    return Core.utf8_code_unit(of: value, at: index)
+}
+
+func main() -> Int32
+{
+    return Core.int32(select("x", -1))
+}

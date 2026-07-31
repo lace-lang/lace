@@ -51,6 +51,13 @@
 //! carrier or foreign ABI admission; choosing its physical representation is a
 //! backend-private decision.
 //!
+//! `Core.String` likewise crosses as a distinct ordinary leaf rather than a
+//! pointer type. Literal instructions retain exact immutable UTF-8 bytes plus
+//! an explicit count, and observations retain either an exact proven index or
+//! a runtime-guard obligation. Calls, CFG edges, and aggregate containment use
+//! that same by-value type; no terminator, address identity, or foreign
+//! projection is published.
+//!
 //! Reachable enums cross as complete nominal definitions with owner-qualified
 //! case and payload-slot identities. The complete source inventory remains
 //! distinct from the cases that can occur at runtime. Case construction
@@ -117,7 +124,8 @@ use crate::{
     GenericLIRScalarBoundaryRangeEvidence, GenericLIRScalarIntegerDomain,
     GenericLIRStoredFieldMutability, GenericLIRTargetCarrier, LIRCallAuthorization,
     LIRCallableEffects, LIRForeignABICompatibilitySignature, LIRForeignABILoweringSignature,
-    LIRForeignSymbolName, LIRParameterPassingMode, MonomorphizationError, PlannedFunctionOrigin,
+    LIRForeignSymbolName, LIRParameterPassingMode, LIRStaticUTF8Value, LIRStringBoundsEvidence,
+    MonomorphizationError, PlannedFunctionOrigin,
 };
 
 mod kernel_runtime_readiness;
@@ -1802,6 +1810,8 @@ pub enum MonomorphicLIRType {
     Bool,
     /// The target-independent ordinary `Core.Byte` scalar.
     Byte,
+    /// One immutable length-bearing `Core.String` value.
+    String,
     /// The singleton value of the built-in Unit type.
     Unit,
     /// The selected target's ordinary Lace signed integer.
@@ -2197,6 +2207,16 @@ pub enum MonomorphicLIRInstructionKind {
     BooleanConstant(bool),
     /// Materializes one mathematical integer under its exact logical type.
     IntegerConstant(i128),
+    /// Materializes one exact immutable static UTF-8 String value.
+    StringLiteral(LIRStaticUTF8Value),
+    /// Observes a String value's explicit UTF-8 code-unit count.
+    StringCodeUnitCount { operand: MonomorphicLIRValueID },
+    /// Observes one UTF-8 code unit under complete bounds evidence.
+    StringCodeUnit {
+        operand: MonomorphicLIRValueID,
+        index: MonomorphicLIRValueID,
+        bounds_evidence: LIRStringBoundsEvidence,
+    },
     /// Produces one complete structural tuple from ordered logical elements.
     ConstructTuple {
         elements: Vec<MonomorphicLIRValueID>,
@@ -3309,6 +3329,28 @@ fn seal_instruction(
         TypeSpecializedInstructionKind::IntegerConstant(value) => {
             MonomorphicLIRInstructionKind::IntegerConstant(*value)
         }
+        TypeSpecializedInstructionKind::StringLiteral(value) => {
+            validate_static_string_count(
+                body_sealing.draft.target_description,
+                value.utf8_code_unit_count(),
+                span,
+            )?;
+            MonomorphicLIRInstructionKind::StringLiteral(value.clone())
+        }
+        TypeSpecializedInstructionKind::StringCodeUnitCount { operand } => {
+            MonomorphicLIRInstructionKind::StringCodeUnitCount {
+                operand: identities.get_value(*operand),
+            }
+        }
+        TypeSpecializedInstructionKind::StringCodeUnit {
+            operand,
+            index,
+            bounds_evidence,
+        } => MonomorphicLIRInstructionKind::StringCodeUnit {
+            operand: identities.get_value(*operand),
+            index: identities.get_value(*index),
+            bounds_evidence: *bounds_evidence,
+        },
         TypeSpecializedInstructionKind::ConstructTuple { elements } => {
             MonomorphicLIRInstructionKind::ConstructTuple {
                 elements: elements
@@ -4199,6 +4241,9 @@ fn seal_type_with_runtime_capability(
         CanonicalSpecializationTermKind::Concrete(
             CanonicalSpecializationValue::CoreScalarType(crate::GenericLIRCoreScalar::Byte),
         ) => Ok(MonomorphicLIRType::Byte),
+        CanonicalSpecializationTermKind::Concrete(
+            CanonicalSpecializationValue::CoreStringType,
+        ) => Ok(MonomorphicLIRType::String),
         CanonicalSpecializationTermKind::Concrete(CanonicalSpecializationValue::BuiltinType(
             GenericLIRBuiltinType::Int,
         )) => {
@@ -4353,6 +4398,34 @@ fn readiness_error(
             ),
         )],
     }
+}
+
+/// Rejects a descriptor count that the selected Lace `Int` cannot carry.
+///
+/// This is a structured monomorphization readiness check rather than an LLVM
+/// cast or assertion: no sealed graph or partial native module is published
+/// when the host `usize` range exceeds the selected language integer range.
+fn validate_static_string_count(
+    target: TargetDescription,
+    count: usize,
+    span: Option<Span>,
+) -> Result<(), MonomorphizationError> {
+    let Some(layout) = target.lace_data_layout() else {
+        return Err(readiness_error(
+            "native String storage requires an audited Lace data layout",
+            "this reachable String value needs a target representation for its explicit count",
+            span,
+        ));
+    };
+    let count = i128::try_from(count).expect("every host usize fits i128");
+    if !layout.int().contains_i128(count) {
+        return Err(readiness_error(
+            "a static String is too large for the selected Lace Int representation",
+            "this literal's explicit UTF-8 code-unit count cannot be represented on the selected target",
+            span,
+        ));
+    }
+    Ok(())
 }
 
 fn declaration_name(

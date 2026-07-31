@@ -92,9 +92,10 @@ use lace_sema::{
     HIRIntegerLiteralExpression, HIRLocalBinding, HIRMatchDecisionPlan, HIRMatchExpression,
     HIRMatchPattern, HIRMatchStatement, HIRParameterReferenceExpression, HIRPlace,
     HIRPlaceProjection, HIRPlaceReadExpression, HIRPlaceRootIdentity, HIRRepeatedArrayExpression,
-    HIRStatement, HIRStoredFieldPlaceProjection, HIRTupleElementPlaceProjection,
-    HIRTupleElementProjectionExpression, HIRTupleExpression, HIRUnitExpression, LocalBindingID,
-    NormalizationEnvironment, TypeConvertibilityWitness,
+    HIRStatement, HIRStoredFieldPlaceProjection, HIRStringBoundsEvidence,
+    HIRStringCodeUnitCountExpression, HIRStringCodeUnitExpression, HIRStringLiteralExpression,
+    HIRTupleElementPlaceProjection, HIRTupleElementProjectionExpression, HIRTupleExpression,
+    HIRUnitExpression, LocalBindingID, NormalizationEnvironment, TypeConvertibilityWitness,
 };
 use lace_source::Span;
 
@@ -106,7 +107,7 @@ use crate::{
     GenericLIRForeignByteRegionBoundsEvidence, GenericLIRForeignCallArgument, GenericLIRFunction,
     GenericLIRFunctionID, GenericLIRIncomingOperand, GenericLIRInstructionKind,
     GenericLIRStructFieldInitializer, GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID,
-    LIRCallAuthorization,
+    LIRCallAuthorization, LIRStaticUTF8Value, LIRStringBoundsEvidence,
 };
 
 use super::Lowerer;
@@ -1413,10 +1414,14 @@ impl CheckedFunctionCFGLowerer {
             HIRExpression::IntegerLiteral(literal) => {
                 LoweredExpression::Continues(self.lower_integer(literal, lowerer))
             }
-            HIRExpression::StringLiteral(_)
-            | HIRExpression::StringCodeUnitCount(_)
-            | HIRExpression::StringCodeUnit(_) => {
-                unreachable!("generic-LIR readiness rejects String HIR before CFG lowering")
+            HIRExpression::StringLiteral(literal) => {
+                LoweredExpression::Continues(self.lower_string_literal(literal, lowerer))
+            }
+            HIRExpression::StringCodeUnitCount(count) => {
+                self.lower_string_code_unit_count(count, lowerer)
+            }
+            HIRExpression::StringCodeUnit(code_unit) => {
+                self.lower_string_code_unit(code_unit, lowerer)
             }
             HIRExpression::PlaceRead(read) => self.lower_place_read(read, lowerer),
             HIRExpression::ParameterReference(reference) => {
@@ -2124,6 +2129,76 @@ impl CheckedFunctionCFGLowerer {
         )
     }
 
+    /// Copies one authenticated decoded literal into LIR-owned static data.
+    fn lower_string_literal(
+        &mut self,
+        literal: &HIRStringLiteralExpression,
+        lowerer: &mut Lowerer<'_>,
+    ) -> GenericLIRValueID {
+        let result_type = lowerer.lower_checked_type(literal.checked_type(), &self.normalization);
+        self.emit_instruction(
+            result_type,
+            Some(literal.span()),
+            GenericLIRInstructionKind::StringLiteral(LIRStaticUTF8Value::new(
+                literal.utf8_code_units().into(),
+                literal.utf8_code_unit_count(),
+            )),
+        )
+    }
+
+    /// Preserves operand evaluation before observing its explicit String count.
+    fn lower_string_code_unit_count(
+        &mut self,
+        count: &HIRStringCodeUnitCountExpression,
+        lowerer: &mut Lowerer<'_>,
+    ) -> LoweredExpression {
+        let LoweredExpression::Continues(operand) = self.lower_expression(count.operand(), lowerer)
+        else {
+            return LoweredExpression::DoesNotContinue;
+        };
+        let result_type = lowerer.lower_checked_type(count.checked_type(), &self.normalization);
+        LoweredExpression::Continues(self.emit_instruction(
+            result_type,
+            Some(count.span()),
+            GenericLIRInstructionKind::StringCodeUnitCount { operand },
+        ))
+    }
+
+    /// Preserves left-to-right operand/index evaluation and the checked guard.
+    fn lower_string_code_unit(
+        &mut self,
+        code_unit: &HIRStringCodeUnitExpression,
+        lowerer: &mut Lowerer<'_>,
+    ) -> LoweredExpression {
+        let LoweredExpression::Continues(operand) =
+            self.lower_expression(code_unit.operand(), lowerer)
+        else {
+            return LoweredExpression::DoesNotContinue;
+        };
+        let LoweredExpression::Continues(index) = self.lower_expression(code_unit.index(), lowerer)
+        else {
+            return LoweredExpression::DoesNotContinue;
+        };
+        let bounds_evidence = match code_unit.bounds_evidence() {
+            HIRStringBoundsEvidence::KnownInBounds => LIRStringBoundsEvidence::KnownInBounds {
+                index: known_string_index(code_unit.index()),
+            },
+            HIRStringBoundsEvidence::RuntimeGuardRequired => {
+                LIRStringBoundsEvidence::RuntimeGuardRequired
+            }
+        };
+        let result_type = lowerer.lower_checked_type(code_unit.checked_type(), &self.normalization);
+        LoweredExpression::Continues(self.emit_instruction(
+            result_type,
+            Some(code_unit.span()),
+            GenericLIRInstructionKind::StringCodeUnit {
+                operand,
+                index,
+                bounds_evidence,
+            },
+        ))
+    }
+
     /// Lowers a runtime parameter use or materializes a rigid compile-time one.
     ///
     /// Runtime parameters already have function-owned SSA values allocated from
@@ -2610,6 +2685,16 @@ impl CheckedFunctionCFGLowerer {
                 panic!("checked function must produce a complete generic LIR CFG: {error:?}")
             }
         }
+    }
+}
+
+/// Recovers the exact constant authenticated by known String bounds evidence.
+fn known_string_index(expression: &HIRExpression) -> usize {
+    match expression {
+        HIRExpression::IntegerLiteral(literal) => usize::try_from(literal.value())
+            .expect("known in-bounds String indices are nonnegative and fit usize"),
+        HIRExpression::Coercion(coercion) => known_string_index(coercion.operand()),
+        _ => panic!("known String bounds evidence retains one constant integer expression"),
     }
 }
 

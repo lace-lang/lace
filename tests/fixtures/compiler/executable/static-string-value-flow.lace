@@ -1,0 +1,63 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+struct Envelope
+{
+    let text: String
+}
+
+enum Message
+{
+    case Text(String)
+    case Empty
+}
+
+func relay(value: String) -> String
+{
+    return value
+}
+
+func choose(condition: Bool, left: String, right: String) -> String
+{
+    var selected = left
+    if condition { selected = right }
+    return selected
+}
+
+func dynamic_code_unit(value: String, index: Int) -> Int32
+{
+    return Core.int32(Core.utf8_code_unit(of: value, at: index))
+}
+
+func observe_message(message: Message) -> Int32
+{
+    return match message
+    {
+    case .Text(let text): Core.int32(Core.utf8_code_unit(of: text, at: 0))
+    case .Empty: 0
+    }
+}
+
+func main() -> Int32
+{
+    let empty = ""
+    let nul = relay("a\0b")
+    let non_ascii = choose(true, "wrong", "\u{e9}")
+    let ascii = choose(false, "A", "wrong")
+    let tuple = (nul, non_ascii)
+    let array = [tuple.1]
+    let envelope = Envelope(text: tuple.0)
+    let message = Message.Text(array[0])
+
+    if Core.utf8_code_unit_count(of: empty) < 1 {} else { return 1 }
+    if 2 < Core.utf8_code_unit_count(of: envelope.text) {} else { return 2 }
+    if 1 < Core.utf8_code_unit_count(of: non_ascii) {} else { return 3 }
+    if Core.utf8_code_unit_count(of: non_ascii) < 3 {} else { return 7 }
+    if 64 < Core.int32(Core.utf8_code_unit(of: ascii, at: 0)) {} else { return 8 }
+    if Core.int32(Core.utf8_code_unit(of: ascii, at: 0)) < 66 {} else { return 9 }
+    if dynamic_code_unit(envelope.text, 1) < 1 {} else { return 4 }
+    if Core.int32(Core.utf8_code_unit(of: "A\u{e9}", at: 2)) < 169 { return 5 }
+    if observe_message(message) < 256 {} else { return 6 }
+    return 0
+}

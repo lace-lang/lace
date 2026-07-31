@@ -79,6 +79,14 @@
 //! phis, and aggregate members. That uniform transport choice supplies neither
 //! C identity nor a stable foreign ABI contract.
 //!
+//! Static `Core.String` values use a backend-private `{ptr, Lace Int}`
+//! descriptor. Each literal's pointer names an exact-size private constant byte
+//! object with no appended terminator; empty and embedded-NUL payloads therefore
+//! need no sentinel. Count extraction never reads storage. A dynamic code-unit
+//! access checks both signed bounds and traps before its continuation forms an
+//! inbounds byte GEP and load. This internal transport neither exposes address
+//! identity nor implements the separately specified foreign bridge.
+//!
 //! Ordinary Lace `Int` retains its own monomorphic identity and maps through
 //! the selected target's [`lace_target::LaceDataLayout`]. Equal physical facts
 //! never grant it the identity or invocation contract of a C/POSIX ABI integer.
@@ -104,20 +112,20 @@ use std::fmt;
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
-use inkwell::module::Module;
+use inkwell::module::{Linkage, Module};
 use inkwell::types::{ArrayType, BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType};
 use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PhiValue,
-    PointerValue,
+    PointerValue, UnnamedAddress,
 };
 use inkwell::IntPredicate;
 use lace_ir::{
-    LIRKernelValueType, MonomorphicLIRArrayBoundsEvidence, MonomorphicLIRArrayElementUpdate,
-    MonomorphicLIRArrayID, MonomorphicLIRBlock, MonomorphicLIRBlockID,
-    MonomorphicLIRBranchDestination, MonomorphicLIRCallable, MonomorphicLIRCompilerOperation,
-    MonomorphicLIRCompilerOperationID, MonomorphicLIRCompilerOperationKind,
-    MonomorphicLIREnumCaseID, MonomorphicLIREnumPayloadInitializer,
-    MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID,
+    LIRKernelValueType, LIRStaticUTF8Value, LIRStringBoundsEvidence,
+    MonomorphicLIRArrayBoundsEvidence, MonomorphicLIRArrayElementUpdate, MonomorphicLIRArrayID,
+    MonomorphicLIRBlock, MonomorphicLIRBlockID, MonomorphicLIRBranchDestination,
+    MonomorphicLIRCallable, MonomorphicLIRCompilerOperation, MonomorphicLIRCompilerOperationID,
+    MonomorphicLIRCompilerOperationKind, MonomorphicLIREnumCaseID,
+    MonomorphicLIREnumPayloadInitializer, MonomorphicLIREnumPayloadSlotID, MonomorphicLIRFieldID,
     MonomorphicLIRForeignByteRegionBoundsEvidence, MonomorphicLIRForeignCallArgument,
     MonomorphicLIRForeignFunctionID, MonomorphicLIRFunction, MonomorphicLIRFunctionID,
     MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction, MonomorphicLIRInstructionKind,
@@ -134,6 +142,7 @@ mod checked_array_index;
 mod checked_byte_region;
 mod checked_int32_arithmetic;
 mod checked_int32_division;
+mod checked_string_index;
 mod compiler_operations;
 mod foreign_functions;
 mod signed_integer_comparison;
@@ -936,6 +945,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRType::Unit => None,
             MonomorphicLIRType::Bool => Some(self.context.bool_type().into()),
             MonomorphicLIRType::Byte => Some(self.context.i8_type().into()),
+            MonomorphicLIRType::String => Some(self.aggregates.string_type().into()),
             MonomorphicLIRType::Int => Some(self.backend_target.lace_int_type().into()),
             MonomorphicLIRType::Int32 => Some(self.context.i32_type().into()),
             MonomorphicLIRType::TargetInteger(type_) => {
@@ -1075,6 +1085,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     }
                     MonomorphicLIRType::Unit
                     | MonomorphicLIRType::Bool
+                    | MonomorphicLIRType::String
                     | MonomorphicLIRType::TargetPointer(_)
                     | MonomorphicLIRType::Tuple(_)
                     | MonomorphicLIRType::Array(_)
@@ -1085,6 +1096,24 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 };
                 LoweredRuntimeValue::Materialized(constant.as_basic_value_enum())
             }
+            MonomorphicLIRInstructionKind::StringLiteral(value) => {
+                self.lower_string_literal(instruction, llvm_function, value)
+            }
+            MonomorphicLIRInstructionKind::StringCodeUnitCount { operand } => {
+                self.lower_string_code_unit_count(instruction, *operand, values_by_id)
+            }
+            MonomorphicLIRInstructionKind::StringCodeUnit {
+                operand,
+                index,
+                bounds_evidence,
+            } => self.lower_string_code_unit(
+                instruction,
+                llvm_function,
+                *operand,
+                *index,
+                *bounds_evidence,
+                values_by_id,
+            ),
             MonomorphicLIRInstructionKind::ConstructTuple { elements } => {
                 self.lower_tuple_construction(instruction, elements, values_by_id)
             }
@@ -1210,6 +1239,135 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         }
     }
 
+    /// Emits one private exact-size byte object and its length-bearing value.
+    ///
+    /// `const_string(..., false)` is essential: an embedded NUL is ordinary
+    /// payload and no synthetic terminator belongs to Lace String storage.
+    fn lower_string_literal(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        llvm_function: FunctionValue<'ctx>,
+        value: &LIRStaticUTF8Value,
+    ) -> LoweredRuntimeValue<'ctx> {
+        assert_eq!(instruction.result_type(), MonomorphicLIRType::String);
+        let initializer = self.context.const_string(value.utf8_code_units(), false);
+        let function_name = llvm_function.get_name().to_string_lossy();
+        let stem = format!(
+            "lace.string.{}.{}",
+            function_name,
+            instruction.result().index(),
+        );
+        let mut name = stem.clone();
+        let mut suffix = 0_u64;
+        while self.module.get_global(&name).is_some() || self.module.get_function(&name).is_some() {
+            suffix += 1;
+            name = format!("{stem}.{suffix}");
+        }
+        let storage = self.module.add_global(initializer.get_type(), None, &name);
+        storage.set_initializer(&initializer);
+        storage.set_constant(true);
+        storage.set_linkage(Linkage::Private);
+        storage.set_unnamed_address(UnnamedAddress::Global);
+
+        let count = i128::try_from(value.utf8_code_unit_count())
+            .expect("a sealed static String count fits i128");
+        let descriptor = self.aggregates.string_type().const_named_struct(&[
+            storage.as_pointer_value().as_basic_value_enum(),
+            self.backend_target
+                .lace_int_constant(count)
+                .as_basic_value_enum(),
+        ]);
+        LoweredRuntimeValue::Materialized(descriptor.as_basic_value_enum())
+    }
+
+    /// Extracts a descriptor's explicit count without inspecting byte storage.
+    fn lower_string_code_unit_count(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        operand: MonomorphicLIRValueID,
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        assert_eq!(instruction.result_type(), MonomorphicLIRType::Int);
+        let descriptor = values_by_id
+            .get(&operand)
+            .copied()
+            .expect("a String count operand is already defined")
+            .materialized("a String descriptor is materialized")
+            .into_struct_value();
+        let name = format!("lace.string.count.{}", instruction.result().index());
+        let count = expect_llvm_builder_result(
+            "String descriptor count extraction",
+            self.builder.build_extract_value(descriptor, 1, &name),
+        );
+        LoweredRuntimeValue::Materialized(count)
+    }
+
+    /// Guards a dynamic index before forming an address or loading one byte.
+    fn lower_string_code_unit(
+        &self,
+        instruction: &MonomorphicLIRInstruction,
+        llvm_function: FunctionValue<'ctx>,
+        operand: MonomorphicLIRValueID,
+        index: MonomorphicLIRValueID,
+        bounds_evidence: LIRStringBoundsEvidence,
+        values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
+    ) -> LoweredRuntimeValue<'ctx> {
+        assert_eq!(instruction.result_type(), MonomorphicLIRType::Byte);
+        let descriptor = values_by_id
+            .get(&operand)
+            .copied()
+            .expect("a String code-unit operand is already defined")
+            .materialized("a String descriptor is materialized")
+            .into_struct_value();
+        let pointer = expect_llvm_builder_result(
+            "String descriptor address extraction",
+            self.builder
+                .build_extract_value(descriptor, 0, "lace.string.address"),
+        )
+        .into_pointer_value();
+        let count = expect_llvm_builder_result(
+            "String descriptor count extraction",
+            self.builder
+                .build_extract_value(descriptor, 1, "lace.string.count"),
+        )
+        .into_int_value();
+        let index = values_by_id
+            .get(&index)
+            .copied()
+            .expect("a String code-unit index is already defined")
+            .materialized("a String code-unit index is materialized Lace Int")
+            .into_int_value();
+
+        if matches!(
+            bounds_evidence,
+            LIRStringBoundsEvidence::RuntimeGuardRequired
+        ) {
+            let continuation = checked_string_index::CheckedStringIndexLowerer::new(
+                self.context,
+                self.module,
+                self.builder,
+                llvm_function,
+            )
+            .lower(index, count, instruction.result());
+            self.builder.position_at_end(continuation);
+        }
+
+        // This is intentionally after the dynamic continuation. An invalid
+        // index therefore cannot reach even address calculation, let alone the
+        // byte load.
+        let name = format!("lace.string.code_unit.{}", instruction.result().index());
+        let address = expect_llvm_builder_result("String code-unit address", unsafe {
+            self.builder
+                .build_in_bounds_gep(self.context.i8_type(), pointer, &[index], &name)
+        });
+        let byte = expect_llvm_builder_result(
+            "String code-unit load",
+            self.builder
+                .build_load(self.context.i8_type(), address, &name),
+        );
+        LoweredRuntimeValue::Materialized(byte)
+    }
+
     /// Builds one complete structural aggregate in logical element order.
     ///
     /// A zero initializer materializes every zero-sized Unit slot. Each
@@ -1236,6 +1394,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 (
                     MonomorphicLIRType::Bool
                     | MonomorphicLIRType::Byte
+                    | MonomorphicLIRType::String
                     | MonomorphicLIRType::Int
                     | MonomorphicLIRType::Int32
                     | MonomorphicLIRType::TargetInteger(_)
@@ -1303,6 +1462,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 (
                     MonomorphicLIRType::Bool
                     | MonomorphicLIRType::Byte
+                    | MonomorphicLIRType::String
                     | MonomorphicLIRType::Int
                     | MonomorphicLIRType::Int32
                     | MonomorphicLIRType::TargetInteger(_)
@@ -1375,6 +1535,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             (
                 MonomorphicLIRType::Bool
                 | MonomorphicLIRType::Byte
+                | MonomorphicLIRType::String
                 | MonomorphicLIRType::Int
                 | MonomorphicLIRType::Int32
                 | MonomorphicLIRType::TargetInteger(_)
@@ -2027,6 +2188,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             (
                 MonomorphicLIRType::Bool
                 | MonomorphicLIRType::Byte
+                | MonomorphicLIRType::String
                 | MonomorphicLIRType::Int
                 | MonomorphicLIRType::Int32
                 | MonomorphicLIRType::TargetInteger(_)
@@ -2089,6 +2251,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                 (
                     MonomorphicLIRType::Bool
                     | MonomorphicLIRType::Byte
+                    | MonomorphicLIRType::String
                     | MonomorphicLIRType::Int
                     | MonomorphicLIRType::Int32
                     | MonomorphicLIRType::TargetInteger(_)
@@ -2201,6 +2364,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     (
                         MonomorphicLIRType::Bool
                         | MonomorphicLIRType::Byte
+                        | MonomorphicLIRType::String
                         | MonomorphicLIRType::Int
                         | MonomorphicLIRType::Int32
                         | MonomorphicLIRType::TargetInteger(_)
@@ -2317,6 +2481,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             (
                 MonomorphicLIRType::Bool
                 | MonomorphicLIRType::Byte
+                | MonomorphicLIRType::String
                 | MonomorphicLIRType::Int
                 | MonomorphicLIRType::Int32
                 | MonomorphicLIRType::TargetInteger(_)
@@ -2379,6 +2544,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             MonomorphicLIRType::Unit => String::new(),
             MonomorphicLIRType::Bool
             | MonomorphicLIRType::Byte
+            | MonomorphicLIRType::String
             | MonomorphicLIRType::Int
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::TargetInteger(_)
@@ -2405,6 +2571,7 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
             }
             MonomorphicLIRType::Bool
             | MonomorphicLIRType::Byte
+            | MonomorphicLIRType::String
             | MonomorphicLIRType::Int
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::TargetInteger(_)
@@ -3544,6 +3711,11 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     )
                     | (
                         MonomorphicLIRType::Byte,
+                        LoweredRuntimeValue::Materialized(_),
+                        LoweredRuntimeValue::Materialized(incoming),
+                    )
+                    | (
+                        MonomorphicLIRType::String,
                         LoweredRuntimeValue::Materialized(_),
                         LoweredRuntimeValue::Materialized(incoming),
                     )

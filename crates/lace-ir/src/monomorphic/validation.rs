@@ -643,6 +643,7 @@ impl MonomorphicLIRProgram {
             )),
             MonomorphicLIRType::Bool
             | MonomorphicLIRType::Byte
+            | MonomorphicLIRType::String
             | MonomorphicLIRType::Int
             | MonomorphicLIRType::Int32
             | MonomorphicLIRType::Tuple(_)
@@ -673,6 +674,7 @@ impl MonomorphicLIRProgram {
             | MonomorphicLIRType::Int
             | MonomorphicLIRType::Bool
             | MonomorphicLIRType::Byte
+            | MonomorphicLIRType::String
             | MonomorphicLIRType::Unit
             | MonomorphicLIRType::Int32 => {}
             MonomorphicLIRType::Struct(structure) => {
@@ -709,6 +711,11 @@ impl MonomorphicLIRProgram {
                 self.target_description
                     .lace_data_layout()
                     .expect("a sealed Lace Int has selected-target data layout");
+            }
+            MonomorphicLIRType::String => {
+                self.target_description
+                    .lace_data_layout()
+                    .expect("a sealed String count has selected-target Lace Int layout");
             }
             MonomorphicLIRType::Bool
             | MonomorphicLIRType::Byte
@@ -905,6 +912,7 @@ fn visit_contained_type(
         }
         MonomorphicLIRType::Bool
         | MonomorphicLIRType::Byte
+        | MonomorphicLIRType::String
         | MonomorphicLIRType::Unit
         | MonomorphicLIRType::Int
         | MonomorphicLIRType::Int32
@@ -1401,6 +1409,7 @@ impl<'program> FunctionValidator<'program> {
                         "a sealed target integer constant fits its selected ABI layout"
                     ),
                     MonomorphicLIRType::Bool
+                    | MonomorphicLIRType::String
                     | MonomorphicLIRType::Unit
                     | MonomorphicLIRType::TargetPointer(_)
                     | MonomorphicLIRType::Tuple(_)
@@ -1409,6 +1418,87 @@ impl<'program> FunctionValidator<'program> {
                     | MonomorphicLIRType::Struct(_) => {
                         panic!("a sealed integer constant has an integer result type")
                     }
+                }
+            }
+            MonomorphicLIRInstructionKind::StringLiteral(value) => {
+                assert_eq!(
+                    instruction.result_type,
+                    MonomorphicLIRType::String,
+                    "a sealed String literal has the Core.String result type",
+                );
+                assert_eq!(
+                    value.utf8_code_units().len(),
+                    value.utf8_code_unit_count(),
+                    "a sealed String literal retains its exact explicit count",
+                );
+                let count = i128::try_from(value.utf8_code_unit_count())
+                    .expect("a host-representable static String count fits i128");
+                assert!(
+                    self.program
+                        .target_description()
+                        .lace_data_layout()
+                        .expect("sealed String values require the Lace data layout")
+                        .int()
+                        .contains_i128(count),
+                    "a static String count fits the selected Lace Int representation",
+                );
+            }
+            MonomorphicLIRInstructionKind::StringCodeUnitCount { operand } => {
+                assert_eq!(
+                    self.require_available_value(*operand, use_location),
+                    MonomorphicLIRType::String,
+                    "a sealed String count consumes Core.String",
+                );
+                assert_eq!(
+                    instruction.result_type,
+                    MonomorphicLIRType::Int,
+                    "a sealed String count produces Lace Int",
+                );
+            }
+            MonomorphicLIRInstructionKind::StringCodeUnit {
+                operand,
+                index,
+                bounds_evidence,
+            } => {
+                assert_eq!(
+                    self.require_available_value(*operand, use_location),
+                    MonomorphicLIRType::String,
+                    "a sealed String observation consumes Core.String",
+                );
+                assert_eq!(
+                    self.require_available_value(*index, use_location),
+                    MonomorphicLIRType::Int,
+                    "a sealed String index is Lace Int",
+                );
+                assert_eq!(
+                    instruction.result_type,
+                    MonomorphicLIRType::Byte,
+                    "a sealed String observation produces Core.Byte",
+                );
+                if let crate::LIRStringBoundsEvidence::KnownInBounds { index: known_index } =
+                    bounds_evidence
+                {
+                    let Some(MonomorphicLIRInstructionKind::StringLiteral(value)) = self
+                        .defining_instruction(*operand)
+                        .map(MonomorphicLIRInstruction::kind)
+                    else {
+                        panic!("known sealed String bounds require a direct static operand")
+                    };
+                    let Some(MonomorphicLIRInstructionKind::IntegerConstant(value_index)) = self
+                        .defining_instruction(*index)
+                        .map(MonomorphicLIRInstruction::kind)
+                    else {
+                        panic!("known sealed String bounds require a direct constant index")
+                    };
+                    assert_eq!(
+                        usize::try_from(*value_index).ok(),
+                        Some(*known_index),
+                        "known sealed String evidence matches its integer operand",
+                    );
+                    assert!(
+                        *known_index < value.utf8_code_unit_count(),
+                        "known sealed String evidence proves its exact index in range",
+                    );
                 }
             }
             MonomorphicLIRInstructionKind::ConstructTuple { elements } => {
@@ -2361,6 +2451,8 @@ mod enum_contract;
 mod external_callable_contract;
 #[cfg(test)]
 mod foreign_byte_region_contract;
+#[cfg(test)]
+mod string_contract;
 #[cfg(test)]
 mod struct_contract;
 #[cfg(test)]

@@ -277,6 +277,49 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                         writeln!(output, "    %{result} = integer {value} : {type_}")
                             .expect("writing to a string cannot fail");
                     }
+                    MonomorphicLIRInstructionKind::StringLiteral(value) => {
+                        let bytes = value
+                            .utf8_code_units()
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        writeln!(
+                            output,
+                            "    %{result} = string utf8 [{bytes}] count {} : {type_}",
+                            value.utf8_code_unit_count(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                    MonomorphicLIRInstructionKind::StringCodeUnitCount { operand } => {
+                        writeln!(
+                            output,
+                            "    %{result} = string utf8 count %{} : {type_}",
+                            operand.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                    MonomorphicLIRInstructionKind::StringCodeUnit {
+                        operand,
+                        index,
+                        bounds_evidence,
+                    } => {
+                        let bounds = match bounds_evidence {
+                            crate::LIRStringBoundsEvidence::KnownInBounds { index } => {
+                                format!("known({index})")
+                            }
+                            crate::LIRStringBoundsEvidence::RuntimeGuardRequired => {
+                                "runtime".to_owned()
+                            }
+                        };
+                        writeln!(
+                            output,
+                            "    %{result} = string utf8 code-unit %{}, %{} [bounds: {bounds}] : {type_}",
+                            operand.index(),
+                            index.index(),
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
                     MonomorphicLIRInstructionKind::ConstructTuple { elements } => {
                         let elements = elements
                             .iter()
@@ -664,6 +707,7 @@ fn format_type(program: &MonomorphicLIRProgram, type_: MonomorphicLIRType) -> St
     match type_ {
         MonomorphicLIRType::Bool => "Bool".to_owned(),
         MonomorphicLIRType::Byte => "Core.Byte".to_owned(),
+        MonomorphicLIRType::String => "Core.String".to_owned(),
         MonomorphicLIRType::Unit => "Unit".to_owned(),
         MonomorphicLIRType::Int => "Int".to_owned(),
         MonomorphicLIRType::Int32 => "Int32".to_owned(),

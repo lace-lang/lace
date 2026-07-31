@@ -815,6 +815,9 @@ fn only_called_function<'program>(
             } => Some(*target),
             MonomorphicLIRInstructionKind::BooleanConstant(_)
             | MonomorphicLIRInstructionKind::IntegerConstant(_)
+            | MonomorphicLIRInstructionKind::StringLiteral(_)
+            | MonomorphicLIRInstructionKind::StringCodeUnitCount { .. }
+            | MonomorphicLIRInstructionKind::StringCodeUnit { .. }
             | MonomorphicLIRInstructionKind::UnitConstant
             | MonomorphicLIRInstructionKind::ConstructTuple { .. }
             | MonomorphicLIRInstructionKind::ConstructArray { .. }

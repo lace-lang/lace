@@ -37,6 +37,10 @@
 //! them without consulting semantic arenas. Admitted structs then enter a
 //! two-phase translation: every nominal identity is reserved before any checked
 //! field type is lowered, and complete definitions are populated afterward.
+//! Authenticated `Core.String` is a separate ordinary logical leaf. Static
+//! instructions own exact decoded UTF-8 bytes and their explicit count, while
+//! count and code-unit observations retain evaluated operands and checked
+//! bounds evidence. No pointer, terminator, or foreign projection enters LIR.
 //!
 //! Once preflight succeeds, [`Lowerer::lower`] makes inventory and graph
 //! dependencies explicit as an atomic sequence:
@@ -76,11 +80,11 @@ use lace_sema::{
     EnumDefinition, EnumID, EnvironmentModuleRole, FieldID, ForeignABIParameterProjection,
     ForeignABIResult, ForeignABIValueType, ForeignFunctionID, GenericConformanceRequirement,
     GenericParameterSignature, HIRArrayCountBase, HIRBlock, HIRCallArgument, HIRDeclaration,
-    HIRExpression, HIRForeignByteRegionSource, HIRFunction, HIRFunctionCompletion, HIRPlace,
-    HIRPlaceProjection, HIRStatement, ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm,
-    NormalizationEnvironment, ParameterPassingMode, ProtocolConstructorID, ProtocolPropositionID,
-    ProtocolSignature, ScalarBoundaryOperation, SemanticFact, SemanticQuery, StoredFieldMutability,
-    StructDefinition, StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
+    HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace, HIRPlaceProjection, HIRStatement,
+    ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment,
+    ParameterPassingMode, ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature,
+    ScalarBoundaryOperation, SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition,
+    StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
     SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier, TargetPointerConstructorID,
     TypeConvertibilityWitness, TypeData, TypeID,
 };
@@ -142,138 +146,12 @@ pub fn lower_checked_program(
 ///
 fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic> {
     let mut diagnosed_terminal_fields = HashSet::new();
-    let mut diagnosed_string_regions = Vec::new();
     let mut diagnostics = Vec::new();
-
-    // `Core.String` deliberately stops at checked HIR in the static-literal
-    // increment. Detect it before generic lowering reserves identities: that
-    // keeps the HIR contract independently testable without silently choosing
-    // the storage and ownership model assigned to the next increment. One
-    // diagnostic per function is enough even when a signature and several
-    // expressions all carry String.
-    for (_, function) in program.function_definitions() {
-        let signature_use = function
-            .parameters()
-            .iter()
-            .find(|parameter| type_contains_core_string(program, parameter.checked_type()))
-            .map(|parameter| parameter.span())
-            .or_else(|| {
-                type_contains_core_string(program, function.return_type())
-                    .then_some(function.name_span())
-            });
-        let body_use = first_core_string_use_in_block(program, function.body());
-        if let Some(span) = signature_use.or(body_use) {
-            diagnostics.push(core_string_runtime_capability_diagnostic(span));
-            diagnosed_string_regions.push(function.span());
-        }
-    }
-
-    // Enum payloads do not participate in the struct-readiness closure below,
-    // but their declaration types are lowered into the same generic inventory.
-    // Reject String at the exact payload annotation for both rigid templates
-    // and concrete enums so no later phase reaches an unrepresentable leaf.
-    for definition in program.enums().definitions() {
-        let signature = program
-            .enum_signature(definition.id())
-            .expect("every checked enum must retain one rigid source signature");
-        for slot in signature
-            .cases()
-            .iter()
-            .flat_map(|case| case.payload())
-            .filter(|slot| type_contains_core_string(program, slot.checked_type()))
-        {
-            diagnosed_string_regions.push(slot.type_expression_span());
-            diagnostics.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    "generic LIR cannot yet represent `Core.String` in an enum payload",
-                    Label::new(
-                        slot.type_expression_span(),
-                        "this payload type contains the deferred String runtime representation",
-                    ),
-                )
-                .with_note(
-                    "semantic checking accepted this type; this is a compiler capability limitation",
-                ),
-            );
-        }
-    }
-
-    // Interface requirements are declaration contracts, not function bodies.
-    // They can therefore be present in a complete checked program even when
-    // no conformance witness or call has made their signature executable HIR.
-    // Generic LIR nevertheless copies every reachable requirement contract, so
-    // its preflight must inspect the protocol inventory directly. The precise
-    // type-expression occurrence is retained separately from the canonical
-    // contract and supplies the preferred source anchor.
-    for (constructor, _) in program.protocols().constructors() {
-        let signature = program
-            .protocol_signature(constructor)
-            .expect("every checked interface retains one healthy parametric signature");
-        for requirement in signature.requirements() {
-            let callable = requirement.contract().signature();
-            let contains_string = callable
-                .parameters()
-                .iter()
-                .any(|parameter| type_contains_core_string(program, parameter.checked_type()))
-                || type_contains_core_string(program, callable.return_type());
-            if !contains_string {
-                continue;
-            }
-
-            let declaration = requirement.contract().exposed_declaration();
-            let content = program
-                .declarations()
-                .content(declaration.content())
-                .expect("a checked requirement declaration resolves");
-            let declaration_span = program
-                .declarations()
-                .declaration_span_for_binding(content.binding())
-                .expect("a source requirement retains its declaration span");
-            let anchor = first_core_string_type_expression_within(program, declaration_span)
-                .unwrap_or(declaration_span);
-            diagnostics.push(core_string_runtime_capability_diagnostic(anchor));
-            diagnosed_string_regions.push(declaration_span);
-        }
-    }
 
     for definition in program.structs().definitions() {
         let signature = program
             .struct_signature(definition.id())
             .expect("every checked struct must retain one rigid source signature");
-
-        // Rigid generic templates intentionally defer ordinary runtime
-        // readiness, but Core.String is a known capability gap independent of
-        // their eventual arguments. Diagnose every direct structural route to
-        // String now; the ordinary readiness path below will skip the same
-        // terminal field for concrete structs.
-        for field in signature
-            .fields()
-            .iter()
-            .filter(|field| type_contains_core_string(program, field.checked_type()))
-        {
-            if !diagnosed_terminal_fields.insert(field.field()) {
-                continue;
-            }
-            let stored_field = program
-                .structs()
-                .field(field.field())
-                .expect("a checked struct signature names one indexed stored field");
-            diagnosed_string_regions.push(stored_field.annotation_span());
-            diagnostics.push(
-                Diagnostic::new(
-                    Severity::Error,
-                    "generic LIR cannot represent a runtime type contained by a struct field",
-                    Label::new(
-                        stored_field.annotation_span(),
-                        "this field contains runtime type `Core.String`, which is outside the current generic-LIR runtime vocabulary",
-                    ),
-                )
-                .with_note(
-                    "semantic checking accepted this type; this is a compiler capability limitation",
-                ),
-            );
-        }
 
         let content = program
             .declarations()
@@ -348,340 +226,7 @@ fn generic_lir_readiness_diagnostics(program: &CheckedProgram) -> Vec<Diagnostic
         }
     }
 
-    // Keep the capability boundary closed over declaration forms that do not
-    // own one of the inventories above. Generic parameter types, implementation
-    // targets, aliases, and future signature-bearing declarations all pass
-    // through the source type-expression ledger. Existing region diagnostics
-    // suppress duplicates, while the authenticated Core operation signatures
-    // are compiler metadata rather than runtime values. Selecting only
-    // outermost remaining occurrences prevents one nested type expression from
-    // producing a cascade for each structural subexpression.
-    let trusted_core_operation_regions = program
-        .string_operations()
-        .operations()
-        .map(|operation| operation.signature_span())
-        .collect::<Vec<_>>();
-    let remaining_string_types = program
-        .checked_type_expressions()
-        .filter(|occurrence| {
-            type_contains_core_string(program, occurrence.checked_type())
-                && !diagnosed_string_regions
-                    .iter()
-                    .any(|region| span_contains(*region, occurrence.span()))
-                && !trusted_core_operation_regions
-                    .iter()
-                    .any(|region| span_contains(*region, occurrence.span()))
-        })
-        .collect::<Vec<_>>();
-    for occurrence in &remaining_string_types {
-        let nested_in_another_occurrence = remaining_string_types.iter().any(|other| {
-            other.span() != occurrence.span() && span_contains(other.span(), occurrence.span())
-        });
-        if nested_in_another_occurrence {
-            continue;
-        }
-        diagnostics.push(core_string_runtime_capability_diagnostic(occurrence.span()));
-    }
-
     diagnostics
-}
-
-/// Builds the one structured boundary diagnostic shared by String value sites.
-fn core_string_runtime_capability_diagnostic(span: Span) -> Diagnostic {
-    Diagnostic::new(
-        Severity::Error,
-        "generic LIR cannot yet represent `Core.String` runtime values",
-        Label::new(
-            span,
-            "this checked String use requires the deferred runtime storage model",
-        ),
-    )
-    .with_note(
-        "String literal decoding, type checking, and UTF-8 operation checking completed successfully",
-    )
-    .with_note(
-        "native String storage and lowering are intentionally deferred to the next compiler increment",
-    )
-}
-
-/// Finds the first String-bearing type occurrence inside one declaration.
-fn first_core_string_type_expression_within(
-    program: &CheckedProgram,
-    declaration_span: Span,
-) -> Option<Span> {
-    program
-        .checked_type_expressions()
-        .filter(|occurrence| {
-            span_contains(declaration_span, occurrence.span())
-                && type_contains_core_string(program, occurrence.checked_type())
-        })
-        .min_by_key(|occurrence| occurrence.span().start().offset())
-        .map(|occurrence| occurrence.span())
-}
-
-/// Reports lexical containment without conflating offsets from distinct files.
-fn span_contains(outer: Span, inner: Span) -> bool {
-    outer.source_id() == inner.source_id()
-        && outer.start().offset() <= inner.start().offset()
-        && outer.end().offset() >= inner.end().offset()
-}
-
-/// Finds String nested in a checked runtime type without assigning it layout.
-///
-/// Structural types and nominal specialization arguments are transparent for
-/// this capability query. Pointer pointees also remain logical LIR type terms,
-/// so they need the deferred String representation even though they do not
-/// contribute by-value storage to an enclosing aggregate.
-fn type_contains_core_string(program: &CheckedProgram, checked: CheckedTypeTerm) -> bool {
-    fn visit(program: &CheckedProgram, type_id: TypeID, visited: &mut HashSet<TypeID>) -> bool {
-        if !visited.insert(type_id) {
-            return false;
-        }
-        match program.types().data(type_id) {
-            Some(TypeData::CoreString) => true,
-            Some(TypeData::Function(function)) => {
-                let function = program
-                    .types()
-                    .function_type(function)
-                    .expect("checked function-type data belongs to its program");
-                function
-                    .parameters()
-                    .iter()
-                    .any(|parameter| visit(program, parameter.checked_type().type_id(), visited))
-                    || visit(program, function.result_type().type_id(), visited)
-            }
-            Some(TypeData::Tuple(tuple)) => {
-                let tuple = program
-                    .types()
-                    .tuple_type(tuple)
-                    .expect("checked tuple-type data belongs to its program");
-                tuple
-                    .elements()
-                    .iter()
-                    .any(|element| visit(program, element.type_id(), visited))
-            }
-            Some(TypeData::Array(array)) => {
-                let array = program
-                    .types()
-                    .array_type(array)
-                    .expect("checked Array data belongs to its program");
-                visit(program, array.element().type_id(), visited)
-            }
-            Some(TypeData::TargetPointer(pointer)) => visit(program, pointer.pointee(), visited),
-            Some(TypeData::Struct(structure)) => substitution_contains_core_string(
-                program,
-                structure.declaration().substitutions(),
-                visited,
-            ),
-            Some(TypeData::Enum(enumeration)) => substitution_contains_core_string(
-                program,
-                enumeration.declaration().substitutions(),
-                visited,
-            ),
-            Some(
-                TypeData::Error
-                | TypeData::Builtin(_)
-                | TypeData::Universe(_)
-                | TypeData::ProtocolProposition(_)
-                | TypeData::CoreByte
-                | TypeData::ForeignByteRegion(_)
-                | TypeData::TargetCarrier(_)
-                | TypeData::RigidParameterType(_),
-            )
-            | None => false,
-        }
-    }
-
-    fn substitution_contains_core_string(
-        program: &CheckedProgram,
-        mut environment: SubstitutionEnvironmentID,
-        visited: &mut HashSet<TypeID>,
-    ) -> bool {
-        loop {
-            let frame = program
-                .declarations()
-                .substitution_environment(environment)
-                .expect("checked type substitutions belong to their program");
-            if frame.arguments().iter().any(|argument| {
-                let CompileTimeNormalForm::Concrete(value) = argument else {
-                    return false;
-                };
-                value
-                    .as_type_value()
-                    .is_some_and(|type_id| visit(program, type_id, visited))
-            }) {
-                return true;
-            }
-            let Some(parent) = frame.parent() else {
-                return false;
-            };
-            environment = parent;
-        }
-    }
-
-    visit(program, checked.type_id(), &mut HashSet::new())
-}
-
-/// Locates the first evaluated expression whose tree needs String lowering.
-///
-/// The traversal mirrors source evaluation structure and returns the narrowest
-/// String-bearing expression available. Signature-only uses are handled by the
-/// caller, while this walk catches local literals and String operands nested
-/// under otherwise representable calls and projections.
-fn first_core_string_use_in_block(program: &CheckedProgram, block: &HIRBlock) -> Option<Span> {
-    for statement in block.statements() {
-        let found = match statement {
-            HIRStatement::Expression(statement) => {
-                first_core_string_use_in_expression(program, statement.expression())
-            }
-            HIRStatement::Binding(binding) => {
-                first_core_string_use_in_expression(program, binding.initializer())
-            }
-            HIRStatement::Assignment(assignment) => {
-                first_core_string_use_in_place(program, assignment.destination())
-                    .or_else(|| first_core_string_use_in_expression(program, assignment.value()))
-            }
-            HIRStatement::Conditional(conditional) => conditional
-                .arms()
-                .iter()
-                .find_map(|arm| {
-                    first_core_string_use_in_expression(program, arm.condition())
-                        .or_else(|| first_core_string_use_in_block(program, arm.body()))
-                })
-                .or_else(|| {
-                    conditional
-                        .else_block()
-                        .and_then(|body| first_core_string_use_in_block(program, body))
-                }),
-            HIRStatement::Match(matched) => {
-                first_core_string_use_in_expression(program, matched.scrutinee()).or_else(|| {
-                    matched
-                        .arms()
-                        .iter()
-                        .find_map(|arm| first_core_string_use_in_block(program, arm.body()))
-                })
-            }
-            HIRStatement::While(loop_statement) => {
-                first_core_string_use_in_expression(program, loop_statement.condition())
-                    .or_else(|| first_core_string_use_in_block(program, loop_statement.body()))
-            }
-            HIRStatement::Return(returned) => {
-                first_core_string_use_in_expression(program, returned.expression())
-            }
-            HIRStatement::ScrapReference(scrap) => scrap
-                .definition_bodies()
-                .iter()
-                .find_map(|body| first_core_string_use_in_block(program, body)),
-        };
-        if found.is_some() {
-            return found;
-        }
-    }
-    None
-}
-
-fn first_core_string_use_in_expression(
-    program: &CheckedProgram,
-    expression: &HIRExpression,
-) -> Option<Span> {
-    if type_contains_core_string(program, expression.checked_type()) {
-        return Some(expression.span());
-    }
-    match expression {
-        HIRExpression::Error(_)
-        | HIRExpression::Unit(_)
-        | HIRExpression::BooleanLiteral(_)
-        | HIRExpression::IntegerLiteral(_)
-        | HIRExpression::StringLiteral(_)
-        | HIRExpression::ParameterReference(_) => None,
-        HIRExpression::Coercion(coercion) => {
-            first_core_string_use_in_expression(program, coercion.operand())
-        }
-        HIRExpression::PlaceRead(read) => first_core_string_use_in_place(program, read.place()),
-        HIRExpression::StoredFieldProjection(projection) => {
-            first_core_string_use_in_expression(program, projection.base())
-        }
-        HIRExpression::TupleElementProjection(projection) => {
-            first_core_string_use_in_expression(program, projection.base())
-        }
-        HIRExpression::Call(call) => call.arguments().iter().find_map(|argument| match argument {
-            HIRCallArgument::Value(value) => first_core_string_use_in_expression(program, value),
-            HIRCallArgument::Inout(argument) => {
-                first_core_string_use_in_place(program, argument.place())
-            }
-            HIRCallArgument::ForeignByteRegion(argument) => {
-                let source_use = match argument.source() {
-                    HIRForeignByteRegionSource::ReadOnlyArray(source) => {
-                        first_core_string_use_in_expression(program, source)
-                    }
-                    HIRForeignByteRegionSource::MutableArray(source) => {
-                        first_core_string_use_in_place(program, source.place())
-                    }
-                };
-                source_use
-                    .or_else(|| first_core_string_use_in_expression(program, argument.start()))
-                    .or_else(|| first_core_string_use_in_expression(program, argument.count()))
-            }
-        }),
-        HIRExpression::StructConstruction(construction) => {
-            construction.initializers().iter().find_map(|initializer| {
-                first_core_string_use_in_expression(program, initializer.value())
-            })
-        }
-        HIRExpression::EnumCaseConstruction(construction) => {
-            construction.initializers().iter().find_map(|initializer| {
-                first_core_string_use_in_expression(program, initializer.value())
-            })
-        }
-        HIRExpression::Tuple(tuple) => tuple
-            .elements()
-            .iter()
-            .find_map(|element| first_core_string_use_in_expression(program, element)),
-        HIRExpression::Array(array) => array
-            .elements()
-            .iter()
-            .find_map(|element| first_core_string_use_in_expression(program, element)),
-        HIRExpression::RepeatedArray(array) => {
-            first_core_string_use_in_expression(program, array.element())
-        }
-        HIRExpression::ArrayCount(count) => match count.base() {
-            HIRArrayCountBase::Value(base) => first_core_string_use_in_expression(program, base),
-            HIRArrayCountBase::Place(place) => first_core_string_use_in_place(program, place),
-        },
-        HIRExpression::ArrayIndex(index) => {
-            first_core_string_use_in_expression(program, index.base())
-                .or_else(|| first_core_string_use_in_expression(program, index.index()))
-        }
-        HIRExpression::StringCodeUnitCount(count) => {
-            first_core_string_use_in_expression(program, count.operand())
-        }
-        HIRExpression::StringCodeUnit(code_unit) => {
-            first_core_string_use_in_expression(program, code_unit.operand())
-                .or_else(|| first_core_string_use_in_expression(program, code_unit.index()))
-        }
-        HIRExpression::Match(matched) => {
-            first_core_string_use_in_expression(program, matched.scrutinee()).or_else(|| {
-                matched
-                    .arms()
-                    .iter()
-                    .find_map(|arm| first_core_string_use_in_expression(program, arm.expression()))
-            })
-        }
-    }
-}
-
-fn first_core_string_use_in_place(program: &CheckedProgram, place: &HIRPlace) -> Option<Span> {
-    if type_contains_core_string(program, place.stored_type()) {
-        return Some(place.span());
-    }
-    let HIRPlace::Projected(place) = place else {
-        return None;
-    };
-    place.projections().iter().find_map(|projection| {
-        projection
-            .as_array_element()
-            .and_then(|selection| first_core_string_use_in_expression(program, selection.index()))
-    })
 }
 
 type RequirementKey = (DeclContentID, usize);
@@ -2892,9 +2437,17 @@ impl<'program> Lowerer<'program> {
                     ),
                 )
             }
-            TypeData::CoreString => unreachable!(
-                "generic-LIR readiness rejects Core.String until its storage model is implemented"
-            ),
+            TypeData::CoreString => {
+                let descriptor = GenericLIRCompileTimeTermType::Known(GenericLIRType::new(
+                    self.builtin_term(GenericLIRBuiltinType::Type),
+                ));
+                self.intern_term(
+                    descriptor,
+                    GenericLIRCompileTimeTermKind::Concrete(
+                        GenericLIRConcreteValue::CoreStringType,
+                    ),
+                )
+            }
             TypeData::TargetPointer(pointer) => {
                 let constructor = *self
                     .target_pointer_constructor_ids
@@ -3618,10 +3171,13 @@ impl<'program> Lowerer<'program> {
             | HIRExpression::Unit(_)
             | HIRExpression::BooleanLiteral(_)
             | HIRExpression::IntegerLiteral(_) => {}
-            HIRExpression::StringLiteral(_)
-            | HIRExpression::StringCodeUnitCount(_)
-            | HIRExpression::StringCodeUnit(_) => {
-                unreachable!("generic-LIR readiness rejects String HIR before executable discovery")
+            HIRExpression::StringLiteral(_) => {}
+            HIRExpression::StringCodeUnitCount(count) => {
+                self.discover_expression(count.operand());
+            }
+            HIRExpression::StringCodeUnit(code_unit) => {
+                self.discover_expression(code_unit.operand());
+                self.discover_expression(code_unit.index());
             }
             HIRExpression::PlaceRead(read) => self.discover_place(read.place()),
             HIRExpression::ParameterReference(reference) => {
