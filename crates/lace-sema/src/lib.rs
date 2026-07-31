@@ -25,6 +25,11 @@
 //! production consumer of a successful checked program; semantic tests and
 //! inspection tools also use the focused kernel-only entry points and
 //! [`dump_hir_program`].
+//! One exact nullary kernel trap is the deliberate exception to the usual rule
+//! that a call's result type determines whether it can continue. Its source
+//! signature returns ordinary `Unit`, while its authenticated declaration
+//! identity contributes untargeted noncontinuation to HIR control flow. A
+//! same-spelled ordinary function receives no such authority.
 //!
 //! # Ownership and invariants
 //!
@@ -2713,75 +2718,82 @@ fn summarize_hir_expression_control_flow(
             expression.operand(),
         )
         .then(&result_flow(expression.checked_type())),
-        HIRExpression::Call(expression) => expression
-            .arguments()
-            .iter()
-            .fold(HIRControlFlowSummary::normal(), |summary, argument| {
-                let argument_flow = match argument {
-                    HIRCallArgument::Value(argument) => summarize_hir_expression_control_flow(
-                        types,
-                        enums,
-                        structs,
-                        declarations,
-                        semantic_database,
-                        argument,
-                    ),
-                    HIRCallArgument::Inout(argument) => {
-                        summarize_hir_place_preparation_control_flow(
+        HIRExpression::Call(expression) => {
+            let call_result_flow = if hir_call_is_authenticated_trap(declarations, expression) {
+                HIRControlFlowSummary::untargeted_noncontinuation()
+            } else {
+                result_flow(expression.checked_type())
+            };
+            expression
+                .arguments()
+                .iter()
+                .fold(HIRControlFlowSummary::normal(), |summary, argument| {
+                    let argument_flow = match argument {
+                        HIRCallArgument::Value(argument) => summarize_hir_expression_control_flow(
                             types,
                             enums,
                             structs,
                             declarations,
                             semantic_database,
-                            argument.place(),
-                        )
-                    }
-                    HIRCallArgument::ForeignByteRegion(argument) => {
-                        let source = match argument.source() {
-                            HIRForeignByteRegionSource::ReadOnlyArray(source)
-                            | HIRForeignByteRegionSource::ReadOnlyString(source) => {
-                                summarize_hir_expression_control_flow(
-                                    types,
-                                    enums,
-                                    structs,
-                                    declarations,
-                                    semantic_database,
-                                    source,
-                                )
-                            }
-                            HIRForeignByteRegionSource::MutableArray(source) => {
-                                summarize_hir_place_preparation_control_flow(
-                                    types,
-                                    enums,
-                                    structs,
-                                    declarations,
-                                    semantic_database,
-                                    source.place(),
-                                )
-                            }
-                        };
-                        source
-                            .then(&summarize_hir_expression_control_flow(
+                            argument,
+                        ),
+                        HIRCallArgument::Inout(argument) => {
+                            summarize_hir_place_preparation_control_flow(
                                 types,
                                 enums,
                                 structs,
                                 declarations,
                                 semantic_database,
-                                argument.start(),
-                            ))
-                            .then(&summarize_hir_expression_control_flow(
-                                types,
-                                enums,
-                                structs,
-                                declarations,
-                                semantic_database,
-                                argument.count(),
-                            ))
-                    }
-                };
-                summary.then(&argument_flow)
-            })
-            .then(&result_flow(expression.checked_type())),
+                                argument.place(),
+                            )
+                        }
+                        HIRCallArgument::ForeignByteRegion(argument) => {
+                            let source = match argument.source() {
+                                HIRForeignByteRegionSource::ReadOnlyArray(source)
+                                | HIRForeignByteRegionSource::ReadOnlyString(source) => {
+                                    summarize_hir_expression_control_flow(
+                                        types,
+                                        enums,
+                                        structs,
+                                        declarations,
+                                        semantic_database,
+                                        source,
+                                    )
+                                }
+                                HIRForeignByteRegionSource::MutableArray(source) => {
+                                    summarize_hir_place_preparation_control_flow(
+                                        types,
+                                        enums,
+                                        structs,
+                                        declarations,
+                                        semantic_database,
+                                        source.place(),
+                                    )
+                                }
+                            };
+                            source
+                                .then(&summarize_hir_expression_control_flow(
+                                    types,
+                                    enums,
+                                    structs,
+                                    declarations,
+                                    semantic_database,
+                                    argument.start(),
+                                ))
+                                .then(&summarize_hir_expression_control_flow(
+                                    types,
+                                    enums,
+                                    structs,
+                                    declarations,
+                                    semantic_database,
+                                    argument.count(),
+                                ))
+                        }
+                    };
+                    summary.then(&argument_flow)
+                })
+                .then(&call_result_flow)
+        }
         HIRExpression::StoredFieldProjection(expression) => summarize_hir_expression_control_flow(
             types,
             enums,
@@ -2982,6 +2994,26 @@ fn summarize_hir_expression_control_flow(
         | HIRExpression::StringLiteral(_)
         | HIRExpression::ParameterReference(_) => result_flow(expression.checked_type()),
     }
+}
+
+/// Recognizes the one kernel-authenticated abrupt-termination expression.
+///
+/// Source spelling is deliberately absent from this decision. A user function
+/// named `__lace_trap` has ordinary function content and therefore continues
+/// according to its own result type. Keeping this query beside the shared HIR
+/// flow algebra makes semantic checking and generic CFG lowering consume the
+/// same identity-owned noncontinuation fact.
+fn hir_call_is_authenticated_trap(
+    declarations: &DeclarationIndex,
+    call: &HIRCallExpression,
+) -> bool {
+    matches!(
+        declarations
+            .content(call.callee().content())
+            .map(DeclContent::kind),
+        Some(DeclContentKind::KernelIntrinsic(intrinsic))
+            if intrinsic.intrinsic() == KernelIntrinsic::Trap
+    )
 }
 
 /// Replays the source-order expression flow required to designate one place.

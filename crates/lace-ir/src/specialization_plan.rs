@@ -694,6 +694,7 @@ pub(crate) enum PlannedTerminatorClosure {
     ConditionalBranch,
     SwitchEnum(PlannedEnumSwitchClosure),
     Unreachable { source: GenericLIRValueID },
+    Trap,
 }
 
 /// Exact nominal meaning retained for one complete runtime enum switch.
@@ -3265,7 +3266,9 @@ impl<'program> Planner<'program> {
                     reachable.extend(switch.case_groups.iter().map(|group| group.source_target));
                 }
                 (
-                    PlannedTerminatorClosure::Return | PlannedTerminatorClosure::Unreachable { .. },
+                    PlannedTerminatorClosure::Return
+                    | PlannedTerminatorClosure::Unreachable { .. }
+                    | PlannedTerminatorClosure::Trap,
                     _,
                 ) => {}
                 _ => panic!("a planned reachable terminator retains its source control-flow kind"),
@@ -3372,6 +3375,7 @@ impl<'program> Planner<'program> {
                 )?;
                 PlannedTerminatorClosure::Unreachable { source: *source }
             }
+            GenericLIRTerminatorKind::Trap => PlannedTerminatorClosure::Trap,
         })
     }
 
@@ -4978,7 +4982,8 @@ impl MonomorphizationPlan {
                     | (
                         GenericLIRTerminatorKind::Unreachable { .. },
                         PlannedTerminatorClosure::Unreachable { .. },
-                    ) => {}
+                    )
+                    | (GenericLIRTerminatorKind::Trap, PlannedTerminatorClosure::Trap) => {}
                     (
                         GenericLIRTerminatorKind::SwitchEnum {
                             scrutinee,
@@ -5166,7 +5171,8 @@ impl MonomorphizationPlan {
                     }
                     (
                         PlannedTerminatorClosure::Return
-                        | PlannedTerminatorClosure::Unreachable { .. },
+                        | PlannedTerminatorClosure::Unreachable { .. }
+                        | PlannedTerminatorClosure::Trap,
                         _,
                     ) => {}
                     _ => {

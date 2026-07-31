@@ -23,9 +23,9 @@ use super::{
     MonomorphicLIRCompilerOperationKind, MonomorphicLIREnumID, MonomorphicLIRExternalCallable,
     MonomorphicLIRForeignFunctionID, MonomorphicLIRForeignSymbolContractID, MonomorphicLIRFunction,
     MonomorphicLIRFunctionID, MonomorphicLIRIncomingOperand, MonomorphicLIRInstruction,
-    MonomorphicLIRInstructionKind, MonomorphicLIRProgram, MonomorphicLIRStructID,
-    MonomorphicLIRStructuralType, MonomorphicLIRTargetIntegerType, MonomorphicLIRTerminatorKind,
-    MonomorphicLIRType, MonomorphicLIRValueID,
+    MonomorphicLIRInstructionKind, MonomorphicLIRKernelIntrinsic, MonomorphicLIRProgram,
+    MonomorphicLIRStructID, MonomorphicLIRStructuralType, MonomorphicLIRTargetIntegerType,
+    MonomorphicLIRTerminatorKind, MonomorphicLIRType, MonomorphicLIRValueID,
 };
 use crate::LIRParameterPassingMode;
 use crate::{LIRForeignABIResult, LIRForeignABIValueType};
@@ -1248,8 +1248,32 @@ impl<'program> FunctionValidator<'program> {
                         "a sealed unreachable terminator consumes an uninhabited enum value"
                     );
                 }
+                MonomorphicLIRTerminatorKind::Trap => {
+                    self.validate_trap_terminator(block);
+                }
             }
         }
+    }
+
+    /// Confirms that sealed abrupt termination retains its exact kernel call.
+    fn validate_trap_terminator(&self, block: &MonomorphicLIRBlock) {
+        let instruction = block
+            .instructions
+            .last()
+            .expect("a sealed trap terminator follows one call instruction");
+        assert!(
+            matches!(
+                instruction.kind,
+                MonomorphicLIRInstructionKind::Call {
+                    callable: MonomorphicLIRCallable::KernelIntrinsic(
+                        MonomorphicLIRKernelIntrinsic::Trap
+                    ),
+                    ref arguments,
+                    ..
+                } if arguments.is_empty()
+            ),
+            "a sealed trap terminator immediately follows the exact argument-free kernel trap call"
+        );
     }
 
     fn validate_branch_destination(&self, destination: &MonomorphicLIRBranchDestination) {
@@ -2237,6 +2261,7 @@ impl<'program> FunctionValidator<'program> {
             MonomorphicLIRTerminatorKind::Unreachable { source } => {
                 self.require_available_value(*source, use_location);
             }
+            MonomorphicLIRTerminatorKind::Trap => {}
         }
     }
 
@@ -2490,7 +2515,8 @@ fn visit_branch_destinations(
 ) {
     match terminator {
         MonomorphicLIRTerminatorKind::Return(_)
-        | MonomorphicLIRTerminatorKind::Unreachable { .. } => {}
+        | MonomorphicLIRTerminatorKind::Unreachable { .. }
+        | MonomorphicLIRTerminatorKind::Trap => {}
         MonomorphicLIRTerminatorKind::Branch(destination) => visit(destination),
         MonomorphicLIRTerminatorKind::ConditionalBranch {
             true_destination,
@@ -2526,5 +2552,7 @@ mod string_contract;
 mod struct_contract;
 #[cfg(test)]
 mod target_integer_contract;
+#[cfg(test)]
+mod trap_contract;
 #[cfg(test)]
 mod tuple_contract;

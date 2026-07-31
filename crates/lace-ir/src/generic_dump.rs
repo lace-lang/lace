@@ -1046,6 +1046,7 @@ impl<'program> GenericLIRTreeDumper<'program> {
             GenericLIRTerminatorKind::Unreachable { source } => {
                 self.line(format_args!("unreachable {}", value_name(*source)));
             }
+            GenericLIRTerminatorKind::Trap => self.line("trap"),
         }
     }
 

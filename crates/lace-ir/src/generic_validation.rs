@@ -33,7 +33,7 @@ use crate::{
     GenericLIRCompileTimeTermKind, GenericLIRCompileTimeTermType, GenericLIRConcreteValue,
     GenericLIRDeclarationID, GenericLIRDeclarationKind, GenericLIREnumID, GenericLIRFunction,
     GenericLIRFunctionReference, GenericLIRGenericID, GenericLIRIncomingOperand,
-    GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRProgram,
+    GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRProgram,
     GenericLIRStructFieldInitializer, GenericLIRStructID, GenericLIRSubstitutionEnvironmentID,
     GenericLIRSubstitutionEnvironmentKind, GenericLIRTerminatorKind, GenericLIRType,
     GenericLIRValueID, LIRCallAuthorization, LIRCallableEffects, LIRKernelCallContract,
@@ -379,8 +379,37 @@ impl<'program> FunctionValidator<'program> {
                         "an unreachable terminator consumes a statically uninhabited exact enum application"
                     );
                 }
+                GenericLIRTerminatorKind::Trap => {
+                    self.validate_trap_terminator(block);
+                }
             }
         }
+    }
+
+    /// Authenticates the instruction that gives a `Trap` terminator meaning.
+    ///
+    /// The terminator intentionally carries no value: Unit is inhabited. Its
+    /// proof is instead the immediately preceding exact kernel call, whose
+    /// ordinary call-contract validation independently checks result and
+    /// argument types.
+    fn validate_trap_terminator(&self, block: &GenericLIRBlock) {
+        let instruction = block
+            .instructions()
+            .last()
+            .expect("a trap terminator follows its authenticated call instruction");
+        assert!(
+            matches!(
+                instruction.kind(),
+                GenericLIRInstructionKind::Call {
+                    callable: GenericLIRCallableReference::KernelIntrinsic(
+                        GenericLIRKernelIntrinsic::Trap
+                    ),
+                    arguments,
+                    ..
+                } if arguments.is_empty()
+            ),
+            "a trap terminator immediately follows the exact argument-free kernel trap call"
+        );
     }
 
     /// Checks an ordinary edge whose operands all precede the transfer.
@@ -2135,6 +2164,7 @@ impl<'program> FunctionValidator<'program> {
             GenericLIRTerminatorKind::Unreachable { source } => {
                 self.require_available_value(*source, use_location);
             }
+            GenericLIRTerminatorKind::Trap => {}
         }
     }
 
@@ -2346,7 +2376,9 @@ fn visit_branch_destinations(
     mut visit: impl FnMut(&GenericLIRBranchDestination),
 ) {
     match terminator {
-        GenericLIRTerminatorKind::Return(_) | GenericLIRTerminatorKind::Unreachable { .. } => {}
+        GenericLIRTerminatorKind::Return(_)
+        | GenericLIRTerminatorKind::Unreachable { .. }
+        | GenericLIRTerminatorKind::Trap => {}
         GenericLIRTerminatorKind::Branch(destination) => visit(destination),
         GenericLIRTerminatorKind::ConditionalBranch {
             true_destination,
@@ -3127,6 +3159,8 @@ mod external_witness_contract;
 mod foreign_byte_region_contract;
 #[cfg(test)]
 mod string_contract;
+#[cfg(test)]
+mod trap_contract;
 
 #[cfg(test)]
 mod tests {

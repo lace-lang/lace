@@ -72,6 +72,11 @@
 //! tag number, width, or payload storage; a native backend makes those
 //! representation decisions only for definitions carrying that explicit
 //! evidence.
+//! Authenticated unconditional failure is sealed independently from that
+//! uninhabited-value path. Its exact nullary kernel call produces logical
+//! `Unit`, and an immediately following `Trap` terminator records that control
+//! cannot continue. Final validation proves this adjacency so a backend never
+//! has to infer trap authority from spelling or from an inhabited result type.
 //!
 //! A function's control flow is identified independently from how its blocks
 //! happen to be ordered for presentation. Each block identity combines the
@@ -2471,6 +2476,8 @@ pub enum MonomorphicLIRKernelIntrinsic {
     ///
     /// Comparison uses signed mathematical ordering and cannot overflow.
     SignedLessThanInt,
+    /// Terminates the current execution without returning.
+    Trap,
 }
 
 /// A block's mandatory final control-flow operation and source metadata.
@@ -2521,6 +2528,8 @@ pub enum MonomorphicLIRTerminatorKind {
     },
     /// Ends after one available value of a sealed uninhabited logical type.
     Unreachable { source: MonomorphicLIRValueID },
+    /// Ends after an authenticated unconditional trap call.
+    Trap,
 }
 
 /// One nonempty set of sealed enum cases selecting the same control-flow edge.
@@ -3757,6 +3766,7 @@ fn seal_terminator(
                 source: identities.get_value(*source),
             }
         }
+        TypeSpecializedTerminatorKind::Trap => MonomorphicLIRTerminatorKind::Trap,
     };
 
     MonomorphicLIRTerminator {

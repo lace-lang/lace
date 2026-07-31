@@ -29,10 +29,11 @@ fn the_intrinsic_identity_owns_its_hidden_name_and_primitive_role_signature() {
             KernelIntrinsic::CheckedAddInt,
             KernelIntrinsic::CheckedSubtractInt,
             KernelIntrinsic::SignedLessThanInt,
+            KernelIntrinsic::Trap,
         ]
     );
 
-    use KernelPrimitiveTypeRole::{Bool, Int, Int32};
+    use KernelPrimitiveTypeRole::{Bool, Int, Int32, Unit};
 
     for (intrinsic, name, parameter_roles, result_role) in [
         (
@@ -95,6 +96,7 @@ fn the_intrinsic_identity_owns_its_hidden_name_and_primitive_role_signature() {
             &[Int, Int][..],
             Bool,
         ),
+        (KernelIntrinsic::Trap, "__lace_trap", &[][..], Unit),
     ] {
         let signature = intrinsic.signature();
         assert_eq!(intrinsic.declaration_name(), name);

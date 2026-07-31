@@ -1,0 +1,16 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// A dynamically false standard precondition terminates through the compiler
+// intrinsic. It does not return Unit to the following source statement.
+func fail(condition: Bool)
+{
+    precondition(condition)
+}
+
+func main() -> Int32
+{
+    fail(false)
+    return 0
+}

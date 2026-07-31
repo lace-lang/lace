@@ -684,6 +684,9 @@ fn dump_draft(draft: &TypeSpecializationDraft<'_>) -> String {
                     writeln!(output, "    unreachable %{}", source.index())
                         .expect("writing to a string cannot fail");
                 }
+                TypeSpecializedTerminatorKind::Trap => {
+                    writeln!(output, "    trap").expect("writing to a string cannot fail");
+                }
             }
         }
     }

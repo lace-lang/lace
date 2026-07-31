@@ -24,6 +24,10 @@
 //! omitted, and Unit constants and call results occupy the value ledger without
 //! producing LLVM SSA values. That value-level convention does not decide how
 //! future addressable Unit storage or pointers to Unit are represented.
+//! The authenticated kernel trap follows that Unit-erasure convention for its
+//! logical result, but emits `llvm.trap` before erasure. Its dedicated LIR
+//! terminator then emits LLVM `unreachable`; no C declaration, runtime helper,
+//! abort policy, or false uninhabited-Unit claim enters the native contract.
 //!
 //! Structural tuples cross this boundary as literal LLVM structs. Positive
 //! fixed Arrays use literal LLVM arrays; zero-count Arrays use an
@@ -113,6 +117,7 @@ use std::fmt;
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
+use inkwell::intrinsics::Intrinsic;
 use inkwell::module::{Linkage, Module};
 use inkwell::types::{ArrayType, BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType};
 use inkwell::values::{
@@ -3322,6 +3327,22 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
         arguments: &[MonomorphicLIRValueID],
         values_by_id: &HashMap<MonomorphicLIRValueID, LoweredRuntimeValue<'ctx>>,
     ) -> LoweredRuntimeValue<'ctx> {
+        if intrinsic == MonomorphicLIRKernelIntrinsic::Trap {
+            assert!(
+                arguments.is_empty(),
+                "a sealed unconditional trap has no operands"
+            );
+            assert_eq!(instruction.result_type(), MonomorphicLIRType::Unit);
+            let trap = Intrinsic::find("llvm.trap")
+                .expect("LLVM 18 provides the trap intrinsic")
+                .get_declaration(self.module, &[])
+                .expect("the non-overloaded trap intrinsic has one declaration");
+            expect_llvm_builder_result(
+                "unconditional kernel trap call",
+                self.builder.build_call(trap, &[], ""),
+            );
+            return LoweredRuntimeValue::ErasedUnit;
+        }
         if intrinsic == MonomorphicLIRKernelIntrinsic::WidenInt32ToInt {
             return self.lower_int32_to_int_widening(instruction, arguments, values_by_id);
         }
@@ -3425,6 +3446,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     instruction.result(),
                 );
                 LoweredRuntimeValue::Materialized(value.as_basic_value_enum())
+            }
+            MonomorphicLIRKernelIntrinsic::Trap => {
+                unreachable!("the unconditional trap takes the nullary lowering path above")
             }
         }
     }
@@ -3675,6 +3699,9 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     self.builder.build_unreachable(),
                 );
             }
+            MonomorphicLIRTerminatorKind::Trap => {
+                expect_llvm_builder_result("trap terminator", self.builder.build_unreachable());
+            }
         }
     }
 
@@ -3880,6 +3907,7 @@ fn terminator_successor_at(
     match (terminator, position) {
         (MonomorphicLIRTerminatorKind::Return(_), _) => None,
         (MonomorphicLIRTerminatorKind::Unreachable { .. }, _) => None,
+        (MonomorphicLIRTerminatorKind::Trap, _) => None,
         (MonomorphicLIRTerminatorKind::Branch(destination), 0) => Some(destination.target()),
         (MonomorphicLIRTerminatorKind::Branch(_), _) => None,
         (

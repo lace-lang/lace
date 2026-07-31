@@ -189,6 +189,10 @@ pub fn dump_monomorphization_plan(
                         .expect("writing to a string cannot fail");
                     continue;
                 }
+                PlannedTerminatorClosure::Trap => {
+                    writeln!(output, "    trap").expect("writing to a string cannot fail");
+                    continue;
+                }
                 PlannedTerminatorClosure::Return
                 | PlannedTerminatorClosure::Branch
                 | PlannedTerminatorClosure::ConditionalBranch => continue,

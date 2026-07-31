@@ -668,6 +668,9 @@ pub fn dump_monomorphic_lir(program: &MonomorphicLIRProgram) -> String {
                     writeln!(output, "    unreachable %{}", source.index())
                         .expect("writing to a string cannot fail");
                 }
+                MonomorphicLIRTerminatorKind::Trap => {
+                    writeln!(output, "    trap").expect("writing to a string cannot fail");
+                }
             }
         }
     }

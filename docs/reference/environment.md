@@ -64,6 +64,22 @@ type, and a core module is an environment layer. Those uses do not
 by themselves imply that Rust code synthesized a declaration or that generated
 object code needs a host library.
 
+### Precondition Termination
+
+The prelude provides the ordinary operation
+`func precondition(condition: Bool) -> Unit`. Its implementation may cross one
+irreducible unconditional-termination boundary supplied by the kernel. That
+boundary is privileged only for the exact compiler-authenticated declaration;
+an ordinary declaration with the same spelling or signature remains an
+ordinary callable and does not gain termination semantics.
+
+The kernel operation is implemented directly by the compiler and requires no
+runtime provider, C library, foreign symbol, or native input. The prelude
+wrapper is the language-facing contract: higher-level library code uses
+`precondition`, not the hidden kernel declaration. This initial facility
+carries no message, unwinding, exception, recovery, logging, or general
+contract-system behavior.
+
 ### Aggregate Placement
 
 The structural tuple family's irreducible variable-arity representation role

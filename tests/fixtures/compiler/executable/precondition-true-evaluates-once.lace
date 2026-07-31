@@ -1,0 +1,18 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: %{artifact}
+
+// The condition expression is evaluated exactly once before the ordinary
+// precondition call. The true result returns Unit and execution continues.
+func mark(calls: inout Int32) -> Bool
+{
+    calls = calls + 1
+    return true
+}
+
+func main() -> Int32
+{
+    var calls: Int32 = 0
+    precondition(mark(inout calls))
+    return calls - 1
+}

@@ -148,6 +148,7 @@ const INT_BINARY_PARAMETERS: &[KernelIntrinsicParameterContract] = &[
     KernelIntrinsicParameterContract::unlabeled(KernelPrimitiveTypeRole::Int),
     KernelIntrinsicParameterContract::unlabeled(KernelPrimitiveTypeRole::Int),
 ];
+const NO_PARAMETERS: &[KernelIntrinsicParameterContract] = &[];
 
 /// Identifies one irreducible callable exposed to embedded prelude source.
 ///
@@ -185,6 +186,11 @@ pub enum KernelIntrinsic {
     /// Comparison uses signed mathematical ordering at the selected target's
     /// ordinary Lace integer width and cannot overflow.
     SignedLessThanInt,
+    /// Terminates the current execution immediately without returning.
+    ///
+    /// The callable's source-level result is `Unit`; noncontinuation is an
+    /// independent effect authenticated by this exact kernel identity.
+    Trap,
 }
 
 impl KernelIntrinsic {
@@ -200,6 +206,7 @@ impl KernelIntrinsic {
         Self::CheckedAddInt,
         Self::CheckedSubtractInt,
         Self::SignedLessThanInt,
+        Self::Trap,
     ];
 
     /// Returns the exact spelling accepted inside `kernel(role)`.
@@ -215,6 +222,7 @@ impl KernelIntrinsic {
             Self::CheckedAddInt => "checked_add_int",
             Self::CheckedSubtractInt => "checked_subtract_int",
             Self::SignedLessThanInt => "signed_less_than_int",
+            Self::Trap => "trap",
         }
     }
 
@@ -231,6 +239,7 @@ impl KernelIntrinsic {
             Self::CheckedAddInt => "__lace_checked_add_int",
             Self::CheckedSubtractInt => "__lace_checked_subtract_int",
             Self::SignedLessThanInt => "__lace_signed_less_than_int",
+            Self::Trap => "__lace_trap",
         }
     }
 
@@ -259,6 +268,9 @@ impl KernelIntrinsic {
             Self::SignedLessThanInt => {
                 KernelIntrinsicSignature::new(INT_BINARY_PARAMETERS, KernelPrimitiveTypeRole::Bool)
             }
+            Self::Trap => {
+                KernelIntrinsicSignature::new(NO_PARAMETERS, KernelPrimitiveTypeRole::Unit)
+            }
         }
     }
 
@@ -274,6 +286,7 @@ impl KernelIntrinsic {
             Self::CheckedAddInt => 7,
             Self::CheckedSubtractInt => 8,
             Self::SignedLessThanInt => 9,
+            Self::Trap => 10,
         }
     }
 

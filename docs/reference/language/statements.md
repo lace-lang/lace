@@ -243,6 +243,36 @@ therefore requires an annotation or another source of expected type.
 > A future version of Lace may introduce a modifier or annotation that can be applied to a `func` declaration to indicate that its result may be discarded at the call site without requiring `let _ = ...`.
 > Until then, all non-`Unit` results must be explicitly handled or discarded.
 
+Preconditions
+-------------
+
+The standard prelude declares the ordinary operation
+`func precondition(condition: Bool) -> Unit`. Its argument is evaluated once,
+in the ordinary source order for call arguments. When the resulting value is
+`true`, the operation returns the unique `Unit` value. When it is `false`,
+execution traps and has no normal continuation:
+
+```
+func use_positive(value: Int)
+{
+    precondition(0 < value)
+    // Reached only when the checked condition was true.
+}
+```
+
+The first precondition facility does not carry a message and cannot be caught,
+recovered from, or observed through unwinding. It does not imply an exception,
+assertion hierarchy, logging service, or general behavioral-contract system.
+Its trap requires no C library, foreign symbol, runtime provider, or other
+native input.
+
+A compiler may diagnose a precondition failure as a static error when the
+source construct that owns the check makes failure inevitable whenever
+execution reaches it. The language does not require interprocedural proof or
+constant propagation through an ordinary call. In particular, a runtime call
+is not rejected merely because optimization could later prove its condition
+false; if execution reaches a dynamically false precondition, it must trap.
+
 Assignment Statements
 ---------------------
 

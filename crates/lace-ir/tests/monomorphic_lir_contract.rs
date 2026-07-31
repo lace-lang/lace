@@ -211,6 +211,7 @@ fn sealed_program_exposes_only_runtime_operations_after_type_value_and_evidence_
                 MonomorphicLIRTerminatorKind::Unreachable { source } => {
                     assert_eq!(source.function(), function.id());
                 }
+                MonomorphicLIRTerminatorKind::Trap => {}
             }
         }
         assert!(function.find_block(function.entry_block_id()).is_some());
@@ -632,7 +633,8 @@ fn assert_callable_is_closed(program: &MonomorphicLIRProgram, callable: Monomorp
             | MonomorphicLIRKernelIntrinsic::SignedLessThanInt32
             | MonomorphicLIRKernelIntrinsic::CheckedAddInt
             | MonomorphicLIRKernelIntrinsic::CheckedSubtractInt
-            | MonomorphicLIRKernelIntrinsic::SignedLessThanInt => {}
+            | MonomorphicLIRKernelIntrinsic::SignedLessThanInt
+            | MonomorphicLIRKernelIntrinsic::Trap => {}
         },
     }
 }

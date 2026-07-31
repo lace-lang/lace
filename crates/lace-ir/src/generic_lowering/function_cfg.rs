@@ -71,6 +71,10 @@
 //! declarations, types, conversions, callable targets, substitution frames,
 //! and evidence; expression lowering preserves those decisions in source
 //! evaluation order and never repeats lookup, inference, or conformance search.
+//! A call to the exact kernel trap preserves that ordinary instruction order,
+//! but its `Unit` result is followed by a dedicated `Trap` terminator. Other
+//! noncontinuing expressions retain their evidence-bearing `Unreachable`
+//! shape; spelling alone cannot choose between the two.
 //! Direct `inout` call arguments prepare place values and aggregate rebuild
 //! bases from left to right. The call produces one hidden tuple; only after
 //! normal return does lowering project its logical result and publish all
@@ -95,7 +99,8 @@ use lace_sema::{
     HIRStatement, HIRStoredFieldPlaceProjection, HIRStringBoundsEvidence,
     HIRStringCodeUnitCountExpression, HIRStringCodeUnitExpression, HIRStringLiteralExpression,
     HIRTupleElementPlaceProjection, HIRTupleElementProjectionExpression, HIRTupleExpression,
-    HIRUnitExpression, LocalBindingID, NormalizationEnvironment, TypeConvertibilityWitness,
+    HIRUnitExpression, KernelIntrinsic, LocalBindingID, NormalizationEnvironment,
+    TypeConvertibilityWitness,
 };
 use lace_source::Span;
 
@@ -1684,10 +1689,12 @@ impl CheckedFunctionCFGLowerer {
         match (lowered, semantic_flow.has_normal_continuation()) {
             (LoweredExpression::Continues(value), true) => LoweredExpression::Continues(value),
             (LoweredExpression::Continues(source), false) => {
-                self.terminate_active(
-                    Some(expression.span()),
-                    GenericLIRTerminatorKind::Unreachable { source },
-                );
+                let terminator = if expression_is_authenticated_trap(expression, lowerer) {
+                    GenericLIRTerminatorKind::Trap
+                } else {
+                    GenericLIRTerminatorKind::Unreachable { source }
+                };
+                self.terminate_active(Some(expression.span()), terminator);
                 LoweredExpression::DoesNotContinue
             }
             (LoweredExpression::DoesNotContinue, false) => LoweredExpression::DoesNotContinue,
@@ -2710,6 +2717,24 @@ impl CheckedFunctionCFGLowerer {
             }
         }
     }
+}
+
+/// Confirms that one noncontinuing HIR expression is the exact kernel trap.
+///
+/// Checked HIR already owns the semantic flow fact. This second identity check
+/// chooses its LIR evidence shape: an empty-enum result retains an uninhabited
+/// source value, while the Unit-typed trap retains a dedicated terminator. A
+/// same-spelled user declaration cannot enter this branch because its content
+/// kind is an ordinary function.
+fn expression_is_authenticated_trap(expression: &HIRExpression, lowerer: &Lowerer<'_>) -> bool {
+    let HIRExpression::Call(call) = expression else {
+        return false;
+    };
+    matches!(
+        lowerer.content(call.callee().content()).kind(),
+        DeclContentKind::KernelIntrinsic(intrinsic)
+            if intrinsic.intrinsic() == KernelIntrinsic::Trap
+    )
 }
 
 /// Recovers the exact constant authenticated by known String bounds evidence.

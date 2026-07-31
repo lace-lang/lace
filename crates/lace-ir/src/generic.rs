@@ -96,6 +96,12 @@
 //! boundary until Generic LIR can represent extracted values. Empty nominal
 //! enums instead support an evidence-bearing unreachable terminator, so
 //! lowering never fabricates a value or destination for an impossible path.
+//! Unconditional failure has a separate evidence shape. The authenticated
+//! kernel trap remains an ordinary nullary call with a `Unit` result, followed
+//! immediately by a dedicated `Trap` terminator. Keeping that terminator apart
+//! from evidence-bearing empty-enum `Unreachable` prevents this layer from
+//! inventing an uninhabited meaning for `Unit` while still making the absence
+//! of a successor explicit.
 //!
 //! Program assembly is crate-private. Consumers receive immutable handles and
 //! resolve them through [`GenericLIRProgram`], which makes ownership checks a
@@ -2780,6 +2786,8 @@ pub enum GenericLIRKernelIntrinsic {
     ///
     /// Comparison uses signed mathematical ordering and cannot overflow.
     SignedLessThanInt,
+    /// Terminates the current execution without a successor.
+    Trap,
 }
 
 /// One exact declaration-content layer.
@@ -5016,6 +5024,12 @@ pub enum GenericLIRTerminatorKind {
     /// uninhabited type. The terminator consumes no physical representation,
     /// produces no replacement value, and has no successor.
     Unreachable { source: GenericLIRValueID },
+    /// Ends a path through one authenticated unconditional trap call.
+    ///
+    /// The preceding call instruction retains the exact kernel identity. This
+    /// terminator records its independent noncontinuation contract without
+    /// falsely claiming that the call's ordinary `Unit` result is uninhabited.
+    Trap,
 }
 
 /// One nonempty set of logical enum cases selecting the same control-flow edge.

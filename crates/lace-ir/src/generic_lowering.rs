@@ -3532,6 +3532,7 @@ fn lower_kernel(intrinsic: KernelIntrinsic) -> GenericLIRKernelIntrinsic {
         KernelIntrinsic::CheckedAddInt => GenericLIRKernelIntrinsic::CheckedAddInt,
         KernelIntrinsic::CheckedSubtractInt => GenericLIRKernelIntrinsic::CheckedSubtractInt,
         KernelIntrinsic::SignedLessThanInt => GenericLIRKernelIntrinsic::SignedLessThanInt,
+        KernelIntrinsic::Trap => GenericLIRKernelIntrinsic::Trap,
     }
 }
 

@@ -5403,6 +5403,11 @@ mod tests {
             ),
             BoundKernelIntrinsicDeclaration::new(
                 program,
+                KernelIntrinsic::Trap,
+                intrinsic_declarations[10],
+            ),
+            BoundKernelIntrinsicDeclaration::new(
+                program,
                 KernelIntrinsic::CheckedAddInt32,
                 intrinsic_declarations[1],
             ),

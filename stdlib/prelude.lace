@@ -72,6 +72,18 @@ infix func <(left: Int, right: Int) -> Bool
     return __lace_signed_less_than_int(left, right)
 }
 
+// Reject a violated source-level precondition without acquiring a runtime or
+// native-provider dependency. The true arm returns ordinary Unit. The false
+// path alone crosses the authenticated kernel boundary and cannot continue.
+func precondition(condition: Bool)
+{
+    if condition
+    {
+        return
+    }
+    __lace_trap()
+}
+
 implement ImplicitlyConvertibleTo<Int> for Int32
 {
     func convert_implicitly(this) -> Int

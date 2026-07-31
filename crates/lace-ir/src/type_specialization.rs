@@ -1064,6 +1064,8 @@ pub(crate) enum TypeSpecializedTerminatorKind {
     },
     /// Ends after one available value of a closed uninhabited type.
     Unreachable { source: TypeSpecializedValueID },
+    /// Ends after an authenticated unconditional trap call.
+    Trap,
 }
 
 /// One nonempty set of specialized enum cases selecting the same edge.
@@ -2302,6 +2304,9 @@ fn materialize_terminator(
             TypeSpecializedTerminatorKind::Unreachable {
                 source: identities.get_value(*source),
             }
+        }
+        (GenericLIRTerminatorKind::Trap, PlannedTerminatorClosure::Trap) => {
+            TypeSpecializedTerminatorKind::Trap
         }
         _ => panic!("a planned terminator closure matches its generic-LIR source kind"),
     }
@@ -3860,6 +3865,11 @@ impl TypeSpecializationDraft<'_> {
                 assert_eq!(source_value, planned_source);
                 assert_eq!(*actual_source, identities.get_value(*source_value));
             }
+            (
+                TypeSpecializedTerminatorKind::Trap,
+                GenericLIRTerminatorKind::Trap,
+                PlannedTerminatorClosure::Trap,
+            ) => {}
             _ => panic!("a type-specialized terminator retains its planned source kind"),
         }
     }
