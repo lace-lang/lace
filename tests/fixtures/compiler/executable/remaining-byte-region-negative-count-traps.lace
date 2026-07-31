@@ -1,0 +1,13 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// A selected byte count describes an extent and therefore cannot be negative.
+func main() -> Int32
+{
+    let _ = Core.remaining_byte_region_bounds(
+        starting_at: 0,
+        count: -1,
+        after: 0)
+    return 0
+}

@@ -21,9 +21,10 @@ use lace_sema::{
     ConformanceResolution, ConformanceResolutionError, ConformanceTemplate, ConformanceWitnessID,
     DeclContentKind, DeclRef, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
     ImplementationKind, ImplementationSignature, KnownEnvironmentModule, LogicalModuleSyntaxInput,
-    ModuleSyntaxInput, NameLookup, ParsedScrapSyntaxInput, ProtocolPropositionID,
-    RequirementImplementationProvenance, ScopeID, SemanticFact, SemanticProgramInput,
-    SemanticQuery, SpecializedProtocolSignature,
+    ModuleSyntaxInput, NameLookup, ParsedScrapSyntaxInput, PreludeSyntaxInput,
+    ProtocolPropositionID, RequirementImplementationProvenance, ScopeID, SemanticFact,
+    SemanticProgramInput, SemanticQuery, SpecializedProtocolSignature, EMBEDDED_PRELUDE_SOURCE,
+    EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 
 const CORE_SOURCE: &str = include_str!("../../../stdlib/core.lace");
@@ -835,7 +836,12 @@ fn only_conformance_implementation(checked: &CheckedProgram, anchor_name: &str) 
 }
 
 fn conformance_implementations(checked: &CheckedProgram, anchor_name: &str) -> Vec<DeclRef> {
-    let source_environment = unique_declaration_named(checked, anchor_name).substitutions();
+    let anchor = unique_declaration_named(checked, anchor_name);
+    let source_environment = anchor.substitutions();
+    let constructor = checked
+        .protocols()
+        .constructor_for_declaration(anchor)
+        .expect("the requested interface should retain its exact constructor");
 
     checked
         .declarations()
@@ -847,9 +853,15 @@ fn conformance_implementations(checked: &CheckedProgram, anchor_name: &str) -> V
                 .declarations()
                 .select_content_under_substitutions(binding.outermost_content(), source_environment)
                 .unwrap();
-            (implementation_signature(checked, declaration).kind()
-                == ImplementationKind::Conformance)
-                .then_some(declaration)
+            let signature = implementation_signature(checked, declaration);
+            (signature.kind() == ImplementationKind::Conformance
+                && signature.proposition().is_some_and(|proposition| {
+                    checked
+                        .protocols()
+                        .proposition(proposition)
+                        .is_some_and(|proposition| proposition.constructor() == constructor)
+                }))
+            .then_some(declaration)
         })
         .collect()
 }
@@ -939,6 +951,14 @@ fn check(text: &str) -> CheckedProgram {
 fn check_with_core(text: &str) -> CheckedProgram {
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
+    // The complete Core component contains ordinary bodies and therefore uses
+    // the same standard-prelude context here as it does in the driver.
+    let prelude = parse_plain_module(
+        &mut sources,
+        EMBEDDED_PRELUDE_SOURCE_NAME,
+        EMBEDDED_PRELUDE_SOURCE,
+    )
+    .expect("the standard prelude should parse");
     let core = parse_plain_module(&mut sources, "<lace-core>", CORE_SOURCE)
         .expect("the compiler-distributed Core source should parse");
     let primary = parse_plain_module(&mut sources, file!(), text)
@@ -958,7 +978,7 @@ fn check_with_core(text: &str) -> CheckedProgram {
     check_semantic_program(
         lace_sema::KernelSyntaxInput::new(kernel.module()),
         SemanticProgramInput::new(
-            None,
+            Some(PreludeSyntaxInput::new(prelude.module())),
             &environments,
             LogicalModuleSyntaxInput::new("application", &primary_chunks),
             ParsedScrapSyntaxInput::empty(),

@@ -1,0 +1,13 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// Completed transfer progress is also a count and therefore cannot be negative.
+func main() -> Int32
+{
+    let _ = Core.remaining_byte_region_bounds(
+        starting_at: 0,
+        count: 1,
+        after: -1)
+    return 0
+}

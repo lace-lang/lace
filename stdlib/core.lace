@@ -10,6 +10,35 @@ core(string_type) type String;
 core(utf8_code_unit_count) func utf8_code_unit_count(of text: String) -> Int;
 core(utf8_code_unit) func utf8_code_unit(of text: String, at index: Int) -> Byte;
 
+// Derive the portion of a selected byte extent that remains after a partial
+// transfer. This operation owns no storage and creates no region capability:
+// its result is only the ordinary `(start, count)` pair that a later String or
+// Array region operation may validate against the original source.
+//
+// Non-negative inputs make `selected_count - completed_count` representable;
+// requiring that difference to remain non-negative establishes the progress
+// ordering without a separate `<=` operation. Computing the original endpoint
+// validates its representability. Subtracting the remaining count from that
+// endpoint then derives `start + completed_count` without weakening the checked
+// arithmetic contract or performing pointer arithmetic.
+func remaining_byte_region_bounds(
+    starting_at start: Int,
+    count selected_count: Int,
+    after completed_count: Int
+) -> (Int, Int)
+{
+    precondition(-1 < start)
+    precondition(-1 < selected_count)
+    precondition(-1 < completed_count)
+
+    let remaining_count = selected_count - completed_count
+    precondition(-1 < remaining_count)
+
+    let endpoint = start + selected_count
+    let remaining_start = endpoint - remaining_count
+    return (remaining_start, remaining_count)
+}
+
 enum IntegerConversionError
 {
     case BelowMinimum

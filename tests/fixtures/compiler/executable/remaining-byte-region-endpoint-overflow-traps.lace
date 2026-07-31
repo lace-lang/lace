@@ -1,0 +1,21 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// The audited host target uses signed 64-bit Lace Int. Even when progress is
+// otherwise valid, a selected extent whose endpoint is not representable must
+// terminate through standard checked Int addition rather than wrap.
+
+func value<N: Int>() -> Int
+{
+    return N
+}
+
+func main() -> Int32
+{
+    let _ = Core.remaining_byte_region_bounds(
+        starting_at: value<9223372036854775807>(),
+        count: 1,
+        after: 0)
+    return 0
+}

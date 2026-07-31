@@ -1,0 +1,19 @@
+// PROFILE: minimal-host-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit lir | %{filecheck} %s
+
+// The remaining-bounds helper crosses the Core module edge as an ordinary
+// function call returning an ordinary tuple. In particular, it must not enter
+// the authenticated compiler-operation inventory that precedes module LIR.
+func advance(start: Int, count: Int, completed: Int) -> (Int, Int)
+{
+    return Core.remaining_byte_region_bounds(
+        starting_at: start,
+        count: count,
+        after: completed)
+}
+
+// CHECK: compiler operations
+// CHECK-NOT: remaining_byte_region_bounds
+// CHECK: module
+// CHECK-LABEL: function advance(start: Int, count: Int, completed: Int) -> Tuple<Int, Int>
+// CHECK: call remaining_byte_region_bounds({{.*}}) : Tuple<Int, Int>

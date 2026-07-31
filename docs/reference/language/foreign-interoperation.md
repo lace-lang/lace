@@ -301,6 +301,33 @@ Selecting a remaining portion after a partial transfer is expressed by another
 checked `start` and `count` region operation over the original storage, never
 by producing, storing, or arithmetically offsetting a pointer in Lace.
 
+The ordinary Core helper for deriving those bounds has this exact signature:
+
+```
+func Core.remaining_byte_region_bounds(
+    starting_at start: Int,
+    count selected_count: Int,
+    after completed_count: Int
+) -> (Int, Int)
+```
+
+It requires non-negative `start`, `selected_count`, and `completed_count`,
+requires `completed_count <= selected_count`, and requires the original
+endpoint `start + selected_count` to be representable as `Int`. It returns
+`(start + completed_count, selected_count - completed_count)`. Zero completion
+therefore preserves the original bounds, while full completion produces the
+valid empty range at the original endpoint. A statically inevitable violation
+may be diagnosed under the ordinary precondition and checked-arithmetic rules;
+a dynamic violation traps before the helper returns a value.
+
+The returned tuple contains only two ordinary `Int` values. It carries no
+source or storage identity, access mode, region capability, address, lifetime,
+or provider authority. A String or Array region operation must still consume
+those bounds over the original source at the immediate foreign call; that
+operation independently performs the authoritative source-extent check. The
+helper is ordinary Core source rather than a `core(role)` claim, compiler
+intrinsic, pointer-arithmetic operation, or bespoke trap.
+
 The authenticated operations have these exact source-facing signatures. The
 code block qualifies each operation to show ownership; its declaration inside
 `C` uses the ordinary unqualified function name. `builtin(Int)` is the

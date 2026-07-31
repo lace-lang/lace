@@ -15,7 +15,8 @@ use kernel_environment::parse_standard_kernel;
 use lace_frontend_test_support::parse_plain_module;
 use lace_sema::{
     check_semantic_program, CheckedModuleImportProvenance, CheckedProgram, CompileTimeNormalForm,
-    DeclContentKind, EnvironmentModuleRole, EnvironmentModuleSyntaxInput, HIRDeclaration,
+    DeclContentKind, DeclOrigin, EnvironmentModuleRole, EnvironmentModuleSourcePartRole,
+    EnvironmentModuleSyntaxInput, HIRCallExpression, HIRDeclaration,
     HIREnumCaseConstructionExpression, HIRExpression, HIRFunction, HIRGenericDeclaration,
     HIRMatchPattern, HIRStatement, KernelSyntaxInput, KnownEnvironmentModule,
     LogicalModuleSyntaxInput, ModuleSyntaxInput, NameLookup, NeutralCompileTimeTerm,
@@ -39,6 +40,90 @@ const QUALIFIED_RESULT_SOURCE: &str = "func success() -> Core.Result<Int32, Bool
                                           case .Failure(_): 0\n\
                                           }\n\
                                       }\n";
+
+#[test]
+fn remaining_region_bounds_is_an_ordinary_qualified_core_function() {
+    let checked = check_with_automatic_core(
+        "func advance(start: Int, count: Int, completed: Int) -> (Int, Int) {\n\
+             return Core.remaining_byte_region_bounds(\n\
+                 starting_at: start,\n\
+                 count: count,\n\
+                 after: completed)\n\
+         }\n",
+    )
+    .expect("the public Core bounds helper should be callable with its exact labels");
+    let core = checked
+        .environment_module(EnvironmentModuleRole::Core)
+        .expect("automatic policy should retain the exact Core module");
+    let helper = function_named_in_module(
+        core.hir().expect("ordinary Core source should retain HIR"),
+        "remaining_byte_region_bounds",
+    );
+    let binding = checked
+        .declarations()
+        .content(helper.declaration_content())
+        .expect("the Core helper declaration should resolve")
+        .binding();
+
+    assert!(matches!(
+        checked
+            .declarations()
+            .binding(binding)
+            .expect("the Core helper binding should resolve")
+            .origin(),
+        DeclOrigin::Source(_)
+    ));
+    assert_eq!(
+        checked.declarations().environment_source_part_role(binding),
+        Some(EnvironmentModuleSourcePartRole::PublicInterface),
+    );
+    assert!(matches!(
+        checked
+            .declarations()
+            .content(helper.declaration_content())
+            .expect("the Core helper declaration should resolve")
+            .kind(),
+        DeclContentKind::Function(_)
+    ));
+    assert_eq!(
+        helper
+            .parameters()
+            .iter()
+            .map(|parameter| {
+                (
+                    parameter.external_label().map(|label| label.spelling()),
+                    parameter.internal_name(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        [
+            (Some("starting_at"), "start"),
+            (Some("count"), "selected_count"),
+            (Some("after"), "completed_count"),
+        ],
+    );
+    assert!(helper
+        .parameters()
+        .iter()
+        .all(|parameter| parameter.checked_type() == checked.types().int()));
+    assert_eq!(
+        checked.types().display(helper.return_type()).to_string(),
+        "Tuple<Int, Int>",
+    );
+    assert_eq!(
+        checked
+            .declarations()
+            .lookup(checked.module_scope(), "remaining_byte_region_bounds"),
+        NameLookup::NotFound,
+        "automatic Core import must not flatten the ordinary helper",
+    );
+
+    let caller = function_named(&checked, "advance");
+    let call = returned_call(caller);
+    assert_eq!(call.callee(), helper.declaration());
+    assert_eq!(call.arguments().len(), 3);
+    assert_eq!(call.checked_type(), helper.return_type());
+}
 
 #[test]
 fn automatic_core_exposes_qualified_result_without_flattening_its_vocabulary() {
@@ -647,6 +732,22 @@ fn function_named<'program>(
         .unwrap_or_else(|| panic!("checked HIR should contain `{expected_name}`"))
 }
 
+fn function_named_in_module<'module>(
+    module: &'module lace_sema::HIRModule,
+    expected_name: &str,
+) -> &'module HIRFunction {
+    module
+        .declarations()
+        .iter()
+        .find_map(|declaration| match declaration {
+            HIRDeclaration::Function(function) if function.name() == expected_name => {
+                Some(function)
+            }
+            HIRDeclaration::Function(_) | HIRDeclaration::Generic(_) => None,
+        })
+        .unwrap_or_else(|| panic!("checked HIR should contain `{expected_name}`"))
+}
+
 fn generic_named<'program>(
     program: &'program CheckedProgram,
     expected_name: &str,
@@ -689,6 +790,16 @@ fn returned_match_expression(function: &HIRFunction) -> &lace_sema::HIRMatchExpr
         panic!("the fixture function should return one match expression");
     };
     matched
+}
+
+fn returned_call(function: &HIRFunction) -> &HIRCallExpression {
+    let [HIRStatement::Return(statement)] = function.body().statements() else {
+        panic!("the fixture function should contain one return statement");
+    };
+    let HIRExpression::Call(call) = strip_identity_coercions(statement.expression()) else {
+        panic!("the fixture function should return one direct call");
+    };
+    call
 }
 
 fn strip_identity_coercions(mut expression: &HIRExpression) -> &HIRExpression {

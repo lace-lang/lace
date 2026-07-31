@@ -256,6 +256,12 @@ It declares the generic enum `Result<Value, Error>` with the positional cases
 `core(string_type) type String;`. It also claims the exact compiler operations
 `core(utf8_code_unit_count)` and `core(utf8_code_unit)` described under
 [String](./language/types.md#the-string-type).
+Core also declares the ordinary public operation
+`remaining_byte_region_bounds` described under
+[Bounded Foreign Byte Regions](./language/foreign-interoperation.md#bounded-foreign-byte-regions).
+That function is Lace source, not a `core(role)` claim: it composes the standard
+checked `Int` operations and `precondition` without acquiring a compiler-only
+representation or lowering rule.
 The `Result` cases use ordinary enum construction and matching; that declaration
 receives no compiler-only checking or lowering behavior. Semantic checking
 authenticates every claim's exact declaration and callable signature against

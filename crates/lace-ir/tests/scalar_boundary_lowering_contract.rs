@@ -16,7 +16,8 @@ use lace_ir::{
 use lace_sema::{
     check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
     KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput,
-    SemanticProgramInput,
+    PreludeSyntaxInput, SemanticProgramInput, EMBEDDED_PRELUDE_SOURCE,
+    EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::SourceManager;
 use lace_target::{resolve_target, Target};
@@ -161,6 +162,14 @@ fn lower(
 ) -> GenericLIRProgram {
     let mut sources = SourceManager::new();
     let kernel = kernel_environment::parse_standard_kernel(&mut sources);
+    // The selected component inventory includes complete Core source, so its
+    // ordinary bodies require the same standard prelude as production.
+    let prelude = parse_plain_module(
+        &mut sources,
+        EMBEDDED_PRELUDE_SOURCE_NAME,
+        EMBEDDED_PRELUDE_SOURCE,
+    )
+    .expect("the standard prelude should parse");
     let core = parse_plain_module(&mut sources, "<lace-core>", core_source)
         .expect("the Core fixture should parse");
     let c = c_source.map(|source| {
@@ -219,7 +228,7 @@ fn lower(
         lace_sema::KernelSyntaxInput::new(kernel.module()),
         SemanticProgramInput::new_for_target(
             resolve_target(Target::Host),
-            None,
+            Some(PreludeSyntaxInput::new(prelude.module())),
             &environments,
             LogicalModuleSyntaxInput::new("application", &primary_chunks),
             ParsedScrapSyntaxInput::empty(),

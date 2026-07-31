@@ -18,8 +18,9 @@ use lace_sema::{
     check_module, check_semantic_program, CheckedProgram, EnvironmentModuleRole,
     EnvironmentModuleSyntaxInput, HIRCallArgument, HIRDeclaration, HIRExpression, HIRFunction,
     HIRStatement, HIRStringBoundsEvidence, KnownEnvironmentModule, LogicalModuleSyntaxInput,
-    ModuleSyntaxInput, ParsedScrapSyntaxInput, SemanticError, SemanticProgramCheckError,
-    SemanticProgramInput, StringOperation, TypeConvertibilityWitness,
+    ModuleSyntaxInput, ParsedScrapSyntaxInput, PreludeSyntaxInput, SemanticError,
+    SemanticProgramCheckError, SemanticProgramInput, StringOperation, TypeConvertibilityWitness,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::SourceManager;
 
@@ -385,6 +386,14 @@ fn check_with_core(
 ) -> Result<CheckedProgram, SemanticProgramCheckError> {
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
+    // String authentication uses the complete Core source, including its
+    // ordinary bodies, under the same standard prelude as the driver.
+    let prelude = parse_plain_module(
+        &mut sources,
+        EMBEDDED_PRELUDE_SOURCE_NAME,
+        EMBEDDED_PRELUDE_SOURCE,
+    )
+    .expect("the standard prelude should parse");
     let core = parse_plain_module(&mut sources, "<lace-core>", core_source)
         .expect("the Core fixture should parse");
     let primary = parse_plain_module(&mut sources, "primary.lace", primary_source)
@@ -404,7 +413,7 @@ fn check_with_core(
     check_semantic_program(
         lace_sema::KernelSyntaxInput::new(kernel.module()),
         SemanticProgramInput::new(
-            None,
+            Some(PreludeSyntaxInput::new(prelude.module())),
             &environments,
             LogicalModuleSyntaxInput::new("application", &primary_chunks),
             ParsedScrapSyntaxInput::empty(),

@@ -1,0 +1,13 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// A region start is an offset into its source and therefore cannot be negative.
+func main() -> Int32
+{
+    let _ = Core.remaining_byte_region_bounds(
+        starting_at: -1,
+        count: 0,
+        after: 0)
+    return 0
+}

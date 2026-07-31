@@ -1,0 +1,42 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// A remaining byte region is ordinary arithmetic over the selected region's
+// start and count. Zero progress preserves that pair, partial progress advances
+// the start while shrinking the count, and full progress leaves an empty region
+// at the selected extent's endpoint.
+
+func equal(left: Int, right: Int) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func main() -> Int32
+{
+    let (zero_start, zero_count) = Core.remaining_byte_region_bounds(
+        starting_at: 2,
+        count: 3,
+        after: 0)
+    if equal(zero_start, 2) {} else { return 1 }
+    if equal(zero_count, 3) {} else { return 2 }
+
+    let (partial_start, partial_count) = Core.remaining_byte_region_bounds(
+        starting_at: 2,
+        count: 3,
+        after: 1)
+    if equal(partial_start, 3) {} else { return 3 }
+    if equal(partial_count, 2) {} else { return 4 }
+
+    let (full_start, full_count) = Core.remaining_byte_region_bounds(
+        starting_at: 2,
+        count: 3,
+        after: 3)
+    if equal(full_start, 5) {} else { return 5 }
+    if equal(full_count, 0) {} else { return 6 }
+    return 0
+}

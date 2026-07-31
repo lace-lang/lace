@@ -16,7 +16,8 @@ use lace_sema::{
     check_semantic_program, dump_hir_module, EnvironmentModuleRole,
     EnvironmentModuleSourcePartRole, EnvironmentModuleSyntaxInput, HIRDeclaration,
     KernelSyntaxInput, KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput,
-    ParsedScrapSyntaxInput, SemanticProgramCheckError, SemanticProgramInput,
+    ParsedScrapSyntaxInput, PreludeSyntaxInput, SemanticProgramCheckError, SemanticProgramInput,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::SourceManager;
 
@@ -204,6 +205,14 @@ fn check_posix_parts(
 ) -> Result<lace_sema::CheckedProgram, SemanticProgramCheckError> {
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);
+    // Public/private composition is tested with the complete Core source, so
+    // retain the standard prelude available to ordinary Core bodies.
+    let prelude = parse_plain_module(
+        &mut sources,
+        EMBEDDED_PRELUDE_SOURCE_NAME,
+        EMBEDDED_PRELUDE_SOURCE,
+    )
+    .expect("the standard prelude should parse");
     let core = parse_plain_module(&mut sources, "<contract-core>", CORE_SOURCE)
         .expect("the Core component fixture should parse");
     let public_source = format!("{POSIX_SOURCE}\n{appended_public}");
@@ -242,7 +251,7 @@ fn check_posix_parts(
     check_semantic_program(
         KernelSyntaxInput::new(kernel.module()),
         SemanticProgramInput::new(
-            None,
+            Some(PreludeSyntaxInput::new(prelude.module())),
             &environments,
             LogicalModuleSyntaxInput::new("application", &primary_chunks),
             ParsedScrapSyntaxInput::empty(),

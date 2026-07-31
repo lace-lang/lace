@@ -11,7 +11,8 @@ use lace_frontend_test_support::parse_plain_module;
 use lace_sema::{
     check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput, KernelSyntaxInput,
     KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput,
-    SemanticProgramInput, EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME,
+    PreludeSyntaxInput, SemanticProgramInput, EMBEDDED_KERNEL_SOURCE, EMBEDDED_KERNEL_SOURCE_NAME,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::SourceManager;
 use lace_target::{resolve_target, Target};
@@ -70,12 +71,15 @@ pub(super) fn lower_external_program(primary_source: &str) -> GenericLIRProgram 
         .expect("the external-callable fixture should lower to generic LIR")
 }
 
-/// Checks and lowers one source program with all standard scalar families active.
+/// Checks and lowers one source program with the standard prelude and all
+/// standard scalar families active.
 ///
 /// Publication-invariant tests use this graph as valid starting evidence, then
 /// corrupt one private relationship at a time. Keeping environment assembly in
 /// one place ensures generic and monomorphic adversarial tests begin from the
-/// same production declarations.
+/// same production declarations. Core is ordinary Lace source and may compose
+/// prelude operations, so this fixture preserves the production bootstrap
+/// context instead of treating Core as a bodyless declaration catalog.
 pub(super) fn lower_scalar_program(primary_source: &str) -> GenericLIRProgram {
     let mut sources = SourceManager::new();
     let kernel = parse_plain_module(
@@ -84,6 +88,12 @@ pub(super) fn lower_scalar_program(primary_source: &str) -> GenericLIRProgram {
         EMBEDDED_KERNEL_SOURCE,
     )
     .expect("the embedded kernel should parse for scalar-boundary tests");
+    let prelude = parse_plain_module(
+        &mut sources,
+        EMBEDDED_PRELUDE_SOURCE_NAME,
+        EMBEDDED_PRELUDE_SOURCE,
+    )
+    .expect("the embedded prelude should parse for scalar-boundary tests");
     let core = parse_plain_module(
         &mut sources,
         "scalar-contract-core.lace",
@@ -132,7 +142,7 @@ pub(super) fn lower_scalar_program(primary_source: &str) -> GenericLIRProgram {
         KernelSyntaxInput::new(kernel.module()),
         SemanticProgramInput::new_for_target(
             resolve_target(Target::Host),
-            None,
+            Some(PreludeSyntaxInput::new(prelude.module())),
             &environment_modules,
             LogicalModuleSyntaxInput::new("application", &primary_chunks),
             ParsedScrapSyntaxInput::empty(),

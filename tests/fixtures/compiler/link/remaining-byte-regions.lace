@@ -1,0 +1,91 @@
+// PROFILE: hosted-native-test
+// REQUIRES: target=host
+// REQUIRES: tool=c-compiler
+// LINKER: host-c-compiler
+// RUN: %{c-compiler} -std=c11 -c %{c-source} -o %{aux-object}
+// STDOUT: ""
+// STDERR: ""
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact} --native-input %{aux-object-input}
+// STDOUT: ""
+// STDERR: ""
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// These calls deliberately keep the original String or Array at each region
+// constructor. The bounds helper contributes only an ordinary `(start, count)`
+// pair; C's authenticated constructors retain authority over storage, extent
+// validation, temporary materialization, and mutable writeback.
+
+import C
+
+foreign("C", symbol: "lace_fixture_verify_remaining_text")
+unsafe func verify_remaining_text(
+    from bytes: C.ReadOnlyByteRegion,
+    scenario scenario_value: C.Int) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_mutate_remaining_array")
+unsafe func mutate_remaining_array(
+    into bytes: C.MutableByteRegion,
+    scenario scenario_value: C.Int) -> C.Int;
+
+foreign("C", symbol: "lace_fixture_verify_mutated_array")
+unsafe func verify_mutated_array(
+    from bytes: C.ReadOnlyByteRegion,
+    scenario scenario_value: C.Int) -> C.Int;
+
+func verify_text_case(completed_count: Int, scenario_value: C.Int) -> Bool
+{
+    let text = "ABCDE"
+    let (remaining_start, remaining_count) =
+        Core.remaining_byte_region_bounds(
+            starting_at: 1,
+            count: 3,
+            after: completed_count)
+    let accepted = unsafe verify_remaining_text(
+        from: C.read_only_byte_region(
+            from: text,
+            starting_at: remaining_start,
+            count: remaining_count),
+        scenario: scenario_value)
+    return C.equal(left: accepted, right: 1)
+}
+
+func mutate_and_verify_array_case(
+    completed_count: Int,
+    scenario_value: C.Int) -> Bool
+{
+    var bytes: Array<4, Byte> = [10, 20, 30, 40]
+    let (remaining_start, remaining_count) =
+        Core.remaining_byte_region_bounds(
+            starting_at: 1,
+            count: 3,
+            after: completed_count)
+    let mutated = unsafe mutate_remaining_array(
+        into: C.mutable_byte_region(
+            into: inout bytes,
+            starting_at: remaining_start,
+            count: remaining_count),
+        scenario: scenario_value)
+    if C.equal(left: mutated, right: 1) {} else { return false }
+
+    let writeback_matches = unsafe verify_mutated_array(
+        from: C.read_only_byte_region(
+            from: bytes,
+            starting_at: 0,
+            count: 4),
+        scenario: scenario_value)
+    return C.equal(left: writeback_matches, right: 1)
+}
+
+func main() -> Int32
+{
+    if verify_text_case(0, 0) {} else { return 1 }
+    if verify_text_case(1, 1) {} else { return 2 }
+    if verify_text_case(3, 2) {} else { return 3 }
+
+    if mutate_and_verify_array_case(0, 0) {} else { return 4 }
+    if mutate_and_verify_array_case(1, 1) {} else { return 5 }
+    if mutate_and_verify_array_case(3, 2) {} else { return 6 }
+    return 0
+}
