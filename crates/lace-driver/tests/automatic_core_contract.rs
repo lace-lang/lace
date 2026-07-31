@@ -55,7 +55,7 @@ fn driver_retains_activated_core_and_utf8_components_with_exact_automatic_edges(
     assert_eq!(component.name().as_str(), "Core");
     let component_source = compiled
         .source_manager()
-        .source(component.source_id())
+        .source(component.public_interface_source_id())
         .expect("the compile result should retain the component source");
     assert_eq!(component_source.name(), "<lace-core>");
     assert!(component_source
@@ -63,10 +63,10 @@ fn driver_retains_activated_core_and_utf8_components_with_exact_automatic_edges(
         .as_str()
         .contains("enum Result<Value, Error>"));
     assert!(!component_source.text().as_str().contains("func answer"));
-    assert_eq!(component.source_id().index(), 2);
+    assert_eq!(component.public_interface_source_id().index(), 2);
     assert_eq!(utf8_component.role(), EnvironmentModuleRole::UTF8);
     assert_eq!(utf8_component.name().as_str(), "UTF8");
-    assert_eq!(utf8_component.source_id().index(), 3);
+    assert_eq!(utf8_component.public_interface_source_id().index(), 3);
     assert_eq!(compiled.inputs()[0].source_id().index(), 4);
 
     let [checked] = compiled.checked_programs() else {
@@ -322,7 +322,7 @@ fn a_virtual_looking_user_filename_cannot_forge_environment_provenance() {
     assert_ne!(core.id(), primary.id());
     assert_ne!(core.declaration_scope(), primary.declaration_scope());
     assert_ne!(
-        compiled.embedded_environment_modules()[0].source_id(),
+        compiled.embedded_environment_modules()[0].public_interface_source_id(),
         compiled.inputs()[0].source_id(),
     );
 }

@@ -21,6 +21,16 @@
 //! and enum payload slots owner-qualified identities while preserving their
 //! flattened source order.
 //!
+//! Environment modules add publication policy without adding another lexical
+//! namespace. Public-interface and private-implementation chunks contribute to
+//! the same root scope, so internal lookup and redeclaration checks see both.
+//! Each indexed binding nevertheless retains its source-part role. Qualified
+//! lookup across a module boundary projects that shared scope down to exported
+//! bindings before overload formation, and the checked module later seals the
+//! equivalent public inventory. Source-identity classification is retained as
+//! well as binding spans because deferred validators, notably foreign-function
+//! checking, may only retain a declaration's source coordinate.
+//!
 //! The inventory is intentionally not a semantic query engine.  It is frozen
 //! before checking and supplies stable keys to the demand-driven facts retained
 //! by the adjacent semantic database.
@@ -30,7 +40,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
-use lace_source::Span;
+use lace_source::{SourceID, Span};
 use lace_syntax::{
     AliasDeclarationSyntax, EnumCaseDeclarationSyntax, EnumDeclarationSyntax, ExpressionSyntax,
     FunctionDeclarationSyntax, FunctionRequirementSyntax, GenericParameterClauseSyntax,
@@ -47,7 +57,7 @@ use crate::kernel::{
     CheckedKernelIntrinsicClaim, ValidatedKernelPrimitiveTypeClaim,
     ValidatedKernelStructuralTypeClaim,
 };
-use crate::modules::SemanticModuleLayout;
+use crate::modules::{EnvironmentModuleSourcePartRole, SemanticModuleLayout};
 use crate::string_literals::{AuthenticatedCoreStringOperationClaim, StringOperationID};
 use crate::target_facilities::{
     AuthenticatedForeignByteRegionOperationClaim, AuthenticatedTargetOperationClaim,
@@ -1943,6 +1953,8 @@ pub struct DeclarationIndex {
     syntaxes: Vec<IndexedSyntax>,
     scopes: Vec<Scope>,
     bindings: Vec<DeclBinding>,
+    environment_source_part_roles: Vec<Option<EnvironmentModuleSourcePartRole>>,
+    environment_source_roles_by_source: HashMap<SourceID, EnvironmentModuleSourcePartRole>,
     contents: Vec<DeclContent>,
     implementation_bindings: Vec<DeclBindingID>,
     conformance_implementation_bindings: HashMap<ScopeID, Vec<DeclBindingID>>,
@@ -1983,6 +1995,8 @@ impl DeclarationIndex {
             syntaxes: Vec::new(),
             scopes: Vec::new(),
             bindings: Vec::new(),
+            environment_source_part_roles: Vec::new(),
+            environment_source_roles_by_source: HashMap::new(),
             contents: Vec::new(),
             implementation_bindings: Vec::new(),
             conformance_implementation_bindings: HashMap::new(),
@@ -2812,6 +2826,113 @@ impl DeclarationIndex {
             [candidate] => NameLookup::Unique(*candidate),
             _ => NameLookup::Overloaded(OverloadSet { candidates }),
         }
+    }
+
+    /// Looks up only declarations published by an exact module root.
+    ///
+    /// Same-module checking deliberately uses [`Self::lookup_direct`] and sees
+    /// every source part. Qualified client lookup uses this projection so a
+    /// private declaration never enters an overload set or diagnostic candidate
+    /// list in the first place.
+    pub fn lookup_exported_direct(&self, scope: ScopeID, name: &str) -> NameLookup {
+        let Some(scope_data) = self.scope(scope) else {
+            return NameLookup::NotFound;
+        };
+        let Some(bindings) = scope_data.names.get(name) else {
+            return NameLookup::NotFound;
+        };
+        let candidates = bindings
+            .iter()
+            .filter(|binding| self.binding_is_exported(**binding))
+            .map(|binding_id| LookupCandidate {
+                declaration: self.reference_to_binding(*binding_id),
+                contributing_scope: scope,
+            })
+            .collect::<Vec<_>>();
+
+        match candidates.as_slice() {
+            [] => NameLookup::NotFound,
+            [candidate] => NameLookup::Unique(*candidate),
+            _ => NameLookup::Overloaded(OverloadSet { candidates }),
+        }
+    }
+
+    /// Marks declarations allocated since `start` as one environment source part.
+    ///
+    /// The range boundary is captured immediately around indexing one physical
+    /// chunk. This keeps publication orthogonal to declaration kind and also
+    /// covers synthesized children allocated beneath a private declaration.
+    pub(crate) fn mark_environment_bindings_since(
+        &mut self,
+        start: usize,
+        role: EnvironmentModuleSourcePartRole,
+    ) {
+        assert!(start <= self.bindings.len());
+        self.environment_source_part_roles
+            .resize(self.bindings.len(), None);
+        for slot in &mut self.environment_source_part_roles[start..] {
+            assert!(
+                slot.is_none(),
+                "one binding belongs to one physical source part"
+            );
+            *slot = Some(role);
+        }
+    }
+
+    /// Returns the environment source-part provenance of one declaration.
+    pub fn environment_source_part_role(
+        &self,
+        binding: DeclBindingID,
+    ) -> Option<EnvironmentModuleSourcePartRole> {
+        self.environment_source_part_roles
+            .get(binding.index())
+            .copied()
+            .flatten()
+            .or_else(|| {
+                self.declaration_span_for_binding(binding)
+                    .and_then(|span| {
+                        self.environment_source_roles_by_source
+                            .get(&span.source_id())
+                    })
+                    .copied()
+            })
+    }
+
+    /// Returns the next binding ordinal for a physical-chunk range boundary.
+    pub(crate) fn binding_count(&self) -> usize {
+        self.bindings.len()
+    }
+
+    /// Registers physical source identity before any deferred indexer sees it.
+    pub(crate) fn register_environment_source_part(
+        &mut self,
+        source: SourceID,
+        role: EnvironmentModuleSourcePartRole,
+    ) {
+        let previous = self.environment_source_roles_by_source.insert(source, role);
+        assert!(
+            previous.is_none() || previous == Some(role),
+            "one physical source cannot carry two environment part roles",
+        );
+    }
+
+    /// Returns the declarations published from one exact module root.
+    pub(crate) fn exported_declarations_in_scope(&self, scope: ScopeID) -> Box<[DeclRef]> {
+        self.bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(index, binding)| {
+                let id = DeclBindingID::new(self.program, index);
+                (binding.containing_scope() == scope && self.binding_is_exported(id))
+                    .then(|| self.reference_to_binding(id))
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    }
+
+    fn binding_is_exported(&self, binding: DeclBindingID) -> bool {
+        self.environment_source_part_role(binding)
+            != Some(EnvironmentModuleSourcePartRole::PrivateImplementation)
     }
 
     /// Indexes a source struct in the program module scope.

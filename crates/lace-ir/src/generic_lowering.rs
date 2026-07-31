@@ -77,16 +77,16 @@ use lace_sema::{
     CompileTimeIntrinsic, CompileTimeNormalForm, CompilerOperation, CompilerOperationID,
     ConcreteValue, ConformanceEvidence, ConformanceWitnessID, DeclBindingID, DeclContentID,
     DeclContentKind, DeclName, DeclOrigin, DeclRef, EnumCaseID, EnumCasePayloadSlotID,
-    EnumDefinition, EnumID, EnvironmentModuleRole, FieldID, ForeignABIParameterProjection,
-    ForeignABIResult, ForeignABIValueType, ForeignFunctionID, GenericConformanceRequirement,
-    GenericParameterSignature, HIRArrayCountBase, HIRBlock, HIRCallArgument, HIRDeclaration,
-    HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace, HIRPlaceProjection, HIRStatement,
-    ImplementationKind, KernelIntrinsic, NeutralCompileTimeTerm, NormalizationEnvironment,
-    ParameterPassingMode, ProtocolConstructorID, ProtocolPropositionID, ProtocolSignature,
-    ScalarBoundaryOperation, SemanticFact, SemanticQuery, StoredFieldMutability, StructDefinition,
-    StructID, StructRuntimeReadiness, StructSignature, SubstitutionEnvironment,
-    SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier, TargetPointerConstructorID,
-    TypeConvertibilityWitness, TypeData, TypeID,
+    EnumDefinition, EnumID, EnvironmentModuleRole, EnvironmentModuleSourcePartRole, FieldID,
+    ForeignABIParameterProjection, ForeignABIResult, ForeignABIValueType, ForeignFunctionID,
+    GenericConformanceRequirement, GenericParameterSignature, HIRArrayCountBase, HIRBlock,
+    HIRCallArgument, HIRDeclaration, HIRExpression, HIRFunction, HIRFunctionCompletion, HIRPlace,
+    HIRPlaceProjection, HIRStatement, ImplementationKind, KernelIntrinsic, ModuleSourceChunk,
+    NeutralCompileTimeTerm, NormalizationEnvironment, ParameterPassingMode, ProtocolConstructorID,
+    ProtocolPropositionID, ProtocolSignature, ScalarBoundaryOperation, SemanticFact, SemanticQuery,
+    StoredFieldMutability, StructDefinition, StructID, StructRuntimeReadiness, StructSignature,
+    SubstitutionEnvironment, SubstitutionEnvironmentID, SynthesizedDeclRole, TargetCarrier,
+    TargetPointerConstructorID, TypeConvertibilityWitness, TypeData, TypeID,
 };
 use lace_source::Span;
 
@@ -1535,8 +1535,17 @@ impl<'program> Lowerer<'program> {
                             GenericLIRBindingOrigin::PrimarySource { declaration_span }
                         }
                         CheckedModuleProvenance::Environment(role) => {
+                            let module = self
+                                .program
+                                .module(binding.module())
+                                .expect("an environment binding retains its logical module");
+                            let source_part_role = environment_source_part_role_for_declaration(
+                                module.source_chunks(),
+                                declaration_span,
+                            );
                             GenericLIRBindingOrigin::Environment {
                                 role,
+                                source_part_role,
                                 declaration_span,
                             }
                         }
@@ -3345,6 +3354,23 @@ impl<'program> Lowerer<'program> {
     }
 }
 
+/// Resolves the explicit physical part that owns an environment declaration.
+///
+/// Sema validates and publishes a part role for every environment source chunk.
+/// Missing provenance is therefore malformed checked IR, not evidence that a
+/// declaration is public. Failing at this lowering boundary prevents a private
+/// declaration from being promoted by an optimistic fallback.
+fn environment_source_part_role_for_declaration(
+    chunks: &[ModuleSourceChunk],
+    declaration_span: Span,
+) -> EnvironmentModuleSourcePartRole {
+    chunks
+        .iter()
+        .find(|chunk| chunk.span().source_id() == declaration_span.source_id())
+        .and_then(|chunk| chunk.part_role())
+        .expect("every environment declaration belongs to an explicitly classified source part")
+}
+
 /// Encodes one source spelling and same-spelling ordinal as an injective symbol.
 ///
 /// Full UTF-8 bytes avoid hash collisions and keep arbitrary symbolic operator
@@ -3511,4 +3537,24 @@ fn complete<T>(arena: Vec<Option<T>>, name: &str) -> Vec<T> {
         .into_iter()
         .map(|item| item.unwrap_or_else(|| panic!("every preindexed {name} is populated")))
         .collect()
+}
+
+#[cfg(test)]
+mod environment_source_part_contract {
+    use super::*;
+    use lace_source::{BytePosition, SourceManager};
+
+    #[test]
+    #[should_panic(
+        expected = "every environment declaration belongs to an explicitly classified source part"
+    )]
+    fn missing_environment_source_part_provenance_is_an_invariant_violation() {
+        let mut sources = SourceManager::new();
+        let source = sources.add_source("unclassified-environment.lace", "func f() {}\n");
+        let declaration_span = sources
+            .span(source, BytePosition::new(0), BytePosition::new(8))
+            .expect("the adversarial declaration span belongs to its source");
+
+        let _ = environment_source_part_role_for_declaration(&[], declaration_span);
+    }
 }

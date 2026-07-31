@@ -30,6 +30,12 @@
 //! before source checking. A checker then allocates one
 //! dense, owner-qualified [`ModuleID`] per admitted logical module, creates its
 //! root declaration scope, and aggregates every chunk into module-owned HIR.
+//! An activated environment module may supply explicit public-interface and
+//! private-implementation parts. They are checked as one module, but only
+//! public bindings enter its exported inventory; one physical [`SourceID`]
+//! cannot claim both roles. The declaration index applies that same exported
+//! projection while cross-module lookup is still being checked, before the
+//! final [`CheckedModule`] exists.
 //! Indexed imports resolve through catalog, availability, and activation before
 //! [`CheckedModuleImportGraph`] canonicalizes exact endpoints and provenance.
 //! The layout and graph then build each ordinary owner's transitive provider
@@ -54,13 +60,14 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 
-use lace_source::Span;
+use lace_source::{SourceID, Span};
 use lace_syntax::{DeclarationSyntax, ImportDeclarationSyntax, ModuleSyntax};
 use lace_target::{resolve_target, Target, TargetDescription};
 
 use crate::{
-    DeclarationIndex, HIRModule, ModuleID, ModuleProviderClosureID, ParsedScrapSyntaxInput,
-    PreludeSyntaxInput, ScopeID, SemanticError, SemanticProgramID, SourceSyntaxOrigin,
+    DeclRef, DeclarationIndex, HIRModule, ModuleID, ModuleProviderClosureID,
+    ParsedScrapSyntaxInput, PreludeSyntaxInput, ScopeID, SemanticError, SemanticProgramID,
+    SourceSyntaxOrigin,
 };
 
 /// A parsed source chunk with its document-local code-block index.
@@ -199,12 +206,30 @@ fn collect_effective_module_imports<'syntax>(
 pub struct EnvironmentModuleSyntaxInput<'syntax> {
     role: EnvironmentModuleRole,
     module: LogicalModuleSyntaxInput<'syntax>,
+    private_implementation_chunks: &'syntax [ModuleSyntaxInput<'syntax>],
 }
 
 impl<'syntax> EnvironmentModuleSyntaxInput<'syntax> {
     /// Associates ordinary Lace syntax with one compiler-selected environment role.
     pub fn new(role: EnvironmentModuleRole, module: LogicalModuleSyntaxInput<'syntax>) -> Self {
-        Self { role, module }
+        Self {
+            role,
+            module,
+            private_implementation_chunks: &[],
+        }
+    }
+
+    /// Adds explicitly cataloged implementation-only source to the same module.
+    ///
+    /// The private chunks share the module's internal declaration scope, but
+    /// never enter its exported declaration inventory. Keeping the role in the
+    /// typed input avoids inferring language visibility from a virtual filename.
+    pub fn with_private_implementation_chunks(
+        mut self,
+        chunks: &'syntax [ModuleSyntaxInput<'syntax>],
+    ) -> Self {
+        self.private_implementation_chunks = chunks;
+        self
     }
 
     /// Returns the exact compiler-selected environment role.
@@ -216,6 +241,24 @@ impl<'syntax> EnvironmentModuleSyntaxInput<'syntax> {
     pub fn module(&self) -> &LogicalModuleSyntaxInput<'syntax> {
         &self.module
     }
+
+    /// Returns the implementation-only contributions in catalog order.
+    pub fn private_implementation_chunks(&self) -> &[ModuleSyntaxInput<'syntax>] {
+        self.private_implementation_chunks
+    }
+}
+
+/// The visibility role of one physical environment-module contribution.
+///
+/// This role is source provenance as well as publication policy. Public and
+/// private parts share a logical module and internal namespace; only public
+/// declarations may enter cross-module lookup or an export inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnvironmentModuleSourcePartRole {
+    /// A declaration that is part of the component's client-facing vocabulary.
+    PublicInterface,
+    /// A declaration available only while checking the owning component.
+    PrivateImplementation,
 }
 
 /// Structured component inventory for one atomic semantic check.
@@ -366,6 +409,55 @@ impl<'syntax> SemanticProgramInput<'syntax> {
                 return Err(SemanticProgramInputError::DuplicateActivatedRole {
                     role: module.role(),
                 });
+            }
+        }
+
+        // Source identity is the stable physical coordinate carried into every
+        // diagnostic and deferred declaration validator. Letting one identity
+        // claim both publication roles would make provenance-dependent lookup
+        // ambiguous and would otherwise fail later as an internal assertion.
+        let mut source_parts =
+            HashMap::<SourceID, (EnvironmentModuleRole, EnvironmentModuleSourcePartRole)>::new();
+        for module in self.environment_modules {
+            let parts = module
+                .module()
+                .chunks()
+                .iter()
+                .map(|chunk| (chunk, EnvironmentModuleSourcePartRole::PublicInterface))
+                .chain(module.private_implementation_chunks().iter().map(|chunk| {
+                    (
+                        chunk,
+                        EnvironmentModuleSourcePartRole::PrivateImplementation,
+                    )
+                }));
+            for (chunk, part_role) in parts {
+                let source = chunk.module().span().source_id();
+                if let Some((first_module_role, first_part_role)) =
+                    source_parts.get(&source).copied()
+                {
+                    if first_part_role != part_role {
+                        let (public_role, private_role) = match (first_part_role, part_role) {
+                            (
+                                EnvironmentModuleSourcePartRole::PublicInterface,
+                                EnvironmentModuleSourcePartRole::PrivateImplementation,
+                            ) => (first_module_role, module.role()),
+                            (
+                                EnvironmentModuleSourcePartRole::PrivateImplementation,
+                                EnvironmentModuleSourcePartRole::PublicInterface,
+                            ) => (module.role(), first_module_role),
+                            _ => unreachable!("distinct source roles were already established"),
+                        };
+                        return Err(
+                            SemanticProgramInputError::ConflictingEnvironmentSourcePartRoles {
+                                source,
+                                public_role,
+                                private_role,
+                            },
+                        );
+                    }
+                } else {
+                    source_parts.insert(source, (module.role(), part_role));
+                }
             }
         }
         let mut known_roles = HashSet::new();
@@ -616,6 +708,12 @@ pub enum SemanticProgramInputError {
     DuplicateActivatedRole { role: EnvironmentModuleRole },
     /// An activated component has no parsed source coordinate to authenticate.
     ActivatedEnvironmentRoleHasNoSourceChunk { role: EnvironmentModuleRole },
+    /// One physical source was assigned both interface and implementation roles.
+    ConflictingEnvironmentSourcePartRoles {
+        source: SourceID,
+        public_role: EnvironmentModuleRole,
+        private_role: EnvironmentModuleRole,
+    },
     /// More than one known-catalog entry claims the same role.
     DuplicateKnownRole { role: EnvironmentModuleRole },
     /// One source-facing module name identifies two different known roles.
@@ -661,6 +759,17 @@ impl fmt::Display for SemanticProgramInputError {
                 formatter,
                 "activated environment role `{}` has no parsed source chunk",
                 role.stable_name(),
+            ),
+            Self::ConflictingEnvironmentSourcePartRoles {
+                source,
+                public_role,
+                private_role,
+            } => write!(
+                formatter,
+                "environment source #{} is both public interface source for `{}` and private implementation source for `{}`",
+                source.index(),
+                public_role.stable_name(),
+                private_role.stable_name(),
             ),
             Self::DuplicateKnownRole { role } => write!(
                 formatter,
@@ -1365,6 +1474,7 @@ pub enum CheckedModuleProvenance {
 pub struct ModuleSourceChunk {
     code_block_index: usize,
     span: Span,
+    environment_part_role: Option<EnvironmentModuleSourcePartRole>,
 }
 
 impl ModuleSourceChunk {
@@ -1372,6 +1482,19 @@ impl ModuleSourceChunk {
         Self {
             code_block_index,
             span,
+            environment_part_role: None,
+        }
+    }
+
+    pub(crate) fn environment_part(
+        code_block_index: usize,
+        span: Span,
+        role: EnvironmentModuleSourcePartRole,
+    ) -> Self {
+        Self {
+            code_block_index,
+            span,
+            environment_part_role: Some(role),
         }
     }
 
@@ -1384,6 +1507,11 @@ impl ModuleSourceChunk {
     pub fn span(self) -> Span {
         self.span
     }
+
+    /// Returns the explicit component-part role for environment source.
+    pub fn part_role(self) -> Option<EnvironmentModuleSourcePartRole> {
+        self.environment_part_role
+    }
 }
 
 /// Atomically checked facts and HIR membership for one logical module.
@@ -1394,6 +1522,7 @@ pub struct CheckedModule {
     provenance: CheckedModuleProvenance,
     declaration_scope: ScopeID,
     source_chunks: Box<[ModuleSourceChunk]>,
+    exported_declarations: Box<[DeclRef]>,
     hir: Option<HIRModule>,
 }
 
@@ -1404,6 +1533,7 @@ impl CheckedModule {
         provenance: CheckedModuleProvenance,
         declaration_scope: ScopeID,
         source_chunks: Box<[ModuleSourceChunk]>,
+        exported_declarations: Box<[DeclRef]>,
         hir: Option<HIRModule>,
     ) -> Self {
         Self {
@@ -1412,6 +1542,7 @@ impl CheckedModule {
             provenance,
             declaration_scope,
             source_chunks,
+            exported_declarations,
             hir,
         }
     }
@@ -1439,6 +1570,15 @@ impl CheckedModule {
     /// Returns physical syntax contributions in supplied presentation order.
     pub fn source_chunks(&self) -> &[ModuleSourceChunk] {
         &self.source_chunks
+    }
+
+    /// Returns declarations admitted to cross-module member lookup.
+    ///
+    /// This inventory is formed after source indexing, before publication of
+    /// the checked program. Private implementation declarations are absent,
+    /// rather than retained with a flag that every client would need to honor.
+    pub fn exported_declarations(&self) -> &[DeclRef] {
+        &self.exported_declarations
     }
 
     /// Returns this module's checked HIR membership, when it has ordinary HIR.

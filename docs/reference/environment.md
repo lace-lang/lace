@@ -127,6 +127,39 @@ newly loaded compiler component. First-demand order is deterministic; repeated
 demands load a component once, and component-import cycles terminate. Unknown,
 unavailable, malformed, and nested import syntax creates no activation demand.
 
+### Compiler-Distributed Component Parts
+
+A compiler-distributed environment component may explicitly comprise a public
+interface part and an implementation-only part. Both parts are checked as
+ordinary Lace source in one logical module, share one internal declaration
+namespace, and may use imports written in either part. A public wrapper may
+therefore call an implementation-only helper without inventing a second module
+or making the helper client vocabulary.
+
+Only declarations originating in the public part enter the module's exported
+declaration inventory. Qualified lookup, overload formation, and future
+selective-import lookup operate on that inventory, so a client behaves as if an
+implementation-only declaration did not exist. A failed client lookup must not
+reveal its name, signature, count, or source location. Public and private
+declarations still share one internal namespace: ordinary duplicate and
+overload rules apply while checking the component itself.
+
+The initial boundary admits private functions, foreign functions, types, and
+aliases needed to implement public operations. It does not admit private
+implementation/conformance declarations, operator declarations, or precedence
+groups, because those forms contribute provider semantics to importing modules
+without named lookup. Such provider contributions must remain public until the
+language has a general visibility-aware provider model.
+
+Component-part roles are explicit catalog metadata, never inferred from a
+virtual filename. The checked module and HIR/LIR presentations retain each
+physical source part, allowing diagnostics and dumps to identify private
+implementation provenance truthfully. Catalog knowledge and availability still
+do not load either part. Activation prepares the parts together, and an unused
+private foreign declaration creates no executable root, reachable native
+symbol, or native input; ordinary reachability applies when a public body calls
+it.
+
 An explicit or automatic import becomes an ordinary checked module edge only
 after the target is known, available, and loaded with an exact semantic
 identity. Automatic policy does not make a module part of the kernel or
@@ -242,6 +275,10 @@ The current prototype publishes both capabilities for its x86-64 GNU/Linux
 default-LP64 host configuration and publishes neither on other host
 configurations, including the distinct x32 ABI.
 A valid import activates the exact component; pure source activates neither, and importing one does not load the other unless an activated component explicitly imports it.
+The POSIX catalog entry explicitly pairs its public `stdlib/posix.lace` source
+with `stdlib/posix-implementation.lace` as an implementation-only contribution.
+That private source is initially empty infrastructure for repository-owned
+wrappers; its filename carries no semantic authority.
 The compiler-owned sources declare the authenticated carrier identities `C.Int`,
 `C.Size`, `C.RawPtr`, and `POSIX.SSize`, together with the authenticated
 `C.Ptr<T>` constructor and the safe target operation `C.equal`. Their physical

@@ -2,9 +2,11 @@
 //!
 //! Environment profiles own source-facing policy: which roles are known,
 //! available, and automatically imported. This module owns the separate
-//! question of how an activated exact role obtains ordinary Lace source. The
-//! loader accepts only activation roles; it cannot accidentally register every
-//! component merely because a profile knows its name or makes it available.
+//! question of how an activated exact role obtains ordinary Lace source. Each
+//! catalog entry names one public interface source and may name one private
+//! implementation source; both are physical contributions to the same logical
+//! module. The loader accepts only activation roles, so catalog knowledge alone
+//! cannot register either part.
 //!
 //! Automatic policy and valid explicit imports supply activation roots. Imports
 //! in each newly activated component may extend that demand to a deterministic
@@ -13,21 +15,46 @@
 
 use lace_sema::{EnvironmentModuleRole, KnownEnvironmentModule};
 
-/// Physical source descriptor for one compiler-distributed ordinary module.
+/// Explicit physical source inventory for one compiler-distributed module.
 ///
 /// The exact environment role is the stable identity shared with semantic
-/// input. Module spelling, virtual source name, and bytes live beside that role
-/// so profile catalogs, source registration, and logical-module construction
-/// cannot drift through independent match statements.
+/// input. The public interface source, optional private implementation source,
+/// module spelling, and role live together so source registration, publication
+/// policy, and logical-module construction cannot drift through independent
+/// match statements. These typed fields, never filenames, assign part roles.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CompilerEnvironmentModuleSource {
+pub(crate) struct CompilerEnvironmentModuleSources {
     role: EnvironmentModuleRole,
     module_name: &'static str,
+    public_interface_virtual_source_name: &'static str,
+    public_interface_source: &'static str,
+    private_implementation: Option<CompilerEnvironmentPrivateSource>,
+}
+
+/// One explicitly cataloged implementation-only contribution.
+///
+/// The catalog, rather than a filename convention, grants this role. Keeping
+/// the virtual source and bytes together makes diagnostics truthful while the
+/// enclosing component remains the sole owner of logical module identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CompilerEnvironmentPrivateSource {
     virtual_source_name: &'static str,
     source: &'static str,
 }
 
-impl CompilerEnvironmentModuleSource {
+impl CompilerEnvironmentPrivateSource {
+    /// Returns the diagnostic name registered when the component is activated.
+    pub(crate) const fn virtual_source_name(self) -> &'static str {
+        self.virtual_source_name
+    }
+
+    /// Returns ordinary Lace bytes contributed to the owning logical module.
+    pub(crate) const fn source(self) -> &'static str {
+        self.source
+    }
+}
+
+impl CompilerEnvironmentModuleSources {
     /// Returns the exact role assigned to structured semantic input.
     pub(crate) const fn role(self) -> EnvironmentModuleRole {
         self.role
@@ -38,14 +65,19 @@ impl CompilerEnvironmentModuleSource {
         self.module_name
     }
 
-    /// Returns the diagnostic name registered in the request source manager.
-    pub(crate) const fn virtual_source_name(self) -> &'static str {
-        self.virtual_source_name
+    /// Returns the public interface's diagnostic source name.
+    pub(crate) const fn public_interface_virtual_source_name(self) -> &'static str {
+        self.public_interface_virtual_source_name
     }
 
-    /// Returns the ordinary Lace source distributed by the compiler.
-    pub(crate) const fn source(self) -> &'static str {
-        self.source
+    /// Returns ordinary Lace bytes forming the exported interface vocabulary.
+    pub(crate) const fn public_interface_source(self) -> &'static str {
+        self.public_interface_source
+    }
+
+    /// Returns the optional implementation-only source selected with this role.
+    pub(crate) const fn private_implementation(self) -> Option<CompilerEnvironmentPrivateSource> {
+        self.private_implementation
     }
 
     /// Projects the physical descriptor into the semantic known-name catalog.
@@ -53,46 +85,72 @@ impl CompilerEnvironmentModuleSource {
         KnownEnvironmentModule::new(self.role, self.module_name)
     }
 
-    /// Replaces only source bytes for private activation/failure contracts.
+    /// Replaces only public interface bytes for activation/failure contracts.
     #[cfg(test)]
-    pub(crate) const fn with_test_source(self, source: &'static str) -> Self {
-        Self { source, ..self }
+    pub(crate) const fn with_test_public_interface_source(self, source: &'static str) -> Self {
+        Self {
+            public_interface_source: source,
+            ..self
+        }
+    }
+
+    /// Replaces the optional implementation part without changing module policy.
+    #[cfg(test)]
+    pub(crate) const fn with_test_private_implementation_source(
+        self,
+        virtual_source_name: &'static str,
+        source: &'static str,
+    ) -> Self {
+        Self {
+            private_implementation: Some(CompilerEnvironmentPrivateSource {
+                virtual_source_name,
+                source,
+            }),
+            ..self
+        }
     }
 }
 
-const CORE: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
+const CORE: CompilerEnvironmentModuleSources = CompilerEnvironmentModuleSources {
     role: EnvironmentModuleRole::Core,
     module_name: "Core",
-    virtual_source_name: "<lace-core>",
-    source: include_str!("../../../stdlib/core.lace"),
+    public_interface_virtual_source_name: "<lace-core>",
+    public_interface_source: include_str!("../../../stdlib/core.lace"),
+    private_implementation: None,
 };
 
-const UTF8: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
+const UTF8: CompilerEnvironmentModuleSources = CompilerEnvironmentModuleSources {
     role: EnvironmentModuleRole::UTF8,
     module_name: "UTF8",
-    virtual_source_name: "<lace-utf8>",
-    source: include_str!("../../../stdlib/utf8.lace"),
+    public_interface_virtual_source_name: "<lace-utf8>",
+    public_interface_source: include_str!("../../../stdlib/utf8.lace"),
+    private_implementation: None,
 };
 
-const C: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
+const C: CompilerEnvironmentModuleSources = CompilerEnvironmentModuleSources {
     role: EnvironmentModuleRole::C,
     module_name: "C",
-    virtual_source_name: "<lace-c>",
-    source: include_str!("../../../stdlib/c.lace"),
+    public_interface_virtual_source_name: "<lace-c>",
+    public_interface_source: include_str!("../../../stdlib/c.lace"),
+    private_implementation: None,
 };
 
-const POSIX: CompilerEnvironmentModuleSource = CompilerEnvironmentModuleSource {
+const POSIX: CompilerEnvironmentModuleSources = CompilerEnvironmentModuleSources {
     role: EnvironmentModuleRole::POSIX,
     module_name: "POSIX",
-    virtual_source_name: "<lace-posix>",
-    source: include_str!("../../../stdlib/posix.lace"),
+    public_interface_virtual_source_name: "<lace-posix>",
+    public_interface_source: include_str!("../../../stdlib/posix.lace"),
+    private_implementation: Some(CompilerEnvironmentPrivateSource {
+        virtual_source_name: "<lace-posix-implementation>",
+        source: include_str!("../../../stdlib/posix-implementation.lace"),
+    }),
 };
 
-const COMPONENT_CATALOG: &[CompilerEnvironmentModuleSource] = &[CORE, UTF8, C, POSIX];
+const COMPONENT_CATALOG: &[CompilerEnvironmentModuleSources] = &[CORE, UTF8, C, POSIX];
 
 /// Returns the physical component catalog in stable role order.
 pub(crate) const fn compiler_environment_component_catalog(
-) -> &'static [CompilerEnvironmentModuleSource] {
+) -> &'static [CompilerEnvironmentModuleSources] {
     COMPONENT_CATALOG
 }
 
@@ -101,7 +159,7 @@ pub(crate) fn known_environment_modules() -> Vec<KnownEnvironmentModule> {
     COMPONENT_CATALOG
         .iter()
         .copied()
-        .map(CompilerEnvironmentModuleSource::known_module)
+        .map(CompilerEnvironmentModuleSources::known_module)
         .collect()
 }
 
@@ -111,9 +169,9 @@ pub(crate) fn known_environment_modules() -> Vec<KnownEnvironmentModule> {
 /// Availability is intentionally absent from this API and cannot cause eager
 /// loading; the resolved environment must authorize the demand first.
 pub(crate) fn component_for_role(
-    catalog: &[CompilerEnvironmentModuleSource],
+    catalog: &[CompilerEnvironmentModuleSources],
     role: EnvironmentModuleRole,
-) -> CompilerEnvironmentModuleSource {
+) -> CompilerEnvironmentModuleSources {
     catalog
         .iter()
         .copied()

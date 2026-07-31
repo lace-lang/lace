@@ -458,6 +458,55 @@ fn malformed_component_inventories_return_typed_integration_errors() {
 }
 
 #[test]
+fn one_environment_source_cannot_claim_public_and_private_part_roles() {
+    let mut sources = SourceManager::new();
+    let kernel = parse_standard_kernel(&mut sources);
+    let shared = parse_plain_module(
+        &mut sources,
+        "shared-component.lace",
+        "func helper() -> Int32 { return 0 }\n",
+    )
+    .expect("the shared physical fixture should parse");
+    let public_chunks = [ModuleSyntaxInput::new(0, shared.module())];
+    let private_chunks = [ModuleSyntaxInput::new(1, shared.module())];
+    let environment = [EnvironmentModuleSyntaxInput::new(
+        EnvironmentModuleRole::Core,
+        LogicalModuleSyntaxInput::new("Core", &public_chunks),
+    )
+    .with_private_implementation_chunks(&private_chunks)];
+    let known = [KnownEnvironmentModule::new(
+        EnvironmentModuleRole::Core,
+        "Core",
+    )];
+    let available = [EnvironmentModuleRole::Core];
+    let primary_chunks = [];
+
+    let error = check_semantic_program(
+        KernelSyntaxInput::new(kernel.module()),
+        SemanticProgramInput::new(
+            None,
+            &environment,
+            LogicalModuleSyntaxInput::new("application", &primary_chunks),
+            ParsedScrapSyntaxInput::empty(),
+        )
+        .with_known_environment_modules(&known)
+        .with_available_environment_modules(&available),
+    )
+    .expect_err("malformed source-part identity must fail before declaration indexing");
+    let SemanticProgramCheckError::InvalidInput(error) = error else {
+        panic!("source-part identity is structured integration input, not Lace source");
+    };
+    assert_eq!(
+        error,
+        SemanticProgramInputError::ConflictingEnvironmentSourcePartRoles {
+            source: shared.source_id(),
+            public_role: EnvironmentModuleRole::Core,
+            private_role: EnvironmentModuleRole::Core,
+        },
+    );
+}
+
+#[test]
 fn environment_and_primary_modules_are_siblings_beneath_the_prelude() {
     let mut sources = SourceManager::new();
     let kernel = parse_standard_kernel(&mut sources);

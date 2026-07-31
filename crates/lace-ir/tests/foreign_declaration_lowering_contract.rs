@@ -22,9 +22,9 @@ use lace_ir::{
     GenericLIRTargetPointerConstructorKind, GenericLIRType, LIRCallableEffects,
 };
 use lace_sema::{
-    check_semantic_program, CheckedProgram, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
-    KernelSyntaxInput, KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleSyntaxInput,
-    ParsedScrapSyntaxInput, SemanticProgramInput,
+    check_semantic_program, CheckedProgram, EnvironmentModuleRole, EnvironmentModuleSourcePartRole,
+    EnvironmentModuleSyntaxInput, KernelSyntaxInput, KnownEnvironmentModule,
+    LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput, SemanticProgramInput,
 };
 use lace_source::SourceManager;
 use lace_target::{resolve_target, ForeignCallingConvention, Target};
@@ -503,11 +503,16 @@ fn assert_foreign_declaration_identity(
         (
             GenericLIRBindingOrigin::Environment {
                 role,
+                source_part_role,
                 declaration_span,
             },
             Some(expected_role),
         ) => {
             assert_eq!(role, expected_role);
+            assert_eq!(
+                source_part_role,
+                EnvironmentModuleSourcePartRole::PublicInterface,
+            );
             assert_eq!(declaration_span, foreign.declaration_span());
         }
         (GenericLIRBindingOrigin::PrimarySource { declaration_span }, None) => {

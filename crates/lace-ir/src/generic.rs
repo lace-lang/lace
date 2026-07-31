@@ -104,7 +104,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lace_sema::{EnvironmentModuleRole, ForeignByteRegionKind};
+use lace_sema::{EnvironmentModuleRole, EnvironmentModuleSourcePartRole, ForeignByteRegionKind};
 use lace_source::Span;
 use lace_target::{
     ABIIntegerLayout, ForeignCallingConvention, LaceIntegerLayout, TargetDescription,
@@ -2667,6 +2667,7 @@ pub enum GenericLIRBindingOrigin {
     /// A declaration supplied by one compiler-selected environment module.
     Environment {
         role: EnvironmentModuleRole,
+        source_part_role: EnvironmentModuleSourcePartRole,
         declaration_span: Span,
     },
     /// A compiler-created binding whose parent and semantic role are explicit.

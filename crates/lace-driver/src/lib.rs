@@ -52,7 +52,7 @@ use lace_syntax::{
 use lace_target::{resolve_target, Target};
 
 use crate::environment_components::{
-    compiler_environment_component_catalog, component_for_role, CompilerEnvironmentModuleSource,
+    compiler_environment_component_catalog, component_for_role, CompilerEnvironmentModuleSources,
 };
 
 pub use environment::{
@@ -166,8 +166,9 @@ impl CompileResult {
     /// Returns compiler-distributed environment modules activated for the request.
     ///
     /// These components are ordinary Lace modules selected through exact
-    /// environment roles. Their exact registered source identity supports
-    /// diagnostics and loading provenance; it grants no kernel authority.
+    /// environment roles. Their explicitly separated public-interface and
+    /// private-implementation source identities support diagnostics and loading
+    /// provenance; neither grants kernel authority.
     pub fn embedded_environment_modules(&self) -> &[EmbeddedEnvironmentModule] {
         &self.embedded_environment_modules
     }
@@ -403,13 +404,17 @@ impl EmbeddedPrelude {
 ///
 /// Unlike the kernel and prelude, this component enters semantic checking
 /// through [`EnvironmentModuleSyntaxInput`]. Its exact role and logical name
-/// are retained beside the parsed source so clients can observe activation
-/// without mistaking compiler distribution for bootstrap authority.
+/// are retained beside an explicitly named public interface and optional
+/// private implementation. Both parsed sources contribute to one module, while
+/// the distinct API prevents physical provenance from implying publication.
+/// Clients can therefore observe activation without mistaking compiler
+/// distribution for bootstrap authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EmbeddedEnvironmentModule {
     role: EnvironmentModuleRole,
     name: ModuleName,
-    component: EmbeddedCompilerModule,
+    public_interface: EmbeddedCompilerModule,
+    private_implementation: Option<EmbeddedEnvironmentPrivateImplementation>,
 }
 
 impl EmbeddedEnvironmentModule {
@@ -423,27 +428,59 @@ impl EmbeddedEnvironmentModule {
         &self.name
     }
 
-    /// Returns the virtual source retained by the request source manager.
+    /// Returns the public interface source retained by the request source manager.
+    pub fn public_interface_source_id(&self) -> SourceID {
+        self.public_interface.source_id
+    }
+
+    /// Returns tokens produced from the public interface source.
+    pub fn public_interface_lexed_code_block(&self) -> &LexedCodeBlock {
+        &self.public_interface.lexed_code_block
+    }
+
+    /// Returns the public interface's ordinary literate chunk classification.
+    pub fn public_interface_chunks(&self) -> &CodeBlockChunks {
+        &self.public_interface.chunks
+    }
+
+    /// Returns the parsed public interface supplied to semantic analysis.
+    pub fn public_interface_module(&self) -> &ModuleSyntax {
+        &self.public_interface.module
+    }
+
+    /// Returns the explicitly cataloged private contribution, when present.
+    pub fn private_implementation(&self) -> Option<&EmbeddedEnvironmentPrivateImplementation> {
+        self.private_implementation.as_ref()
+    }
+
+    /// Returns the complete public-interface source span.
+    pub fn public_interface_span(&self) -> Span {
+        self.public_interface.span()
+    }
+}
+
+/// Ordinary front-end products for an implementation-only component part.
+///
+/// This wrapper deliberately omits a module name or role: the enclosing
+/// [`EmbeddedEnvironmentModule`] owns those identities, while this value owns
+/// only exact physical source provenance and syntax.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmbeddedEnvironmentPrivateImplementation {
+    component: EmbeddedCompilerModule,
+}
+
+impl EmbeddedEnvironmentPrivateImplementation {
+    /// Returns the exact private virtual source retained by the request.
     pub fn source_id(&self) -> SourceID {
         self.component.source_id
     }
 
-    /// Returns tokens produced by ordinary Lace lexing.
-    pub fn lexed_code_block(&self) -> &LexedCodeBlock {
-        &self.component.lexed_code_block
-    }
-
-    /// Returns the component's ordinary literate chunk classification.
-    pub fn chunks(&self) -> &CodeBlockChunks {
-        &self.component.chunks
-    }
-
-    /// Returns the parsed ordinary module supplied to semantic analysis.
+    /// Returns the parsed declarations contributed to the owning module.
     pub fn module(&self) -> &ModuleSyntax {
         &self.component.module
     }
 
-    /// Returns the complete virtual-source span.
+    /// Returns the complete private-source span.
     pub fn span(&self) -> Span {
         self.component.span()
     }
@@ -1791,7 +1828,7 @@ where
 fn compile_source_files_with_component_catalog<I, P>(
     input_paths: I,
     options: CompileOptions,
-    component_catalog: &[CompilerEnvironmentModuleSource],
+    component_catalog: &[CompilerEnvironmentModuleSources],
 ) -> Result<CompileResult, CompileFailure>
 where
     I: IntoIterator<Item = P>,
@@ -1895,7 +1932,8 @@ where
 /// follow them, while explicitly demanded components may join after primary
 /// inputs have been parsed. Environment entries retain their physical
 /// descriptors so preparation and semantic construction consume the same exact
-/// role/name/source decision without treating numeric source order as policy.
+/// role/name/public/private source decision without treating numeric source
+/// order as policy.
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RegisteredCompilerSources {
@@ -1907,8 +1945,9 @@ struct RegisteredCompilerSources {
 /// One activated ordinary component registered in the request source domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RegisteredEnvironmentModuleSource {
-    descriptor: CompilerEnvironmentModuleSource,
-    source_id: SourceID,
+    descriptor: CompilerEnvironmentModuleSources,
+    public_interface_source_id: SourceID,
+    private_implementation_source_id: Option<SourceID>,
 }
 
 /// Registers the compiler-owned bootstrap sources selected by the environment.
@@ -1950,8 +1989,8 @@ impl RegisteredCompilerSources {
     fn register_environment_component(
         &mut self,
         source_manager: &mut SourceManager,
-        descriptor: CompilerEnvironmentModuleSource,
-    ) -> SourceID {
+        descriptor: CompilerEnvironmentModuleSources,
+    ) -> RegisteredEnvironmentModuleSource {
         if let Some(registered) = self
             .environment
             .iter()
@@ -1961,23 +2000,33 @@ impl RegisteredCompilerSources {
                 registered.descriptor, descriptor,
                 "one activated role must retain one physical component descriptor",
             );
-            return registered.source_id;
+            return *registered;
         }
 
-        let source_id =
-            source_manager.add_source(descriptor.virtual_source_name(), descriptor.source());
-        self.environment.push(RegisteredEnvironmentModuleSource {
-            descriptor,
-            source_id,
+        let public_interface_source_id = source_manager.add_source(
+            descriptor.public_interface_virtual_source_name(),
+            descriptor.public_interface_source(),
+        );
+        let private_implementation_source_id = descriptor.private_implementation().map(|private| {
+            source_manager.add_source(private.virtual_source_name(), private.source())
         });
-        source_id
+        let registered = RegisteredEnvironmentModuleSource {
+            descriptor,
+            public_interface_source_id,
+            private_implementation_source_id,
+        };
+        self.environment.push(registered);
+        registered
     }
 
     /// Enumerates every compiler-owned source identity in registration order.
     fn all(&self) -> impl Iterator<Item = SourceID> + '_ {
         [self.kernel, self.prelude]
             .into_iter()
-            .chain(self.environment.iter().map(|source| source.source_id))
+            .chain(self.environment.iter().flat_map(|source| {
+                std::iter::once(source.public_interface_source_id)
+                    .chain(source.private_implementation_source_id)
+            }))
     }
 }
 
@@ -1998,7 +2047,7 @@ fn compile_validated_source_files(
     resolved_environment: ResolvedEnvironment,
     source_manager: &mut SourceManager,
     compiler_sources: &mut RegisteredCompilerSources,
-    component_catalog: &[CompilerEnvironmentModuleSource],
+    component_catalog: &[CompilerEnvironmentModuleSources],
 ) -> Result<CompileResult, CompileError> {
     // Target identity is request context, not a backend default. The resolved
     // environment repeats the accepted value as evidence, so disagreement here
@@ -2198,7 +2247,7 @@ fn discover_explicit_environment_activation_roots(
 /// makes cycles terminate without conflating import visibility with loading.
 fn activate_environment_component_closure(
     roots: &[EnvironmentModuleRole],
-    component_catalog: &[CompilerEnvironmentModuleSource],
+    component_catalog: &[CompilerEnvironmentModuleSources],
     resolved_environment: &ResolvedEnvironment,
     source_manager: &mut SourceManager,
     compiler_sources: &mut RegisteredCompilerSources,
@@ -2222,12 +2271,28 @@ fn activate_environment_component_closure(
         );
 
         let descriptor = component_for_role(component_catalog, role);
-        let source_id = compiler_sources.register_environment_component(source_manager, descriptor);
-        let component = prepare_embedded_compiler_module(source_manager, source_id)?;
-        let transitive_roles = component
+        let registered =
+            compiler_sources.register_environment_component(source_manager, descriptor);
+        let public_interface = prepare_embedded_compiler_module(
+            source_manager,
+            registered.public_interface_source_id,
+        )?;
+        let private_implementation = registered
+            .private_implementation_source_id
+            .map(|source_id| {
+                prepare_embedded_compiler_module(source_manager, source_id)
+                    .map(|component| EmbeddedEnvironmentPrivateImplementation { component })
+            })
+            .transpose()?;
+        let transitive_roles = public_interface
             .module
             .declarations()
             .iter()
+            .chain(
+                private_implementation
+                    .iter()
+                    .flat_map(|part| part.module().declarations()),
+            )
             .filter_map(|declaration| match declaration {
                 DeclarationSyntax::Import(import) => {
                     resolved_environment.available_module_role_named(import.module_name().text())
@@ -2252,7 +2317,8 @@ fn activate_environment_component_closure(
         embedded_environment_modules.push(EmbeddedEnvironmentModule {
             role,
             name: ModuleName::new(descriptor.module_name()),
-            component,
+            public_interface,
+            private_implementation,
         });
         pending.extend(transitive_roles);
     }
@@ -3108,24 +3174,42 @@ fn check_parsed_modules(
         "parsed statement scrap groups should match inputs"
     );
 
-    // Each activated component is one complete plain module. Build stable
-    // chunk storage before the logical inputs that borrow it, then reuse the
-    // parsed syntax while every input-local semantic check allocates fresh
+    // Each activated component is one logical module assembled from a complete
+    // public plain source and an optional complete private plain source. Build
+    // stable chunk storage before the logical inputs that borrow it, then reuse
+    // the parsed syntax while every input-local semantic check allocates fresh
     // module identities and HIR owners.
     let environment_module_chunks = compiler_modules
         .environment
         .iter()
-        .map(|component| [ModuleSyntaxInput::new(0, component.module())])
+        .map(|component| {
+            [ModuleSyntaxInput::new(
+                0,
+                component.public_interface_module(),
+            )]
+        })
+        .collect::<Vec<_>>();
+    let environment_private_chunks = compiler_modules
+        .environment
+        .iter()
+        .map(|component| {
+            component
+                .private_implementation()
+                .map(|part| vec![ModuleSyntaxInput::new(1, part.module())])
+                .unwrap_or_default()
+        })
         .collect::<Vec<_>>();
     let environment_inputs = compiler_modules
         .environment
         .iter()
         .zip(&environment_module_chunks)
-        .map(|(component, chunks)| {
+        .zip(&environment_private_chunks)
+        .map(|((component, chunks), private_chunks)| {
             EnvironmentModuleSyntaxInput::new(
                 component.role(),
                 LogicalModuleSyntaxInput::new(component.name().as_str(), chunks),
             )
+            .with_private_implementation_chunks(private_chunks)
         })
         .collect::<Vec<_>>();
 
@@ -3777,6 +3861,23 @@ mod tests {
         "BelowMinimum case<0> AboveMaximum case<1>)]\n",
     );
 
+    /// Public source used to prove a wrapper can depend on a hidden provider.
+    const PRIVATE_COMPONENT_PUBLIC_POSIX_SOURCE: &str = concat!(
+        include_str!("../../../stdlib/posix.lace"),
+        "\n",
+        "func invoke_private_provider() -> Int32\n",
+        "{\n",
+        "    unsafe hidden_provider_call()\n",
+        "    return 23\n",
+        "}\n",
+    );
+
+    /// Private source whose foreign name must never enter client vocabulary.
+    const PRIVATE_COMPONENT_POSIX_IMPLEMENTATION_SOURCE: &str = concat!(
+        "foreign(\"C\", symbol: \"lace_private_environment_provider\")\n",
+        "unsafe func hidden_provider_call();\n",
+    );
+
     /// Compiles a driver unit-test input under the hosted test environment.
     ///
     /// Most tests in this module specify pipeline behavior unrelated to
@@ -4068,7 +4169,7 @@ mod tests {
         };
         let environment_source = compiled
             .source_manager()
-            .source(embedded_environment.source_id())
+            .source(embedded_environment.public_interface_source_id())
             .expect("the source manager should retain the activated environment module");
 
         // Bootstrap and automatic-root order is stable. Explicitly demanded
@@ -4082,10 +4183,10 @@ mod tests {
         assert_eq!(embedded_environment.role(), EnvironmentModuleRole::Core);
         assert_eq!(embedded_environment.name().as_str(), "Core");
         assert_eq!(environment_source.name(), "<lace-core>");
-        assert_eq!(embedded_environment.source_id().index(), 2);
+        assert_eq!(embedded_environment.public_interface_source_id().index(), 2);
         assert_eq!(embedded_utf8.role(), EnvironmentModuleRole::UTF8);
         assert_eq!(embedded_utf8.name().as_str(), "UTF8");
-        assert_eq!(embedded_utf8.source_id().index(), 3);
+        assert_eq!(embedded_utf8.public_interface_source_id().index(), 3);
         assert_eq!(compiled.inputs()[0].source_id().index(), 4);
         assert!(kernel_source
             .text()
@@ -4099,8 +4200,14 @@ mod tests {
         assert!(embedded_kernel.chunks().scrap_definitions().is_empty());
         assert!(embedded_prelude.chunks().module_chunk().is_some());
         assert!(embedded_prelude.chunks().scrap_definitions().is_empty());
-        assert!(embedded_environment.chunks().module_chunk().is_some());
-        assert!(embedded_environment.chunks().scrap_definitions().is_empty());
+        assert!(embedded_environment
+            .public_interface_chunks()
+            .module_chunk()
+            .is_some());
+        assert!(embedded_environment
+            .public_interface_chunks()
+            .scrap_definitions()
+            .is_empty());
         assert_eq!(
             embedded_kernel.span(),
             embedded_kernel.lexed_code_block().span()
@@ -4141,7 +4248,7 @@ mod tests {
         );
         assert_ne!(
             compiled.inputs()[0].source_id(),
-            embedded_environment.source_id()
+            embedded_environment.public_interface_source_id()
         );
         assert_eq!(compiled.lexed_code_blocks().len(), 1);
         assert_eq!(compiled.chunked_code_blocks().len(), 1);
@@ -4323,7 +4430,11 @@ mod tests {
             .find(|source| source.descriptor.role() == EnvironmentModuleRole::Core)
             .expect("the substituted profile should retain its Core source");
 
-        assert_compiler_semantic_failure(&failure, environment_source.source_id, "<lace-core>");
+        assert_compiler_semantic_failure(
+            &failure,
+            environment_source.public_interface_source_id,
+            "<lace-core>",
+        );
         let [diagnostic] = failure.diagnostics() else {
             panic!("the copied environment claim should diagnose exactly once");
         };
@@ -6959,7 +7070,7 @@ mod tests {
             .iter()
             .copied()
             .map(|component| match component.role() {
-                EnvironmentModuleRole::C => component.with_test_source(
+                EnvironmentModuleRole::C => component.with_test_public_interface_source(
                     "target(c_int) type Int;\n\
                      target(c_size) type Size;\n\
                      target(c_raw_pointer) type RawPtr;\n\
@@ -6967,7 +7078,7 @@ mod tests {
                      target(c_equal) func equal(left lhs: Int, right rhs: Int) -> Bool;\n\
                      import POSIX\n",
                 ),
-                EnvironmentModuleRole::POSIX => component.with_test_source(
+                EnvironmentModuleRole::POSIX => component.with_test_public_interface_source(
                     "target(posix_ssize) type SSize;\n\
                      import C\n",
                 ),
@@ -7028,13 +7139,260 @@ mod tests {
     }
 
     #[test]
+    fn activated_environment_module_retains_explicit_private_source_provenance() {
+        let catalog = private_posix_component_catalog();
+        let compiled = compile_hir_with_component_catalog(
+            "import POSIX\nfunc main() -> Int32 { return 0 }\n",
+            &catalog,
+        )
+        .expect("an activated module should check its public and private parts together");
+        let posix = compiled
+            .embedded_environment_modules()
+            .iter()
+            .find(|module| module.role() == EnvironmentModuleRole::POSIX)
+            .expect("the explicit import activates POSIX");
+        let implementation = posix
+            .private_implementation()
+            .expect("the substituted POSIX descriptor has one private part");
+
+        assert_eq!(
+            compiled
+                .source_manager()
+                .source(posix.public_interface_source_id())
+                .expect("the public source remains registered")
+                .name(),
+            "<lace-posix>",
+        );
+        assert_eq!(
+            compiled
+                .source_manager()
+                .source(implementation.source_id())
+                .expect("the private source remains registered")
+                .name(),
+            "<lace-posix-implementation-contract>",
+        );
+        let checked_posix = compiled.checked_programs()[0]
+            .environment_module(EnvironmentModuleRole::POSIX)
+            .expect("the activated component receives one logical module identity");
+        assert_eq!(checked_posix.source_chunks().len(), 2);
+        assert_eq!(
+            checked_posix.source_chunks()[0].part_role(),
+            Some(lace_sema::EnvironmentModuleSourcePartRole::PublicInterface),
+        );
+        assert_eq!(
+            checked_posix.source_chunks()[1].part_role(),
+            Some(lace_sema::EnvironmentModuleSourcePartRole::PrivateImplementation),
+        );
+        let declarations = compiled.checked_programs()[0].declarations();
+        assert!(checked_posix
+            .exported_declarations()
+            .iter()
+            .all(|declaration| {
+                declarations
+                    .binding_for_reference(*declaration)
+                    .and_then(|binding| binding.name().text())
+                    != Some("hidden_provider_call")
+            }));
+        assert!(
+            compiled.reachable_foreign_symbols().is_empty(),
+            "a dormant private foreign declaration contributes no executable root",
+        );
+    }
+
+    #[test]
+    fn dormant_private_source_is_not_touched_until_its_module_is_activated() {
+        let catalog = compiler_environment_component_catalog()
+            .iter()
+            .copied()
+            .map(|component| {
+                if component.role() == EnvironmentModuleRole::POSIX {
+                    component.with_test_private_implementation_source(
+                        "<malformed-posix-implementation>",
+                        "\"",
+                    )
+                } else {
+                    component
+                }
+            })
+            .collect::<Vec<_>>();
+
+        compile_hir_with_component_catalog("func main() -> Int32 { return 0 }\n", &catalog)
+            .expect("unactivated private bytes must not enter the source manager or front end");
+
+        let failure = compile_hir_with_component_catalog(
+            "import POSIX\nfunc main() -> Int32 { return 0 }\n",
+            &catalog,
+        )
+        .expect_err("activation must prepare the malformed private part");
+        assert_eq!(failure.class(), CompileFailureClass::Internal);
+        assert_eq!(failure.domain(), CompileFailureDomain::Lexing);
+        let [diagnostic] = failure.diagnostics() else {
+            panic!("the malformed private part should produce one diagnostic");
+        };
+        assert_eq!(
+            failure
+                .source_manager()
+                .source(diagnostic.primary().span().source_id())
+                .expect("the exact private source identity remains available")
+                .name(),
+            "<malformed-posix-implementation>",
+        );
+    }
+
+    #[test]
+    fn reachable_private_foreign_call_lowers_and_links_but_dormant_import_does_not() {
+        if resolve_target(Target::Host).posix_abi().is_none() {
+            return;
+        }
+        let sandbox = tempfile::tempdir().expect("private environment component sandbox");
+        let catalog = private_posix_component_catalog();
+
+        let dormant_source = sandbox.path().join("dormant.lace");
+        let dormant_output = sandbox.path().join("dormant");
+        fs::write(
+            &dormant_source,
+            "import POSIX\nfunc main() -> Int32 { return 0 }\n",
+        )
+        .expect("write dormant private-provider fixture");
+        let dormant = compile_source_files_with_component_catalog(
+            [&dormant_source],
+            CompileOptions::new(
+                Target::Host,
+                EnvironmentProfile::HostedNativeTest,
+                EmitKind::Executable,
+            )
+            .with_output_path(&dormant_output),
+            &catalog,
+        )
+        .expect("a dormant private foreign declaration must not require its symbol");
+        assert!(dormant.reachable_foreign_symbols().is_empty());
+        assert!(dormant_output.is_file());
+
+        let reachable_source = sandbox.path().join("reachable.lace");
+        let reachable_output = sandbox.path().join("reachable");
+        fs::write(
+            &reachable_source,
+            "import POSIX\n\
+             func main() -> Int32\n\
+             {\n\
+                 return POSIX.invoke_private_provider()\n\
+             }\n",
+        )
+        .expect("write reachable private-provider fixture");
+        let unresolved = compile_source_files_with_component_catalog(
+            [&reachable_source],
+            CompileOptions::new(
+                Target::Host,
+                EnvironmentProfile::HostedNativeTest,
+                EmitKind::Executable,
+            )
+            .with_output_path(&reachable_output),
+            &catalog,
+        )
+        .expect_err("the reachable private provider remains an explicit artifact dependency");
+        assert_eq!(unresolved.class(), CompileFailureClass::Environment);
+        assert_eq!(unresolved.domain(), CompileFailureDomain::Linking);
+        assert_eq!(
+            unresolved
+                .executable_link_failure()
+                .expect("link failures retain request evidence")
+                .reachable_foreign_symbols()
+                .iter()
+                .map(NativeSymbolName::bytes)
+                .collect::<Vec<_>>(),
+            [b"lace_private_environment_provider".as_slice()],
+        );
+
+        let sidecar_source = sandbox.path().join("provider.c");
+        let sidecar_object = sandbox.path().join("provider.o");
+        fs::write(
+            &sidecar_source,
+            "void lace_private_environment_provider(void) {}\n",
+        )
+        .expect("write private provider sidecar");
+        let compilation = std::process::Command::new("cc")
+            .arg("-std=c11")
+            .arg("-c")
+            .arg(&sidecar_source)
+            .arg("-o")
+            .arg(&sidecar_object)
+            .output()
+            .expect("run the host C compiler");
+        assert!(
+            compilation.status.success(),
+            "the private provider sidecar should compile: {}",
+            String::from_utf8_lossy(&compilation.stderr),
+        );
+
+        let linked = compile_source_files_with_component_catalog(
+            [&reachable_source],
+            CompileOptions::new(
+                Target::Host,
+                EnvironmentProfile::HostedNativeTest,
+                EmitKind::Executable,
+            )
+            .with_output_path(&reachable_output)
+            .with_artifact_native_input(NativeLinkInput::object_file(
+                sidecar_object
+                    .file_name()
+                    .expect("the sidecar object has one file name"),
+                sandbox.path(),
+            )),
+            &catalog,
+        )
+        .expect("an explicit provider object should satisfy the reachable private call");
+        assert_eq!(
+            linked
+                .reachable_foreign_symbols()
+                .iter()
+                .map(NativeSymbolName::bytes)
+                .collect::<Vec<_>>(),
+            [b"lace_private_environment_provider".as_slice()],
+        );
+        let lir_dump = linked
+            .lir_dump()
+            .expect("executable emission retains generic LIR");
+        assert!(
+            lir_dump.contains("environment posix private implementation"),
+            "LIR presentation should retain the private source-part provenance:\n{lir_dump}",
+        );
+        assert_eq!(
+            std::process::Command::new(&reachable_output)
+                .status()
+                .expect("run linked private-provider fixture")
+                .code(),
+            Some(23),
+        );
+    }
+
+    /// Substitutes one explicit private POSIX source without changing policy.
+    fn private_posix_component_catalog() -> Vec<CompilerEnvironmentModuleSources> {
+        compiler_environment_component_catalog()
+            .iter()
+            .copied()
+            .map(|component| {
+                if component.role() == EnvironmentModuleRole::POSIX {
+                    component
+                        .with_test_public_interface_source(PRIVATE_COMPONENT_PUBLIC_POSIX_SOURCE)
+                        .with_test_private_implementation_source(
+                            "<lace-posix-implementation-contract>",
+                            PRIVATE_COMPONENT_POSIX_IMPLEMENTATION_SOURCE,
+                        )
+                } else {
+                    component
+                }
+            })
+            .collect()
+    }
+
+    #[test]
     fn only_valid_module_scope_demand_touches_a_malformed_component() {
         let catalog = compiler_environment_component_catalog()
             .iter()
             .copied()
             .map(|component| {
                 if component.role() == EnvironmentModuleRole::C {
-                    component.with_test_source("\"")
+                    component.with_test_public_interface_source("\"")
                 } else {
                     component
                 }
@@ -7137,7 +7495,7 @@ mod tests {
                 .copied()
                 .map(|component| {
                     if component.role() == role {
-                        component.with_test_source(source)
+                        component.with_test_public_interface_source(source)
                     } else {
                         component
                     }
@@ -7175,7 +7533,7 @@ mod tests {
             .copied()
             .map(|component| {
                 if component.role() == EnvironmentModuleRole::C {
-                    component.with_test_source(provider_source)
+                    component.with_test_public_interface_source(provider_source)
                 } else {
                     component
                 }
@@ -7214,7 +7572,7 @@ mod tests {
     /// Runs the complete public pipeline against private substituted components.
     fn compile_hir_with_component_catalog(
         source: &str,
-        catalog: &[CompilerEnvironmentModuleSource],
+        catalog: &[CompilerEnvironmentModuleSources],
     ) -> Result<CompileResult, CompileFailure> {
         compile_hir_with_profile_and_component_catalog(
             source,
@@ -7227,7 +7585,7 @@ mod tests {
     fn compile_hir_with_profile_and_component_catalog(
         source: &str,
         profile: EnvironmentProfile,
-        catalog: &[CompilerEnvironmentModuleSource],
+        catalog: &[CompilerEnvironmentModuleSources],
     ) -> Result<CompileResult, CompileFailure> {
         let path = temporary_path("lace");
         fs::write(&path, source).expect("write component activation fixture");
@@ -7256,7 +7614,7 @@ mod tests {
         compile_hir_with_environment_source(
             kernel_source,
             prelude_source,
-            core.source().to_owned(),
+            core.public_interface_source().to_owned(),
             user_source,
         )
     }
@@ -7281,8 +7639,11 @@ mod tests {
             prelude: source_manager.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, prelude_source),
             environment: vec![RegisteredEnvironmentModuleSource {
                 descriptor: core,
-                source_id: source_manager
-                    .add_source(core.virtual_source_name(), environment_source),
+                public_interface_source_id: source_manager.add_source(
+                    core.public_interface_virtual_source_name(),
+                    environment_source,
+                ),
+                private_implementation_source_id: None,
             }],
         };
         let compile_attempt = compile_validated_source_files(

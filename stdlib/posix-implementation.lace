@@ -1,0 +1,6 @@
+// Private implementation support for the compiler-distributed POSIX module.
+//
+// This source is intentionally empty until POSIX wrappers require declarations
+// that clients must not name. Its explicit catalog role, rather than this
+// filename, makes future declarations private while checking them in the same
+// logical module and namespace as `posix.lace`.

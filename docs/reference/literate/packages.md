@@ -314,6 +314,12 @@ a wildcard or `default` arm unless every inhabited case is visible. Diagnostics
 must account for hidden cases without revealing their names, payload shapes,
 count, source text, or source locations.
 
+Compiler-distributed environment components use the same public-interface and
+private-implementation distinction at their explicit physical catalog
+boundary. That specialized loader does not infer roles from filenames and does
+not constitute general package-part discovery; it supplies typed source-part
+roles directly to semantic checking.
+
 ### Module Visibility
 
 Code in module A can see code in module B (within the same package) if B is reachable from A by:

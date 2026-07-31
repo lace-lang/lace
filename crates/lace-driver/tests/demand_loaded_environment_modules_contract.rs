@@ -115,21 +115,30 @@ fn hosted_activation_follows_only_explicit_first_demand() {
     assert_eq!(components[3].name().as_str(), "POSIX");
     assert_eq!(
         both.source_manager()
-            .source(components[2].source_id())
+            .source(components[2].public_interface_source_id())
             .expect("C source should be retained")
             .name(),
         "<lace-c>",
     );
     assert_eq!(
         both.source_manager()
-            .source(components[3].source_id())
+            .source(components[3].public_interface_source_id())
             .expect("POSIX source should be retained")
             .name(),
         "<lace-posix>",
     );
-    assert_ne!(components[2].source_id(), components[3].source_id());
-    assert_eq!(components[2].module().declarations().len(), 14);
-    assert_eq!(components[3].module().declarations().len(), 4);
+    assert_ne!(
+        components[2].public_interface_source_id(),
+        components[3].public_interface_source_id(),
+    );
+    assert_eq!(
+        components[2].public_interface_module().declarations().len(),
+        14,
+    );
+    assert_eq!(
+        components[3].public_interface_module().declarations().len(),
+        4,
+    );
 
     let program = &both.checked_programs()[0];
     let c_module = program
@@ -413,7 +422,7 @@ fn virtual_looking_user_source_cannot_forge_c_component_provenance() {
     );
     assert_ne!(c.id(), program.primary_module().id());
     assert_ne!(
-        compiled.embedded_environment_modules()[1].source_id(),
+        compiled.embedded_environment_modules()[1].public_interface_source_id(),
         compiled.inputs()[0].source_id(),
     );
 }

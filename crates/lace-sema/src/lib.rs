@@ -236,10 +236,10 @@ pub use modules::{
     discover_effective_module_imports, CheckedModule, CheckedModuleImportEdge,
     CheckedModuleImportGraph, CheckedModuleImportProvenance, CheckedModuleInventory,
     CheckedModuleProvenance, EnvironmentModuleKind, EnvironmentModuleRole,
-    EnvironmentModuleSyntaxInput, KnownEnvironmentModule, LogicalModuleSyntaxInput, ModuleName,
-    ModuleProviderClosure, ModuleProviderClosureStore, ModuleSourceChunk, ModuleSyntaxInput,
-    ProviderVisibilityContext, SemanticProgramCheckError, SemanticProgramInput,
-    SemanticProgramInputError,
+    EnvironmentModuleSourcePartRole, EnvironmentModuleSyntaxInput, KnownEnvironmentModule,
+    LogicalModuleSyntaxInput, ModuleName, ModuleProviderClosure, ModuleProviderClosureStore,
+    ModuleSourceChunk, ModuleSyntaxInput, ProviderVisibilityContext, SemanticProgramCheckError,
+    SemanticProgramInput, SemanticProgramInputError,
 };
 pub use named_member_projection::HIRStoredFieldProjectionExpression;
 pub use operator_metadata::{
@@ -3787,6 +3787,30 @@ fn source_chunks(input: &LogicalModuleSyntaxInput<'_>) -> Box<[ModuleSourceChunk
         .into_boxed_slice()
 }
 
+/// Copies explicit public/private component roles into physical provenance.
+fn environment_source_chunks(input: &EnvironmentModuleSyntaxInput<'_>) -> Box<[ModuleSourceChunk]> {
+    input
+        .module()
+        .chunks()
+        .iter()
+        .map(|chunk| {
+            ModuleSourceChunk::environment_part(
+                chunk.code_block_index(),
+                chunk.module().span(),
+                EnvironmentModuleSourcePartRole::PublicInterface,
+            )
+        })
+        .chain(input.private_implementation_chunks().iter().map(|chunk| {
+            ModuleSourceChunk::environment_part(
+                chunk.code_block_index(),
+                chunk.module().span(),
+                EnvironmentModuleSourcePartRole::PrivateImplementation,
+            )
+        }))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
 #[derive(Clone, Copy)]
 struct IndexedAlias<'syntax> {
     content: DeclContentID,
@@ -6045,7 +6069,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             .declarations
             .module_scope_for(module)
             .expect("every qualified module target has one declaration root");
-        let lookup = self.declarations.lookup_direct(scope, name);
+        let lookup = self.declarations.lookup_exported_direct(scope, name);
         debug_assert!(match &lookup {
             NameLookup::NotFound => true,
             NameLookup::Unique(candidate) => candidate.contributing_scope() == scope,
@@ -6145,11 +6169,50 @@ impl<'syntax> SemanticChecker<'syntax> {
         module: ModuleID,
         input: &LogicalModuleSyntaxInput<'syntax>,
     ) {
+        self.index_module_chunks(module, input.chunks(), None);
+    }
+
+    /// Indexes typed physical parts into one shared internal namespace.
+    ///
+    /// Immediate bindings are marked as one range after a complete chunk has
+    /// been indexed. The source-identity map registered first also covers
+    /// declarations materialized by deferred validators. Together those paths
+    /// avoid threading visibility through every declaration constructor.
+    fn index_module_chunks(
+        &mut self,
+        module: ModuleID,
+        chunks: &'syntax [ModuleSyntaxInput<'syntax>],
+        environment_part_role: Option<EnvironmentModuleSourcePartRole>,
+    ) {
         let declaration_scope = self
             .declarations
             .module_scope_for(module)
             .expect("every ordinary logical module owns one root scope");
-        for chunk in input.chunks() {
+        for chunk in chunks {
+            if let Some(role) = environment_part_role {
+                self.declarations
+                    .register_environment_source_part(chunk.module().span().source_id(), role);
+            }
+            if environment_part_role == Some(EnvironmentModuleSourcePartRole::PrivateImplementation)
+            {
+                for declaration in chunk.module().declarations().iter().filter(|declaration| {
+                    matches!(
+                        declaration,
+                        DeclarationSyntax::Implementation(_)
+                            | DeclarationSyntax::Operator(_)
+                            | DeclarationSyntax::PrecedenceGroup(_)
+                    )
+                }) {
+                    self.emit_diagnostic(Diagnostic::new(
+                        Severity::Error,
+                        "private environment source cannot contribute provider declarations",
+                        Label::new(
+                            declaration.span(),
+                            "move this declaration to the component's public interface",
+                        ),
+                    ));
+                }
+            }
             let metadata_provider = self.register_operator_metadata_provider(
                 OperatorMetadataProviderSource::ModuleChunk {
                     module,
@@ -6157,6 +6220,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     span: chunk.module().span(),
                 },
             );
+            let binding_start = self.declarations.binding_count();
             self.index_declarations_with_provider(
                 module,
                 declaration_scope,
@@ -6164,6 +6228,10 @@ impl<'syntax> SemanticChecker<'syntax> {
                 chunk.code_block_index(),
                 chunk.module().declarations(),
             );
+            if let Some(role) = environment_part_role {
+                self.declarations
+                    .mark_environment_bindings_since(binding_start, role);
+            }
         }
     }
 
@@ -8421,7 +8489,16 @@ impl<'syntax> SemanticChecker<'syntax> {
                 .module_layout
                 .environment_id(environment.role())
                 .expect("every environment input has a preallocated module identity");
-            self.index_logical_module_chunks(module_id, environment.module());
+            self.index_module_chunks(
+                module_id,
+                environment.module().chunks(),
+                Some(EnvironmentModuleSourcePartRole::PublicInterface),
+            );
+            self.index_module_chunks(
+                module_id,
+                environment.private_implementation_chunks(),
+                Some(EnvironmentModuleSourcePartRole::PrivateImplementation),
+            );
         }
 
         let primary_scope = self.declarations.module_scope();
@@ -8812,6 +8889,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             CheckedModuleProvenance::Kernel,
             self.declarations.kernel_scope(),
             vec![ModuleSourceChunk::new(0, checked_kernel.component_span())].into_boxed_slice(),
+            self.declarations
+                .exported_declarations_in_scope(self.declarations.kernel_scope()),
             None,
         ));
         if let (Some(prelude_input), Some(prelude_id)) = (prelude, self.module_layout.prelude) {
@@ -8825,6 +8904,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                     prelude_input.module().span(),
                 )]
                 .into_boxed_slice(),
+                self.declarations
+                    .exported_declarations_in_scope(self.declarations.prelude_scope()),
                 hir_modules[prelude_id.index()].take(),
             ));
         }
@@ -8843,7 +8924,12 @@ impl<'syntax> SemanticChecker<'syntax> {
                 self.declarations
                     .module_scope_for(module_id)
                     .expect("an environment module retains its root scope"),
-                source_chunks(environment.module()),
+                environment_source_chunks(environment),
+                self.declarations.exported_declarations_in_scope(
+                    self.declarations
+                        .module_scope_for(module_id)
+                        .expect("an environment module retains its root scope"),
+                ),
                 hir_modules[module_id.index()].take(),
             ));
         }
@@ -8855,6 +8941,8 @@ impl<'syntax> SemanticChecker<'syntax> {
             CheckedModuleProvenance::PrimarySource,
             primary_scope,
             source_chunks(primary),
+            self.declarations
+                .exported_declarations_in_scope(primary_scope),
             hir_modules[primary_id.index()].take(),
         ));
         for module in &checked_modules {
@@ -13850,6 +13938,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 CheckedModuleProvenance::Kernel,
                 self.declarations.kernel_scope(),
                 vec![ModuleSourceChunk::new(0, kernel_span)].into_boxed_slice(),
+                self.declarations
+                    .exported_declarations_in_scope(self.declarations.kernel_scope()),
                 None,
             ),
             CheckedModule::new(
@@ -13858,6 +13948,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 CheckedModuleProvenance::PrimarySource,
                 self.declarations.module_scope(),
                 Box::new([]),
+                self.declarations
+                    .exported_declarations_in_scope(self.declarations.module_scope()),
                 Some(HIRModule {
                     module: self.module_layout.primary,
                     nominal_enums: Vec::new(),
@@ -19000,12 +19092,37 @@ impl<'program> HIRTreeDumper<'program> {
                 dumper.dump_compiler_operation(operation);
             }
             for foreign in module.foreign_functions() {
+                dumper.dump_source_part_annotation(foreign.declaration());
                 dumper.dump_foreign_function(foreign);
             }
             for declaration in module.declarations() {
+                let reference = match declaration {
+                    HIRDeclaration::Function(function) => function.declaration(),
+                    HIRDeclaration::Generic(generic) => generic.declaration(),
+                };
+                dumper.dump_source_part_annotation(reference);
                 dumper.dump_declaration(declaration);
             }
         });
+    }
+
+    /// Emits physical part provenance once before a top-level HIR declaration.
+    ///
+    /// Foreign functions and ordinary declarations live in separate HIR
+    /// inventories, but publication provenance is a property of their shared
+    /// semantic declaration identity. Centralizing this prefix prevents one
+    /// inventory from silently losing the private-source marker.
+    fn dump_source_part_annotation(&mut self, declaration: DeclRef) {
+        let binding = self
+            .declarations
+            .content(declaration.content())
+            .expect("HIR declarations retain indexed semantic content")
+            .binding();
+        if self.declarations.environment_source_part_role(binding)
+            == Some(EnvironmentModuleSourcePartRole::PrivateImplementation)
+        {
+            self.line("private implementation source");
+        }
     }
 
     fn dump_compiler_operation(&mut self, operation: &HIRCompilerOperationDeclaration) {

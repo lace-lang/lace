@@ -168,8 +168,18 @@ impl<'program> GenericLIRTreeDumper<'program> {
             .expect("a foreign declaration has a written Lace name");
         let origin = match binding.origin() {
             GenericLIRBindingOrigin::PrimarySource { .. } => "primary".to_owned(),
-            GenericLIRBindingOrigin::Environment { role, .. } => {
-                format!("environment {}", role.stable_name())
+            GenericLIRBindingOrigin::Environment {
+                role,
+                source_part_role,
+                ..
+            } => {
+                let part = match source_part_role {
+                    lace_sema::EnvironmentModuleSourcePartRole::PublicInterface => "",
+                    lace_sema::EnvironmentModuleSourcePartRole::PrivateImplementation => {
+                        " private implementation"
+                    }
+                };
+                format!("environment {}{part}", role.stable_name())
             }
             GenericLIRBindingOrigin::Prelude { .. }
             | GenericLIRBindingOrigin::Synthesized { .. }
