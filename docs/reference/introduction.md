@@ -11,6 +11,12 @@ These two aspects of Lace are tightly integrated.
 The literate programming model provides the organizational structure---packages, modules, documents, and scraps---while the code language provides the computational substance that lives inside code blocks.
 Together, they aim to make codebases that are genuinely readable, where the "why" is as accessible as the "what."
 
+The [Lace Project Vision](../vision.md) explains the human-governance value and
+empirical research question that motivate this intended programming system.
+This reference describes the language and literate model Lace aspires to
+provide; it does not claim that the current compiler implements every rule or
+that the project's research hypotheses have been demonstrated.
+
 Goals
 -----
 

@@ -47,6 +47,27 @@ for point-free style, dense chains of combinators, or other forms of cleverness
 whose meaning depends on specialized idioms. A few straightforward procedural
 steps are preferable when they expose the operation more directly.
 
+### Actions and Computation
+
+Lace makes a conceptual distinction between an action-oriented **procedure**
+and a **true function** that is called primarily to compute a value, even while
+both use `func` as their declaration form.
+Statements are primarily the notation for actions; expressions are primarily
+the notation for computation.
+
+Important actions should remain visible as an ordered sequence of statements.
+Deterministic left-to-right expression evaluation is necessary, but it does not
+make an expression with several effectful subexpressions easy to review.
+Intermediate bindings and separate call statements are preferable when they
+expose the actions and their order.
+Names should reinforce the distinction: procedures normally use imperative
+verb phrases, while true functions name the value or property they compute.
+
+This principle describes intended style and the path the language and tools
+should encourage.
+It does not claim that the current compiler infers purity, classifies every
+callable correctly, or diagnoses every action hidden inside an expression.
+
 The Path of Least Resistance
 ----------------------------
 
@@ -66,6 +87,28 @@ Explicitness is valuable when it exposes an important decision. Ceremony that
 merely repeats something already obvious in context wastes both writing and
 reading effort. Lace should distinguish those cases instead of treating either
 brevity or verbosity as a goal in itself.
+
+### Human Attention and Enforced Validation
+
+A review surface should emphasize information that genuinely requires human
+judgment.
+When a required compiler, formatter, linter, test, analysis, or agent-review
+gate detects a category of mistake reliably, source need not repeat all of the
+same evidence merely to make that mistake visible to unaided inspection.
+Carefully chosen implicitness can reduce cognitive load and leave more attention
+for architecture, behavior, contracts, and rationale.
+
+Automation earns that division of labor through measured reliability,
+reproducibility, stable diagnostics, and actual inclusion in the project gate.
+An optional or probabilistic check must not be treated as infallible.
+The decisive question is what a reasonable reader may believe after every
+required validation succeeds: hidden information is unacceptable when that
+belief can still be materially wrong.
+
+The principle does not make implicitness inherently desirable.
+It asks designers to decide which facts must remain visible for sound human
+understanding, which obligations automation can discharge, and whether the
+result lowers rather than moves the cost of review.
 
 Context, Overloading, and Ambiguity
 -----------------------------------
