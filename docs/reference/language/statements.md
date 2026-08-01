@@ -238,10 +238,9 @@ As with other wildcard bindings, an unannotated discard supplies no expected
 type to its initializer. A contextual expression that cannot synthesize a type
 therefore requires an annotation or another source of expected type.
 
-> Note:
+> **Deferred design**
 >
 > A future version of Lace may introduce a modifier or annotation that can be applied to a `func` declaration to indicate that its result may be discarded at the call site without requiring `let _ = ...`.
-> Until then, all non-`Unit` results must be explicitly handled or discarded.
 
 Preconditions
 -------------
@@ -429,15 +428,16 @@ User-declared property and subscript destinations; other parameter modes;
 general borrowing and lvalue formation; and uninitialized storage require
 their own rules and are not established by this assignment contract.
 
-> Note:
+A spelling such as `+=` forms an ordinary symbolic infix operator token, not a
+distinct assignment statement. It is usable only when the exact infix metadata
+and an applicable ordinary function implementation are visible; neither its
+suffix nor a `Unit` result gives it built-in meaning. By contrast, the single
+`=` token is assignment punctuation and can never be declared as an operator.
+
+> **Deferred design**
 >
-> A spelling such as `+=` forms an ordinary symbolic infix operator token, not
-> a distinct assignment statement. It is usable only when the exact infix
-> metadata and an applicable ordinary function implementation are visible;
-> neither its suffix nor a `Unit` result gives it built-in meaning. Standard
-> compound-update declarations and the place-consuming operand behavior needed
-> for `a += b` to update `a` are deferred. By contrast, the single `=` token is
-> assignment punctuation and can never be declared as an operator.
+> Standard compound-update declarations and the place-consuming operand
+> behavior needed for `a += b` to update `a` are not yet specified.
 
 Conditional Statements
 ----------------------
@@ -457,7 +457,7 @@ if let value = optional_value { ... }
 
 All condition forms are available uniformly to `if`, `guard`, `while`, and any future statements that accept conditions.
 
-> Note:
+> **Deferred design**
 >
 > Additional condition forms may be introduced over time, such as pattern-matching conditions.
 > The intent is for the set of conditions to be a shared mechanism across all condition-bearing statements, so that new condition forms are immediately available everywhere.
@@ -486,7 +486,7 @@ In the false branch, the compiler knows that `my_thing` is `null`, and treats it
 This is possible because optionals in Lace are modeled as an untagged union (`Optional<T>` is equivalent to `T | Null`) rather than as a tagged algebraic data type.
 See [Types and Values](./types.md) for details on the optional type model.
 
-> Note:
+> **Note**
 >
 > The `if let` idiom accomplishes a similar purpose, but requires introducing a new binding (and encourages shadowing, e.g., `if let foo = foo`).
 > Type narrowing through conditions like `is not null` avoids introducing a new name and instead refines the compiler's understanding of an *existing* binding at different points in the code.
@@ -706,7 +706,7 @@ let val: Int = my_loop: loop
 
 The type of the loop expression is determined by the types of the values passed to `break`.
 
-> Note:
+> **Provisional rule**
 >
 > Only labeled `loop` statements may be used as expressions.
 > `for`-`in` and `while` loops do not currently support this form.
@@ -727,9 +727,11 @@ my_loop: loop(i: Int = 0)
 
 Loop parameters provide a structured way to carry state across iterations without mutable variables.
 
-> Note:
+> **Provisional rule**
 >
-> The precise syntax and semantics of loop parameters---including how they interact with `break` values and type inference---are still being refined.
+> The loop-parameter forms described above are normative for now. Their precise
+> interaction with `break` values and type inference remains subject to
+> refinement.
 
 Match Statements
 -----------------
@@ -858,7 +860,7 @@ If two or more applicable patterns are incomparable maximal matches, the
 `match` is ambiguous and the compiler rejects it. Source order never breaks the
 tie.
 
-> Note:
+> **Note**
 >
 > Best-match semantics make a `match` independent of whether its arms were
 > written directly or assembled from homogeneous scrap contributions. Idiomatic
@@ -904,10 +906,10 @@ setup: do
 A `do` block may also have `catch` clauses attached, providing a way to handle errors raised within the block.
 See [Error Handling](#error-handling) for details.
 
-> Note:
->
-> Lace does not have a C-style `do`-`while` loop.
-> If a `while` keyword appears immediately after a `do` block, the compiler will emit a dedicated diagnostic directing the developer toward the correct Lace idiom (`loop` with a conditional `break`, or simply `while`).
+Lace does not have a C-style `do`-`while` loop.
+If a `while` keyword appears immediately after a `do` block, the compiler emits
+a dedicated diagnostic directing the developer toward the correct Lace idiom
+(`loop` with a conditional `break`, or simply `while`).
 
 Return Statements
 -----------------
@@ -1155,7 +1157,7 @@ let data = try read_file(path)
 A `try` expression propagates any raised error to the nearest enclosing `catch` clause.
 See [Expressions](./expressions.md#try-expressions) for details.
 
-> Note:
+> **Open design question**
 >
 > The error-handling model (checked vs. unchecked exceptions, error types, etc.) is still being refined.
 
@@ -1182,10 +1184,15 @@ other scope-introducing constructs written inside a definition still introduce
 their ordinary nested scopes.
 See the [Scraps](../literate/scraps.md) chapter for details.
 
-> Note:
+Scrap references are permitted in several syntactic positions beyond
+statements, including expression and declaration contexts.
+
+> **Deferred design**
 >
-> Scrap references are permitted in several syntactic positions beyond statements---including expression context and declaration context.
-> A unified listing of all syntactic locations where scrap references are allowed will be provided in the [Scraps](../literate/scraps.md) chapter, rather than being documented piecemeal alongside the conventional language syntax.
+> Beyond the positions already described by this reference, no additional scrap
+> positions are specified. A future revision should provide one unified listing
+> in the [Scraps](../literate/scraps.md) chapter rather than document additions
+> piecemeal alongside conventional language syntax.
 
 Semicolons
 ----------
@@ -1200,7 +1207,10 @@ let a = 1; let b = 2
 When each statement occupies its own line (which is the overwhelmingly common case), semicolons are unnecessary.
 Unnecessary use of semicolons is discouraged and will result in a linter diagnostic.
 
-> Note:
+> **Deferred design**
 >
-> The Lace toolset includes an auto-formatter that defines the standard formatting style for Lace code, including indentation, line breaking, and whitespace.
-> Rather than requiring developers to manually adhere to formatting rules, the expectation is that code is formatted automatically as a routine part of the development workflow.
+> The intended Lace toolset includes an auto-formatter that defines standard
+> code layout, including indentation, line breaking, and whitespace. Its exact
+> formatting contract is not yet specified. The design goal is for formatting
+> to be automatic in the routine development workflow rather than a manually
+> enforced source convention.

@@ -17,10 +17,10 @@ Unless stated otherwise, sub-patterns follow the same category as the enclosing 
 
 The two categories differ in which additional forms are available and in how bare identifiers are interpreted; see [Identifier Rules in Matching Patterns](#identifier-rules-in-matching-patterns) for the latter.
 
-> Note:
+> **Provisional rule**
 >
-> The pattern grammar is still being refined.
-> The descriptions below outline the intended design; details will be expanded as the language solidifies.
+> The pattern forms described below are the normative grammar for now. Details
+> remain subject to refinement as the language solidifies.
 
 
 Common Pattern Forms
@@ -88,7 +88,7 @@ When the type name is redundant or unimportant, `_` may be used in its place:
 let _(x: px, y: py) = some_point
 ```
 
-> Note:
+> **Open design question**
 >
 > The details of which properties participate in constructor patterns---and how this interacts with the `property` declaration mechanism---will be refined in a later revision.
 
@@ -334,7 +334,7 @@ Use an `if`/`else` cascade:
 if value == threshold { ... } else { ... }
 ```
 
-> Note:
+> **Deferred design**
 >
 > A potential future shorthand for value-matching within patterns is `_ == <expr>`, so that one could write `case _ == threshold:` to match against the value of `threshold`.
 > This syntax is not currently part of the language; it would only be added if there is clear evidence of demand for a more concise form than a conditional.
@@ -366,6 +366,6 @@ For the initial version, structural type tests in matching patterns use
 constructor patterns such as `AddExpr(...)`. General predicate tests such as
 `is a Shape` remain available in conditional expressions, not `match` arms.
 
-> Note:
+> **Deferred design**
 >
 > Additional pattern features---such as guard clauses (`case <pattern> where <condition>`), range patterns, and `and`/`or` pattern combinators---are expected as the design matures.

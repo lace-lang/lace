@@ -88,7 +88,7 @@ Recognized metadata for test callouts includes:
 
 * **Tags** --- arbitrary labels that can be used to categorize tests (e.g., `(slow)`, `(integration)`, `(smoke)`), enabling filtering during test execution.
 
-> Note:
+> **Deferred design**
 >
 > Additional metadata keys---such as test fixtures, target-platform filters, and build-configuration constraints---are planned but not yet specified.
 > Tags are expected to cover many of these filtering use cases in the interim.
@@ -100,7 +100,7 @@ A future extension of the testing model will add support for **parameterized tes
 This extension will allow a programmer to define Markdown tables within a test callout, where each row represents a configuration to be tested and column headers name the parameters.
 If multiple tables are defined, the test is instantiated over the cross-product of all table rows.
 
-> Note:
+> **Open design question**
 >
 > The exact details of the parameterized test feature---including how table columns bind to parameters in the test code---are still being designed.
 
@@ -162,10 +162,10 @@ The steps of a scenario are declared as structured metadata, where **Given**, **
 Each step code block is parsed as statements.
 By convention, the statements in a step should be scrap references whose names follow natural-language step naming conventions in the style of Cucumber/Gherkin (e.g., `<<a registered user with username "alice" and password "secret">>`).
 
-> Note:
->
-> Step names within a scenario need only be unique within that scenario, not within the entire module.
-> This relaxes the usual module-wide uniqueness requirement for scrap references, since steps are scoped to the scenario that contains them.
+Step names within a scenario need only be unique within that scenario, not
+within the entire module.
+This relaxes the usual module-wide uniqueness requirement for scrap references,
+since steps are scoped to the scenario that contains them.
 
 Nothing prevents a programmer from writing executable code directly in the step blocks instead of using scrap references.
 The scrap-reference convention is encouraged because it cleanly separates the *specification* of behavior (in the scenario) from the *implementation* of that behavior (in step definitions), but enforcing this separation is a policy choice, not a language rule.
@@ -197,20 +197,22 @@ A Scenario Steps callout behaves semantically like a `(private)` part of the cor
 
 It is an error if a Scenario Steps callout cannot find a matching Scenario.
 
-> Note:
+> **Note**
 >
 > The Scenario/Scenario Steps pattern reuses the same mental model as Lace scraps more broadly: named pieces of code (`<<...>>`) are referenced in one place and defined in another.
 > The alignment is intentional---a developer who understands how scraps work already understands how BDD step implementations are connected to their scenarios.
 
 ### Sections as an Alternative to Callouts
 
-> Note:
+> **Deferred design**
 >
 > It would be desirable to allow features and scenarios to be defined as document sections rather than callouts---for example, a section with the heading `Feature: User authentication` or `Scenario: Successful login`.
 > This would reduce the level of block-quote nesting required and integrate more naturally with the document's heading structure.
 >
 > Defining the rules for how the Lace toolset would extract structure from section headings with typed prefixes is a planned extension.
-> For now, callouts are the supported mechanism.
+> Section-based feature and scenario definitions are not yet specified.
+
+Callouts remain the normative mechanism.
 
 ### Data Tables
 
@@ -228,7 +230,7 @@ A callout with the type **Table** introduces a named data table that can be refe
 
 Data tables are identified by their callout title and can be used to parameterize scenarios or provide structured test data.
 
-> Note:
+> **Open design question**
 >
 > The mechanism for referencing data tables from test code is still being defined.
 
@@ -283,7 +285,7 @@ Tests are compiled and (optionally) executed as part of the standard build-and-t
 
 Tests are identified by their callout title (if present) and their location in the document hierarchy, providing a natural way to refer to and filter tests.
 
-> Note:
+> **Deferred design**
 >
 > The command-line interface for running tests, filtering by name or location, and reporting results is still being designed.
 > The intent is that `lace test` (or a similar command) provides a unified entry point for running all forms of tests in a package.

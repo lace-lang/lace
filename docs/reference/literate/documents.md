@@ -48,9 +48,7 @@ Every section has zero or more content blocks and zero or more child sections.
 Once a document has been organized into a hierarchy of sections, the actual numeric heading levels of the Markdown source are no longer significant---only the hierarchical nesting matters.
 The Lace toolset may normalize headings to use the highest levels possible (level-1 for the document heading, level-2 for its immediate children, etc.).
 
-> Note:
->
-> Block quotes are always content blocks, even if they contain headings.
+Block quotes are always content blocks, even if they contain headings.
 
 Callouts
 --------

@@ -4,10 +4,49 @@ Lace Reference
 This is the reference documentation for the Lace programming system.
 Lace combines a literate programming model---in which software systems are authored as collections of Markdown documents interleaving prose and code---with a statically typed code language designed for clarity, correctness, and productive collaboration between humans and AI agents.
 
-> Note:
+This reference is normative for the programming system Lace intends to
+provide, including surface that the current compiler has not implemented.
+Present compiler capability is separate delivery state, as described by the
+[current development plan](../../.agents/plans/current.md).
+
+Reference Authority And Callouts
+--------------------------------
+
+Unmarked declarative text states intended language behavior.
+An implementation limitation does not weaken that behavior, and an
+implementation experiment does not establish precedent for it.
+
+Callouts qualify the status or purpose of the text they contain.
+They use a plain Markdown block quote with a bold label so the qualification is
+visible in both source and rendered views:
+
+> **Note**
 >
-> This reference is a work in progress.
-> Sections may be incomplete, and some details are subject to change as the design evolves.
+> This sentence shows the rendered editorial-callout form.
+
+The labels have distinct meanings:
+
+* **Open design question** identifies a question for which the reference has
+  selected no rule. Code and implementation choices must not silently answer
+  it.
+* **Provisional rule** states the normative rule to use now while explicitly
+  recording that evidence may justify reevaluating it.
+* **Evaluation concern** leaves the surrounding rule normative but identifies
+  a risk, usability question, or empirical concern that should be tested.
+* **Deferred design** marks intentionally unspecified future surface. Current
+  implementation behavior does not create precedent for the eventual design.
+* **Note** gives enduring, non-normative explanation or rationale for already
+  documented behavior.
+* **Example** gives an enduring, non-normative illustration of already
+  documented behavior.
+
+`Note` and `Example` are ordinary parts of a complete reference, not design
+debt to eliminate.
+The other four labels make unresolved maturity visible so later work can find
+and assess it deliberately.
+None of these labels records whether the current compiler implements the
+surrounding feature; implementation status belongs in the maintained
+capability inventory rather than the normative reference.
 
 How to Read This Reference
 --------------------------

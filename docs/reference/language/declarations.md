@@ -462,7 +462,7 @@ identity.
 Lace does not support user-defined named infix functions (using ordinary identifiers as infix operators).
 The logical operators `and` and `or` are built-in syntax with hardcoded short-circuit semantics (see [Expressions](./expressions.md#infix-operator-expressions)), not user-defined operators.
 
-> See also:
+> **Deferred design**
 >
 > Function declarations may eventually carry a *differentiability annotation* indicating that the function is suitable for automatic differentiation.
 > The syntax and semantics for this are still being designed; see [Automatic Differentiation](./autodiff.md).
@@ -829,7 +829,7 @@ match expr
 }
 ```
 
-> Note:
+> **Note**
 >
 > The Lace compiler is expected to assign integer tags to concrete record subtypes such that the subtypes of any given abstract record always occupy a contiguous range.
 > This allows subtype checks to be compiled into a small number of comparison instructions rather than a chain of individual type tests.
@@ -933,10 +933,15 @@ witness identifies the exact satisfying function definitions, whether they
 come from the `implement` body or the visible enclosing scope. Those definitions
 remain ordinary callables on the concrete type.
 
-> Note:
+> **Provisional rule**
 >
-> The details of interface declarations---including the deferred associated-type
-> and default-requirement forms---are still being refined.
+> The interface declaration forms described in this section are normative for
+> now, but their details remain subject to refinement.
+
+> **Deferred design**
+>
+> Associated-type and default-requirement declaration forms are not yet
+> specified.
 
 ### Generic Interfaces
 
@@ -1372,10 +1377,11 @@ the fixed-Array rules, without selecting a user-declared accessor.
 By-reference getters are limited to returning borrows of storage that outlives the call frame---they cannot return references to temporaries or locally computed values.
 The lifetime of the returned borrow is tied to the lifetime of the `this` argument at the call site: as long as the borrow of the element is live, the borrow of the collection is extended to cover it.
 
-> Note:
+> **Provisional rule**
 >
-> The exact syntax for borrow types (`ref`, `inout`, etc.) is still being refined.
-> The examples above use `ref` for an immutable borrow and `inout` for a mutable borrow as placeholders.
+> The examples above provisionally use `ref` for an immutable borrow and
+> `inout` for a mutable borrow. The exact borrow-type syntax remains subject to
+> refinement.
 
 ### Accessor Coroutines
 
@@ -1446,10 +1452,12 @@ func []<V>(this: JSONObject, key: String) -> V
 }
 ```
 
-> Note:
+> **Provisional rule**
 >
-> The precise syntax and semantics of accessor coroutines---including the `accessor` modifier, `yield`/`yields` keywords, lifetime rules, and interaction with the borrow system---are still being refined.
-> The descriptions above represent the intended design direction, not a final specification.
+> The accessor-coroutine forms described above are normative for now. Their
+> precise syntax and semantics---including the `accessor` modifier,
+> `yield`/`yields` keywords, lifetime rules, and interaction with the borrow
+> system---remain subject to refinement.
 > The simpler forms (value getters and by-reference getters) are expected to be stable earlier than the accessor coroutine mechanism.
 
 ### Relationship to Properties
@@ -1560,10 +1568,11 @@ property func parsed_value<T>(this: JSONField) -> T
 }
 ```
 
-> Note:
+> **Provisional rule**
 >
-> The property modifier, its interaction with accessor coroutines, and the precise rules for when parentheses may be omitted are still being refined.
-> The examples above represent the intended design direction.
+> The property forms described above are normative for now. The modifier's
+> interaction with accessor coroutines and the precise rules for omitting
+> parentheses remain subject to refinement.
 
 Operator Declarations
 ---------------------
@@ -1626,13 +1635,6 @@ add ordinary operator functions for metadata already visible through its
 provider closure, but it cannot create implementation-local metadata. This
 restriction keeps metadata visibility independent of the lexical scope in
 which a particular overload is found.
-
-> The current prototype gives each ordinary logical module a provider closure
-> containing the embedded prelude, every transitively imported provider module,
-> and that module itself. Physical chunks are not separate closure members. The
-> kernel is excluded. One checked import graph expands operator metadata and
-> matching callables, conformances, and implicit conversions atomically; import
-> or source order never ranks competing providers.
 
 For example, the second declaration here is an error rather than a harmless
 redeclaration or a new overload:

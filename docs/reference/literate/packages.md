@@ -111,7 +111,7 @@ This is also the top-level identifier by which code in other packages imports th
 The package name (from `package.lace.md`) serves as the identity of the package for distribution and registry purposes, but does not appear as a prefix in artifact or module qualified names.
 By convention, a single-artifact package typically names its artifact the same as the package.
 
-> Note:
+> **Note**
 >
 > Because artifact names are top-level identifiers in the import namespace, two packages that are used together cannot provide artifacts with the same name.
 > Preventing such conflicts is the responsibility of the package manager.
@@ -331,9 +331,9 @@ Code in module A can see code in module B (within the same package) if B is reac
 This means a module can always see its ancestors and their public children.
 It can also see the private children of any of its ancestors---but not the private grandchildren, since only one private step is permitted.
 
-> Note:
->
-> The Lace toolset checks that declarations forming part of a module's public interface do not reference types or symbols from modules that would not be visible to the module's clients.
+The Lace toolset checks that declarations forming part of a module's public
+interface do not reference types or symbols from modules that would not be
+visible to the module's clients.
 
 Scrap Scope
 -----------

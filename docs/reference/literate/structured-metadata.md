@@ -4,10 +4,11 @@ Structured Metadata
 Lace uses **structured metadata** to encode machine-readable information within Markdown documents.
 This chapter describes the format for structured metadata, which is used in package configuration, document relationship declarations, and other contexts throughout the Lace system.
 
-> Note:
+> **Deferred design**
 >
-> The structured metadata format is an evolving part of the Lace specification.
-> This chapter describes what has been established so far; additional conventions may be defined as the system matures.
+> Additional structured-metadata conventions may be defined as the system
+> matures. Those additions are not yet specified; the rules stated in this
+> chapter remain normative in the meantime.
 
 Where Metadata Appears
 ----------------------

@@ -58,9 +58,10 @@ interface Printable { ... }
 interface Comparable { ... }
 ```
 
-> Note:
+> **Provisional rule**
 >
-> The naming conventions for interfaces are likely to evolve as more of the standard library takes shape.
+> The interface naming conventions stated here are normative for now and may
+> evolve as more of the standard library takes shape.
 
 ### Associated Types
 

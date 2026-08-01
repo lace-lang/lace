@@ -135,7 +135,7 @@ expressions. Fixed `Array [N] T` is normative; unknown-count forms such as
 `Array [] T` are reserved syntax whose semantics remain deferred.
 See [Bracket Syntax for Arrays](./types.md#bracket-syntax-for-arrays).
 
-> Note:
+> **Note**
 >
 > The compiler detects common keywords from other languages (such as `throw`, `switch`, `fn`, `nil`, `let mut`, etc.) and produces clear diagnostics directing the user to the Lace equivalent, rather than silently accepting foreign syntax.
 
@@ -208,10 +208,10 @@ Multi-line string literals support the same escape sequences and interpolations 
 
 A character literal is delimited by single quotation marks (`'`) and must contain exactly one extended grapheme cluster or a single escape sequence.
 
-> Note:
->
-> In Lace, the term "character" always refers to a Unicode extended grapheme cluster, which is what the built-in `Character` type represents.
-> For working with individual ASCII code points, the type `ASCII.Character` is available.
+In Lace, the term "character" always refers to a Unicode extended grapheme
+cluster, which is what the built-in `Character` type represents.
+For working with individual ASCII code points, the type `ASCII.Character` is
+available.
 
 Punctuation
 -----------
@@ -338,7 +338,7 @@ a+b         // + is an unspaced infix operator
 
 The intent of these rules is that an operator's classification always matches how a reader would naturally interpret it from the surrounding context.
 
-> Note:
+> **Note**
 >
 > The valid operator tokens include typical C-family spellings such as `+`,
 > `==`, `&&`, and `+=`, but also allow user-defined spellings. Except for the
@@ -366,15 +366,14 @@ Using these rules, the lexer recognizes two kinds of scrap tokens:
 
 * **Scrap definition introduction**: a scrap name immediately followed by `=` or `+=` (that is, `<<`*name*`>>=` or `<<`*name*`>>+=`).
 
-> Note:
+> **Note**
 >
 > The requirement that `<<` be preceded by whitespace (or appear at line start) and that the name begin with a letter ensures that uses of `<<` as an infix left-shift operator are never ambiguous with scrap tokens.
 > An infix operator must have whitespace on both sides (spaced) or neither side (unspaced).
 > In the spaced case, the space after `<<` means the next code point cannot be a letter (it would be whitespace).
 > In the unspaced case, there is no whitespace before `<<`, but the preceding token is not whitespace or start-of-line either, so the scrap-token rule does not apply.
 
-> Note:
->
-> Lace tooling treats the content of comments and scrap names as Markdown, and will format them accordingly for display.
+Lace tooling treats the content of comments and scrap names as Markdown, and
+formats them accordingly for display.
 
 The purpose and usage of scraps---how scrap references and definitions work together as part of the literate programming model---is described in the [Scraps](../literate/scraps.md) chapter.

@@ -45,7 +45,7 @@ Once this transformation is complete, subsequent compilation stages can proceed 
 The code block is tokenized according to the rules of the Lace language.
 Scrap names (the `<<...>>` syntax) are built-in token types, recognized by the Lace lexer alongside all other tokens.
 
-> Note:
+> **Note**
 >
 > Scrap tokens are never recognized inside comments or string literals.
 > This is a natural consequence of scrap names being ordinary tokens in the Lace grammar, subject to the same lexical rules as any other token, rather than the product of a separate textual preprocessing pass.
@@ -66,7 +66,7 @@ The tokenized content of a code block is split into a sequence of **chunks**:
 * An optional **top-level chunk** comprising tokens that may include scrap references but no scrap definitions
 * Zero or more **scrap definitions**, each comprising a scrap-definition introduction (like `<<name>>=`) followed by content that may include nested scrap references but no nested scrap definitions
 
-> Note:
+> **Note**
 >
 > Although the Lace toolset permits multiple chunks in a single code block, developers are encouraged to limit each code block to one chunk.
 > Keeping one top-level chunk or one scrap definition per code block makes it easier to surround each piece of code with the prose that motivates and explains it---which is, after all, the point of literate programming.
@@ -111,7 +111,7 @@ are the same as if each definition had appeared at its reference. That analogy
 does not erase document boundaries: every parsed node retains its original
 source and document provenance for diagnostics and declaration visibility.
 
-> Note:
+> **Note**
 >
 > Because the parser infers the grammar rule for each scrap definition from the syntactic context of its reference, scrap definitions do not need to be annotated with their syntactic category.
 > A definition that fills a reference inside a function body is automatically parsed as statements; one that fills a reference inside a type body is parsed as declarations; and so on.
@@ -197,7 +197,7 @@ A **scrap name** is written as `<<` followed by non-empty span-level Markdown co
 A scrap name must be preceded by whitespace or appear at the start of a line.
 This ensures that the `<<` used in scrap names is never ambiguous with `<<` used as an infix operator in code.
 
-> Note:
+> **Note**
 >
 > To use `<<` as an operator without ambiguity, write either `a<<b` (no spaces) or `a << b` (spaces on both sides).
 > A line-break before `<<` in an expression should be accompanied by leading whitespace.
@@ -266,10 +266,12 @@ A **scrap definition** consists of:
     do_b()
 ```
 
-> Note:
+> **Note**
 >
-> The Lace toolset does not enforce indentation of a scrap definition's content relative to its introduction.
-> By convention, automatic formatting tools indent the content for visual clarity, making scrap definitions easy to distinguish from surrounding top-level code.
+> Indentation of a scrap definition's content relative to its introduction is
+> not semantically required. The standard formatting convention indents the
+> content for visual clarity, making scrap definitions easy to distinguish from
+> surrounding top-level code.
 
 ### Single vs. Appending Definitions
 
@@ -360,7 +362,7 @@ func duplicate_at_expansion()
     let value = 2 // error: duplicate of the directly written local
 ```
 
-> Note:
+> **Evaluation concern**
 >
 > Appending definitions should be used with care in contexts where order affects semantics (e.g., statements, struct fields).
 > Ideally, all `+=` definitions for a given scrap should be close together in the same document, so that the combination order is obvious to a reader.
@@ -381,7 +383,7 @@ When a definition and its reference appear in the same document, one of the foll
 
 If neither condition holds, it is an error.
 
-> Rationale:
+> **Note**
 >
 > The requirement that references precede definitions (within the same section) supports a "top-down" style of presentation.
 > An author introduces the high-level structure first, using scrap references as placeholders, and then fills in the details in subsequent subsections.
@@ -395,7 +397,7 @@ When a definition in document A targets a reference in a different document B, t
 * B is an ancestor of A in the document hierarchy (reachable by following **Parent** links from A).
 * The path from A to B does not pass through a `(tests)` edge.
 
-> Note:
+> **Note**
 >
 > The `(tests)` constraint means that test documents cannot author scrap definitions for the documents they test.
 > This is intentional: including or excluding test code should never change the meaning of the code being tested.

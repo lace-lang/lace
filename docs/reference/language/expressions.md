@@ -63,9 +63,10 @@ the type of a literal is determined by expected context, information in the
 literal itself, or the form's documented default. A literal for which those
 sources provide insufficient information is an error.
 
-> Note:
+> **Provisional rule**
 >
-> The names of the literal-expressibility interfaces have not yet been finalized.
+> The literal-expressibility interface names used in this section are normative
+> for now but have not been finalized.
 > Swift's naming convention (e.g., `ExpressibleByIntegerLiteral`, `ExpressibleByStringLiteral`) provides a useful reference point, but the Lace names will be chosen to fit Lace's own naming conventions and style.
 
 ### Integer Literals
@@ -1242,12 +1243,15 @@ The `a`/`an` form may be preferred when no destructuring is needed, for readabil
 A pattern predicate produces propositions based on what the pattern implies about the value's type and structure.
 Any bindings introduced by the pattern are available on the true path of the enclosing condition.
 
-> Note:
+Enum case patterns, record subtype patterns, tuple patterns, and literal
+patterns are supported as predicates.
+Predicate expressions remain a conditional feature and are not initial
+`match` arms.
+
+> **Open design question**
 >
-> The exact subset of patterns allowed as predicates has not been finalized.
-> At minimum, enum case patterns, record subtype patterns, tuple patterns, and literal patterns will be supported.
-> Predicate expressions remain a conditional feature and are not initial
-> `match` arms.
+> The exact set of additional pattern forms, if any, that should be accepted as
+> predicates has not been selected.
 
 #### Compound Predicates
 
@@ -1261,10 +1265,9 @@ if x is a Circle or a Rectangle { ... }
 For `and`, both sub-predicates must hold; the resulting propositions are the conjunction of those from each sub-predicate.
 For `or`, at least one sub-predicate must hold; the resulting propositions are limited to those that hold under *both* alternatives.
 
-> Note:
+> **Provisional rule**
 >
-> Compound predicates introduce a parsing consideration: `and`/`or` within a predicate must be distinguished from `and`/`or` at the expression level.
-> The predicate extends as far to the right as the predicate grammar allows.
+> A predicate extends as far to the right as the predicate grammar allows.
 > When combining separate `is` expressions, use expression-level `and`/`or` with explicit grouping:
 >
 > ```
@@ -1272,6 +1275,11 @@ For `or`, at least one sub-predicate must hold; the resulting propositions are l
 > ```
 >
 > The precise scoping and precedence rules for compound predicates will be refined as the design matures.
+
+> **Evaluation concern**
+>
+> Compound predicates require readers and the parser to distinguish `and`/`or`
+> within a predicate from `and`/`or` at expression level.
 > If compound predicates prove to create too much ambiguity in practice, they may be restricted or removed in favor of expression-level combinators.
 
 #### Predicates in Match Arms
@@ -1295,10 +1303,11 @@ under unique-best-match semantics, while arbitrary predicates and guards are
 written as an `if`/`else` cascade. A future design must explain both specificity
 and exhaustiveness before admitting predicates as match arms.
 
-> Note:
+> **Provisional rule**
 >
-> The design of `is` expressions and predicates is an area of active refinement.
-> The predicate grammar is intentionally conservative in this initial version; additional predicate forms (such as comparison predicates like `>= 0`) may be added later if the need is clear.
+> The forms described in this section are the normative predicate grammar for
+> now. It is intentionally conservative; additional forms, such as comparison
+> predicates like `>= 0`, may be added later if the need is clear.
 > The goal is for conditions involving `is` to read as natural English predicates, reducing reliance on less intuitive idioms like `if case` or `if let`.
 
 ### As Expressions (Type Ascription)
@@ -1340,7 +1349,7 @@ let add = expr as? AddExpr
 If the runtime value of `expr` can be treated as type `T`, the result is the value wrapped in an optional.
 If the cast fails, the result is `null`.
 
-> Note:
+> **Provisional rule**
 >
 > In the initial version of Lace, `as?` applies only when `T` is a `record` type and the type of `x` is either `R` or `Optional<R>`, where `R` is a supertype of `T`.
 > Whether `as?` will be extended to other type relationships is still being considered.
@@ -1356,7 +1365,7 @@ let add = expr as! AddExpr
 If the runtime value of `expr` can be treated as type `T`, the result is the value of type `T`.
 If the cast fails, the program panics.
 
-> Note:
+> **Evaluation concern**
 >
 > The `as!` form is included speculatively.
 > Forced dynamic casts are a known source of fragile code, and this syntax is likely to be removed or restricted if there is any sign that it is encouraging unsafe patterns.
@@ -1445,7 +1454,7 @@ let parsed = try parse(try read_file(path))
 If the expression raises an error, the error propagates to the nearest enclosing `catch` clause (see [Statements](./statements.md#error-handling)).
 The `try` keyword makes it visible at the call site which operations may raise, in contrast to a `try` *statement* block where the raising operations are not individually marked.
 
-> Note:
+> **Open design question**
 >
 > The error-handling model (checked vs. unchecked exceptions, error types, etc.) is still being refined.
 > The relationship between `try` expressions, `try` statement blocks, and any future error-handling mechanisms (such as `try?` for converting to optionals) will be specified as the design solidifies.
@@ -1527,7 +1536,7 @@ The expression after `=>` is an implicit `return` operand and is checked or infe
 An expression-body closure has no fallthrough path, even when that expression has type `Unit`.
 This form combines naturally with parameter and result type inference to yield compact closures in common cases.
 
-> Note:
+> **Note**
 >
 > The `=>` syntax for expression-body closures is adopted as a clear, readable shorthand.
 > Alternative forms (such as `func (x) { x + 1 }` or `func (x) -> { x + 1 }`) were considered but risk visual ambiguity between statement bodies and expression bodies.
@@ -1544,7 +1553,7 @@ let add_offset = func (x: Int) => x + offset
 add_offset(5)  // 15
 ```
 
-> **TODO:**
+> **Open design question**
 >
 > The precise capture semantics (capture by value vs. by reference, explicit capture lists, and the interaction with mutable bindings) are still being designed.
 
@@ -1564,7 +1573,7 @@ let config = <<default configuration>>
 
 This usage is constrained; see the [Scraps](../literate/scraps.md) chapter for details.
 
-> Note:
+> **Note**
 >
 > Developers should carefully scrutinize any use of a scrap reference in expression position.
 > In many cases, a named function, variable, or constant is a better choice.

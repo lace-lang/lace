@@ -143,7 +143,7 @@ Throughout this reference, the following conventions apply:
 
 Where the meaning is clear from context, the unqualified terms "value" and "type" may be used informally to mean "ordinary value" and "ordinary type," respectively.
 
-> Note:
+> **Note**
 >
 > For the vast majority of Lace programs, the universe-level machinery is invisible.
 > Programmers work with ordinary values (meta-level 0) and ordinary types (meta-level 1) without needing to think about levels.
@@ -301,7 +301,7 @@ func increment(value: Int32) -> Int32
 }
 ```
 
-> Note:
+> **Deferred design**
 >
 > Explicit wrapping variants of integer arithmetic will be provided in a
 > future revision. They will be different operations rather than alternate
@@ -314,10 +314,10 @@ Lace defines two arbitrary-precision integer types:
 * `BigInt` --- an arbitrary-precision signed integer, corresponding to the mathematical integers (Z).
 * `BigUInt` --- an arbitrary-precision unsigned integer, corresponding to the natural numbers including zero (N).
 
-> Note:
+> **Note**
 >
-> `BigInt` and `BigUInt` may not be available in early implementations of Lace.
-> They are included in the type system design to make clear that arbitrary-precision arithmetic is a first-class goal, not an afterthought.
+> `BigInt` and `BigUInt` make arbitrary-precision arithmetic a first-class part
+> of the intended type system rather than an afterthought.
 
 #### Scalar Floating-Point Types
 
@@ -341,7 +341,7 @@ There is no notion of a platform's "default" floating-point type; the default is
 On platforms without native `Float16` support, operations may be emulated in software.
 It is also possible that operations on a given floating-point type may be carried out internally at a higher intermediate precision and then rounded to the result type.
 
-> Note:
+> **Deferred design**
 >
 > Lace will eventually need mechanisms to control floating-point optimization behavior---such as permitting reassociation, forming fused multiply-adds, controlling intermediate precision, and handling denormalized values.
 > These controls are deferred until a numerical computing expert can inform the design.
@@ -415,11 +415,11 @@ In particular, concatenating a string of *N* characters with a string of *M* cha
 
 Equality comparison on `String` values (and on `Character` values) is performed as if both operands are first converted to a Unicode normal form, so that precomposed characters and equivalent combining sequences compare as equal.
 
-> **TODO:**
+> **Open design question**
 >
 > The exact Unicode normalization form used for comparison (NFC, NFD, etc.) needs to be specified.
 
-> Note:
+> **Deferred design**
 >
 > `String` will need to provide APIs for accessing its content as a sequence of `Unicode.Scalar` values and as the underlying `UTF8.CodeUnit` storage (and potentially other encoding views).
 > The detailed design of these APIs is beyond the scope of the first version of Lace.
@@ -507,9 +507,9 @@ destination independent value semantics. Neither the logical element order nor
 the canonical structural identity promises physical offsets, padding, a stable
 Lace calling convention, or a C aggregate ABI.
 
-> Note:
->
-> The Python-style trailing-comma syntax for one-element tuples (e.g., `(a,)`) is not supported and will be diagnosed as an error, because it is ambiguous with Lace's general support for trailing commas in argument and element lists.
+The Python-style trailing-comma syntax for one-element tuples (e.g., `(a,)`) is
+not supported and is diagnosed as an error because it is ambiguous with Lace's
+general support for trailing commas in argument and element lists.
 
 ### Unit
 
@@ -629,7 +629,7 @@ Until those rules are specified, unknown-count forms are not valid ordinary
 array types. Code should use a fixed `Array<N, T>` or another collection whose
 contract is already defined.
 
-> Note:
+> **Note**
 >
 > The generic arguments are ordered `<N, T>` rather than `<T, N>` for two reasons: consistency with `Dictionary<K, V>` and function types (domain before codomain), and improved readability for nested arrays (`Array<3, Array<5, Float>>` reads more naturally than the alternative ordering).
 
@@ -656,7 +656,7 @@ If a user writes `Array[Int]` (Python-style), the compiler produces a tailored d
 
 The `ContainerType [dims] ElementType` pattern is reserved for future array-like types (tensors, matrices, vectors), motivated by the longer-term goal of making Lace a strong language for GPU and tensor computations.
 
-> Note:
+> **Evaluation concern**
 >
 > Lace intentionally provides a single array type rather than separate types for fixed-count arrays, dynamic arrays, slices, vectors, matrices, or tensors.
 > Whether this unified approach proves tractable for all use cases---particularly for numerical and tensor computing---remains to be seen.
@@ -679,7 +679,7 @@ let scores: Dictionary<String, Int> = ["Alice": 95, "Bob": 87]
 Two dictionaries are equal if they contain the same set of key-value pairs, regardless of insertion order.
 However, iteration over a particular `Dictionary` variable is guaranteed to enumerate its entries in a deterministic order that reflects the order in which keys were inserted.
 
-> Note:
+> **Deferred design**
 >
 > If a use case demands the extra performance that nondeterministic iteration order can provide, a dedicated type (e.g., `UnorderedDictionary`) may be added in the future.
 
@@ -704,18 +704,19 @@ Sets support the following operators for combining sets:
 Two sets are equal if they contain the same elements, regardless of insertion order.
 However, iteration over a particular `Set` variable is guaranteed to enumerate its elements in a deterministic order that reflects the order in which elements were inserted.
 
-> Note:
+> **Deferred design**
 >
 > If a use case demands the extra performance that nondeterministic iteration order can provide, a dedicated type (e.g., `UnorderedSet`) may be added in the future.
 
-> Note:
+> **Open design question**
 >
 > The literal syntax for sets (if it differs from arrays) is still being determined.
 
-> **TODO:**
+> **Open design question**
 >
 > The rules for hashing of the standard floating-point types require careful design, because IEEE 754 not-a-number (NaN) values violate the reflexivity property of equality (`NaN != NaN`), which most `Hashable` contracts assume.
-> In an initial implementation of Lace, floating-point types will likely *not* conform to `Hashable`, so that the best approach can be determined without committing to a potentially unsound default.
+> Until a rule is selected, this reference does not specify that floating-point
+> types conform to `Hashable`.
 > Options include a wrapper type that defines a specific NaN-handling policy, a separate `HashableFloat` interface, or canonicalizing NaN values during hashing.
 
 Optional Types
@@ -732,11 +733,10 @@ Optionals are the standard way to represent the absence of a value in Lace.
 Conceptually, `Optional<T>` is an untagged union equivalent to `T | Null`---a value is either of type `T` or it is the unique value `null` of type `Null`.
 This is a deliberate design choice: because optionals are not a tagged algebraic data type, the compiler can refine type information through conditions like `if x is not null`, narrowing the type of `x` in subsequent code.
 
-> Note:
->
-> Lace does not support arbitrary untagged union types.
-> The `T | Null` model is a specific, built-in case that applies only to optional types.
-> The `T?` syntax remains the standard shorthand for `Optional<T>`.
+Lace does not support arbitrary untagged union types.
+The `T | Null` model is a specific, built-in case that applies only to optional
+types.
+The `T?` syntax remains the standard shorthand for `Optional<T>`.
 
 Unwrapping an optional can be done with `if let`, `guard let`, pattern matching in a `match`, or a condition such as `x is not null`.
 
@@ -921,12 +921,12 @@ clause. Nor does it make `Func (X) raises E -> Y` equivalent to
 `Func (X) -> Result<Y, E>`; a future explicit adapter between those signatures
 would be an operation, even if an implementation can eventually make it cheap.
 
-> **TODO:**
+> **Open design question**
 >
 > The `accessor` effect is documented as a modifier *before* `func` in function declarations (`accessor func`), but consistency argues for all effects to appear in a single position in both declarations and types.
 > The exact resolution of this syntactic tension is still being worked out.
 
-> See also:
+> **Deferred design**
 >
 > [Automatic Differentiation](./autodiff.md) describes a planned differentiability annotation that may eventually appear as an effect clause or type-level property on function types.
 
@@ -1320,10 +1320,14 @@ func make_greeting() -> some Printable
 
 The caller of `make_greeting` knows the result conforms to `Printable`, and the compiler tracks the concrete type for optimization purposes, but the type is not exposed in the function's public interface.
 
-> Note:
+> **Provisional rule**
 >
-> The detailed design of interfaces---including associated types, conditional conformances, and the interaction between `any` and `some` types---is still being developed.
+> The interface type forms described in this section are normative for now.
+> Associated types, conditional conformances, and the interaction between `any`
+> and `some` remain subject to refinement.
 > The syntax for constraints and `where` clauses is described in [Generic Declarations](./declarations.md#generic-declarations).
+
+> **Deferred design**
 >
 > `Differentiable` is a planned standard-library interface central to Lace's automatic differentiation support; see [Automatic Differentiation](./autodiff.md).
 
@@ -1373,7 +1377,7 @@ This notation is not part of Lace's surface syntax.
 At present, Lace provides no way for users to write generic types directly; generic parameters can only be introduced as part of a declaration (a `func`, `struct`, `interface`, etc.).
 This restriction is a deliberate design choice to limit the complexity exposed to programmers, and is expected to remain in place unless a strongly compelling use case for user-facing generic types is identified.
 
-> Note:
+> **Deferred design**
 >
 > The dependent structure of generic types---where later parameter types can reference earlier parameters---hints at a deeper generalization.
 > Ordinary function types may eventually need a similar ability to express dependencies between parameters, but that extension is not currently planned.
@@ -1390,9 +1394,11 @@ Lace's subtyping relationships are intentionally limited:
 
 There is no general structural subtyping. Lace does not have class-based inheritance, and interfaces do not introduce subtyping relationships (they constrain generics).
 
-> Note:
+> **Provisional rule**
 >
-> The subtyping rules, particularly around records and optionals, will be specified more precisely as the type system is finalized.
+> The subtyping rules stated above are normative for now. Their treatment of
+> records and optionals remains subject to refinement as the type system is
+> finalized.
 
 Implicit Convertibility
 -----------------------
@@ -1631,21 +1637,22 @@ A memory reference type is written `ref <access> T`, where the access mode quali
 Memory reference types are primarily relevant to low-level and systems programming (e.g., GPU programming, interop with C APIs).
 For most Lace code, borrow types are the appropriate mechanism for passing values by reference.
 
-> Note:
+> **Deferred design**
 >
 > Memory reference types may eventually support an *address-space* qualifier (e.g., `ref readonly groupshared Float`) for GPU and other heterogeneous-memory targets.
 > Address-space qualifiers are deferred until the relevant use cases are better understood.
 
-> Note:
+The foreign interface supplies opaque `C.Ptr<T>` and `C.RawPtr` carrier types.
+`C.Ptr<T>` accepts an ordinary foreign object type as `T`; it does not place
+`readonly T`, `ref T`, or another reference type in a generic argument. See
+[Target-Owned C And POSIX
+Types](./foreign-interoperation.md#target-owned-c-and-posix-types).
+
+> **Deferred design**
 >
-> General unsafe Lace pointers remain future work. The initial foreign
-> interface instead supplies opaque `C.Ptr<T>` and `C.RawPtr` carrier types.
-> `C.Ptr<T>` accepts an ordinary foreign object type as `T`; it does not place
-> `readonly T`, `ref T`, or another reference type in a generic argument.
-> Future const, access, or address-space behavior must use pointer-specific
-> capabilities or types rather than contradicting the rule that reference
-> types are not generic arguments. See [Target-Owned C And POSIX
-> Types](./foreign-interoperation.md#target-owned-c-and-posix-types).
+> General unsafe Lace pointers remain future work. Future const, access, or
+> address-space behavior must use pointer-specific capabilities or types rather
+> than contradicting the rule that reference types are not generic arguments.
 
 ### Parameter-Passing Modes
 
@@ -1673,12 +1680,16 @@ var y = 2
 swap(a: inout x, b: inout y)
 ```
 
-> Note:
->
-> The `in` keyword for the default call-by-value mode is implicit and cannot be written explicitly.
-> It is listed here for completeness; in practice, parameters are simply declared with their data type.
+The `in` keyword for the default call-by-value mode is implicit and cannot be
+written explicitly.
+It is listed in the table for completeness; parameters are declared with their
+data type in source.
 
-> **TODO:**
+The direct `inout` subset fixes exact place, type-identity, exclusivity, and
+call-lifetime rules.
+
+> **Open design question**
 >
-> The direct `inout` subset fixes exact place, type-identity, exclusivity, and call-lifetime rules.
-> The precise rules for how the remaining borrow and reference types interact with expression typing, overload resolution, and diagnostics are still being worked out.
+> The rules for how the remaining borrow and reference types interact with
+> expression typing, overload resolution, and diagnostics have not yet been
+> selected.
