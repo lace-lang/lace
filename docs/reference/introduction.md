@@ -5,7 +5,7 @@ Lace is a programming system built around two complementary ideas:
 
 * **A literate programming model** in which software is authored as collections of Markdown documents that combine prose---describing the architecture, design, and rationale of a system---with code that implements it.
 
-* **A statically typed code language** designed so that code does what it looks like it does: clear syntax, value semantics by default, and static types that give both humans and AI agents confidence in correctness.
+* **A statically typed code language** designed so that code does what it looks like it does: clear syntax, value semantics by default, and static types that make contracts visible to both humans and AI agents.
 
 These two aspects of Lace are tightly integrated.
 The literate programming model provides the organizational structure---packages, modules, documents, and scraps---while the code language provides the computational substance that lives inside code blocks.
@@ -22,9 +22,9 @@ Goals
 
 Lace's design is guided by two complementary goals, in this order:
 
-* **Ensure that Lace codebases are easy---even pleasant---for humans to read, review, and comprehend.** Code should be understandable at a glance. Architecture and design rationale should live alongside the code they describe, not in separate documents that inevitably drift out of sync. A well-written program should help a new contributor understand its domain and behavior with little unreferenced external context.
+* **Ensure that Lace codebases are easy---even pleasant---for humans to read, review, and comprehend.** Code should be understandable at a glance. Architecture and design rationale should live alongside the code they describe rather than in disconnected documents that can drift out of sync. A well-written program should help a new contributor understand its domain and behavior with little unreferenced external context.
 
-* **Enable humans and LLM-based agents to write high-quality, functionally correct code.** Static type checking provides feedback that guides authors toward correctness. The literate structure provides rich context about intent and architecture. The language's straightforward semantics reduce the surface area for subtle bugs.
+* **Enable humans and LLM-based agents to write high-quality, functionally correct code.** Static checking is intended to give authors actionable feedback. The literate structure is intended to keep relevant intent and architecture available during development. Straightforward semantics are intended to limit the opportunities for subtle mistakes. Whether the integrated system achieves those outcomes is an empirical question, as the project vision explains.
 
 Both goals push toward the same design principle: *code should do what it looks like it does.*
 The [Language Design Principles](./design-principles.md) develop that rule into a decision framework for the language and its programmer-facing environment.
@@ -34,13 +34,13 @@ Key Design Choices
 
 Several high-level choices follow from these goals:
 
-* **Statically typed.** Explicit types in signatures give readers confidence, and type errors give agents early feedback.
+* **Statically typed.** Explicit types make signature contracts visible, and type errors provide early feedback.
 
-* **Delimiter-based syntax.** Curly braces, parentheses, and brackets provide unambiguous structure, which is particularly important for LLM-based code generation. A standard auto-formatter ensures that the visual layout of code always agrees with its syntactic structure.
+* **Delimiter-based syntax.** Curly braces, parentheses, and brackets make structure explicit to parsers, readers, and code-generating agents. The intended standard formatter keeps visual layout consistent with that syntactic structure.
 
 * **Value semantics by default.** All fundamental types---strings, arrays, dictionaries, and user-defined structures---are value types. Aliasing of mutable state is a common source of bugs that is difficult for both humans and agents to reason about when reading code.
 
-* **Procedural.** Procedural code tends to be the most straightforward to read and understand. Lace is a procedural language at its core.
+* **Procedural.** Lace uses a procedural core so ordered actions and control flow can be presented directly.
 
 * **Memory-safe by default.** Lace does not allow developers to easily write code with memory safety issues.
 
