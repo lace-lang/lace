@@ -124,8 +124,8 @@ fn dictionary_and_unclosed_forms_receive_focused_diagnostics() {
         "func fixture() { let names = [\"role\": \"engineer\"] }\n",
         "func fixture() { let names = [role: engineer] }\n",
     ] {
-        let dictionary = parse_module_result(source)
-            .expect_err("dictionary syntax remains outside the fixed-array increment");
+        let dictionary =
+            parse_module_result(source).expect_err("dictionary literals are not implemented");
         assert_eq!(
             dictionary.diagnostic().message(),
             "dictionary literals are not implemented yet"

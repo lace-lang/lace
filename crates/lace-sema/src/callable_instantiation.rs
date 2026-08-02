@@ -1207,8 +1207,8 @@ fn prepare_applied_nominal_type(
     };
     // Requirements need a selected conformance proof tuple before their
     // specialized nominal frame is meaningful. Constrained generic nominal
-    // applications remain outside this increment instead of acquiring an
-    // evidence-free identity here.
+    // applications are rejected here because assigning an evidence-free
+    // identity would discard that required proof.
     if signature.parameters().len() != arguments.len()
         || original_arguments.len() != arguments.len()
         || !signature.requirements().is_empty()

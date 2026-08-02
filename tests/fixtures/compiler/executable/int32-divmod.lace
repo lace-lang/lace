@@ -5,8 +5,8 @@
 // Division rounds toward zero, and remainder follows the dividend's sign.
 // Each tuple projection is checked against its exact expected value without
 // relying on binding destructuring or an equality operator. The named Int32
-// intermediates preserve that contract while recursive overload context
-// propagation remains later implementation.
+// intermediates preserve that contract because the compiler does not yet
+// propagate expected types through nested overloads.
 func divmod(dividend: Int32, divisor: Int32) -> (Int32, Int32)
 {
     return (dividend / divisor, dividend % divisor)

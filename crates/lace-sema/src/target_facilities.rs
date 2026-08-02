@@ -1401,7 +1401,7 @@ enum TargetFacilityRole {
 }
 
 impl TargetFacilityRole {
-    /// Roles every activated component must provide in all language epochs.
+    /// Roles every activated component must provide.
     ///
     /// Optional extension families are intentionally absent and validate their
     /// own complete-or-absent contract below. This lets focused compiler tests

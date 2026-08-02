@@ -2,8 +2,8 @@
 // RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
 // RUN: exit 120 -- %{artifact}
 
-// Recursive factorial is the milestone integration proof for ordinary direct
-// recursion, structured control flow, and the standard checked Int32 wrappers.
+// Recursive factorial integrates ordinary direct recursion, structured control
+// flow, and the standard checked Int32 wrappers.
 func factorial(n: Int32) -> Int32
 {
     if n < 2

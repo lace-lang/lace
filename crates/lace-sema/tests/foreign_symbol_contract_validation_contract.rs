@@ -35,7 +35,7 @@ const POSIX_SOURCE: &str = "target(posix_ssize) type SSize;\n";
 //
 // The public occurrence stream is already in artifact comparison order. Its
 // ABI view must not re-introduce logical parameter ordinals or source naming
-// details that later implementation intentionally removed.
+// details absent from the canonical contract.
 
 #[test]
 fn compatible_exact_symbols_ignore_names_labels_aliases_and_erased_unit_positions() {

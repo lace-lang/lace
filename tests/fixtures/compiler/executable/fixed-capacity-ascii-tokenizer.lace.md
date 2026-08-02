@@ -285,7 +285,7 @@ func get_decimal_integer_token(
     while digit_offset < run_end
     {
         // These named Int32 arithmetic steps preserve the tokenizer contract
-        // while recursive overload context propagation remains later implementation.
+        // because nested overloads do not yet inherit expected types.
         //
         let digit_byte = input[digit_offset]
         if input_byte_is_ascii_digit(digit_byte) {} else

@@ -2,6 +2,8 @@
 name = "lace-ir"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Lowered intermediate representation for the Lace compiler."
 publish = false

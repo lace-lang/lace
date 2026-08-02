@@ -909,7 +909,7 @@ impl InferenceWorldState {
             return Ok(RelationEnforcement::Poisoned);
         }
         let Some(subject) = self.unresolved_direct_variable(request.subject)? else {
-            // Concrete witness lookup belongs to the protocol subsystem in later implementation.
+            // Concrete witness lookup belongs to the protocol subsystem.
             return Ok(RelationEnforcement::Indeterminate);
         };
         if !self.endpoint_is_visible_to(request.interface_term, subject)? {

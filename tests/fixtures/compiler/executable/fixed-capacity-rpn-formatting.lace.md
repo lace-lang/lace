@@ -8,7 +8,7 @@ The fixed-capacity RPN application presents successful calculations and every
 public non-I/O failure through one bounded byte buffer.
 Formatting is a pure transformation: it performs no write, depends on no
 provider, and allocates no dynamic storage.
-The later output increment can therefore treat the active byte prefix as an
+Output transport therefore consumes the active byte prefix as an
 already-complete message rather than interleaving presentation with fallible
 I/O.
 

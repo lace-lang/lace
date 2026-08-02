@@ -809,10 +809,9 @@ impl InferenceWorldState {
 
     /// Records an explicit answer after validating type and ordered visibility.
     //
-    // later implementation replaces callers' need to select answers directly with
-    // relation-specific bounds and scope-exit solving. Keeping this primitive
-    // strict makes it a useful mutation boundary for both that solver and the
-    // transaction layer.
+    // Callers currently select answers directly. Keeping this primitive strict
+    // makes it a useful mutation boundary for relation-specific bounds,
+    // scope-exit solving, and the transaction layer.
     fn solve(
         &mut self,
         types: &TypeStore,

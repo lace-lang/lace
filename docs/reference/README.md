@@ -6,8 +6,8 @@ Lace combines a literate programming model---in which software systems are autho
 
 This reference is normative for the programming system Lace intends to
 provide, including surface that the current compiler has not implemented.
-Present compiler capability is separate delivery state, as described by the
-[current development plan](../../.agents/plans/current.md).
+Present compiler capability is separate from intended language behavior and is
+summarized by the [current prototype](../../README.md#current-prototype).
 
 Reference Authority And Callouts
 --------------------------------

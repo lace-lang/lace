@@ -2018,7 +2018,7 @@ impl TypeStore {
     /// Installs the unique type-system projection of one protocol proposition.
     #[allow(
         dead_code,
-        reason = "later implementation establishes protocol identity before declaration indexing consumes it"
+        reason = "protocol identity is constructed before declaration indexing consumes it"
     )]
     pub(crate) fn intern_protocol_proposition(
         &mut self,

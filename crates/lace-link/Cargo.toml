@@ -2,6 +2,8 @@
 name = "lace-link"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Typed compiler-driver link invocation for the Lace toolchain."
 publish = false

@@ -4,7 +4,7 @@
 
 // Remainder rejects the same minimum-value/-1 pair as division even though its
 // mathematical remainder would be zero. Typed intermediate bindings preserve
-// that exact Int32 contract while recursive overload context remains later implementation.
+// that exact contract because nested overloads do not yet inherit expected types.
 func main() -> Int32
 {
     let zero: Int32 = 0

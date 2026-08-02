@@ -100,9 +100,9 @@
 //!
 //! Raw and recursively typed target pointers retain distinct logical identities
 //! through monomorphic LIR, then share LLVM 18's opaque default-address-space
-//! `ptr` carrier here. The mapping is transport only: this increment introduces
-//! no dereference instructions, address-space variants, pointer constants, or
-//! inferred parameter attributes.
+//! `ptr` carrier here. The mapping is transport only and provides no dereference
+//! instructions, address-space variants, pointer constants, or inferred
+//! parameter attributes.
 //!
 //! Reachable foreign callables retain separate logical and native identities.
 //! Canonical exact-symbol contracts form bodyless LLVM declarations before any

@@ -5,8 +5,8 @@
 // Specialization must preserve ordinary calls to all four standard wrappers.
 // The value argument N becomes runtime Int32 data inside the specialized body;
 // it is not permission to rewrite the surrounding operators by spelling.
-// Named intermediate calls preserve those same operators while recursive
-// overload context propagation remains later implementation.
+// Named intermediate calls preserve those same operators because the compiler
+// does not yet propagate expected types through nested overloads.
 func calculate<N: Int32>(left: Int32, right: Int32) -> Int32
 {
     let product = N * right

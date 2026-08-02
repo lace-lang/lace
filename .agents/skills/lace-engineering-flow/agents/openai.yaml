@@ -1,0 +1,4 @@
+interface:
+  display_name: "Lace Engineering Flow"
+  short_description: "Sequence Lace feature work by phase."
+  default_prompt: "Use the Lace engineering flow to design, test, implement, and review this change."

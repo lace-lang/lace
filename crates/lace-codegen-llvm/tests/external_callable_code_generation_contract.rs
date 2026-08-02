@@ -49,8 +49,8 @@ fn a_unit_only_foreign_call_lowers_to_an_external_void_call() {
         "foreign(\"C\", symbol: \"unit_foreign\") unsafe func notify(payload: Unit);\n\
          func main() -> Unit { return unsafe notify(()) }\n",
     );
-    let monomorphic = monomorphize_lir(&generic)
-        .expect("later implementation should seal a reachable Unit-only foreign callable");
+    let monomorphic =
+        monomorphize_lir(&generic).expect("a reachable Unit-only foreign callable should seal");
 
     let artifact =
         generate_target_artifact_with_llvm(&monomorphic, TargetArtifactFormat::TextualLLVMIR)
@@ -280,8 +280,8 @@ fn an_evidence_only_compiler_operation_emits_no_llvm_entity() {
         "import C\n\
          func main(value: Unit) -> Unit { return C.retain(value) }\n",
     );
-    let monomorphic = monomorphize_lir(&generic)
-        .expect("later implementation should seal an evidence-only target operation");
+    let monomorphic =
+        monomorphize_lir(&generic).expect("an evidence-only target operation should seal");
     let operation = monomorphic
         .compiler_operations()
         .iter()
@@ -446,7 +446,7 @@ fn pointer_shaped_external_witness_emits_an_evidence_only_declaration() {
 
 // Source metadata alone creates no native dependency. This pointer-shaped
 // declaration is intentionally uncalled: it never reaches monomorphic LIR, so
-// the earlier implementation transport boundary is irrelevant and LLVM sees no symbol.
+// the transport boundary is irrelevant and LLVM sees no symbol.
 #[test]
 fn a_dormant_pointer_foreign_declaration_adds_no_llvm_entity() {
     if !host_supports_c_foreign_calls() {

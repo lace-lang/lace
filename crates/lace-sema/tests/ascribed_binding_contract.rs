@@ -9,8 +9,7 @@
 //! These tests observe canonical stored types, explicit place reads and
 //! conversion evidence, overload selection, recovery, and the generalized HIR
 //! shape. Generic `T` supplies the compile-time wildcard case because ordinary
-//! declaration-backed type expressions remain the separate capability tracked
-//! by later implementation.
+//! declaration-backed type expressions remain outside the current capability.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;

@@ -5,7 +5,7 @@
 // The minimum Int32 divided by -1 has an out-of-range mathematical quotient.
 // Source subtraction constructs both negative operands without requiring
 // prefix negation syntax. Typed intermediate bindings preserve that exact
-// Int32 contract while recursive overload context propagation remains later implementation.
+// Int32 contract because nested overloads do not yet inherit expected types.
 func main() -> Int32
 {
     let zero: Int32 = 0

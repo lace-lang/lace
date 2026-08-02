@@ -1,0 +1,4 @@
+interface:
+  display_name: "Test Lace"
+  short_description: "Run the Lace workspace checks and tests."
+  default_prompt: "Run the Lace test and check workflow and report failures."

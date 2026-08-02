@@ -62,7 +62,7 @@ produces no count text.
 
 ## Collection Outcome
 
-The counter is deliberately `Int32` for this epoch. Each positive read is
+The counter is deliberately `Int32`. Each positive read is
 accounted for one byte at a time, avoiding an unstated conversion from the
 wrapper's target-width `Int` result. General checked boundary conversions are
 separate work; checked `Int32` addition still prevents silent wrap here.

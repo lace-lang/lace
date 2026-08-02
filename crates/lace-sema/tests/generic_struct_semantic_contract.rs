@@ -7,9 +7,9 @@
 //! annotations are checked once under rigid parameters; construction,
 //! projection, and update derive specialized views without rechecking syntax or
 //! manufacturing member identities per application. Integer value arguments
-//! and rigid forwarding inhabit that same nominal specialization path, while
-//! concrete evidence for constrained applications remains a later prototype
-//! boundary rather than surface claimed by this increment.
+//! and rigid forwarding inhabit that same nominal specialization path. This
+//! semantic boundary does not support concrete evidence for constrained
+//! applications.
 //!
 //! These tests intentionally stop after checked semantic meaning. Independent
 //! `lace-ir` contracts prove that Generic LIR and specialization preserve the

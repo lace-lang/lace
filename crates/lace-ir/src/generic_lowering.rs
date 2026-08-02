@@ -548,11 +548,11 @@ impl<'program> Lowerer<'program> {
         for (role, _, _, operations) in modules {
             for operation in operations {
                 if matches!(operation.operation(), CompilerOperation::String(_)) {
-                    // Static String operations specialize into dedicated HIR.
-                    // Their executable representation belongs to the same
-                    // deferred storage increment as String values themselves,
-                    // so publishing inert generic-LIR metadata here would
-                    // falsely imply that this boundary can lower their types.
+                    // Static String operations become dedicated HIR before
+                    // this boundary. Generic LIR lowers their resulting values
+                    // and observations through dedicated forms, so publishing
+                    // compiler-operation metadata here would falsely imply
+                    // that a residual callable operation reaches this stage.
                     continue;
                 }
                 let id = GenericLIRCompilerOperationDeclarationID::new(

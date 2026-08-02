@@ -279,9 +279,9 @@ impl EnumDeclarationSyntax {
 
     /// Returns the written generic telescope, when present.
     ///
-    /// The initial execution milestone rejects this surface semantically;
-    /// preserving it here keeps declaration syntax source-faithful and leaves
-    /// generic enum meaning to its owning language milestone.
+    /// The semantic checker does not yet accept this surface. Preserving it
+    /// here keeps declaration syntax source-faithful and leaves generic enum
+    /// meaning to semantic analysis.
     pub fn generic_parameters(&self) -> Option<&GenericParameterClauseSyntax> {
         self.generic_parameters.as_ref()
     }

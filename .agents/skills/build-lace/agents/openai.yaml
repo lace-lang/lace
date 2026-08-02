@@ -1,0 +1,4 @@
+interface:
+  display_name: "Build Lace"
+  short_description: "Build the Lace Rust workspace and CLI."
+  default_prompt: "Build the Lace workspace and report the result."

@@ -2,6 +2,8 @@
 name = "lace-driver"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Compile pipeline orchestration for the Lace toolchain."
 publish = false

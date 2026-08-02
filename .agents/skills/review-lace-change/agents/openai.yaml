@@ -1,0 +1,4 @@
+interface:
+  display_name: "Review Lace Change"
+  short_description: "Review Lace changes before commit."
+  default_prompt: "Review the current Lace change for architecture, implementation quality, and tests."

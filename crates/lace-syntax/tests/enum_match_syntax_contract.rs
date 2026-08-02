@@ -68,7 +68,7 @@ fn payload_free_enum_declarations_preserve_stable_case_occurrences() {
     assert!(impossible.body().elements().is_empty());
     assert!(
         generic.generic_parameters().is_some(),
-        "syntax should preserve the generic surface owned by its later semantic milestone"
+        "syntax should preserve generic surface for semantic analysis"
     );
     assert_eq!(
         enum_case(&generic.body().elements()[0]).name().text(),
@@ -480,7 +480,7 @@ fn enum_payload_parser_rejects_reserved_and_noncanonical_declarations() {
 }
 
 #[test]
-fn match_parser_rejects_surface_owned_by_later_milestones() {
+fn match_parser_rejects_semantically_unsupported_surface() {
     assert_parse_error(
         "func classify(direction: Direction) -> Int32 {\n\
              match direction { case .North where true: return 1 default: return 2 }\n\

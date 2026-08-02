@@ -2,6 +2,8 @@
 name = "lace-source"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Source text, line maps, and spans for the Lace compiler."
 publish = false

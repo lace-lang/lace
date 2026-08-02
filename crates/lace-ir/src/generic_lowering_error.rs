@@ -4,7 +4,7 @@
 //! representations and operations implemented by later compiler stages. The
 //! checked-to-LIR boundary must therefore reject checked field types whose
 //! runtime representation is unavailable and checked operations such as Array
-//! indexing whose LIR vocabulary has not landed, without weakening the
+//! indexing for which LIR has no vocabulary, without weakening the
 //! language. Runtime-ready nominal definitions are preserved; unsupported
 //! source facts remain anchored so the driver can report a prototype capability
 //! boundary instead of mistaking valid Lace for an internal compiler defect.

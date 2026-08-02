@@ -1,0 +1,4 @@
+interface:
+  display_name: "Autonomous Dev Process"
+  short_description: "Advance Lace by reviewed increments."
+  default_prompt: "Advance the current Lace plan by one reviewed, tested, committed increment."

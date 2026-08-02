@@ -455,7 +455,7 @@ fn result_position_some_reports_its_precise_capability_boundary() {
                 func unsupported(value: some Marker) -> some Marker { return value }\n";
     let module = parse_module(text);
     let error = check_module(module.kernel_input(), module.module())
-        .expect_err("result-position opaque types remain outside this increment");
+        .expect_err("result-position opaque types are not semantically supported");
     let [diagnostic] = error.diagnostics() else {
         panic!("only the unsupported result should produce a diagnostic");
     };
@@ -475,7 +475,7 @@ fn any_interface_type_parses_before_reporting_its_semantic_boundary() {
                 func inspect(value: any Marker) -> Int32 { return 0 }\n";
     let module = parse_module(text);
     let error = check_module(module.kernel_input(), module.module())
-        .expect_err("existential interface types remain outside this increment");
+        .expect_err("existential interface types are not semantically supported");
     let [diagnostic] = error.diagnostics() else {
         panic!("the unsupported existential type should produce one diagnostic");
     };

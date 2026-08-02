@@ -4,10 +4,10 @@
 //! callable identity, target linkage, and two ABI-normalized views. Generic
 //! lowering must copy that evidence into its own owner without re-resolving any
 //! type, target, convention, or symbol spelling. The resulting declarations
-//! form a complete deterministic inventory, but remain inert until a later
-//! increment lowers an actual call. These tests therefore keep declaration
-//! preservation separate from the executable-call staging contracts in
-//! `foreign_function_lowering_boundary_contract.rs`.
+//! form a complete deterministic inventory but remain inert because this
+//! lowering boundary contains no calls.
+//! `foreign_function_lowering_boundary_contract.rs` separately tests executable
+//! call lowering.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;

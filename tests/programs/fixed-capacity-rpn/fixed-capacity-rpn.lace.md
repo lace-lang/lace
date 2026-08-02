@@ -1,7 +1,6 @@
 # The Fixed-Capacity ASCII RPN Calculator
 
-This program is the integrated application proof for Lace's first bounded
-byte-I/O epoch.
+This program is an integrated application proof for bounded byte I/O in Lace.
 It reads at most 256 bytes from standard input, interprets one complete ASCII
 RPN expression, and writes either one result or one diagnostic.
 The storage bounds are application policy rather than hidden runtime limits:
@@ -1174,8 +1173,9 @@ an input of exactly 256 bytes is valid, while the next byte is an
 `InputTooLong` error.
 The strong POSIX read operation reports provider-sized `Int` counts, whereas
 Array indexing and the pure pipeline use `Int32`.
-Until the general checked conversion described outside the source exists, collection keeps
-both counts and advances the logical count once for each confirmed byte.
+Because Lace does not yet provide a general checked conversion between these
+integer types, collection keeps both counts and advances the logical count once
+for each confirmed byte.
 The loop is bounded by 256, so that accounting cannot overflow.
 
 ```lace
@@ -1610,9 +1610,7 @@ fixed capacities are general collection facilities.
 A dynamic successor needs allocator-backed input and token storage, checked
 `Int`/`Int32` conversion, richer text iteration, and a package build that
 owns its environment profile and native inputs.
-Those independent capabilities remain with later implementation, the dynamic-collection and
-Unicode plans, and later implementation.
+Those independent capabilities are not part of the current prototype.
 Splitting this module across interface and implementation documents additionally
-depends on the package-aware logical-module work described outside the source, later implementation, and
-later implementation; duplicating declarations across compiler inputs would not be an honest
-substitute.
+depends on package-aware logical-module assembly; duplicating declarations
+across compiler inputs would not be an honest substitute.

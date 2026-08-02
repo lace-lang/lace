@@ -19,7 +19,7 @@ use lace_target::{resolve_target, Target};
 
 use crate::{lower_checked_program, GenericLIRProgram};
 
-/// Complete authenticated C component needed by the later implementation callable fixtures.
+/// Complete authenticated C component needed by the external-callable fixtures.
 const C_SOURCE: &str = "target(c_int) type Int;\n\
                         target(c_size) type Size;\n\
                         target(c_raw_pointer) type RawPtr;\n\

@@ -155,9 +155,9 @@ impl HIRStoredFieldProjectionExpression {
 impl<'syntax> SemanticChecker<'syntax> {
     /// Prechecks one named member through structural count then stored fields.
     ///
-    /// Property fallback remains a separate normative member tier tracked by
-    /// later implementation. Positional syntax is dispatched to structural tuple checking
-    /// before this named-member operation is entered.
+    /// Property fallback remains a separate normative member tier. Positional
+    /// syntax is dispatched to structural tuple checking before this
+    /// named-member operation is entered.
     pub(super) fn precheck_named_member_projection(
         &mut self,
         inference_root: &ActiveInferenceRoot,

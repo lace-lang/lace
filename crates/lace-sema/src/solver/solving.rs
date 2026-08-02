@@ -5,8 +5,8 @@
 //! their lower/upper polarity. Scope exit reads those lanes through a
 //! prospective state, constructs an immutable plan in context order, and only
 //! mutates existential states after every local variable has a complete answer.
-//! This separation is the transaction seam that later solver worlds can reuse
-//! without adding revision or rollback machinery to this increment.
+//! This separation is a transaction seam reusable by alternate solver-state
+//! views without adding revision or rollback machinery here.
 
 use std::fmt;
 
@@ -198,8 +198,8 @@ struct CandidateCheck {
 
 /// The read-only solver knowledge needed by constraint evaluation.
 ///
-/// later implementation can layer a child-world view over these lookups without copying
-/// the relation algorithms or exposing a write-capable transaction trait.
+/// A child-world view can be layered over these lookups without copying the
+/// relation algorithms or exposing a write-capable transaction trait.
 trait SolverStateView {
     fn variable_count(&self) -> usize;
     fn term(&self, term: SolverTermID) -> Result<&SolverTerm, SolverError>;
@@ -1212,9 +1212,9 @@ impl InferenceWorldState {
                 });
             }
             let _interface_term = prospective.term(goal.interface_term)?;
-            // later implementation supplies the conformance oracle. Until then, retaining
-            // the request blocks a guess but does not hide a contradiction
-            // already proved by an independent relation lane.
+            // The solver does not yet have a conformance oracle. Retaining the
+            // request blocks a guess but does not hide a contradiction already
+            // proved by an independent relation lane.
             self.merge_candidate_check(
                 &mut result,
                 GroundOracleOutcome::Indeterminate,

@@ -583,7 +583,7 @@ pub struct ProtocolConstructorID {
 impl ProtocolConstructorID {
     #[allow(
         dead_code,
-        reason = "later implementation establishes protocol identity before declaration indexing consumes it"
+        reason = "protocol identity is constructed before declaration indexing consumes it"
     )]
     pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
         Self { program, index }
@@ -609,7 +609,7 @@ pub struct ProtocolPropositionID {
 impl ProtocolPropositionID {
     #[allow(
         dead_code,
-        reason = "later implementation establishes protocol identity before declaration indexing consumes it"
+        reason = "protocol identity is constructed before declaration indexing consumes it"
     )]
     pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
         Self { program, index }
@@ -635,7 +635,7 @@ pub struct ConformanceWitnessID {
 impl ConformanceWitnessID {
     #[allow(
         dead_code,
-        reason = "later implementation establishes protocol identity before declaration indexing consumes it"
+        reason = "protocol identity is constructed before declaration indexing consumes it"
     )]
     pub(crate) fn new(program: SemanticProgramID, index: usize) -> Self {
         Self { program, index }

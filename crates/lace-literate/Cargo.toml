@@ -2,6 +2,8 @@
 name = "lace-literate"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Literate code chunking and scrap resolution for Lace."
 publish = false

@@ -32,9 +32,9 @@ use crate::compile_time::CheckedTypeNormalizationError;
 
 /// A deliberate prototype boundary reached while instantiating nominal types.
 ///
-/// These cases describe healthy checked type structure that this increment
-/// cannot yet materialize. Construction and projection may translate them into
-/// source-facing capability diagnostics.
+/// These cases describe healthy checked type structure that nominal
+/// instantiation cannot materialize. Construction and projection may translate
+/// them into source-facing capability diagnostics.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum AppliedNominalInstantiationCapability {
     /// A normalized type form is valid but is not a supported nominal application.

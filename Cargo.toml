@@ -20,4 +20,6 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+authors = ["Theresa Foley <tess@tess-factor.com>"]
+license = "MIT"
 repository = "https://github.com/lace-lang/lace"

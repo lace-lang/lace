@@ -2,6 +2,8 @@
 name = "lace-sema"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Semantic checking and typed high-level IR for the Lace compiler."
 publish = false

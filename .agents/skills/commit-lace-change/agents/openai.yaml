@@ -1,0 +1,4 @@
+interface:
+  display_name: "Commit Lace Change"
+  short_description: "Commit a reviewed Lace increment."
+  default_prompt: "Commit the reviewed Lace increment with clean git hygiene."

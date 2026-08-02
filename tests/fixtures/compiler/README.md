@@ -325,10 +325,10 @@ call sequences beneath the same source. Both order the provider object before
 `dynamic-library=c`, because source imports still contribute no ambient native
 input.
 
-## Adding Procedural Proofs
+## Adding Compiler Fixtures
 
-Add each Procedural Language Core proof as soon as its prerequisite slice
-lands. Keep the source and its public command-line contract in one fixture:
+Keep each compiler proof's source and public command-line contract in one
+fixture:
 
 1. Put phase-output proofs under the corresponding `hir` or `lir` directory
    and check only the semantic facts the test needs. Declare

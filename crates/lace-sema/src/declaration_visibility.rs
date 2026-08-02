@@ -3,8 +3,8 @@
 //! Nominal stores ask an injected [`DeclarationVisibility`] policy whether
 //! original declaration syntax is visible at a use site. The current
 //! single-input checker does not yet carry the package/document edge graph
-//! needed to answer that question. Until later implementation supplies it, this adapter proves
-//! only that syntax belongs to the active indexed semantic revision.
+//! needed to answer that question. This adapter therefore proves only that
+//! syntax belongs to the active indexed semantic revision.
 //!
 //! Struct construction/projection and enum-case lookup deliberately share this
 //! visibly incomplete boundary, keeping package policy out of nominal stores.
@@ -26,8 +26,8 @@ pub trait DeclarationVisibility {
 ///
 /// This type is intentionally named for the weaker fact it establishes. It is
 /// an implementation of the store's visibility interface, but it is not a
-/// package-aware implementation of Lace visibility. later implementation will replace
-/// this adapter at semantic use sites once the checker receives package edges.
+/// package-aware implementation of Lace visibility. Semantic use sites must
+/// adopt a stronger policy once the checker receives package edges.
 pub(super) struct IndexedDeclarationAvailability<'index> {
     declarations: &'index DeclarationIndex,
 }

@@ -5,9 +5,8 @@
 //! reserved interpolation is rejected even earlier by the lexer. With Core
 //! active, decoded bytes become ordinary copyable values: they synthesize the
 //! permanent String type, cross calls and returns, and support exact length and
-//! checked-code-unit observations. These tests inspect public HIR evidence
-//! rather than relying on a storage representation reserved for the next
-//! increment.
+//! checked-code-unit observations. These tests inspect public HIR evidence and
+//! deliberately make no storage-representation claim.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;

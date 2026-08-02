@@ -224,7 +224,7 @@ fn dormant_foreign_source() -> String {
     )
 }
 
-/// Returns unreachable contracts over the milestone's raw/typed/nested shape.
+/// Returns unreachable contracts over raw, typed, and nested pointer shapes.
 fn dormant_pointer_foreign_source() -> String {
     format!(
         "import C\n\

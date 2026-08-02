@@ -10,7 +10,7 @@
 //!
 //! Simultaneous mutable arguments retain a proof against every earlier
 //! mutable argument. Different unique roots are disjoint directly. Two paths
-//! under one root are admitted by this increment only when an equal projection
+//! under one root are admitted only when an equal projection
 //! prefix reaches one common Array and unequal compile-time constant indices
 //! prove its element places disjoint. Equal and dynamic indices remain
 //! conservatively rejected. This proof depends only on logical element

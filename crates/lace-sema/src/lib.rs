@@ -2266,9 +2266,9 @@ impl HIRConditionalArm {
 ///
 /// Semantic checking completes the expression without a destination type and
 /// admits it only when the source meaning either continues with `Unit` or does
-/// not continue normally. The latter rule is already part of the flow contract;
-/// a later type-system increment will make statically uninhabited source types
-/// expressible. This representation remains distinct from
+/// not continue normally. The flow contract admits non-continuing expressions
+/// even though no statically uninhabited source type is currently expressible.
+/// This representation remains distinct from
 /// [`HIRBindingPattern::Wildcard`], which records an explicit request to
 /// discard a synthesized value of any type.
 ///
@@ -2518,8 +2518,8 @@ impl HIRExpression {
     /// Collects every storage-place access performed while evaluating this tree.
     ///
     /// Direct-call argument checking uses this structural walk only for the
-    /// narrow synchronous exclusivity interval established by later implementation: once an
-    /// earlier `inout` argument has prepared a place, a later argument may
+    /// narrow synchronous exclusivity interval: once an earlier `inout`
+    /// argument has prepared a place, a later argument may
     /// access only a place proven spatially disjoint from it. General borrow
     /// liveness remains a later analysis rather than being inferred from this
     /// call-local inventory.
@@ -4024,9 +4024,9 @@ struct IndexedFunction<'syntax> {
 
 /// Where an indexed function definition belongs in the source declaration graph.
 ///
-/// Implementation members need stable callable identity before later implementation checks
-/// their signatures, but they must not be checked or emitted as top-level HIR
-/// while their enclosing implementation remains at a capability boundary.
+/// Implementation members need stable callable identity before signature
+/// checking, but they must not be checked or emitted as top-level HIR while
+/// their enclosing implementation remains at a capability boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IndexedFunctionPlacement {
     Prelude,
@@ -11942,7 +11942,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                             "`some` result types are not implemented yet",
                             Label::new(
                                 expression.span(),
-                                "result-position opaque types are valid Lace syntax but remain outside this prototype increment",
+                                "result-position opaque types are valid Lace syntax but lack semantic support",
                             ),
                         ),
                     );

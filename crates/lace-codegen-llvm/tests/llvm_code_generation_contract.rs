@@ -371,9 +371,9 @@ fn source_standard_int32_wrappers_retain_ordinary_calls_and_checked_llvm_operati
          func main() -> Int32 { return evaluate(8, 2, 20) }\n",
     );
     let evaluate = only_function_named(&program, "evaluate");
-    // Typed intermediates keep this backend contract focused on wrapper calls
-    // while recursive expected-type propagation through nested overloads
-    // remains tracked by the external tracker.
+    // Typed intermediates keep this backend contract focused on wrapper calls;
+    // recursive expected-type propagation through nested overloads is not yet
+    // part of the compiler capability.
     // Exact monomorphic call targets prove that source association selected
     // ordinary wrappers. The LLVM call assertions below separately prove that
     // code generation preserves those edges instead of rewriting by spelling.
