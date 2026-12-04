@@ -519,6 +519,7 @@ dependencies = [
  "serde_json",
  "shell-words",
  "tempfile",
+ "windows-sys",
 ]
 
 [[package]]

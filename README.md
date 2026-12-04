@@ -445,8 +445,11 @@ require the distinct `main() -> Int32` contract described above.
 
 `lace compile` requires an explicit environment profile; it never infers one
 from the requested artifact kind. It writes successful textual artifacts to
-standard output unless `-o` selects a file. Compilation diagnostics always go
-to standard error, and a successful invocation emits no diagnostic record.
+standard output unless `-o` selects a file.
+Before writing an artifact, Lace rejects an explicit output path that refers to the same file as any explicit source input.
+The check uses file identity, so different path spellings, symbolic links, and hard links can all trigger the same rejection.
+
+Compilation diagnostics always go to standard error, and a successful invocation emits no diagnostic record.
 Human-readable diagnostics are the default:
 
 ```sh
