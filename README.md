@@ -449,29 +449,43 @@ standard output unless `-o` selects a file.
 Before dispatching compilation, Lace rejects an explicit output that refers to
 the same file as any explicit source input. The check uses file identity, so
 different spellings, symbolic links, and hard links can all trigger it. On Unix,
-it compares regular files and lets device and pipe output proceed. On Windows,
-the preflight checks the share root when a WSL UNC spelling could name either a
-disk file or an SMB pipe. Opening a pipe for metadata would connect to its
-server before the artifact is ready to write.
+it compares regular files and lets device and pipe output proceed.
+
+On Windows, the preflight skips character devices such as `NUL` and skips
+recognized named-pipe destinations without opening the endpoint. That includes
+local, remote, and extended spellings such as `\\.\pipe\name`,
+`\\server\IPC$\name`, and `\\?\UNC\server\pipe\name`. Opening a pipe for metadata
+would connect to its server before the artifact is ready. A UNC share named
+`pipe` or `IPC$` on `wsl.localhost` or `wsl$` can also be a WSL disk share. For
+those ambiguous spellings the preflight examines the share root first.
 
 The preflight uses the `invocation` diagnostic domain. A confirmed alias names
 both paths and has failure class `invocation`. An inconclusive comparison names
 both paths, explains the missing evidence, and has failure class `environment`.
 A failed identity lookup has class `environment` and names the path whose
-lookup failed. When checking an existing file output, an input lookup
-failure such as a symbolic-link loop is reported by the preflight instead of
-the source loader. A confirmed alias on another input takes precedence over
-any earlier lookup failure or inconclusive comparison. Missing inputs still
-reach the source loader when the preflight permits dispatch.
+lookup failed. If the output lookup fails, Lace stops before checking the
+inputs. When checking an existing output with a known identity, Lace reports
+the first input lookup failure or inconclusive comparison, unless another
+input is a confirmed alias. Input lookup failures such as a symbolic-link
+loop are reported by the preflight instead of the source loader. Missing
+inputs still reach the source loader when the preflight permits dispatch.
 
 On Windows, providers without usable 128-bit file IDs need a verified legacy
 identity. Lace can compare supported legacy IDs on a known local NTFS or UDF
-volume and can compare scoped indices on a WSL 9P share. A provider that offers
-neither, such as FAT, FAT32, or exFAT, can block a rebuild over an existing file
-even when the output is distinct. A Windows file ID and a WSL index can also
-leave distinctness unresolved because WSL can expose Windows-backed files.
-Within a WSL share, mounted filesystems can reuse the same index. Two different
-resolved names with a matching index are inconclusive, even for a hard link.
+volume and can compare scoped indices on a WSL 9P share. FAT, FAT32, and exFAT
+lack 128-bit file IDs, and Windows does not guarantee that their legacy IDs
+are unique within a volume. A volume GUID alone cannot supply that guarantee.
+[Windows filesystem ID guarantees][windows-file-ids]
+
+An unsupported identity on either the output or any source can block a rebuild
+over an existing output, even when the other path is on NTFS. To avoid the
+comparison, choose an unused output path or move the old artifact aside.
+A Windows file ID and a WSL index can also leave distinctness unresolved
+because WSL can expose Windows-backed files. Within a WSL share, mounted
+filesystems can reuse the same index. Two different resolved names with a
+matching index are inconclusive, even for a hard link.
+
+[windows-file-ids]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/d4bc551b-7aaf-4b4f-ba0e-3a75e7c528f0#Appendix_A_10
 
 Compilation diagnostics always go to standard error, and a successful
 invocation emits no diagnostic record.
