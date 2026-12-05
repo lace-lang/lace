@@ -480,13 +480,17 @@ fn literal_products_default_to_int_unless_int32_is_expected_or_supplied() {
     let int32_product = roles.standard_int32_operators().multiplication().function();
 
     // With no expected type and no typed operand, both products apply equally
-    // to the literal operands, and the integer-literal default selects Int.
+    // to these Int32-representable literal operands, and the integer-literal
+    // default selects Int.
     let unannotated = bound_call(user_function_named(&checked, "unannotated"));
     assert_eq!(unannotated.callee(), int_product);
     assert_eq!(unannotated.checked_type(), checked.types().int());
 
     // An expected Int result prefers the Int product's identity result over
     // the Int32 product's widening before the literal default is consulted.
+    // The default would also select Int here, so
+    // `implicit_conversion_overload_contract.rs` pins that order with overloads
+    // on which the two rules disagree.
     let int_argument = returned_call(user_function_named(&checked, "int_argument"));
     assert_eq!(first_argument_call(int_argument).callee(), int_product);
 

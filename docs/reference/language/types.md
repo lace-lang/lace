@@ -239,16 +239,24 @@ When both multiplication declarations accept a product's operands, the
 ordinary overload rules decide between them, and operand evidence comes first.
 An `Int32` operand therefore selects the `Int32` declaration even where an
 `Int` result is expected, and the standard conversion then widens its result.
-Integer-literal operands materialize equally well at either operand type, so
-for literal-only operands other evidence decides next. For example, an
-expected `Int32` result selects the `Int32` declaration, while an expected
-`Int` result selects the `Int` one. Only when no evidence distinguishes them
-does the integer-literal default select the `Int` declaration:
+An integer literal whose value both `Int32` and `Int` can represent
+materializes equally well at either operand type, so for such literal-only
+operands an expected result decides next. An expected `Int32` result eliminates
+the `Int` declaration, because `Int` does not implicitly convert to `Int32`.
+An expected `Int` result prefers the `Int` declaration, whose result needs no
+conversion, over the `Int32` declaration, whose result the standard conversion
+would have to widen. Only when no expected result distinguishes them does the
+integer-literal default select the `Int` declaration. Whether a literal's value
+fits the operand type of the selected declaration is the separate
+representability check described below.
+
+For example:
 
 ```
 func scale(count: Int32) -> Int32
 {
     let wide = 3 * 4           // Int: the literal default
+    let total: Int = 3 * 4     // Int: the expected result
     let narrow: Int32 = 3 * 4  // Int32: the expected result
     let index: Int = count * 4 // Int32: the operand, despite the expected Int
     return count * narrow      // Int32: the operands
