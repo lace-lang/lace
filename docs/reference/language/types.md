@@ -235,10 +235,10 @@ remains intended but is not specified by this initial executable subset. The
 four standard `Int` operations use the signed range determined by the selected
 target's ordinary Lace integer width. Comparison cannot overflow.
 
-When both declarations of an operator accept its operands, the ordinary
-overload rules decide between them, and operand evidence comes first. An
-`Int32` operand therefore selects the `Int32` declaration even where an `Int`
-result is expected, and the standard conversion then widens its result.
+When both multiplication declarations accept a product's operands, the
+ordinary overload rules decide between them, and operand evidence comes first.
+An `Int32` operand therefore selects the `Int32` declaration even where an
+`Int` result is expected, and the standard conversion then widens its result.
 Integer-literal operands materialize equally well at either operand type, so
 for literal-only operands other evidence decides next. For example, an
 expected `Int32` result selects the `Int32` declaration, while an expected
