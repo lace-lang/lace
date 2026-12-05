@@ -4,8 +4,9 @@
 //! Comparing two observations requires a file ID with a known scope. Some
 //! Windows providers report only partial evidence, so a comparison can be
 //! inconclusive even when both lookups succeed.
-//! On Windows, named pipes are identified from their namespace because
-//! opening a pipe, even for metadata, connects to its server.
+//! On Windows, opening a named pipe even for metadata connects to its server.
+//! We recognize pipe namespaces before opening the target and inspect the
+//! share root when WSL and SMB can both resolve the same UNC spelling.
 
 #[cfg(windows)]
 #[path = "file_identity/windows.rs"]
@@ -57,24 +58,16 @@ impl FileIdentity {
     /// Returns `None` for an absent target, a character device, or a pipe.
     #[cfg(windows)]
     pub(super) fn read(path: &Path) -> io::Result<Option<Self>> {
-        use std::fs::OpenOptions;
-        use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            GetFileType, FILE_FLAG_BACKUP_SEMANTICS, FILE_TYPE_CHAR, FILE_TYPE_PIPE,
+            GetFileType, FILE_TYPE_CHAR, FILE_TYPE_PIPE,
         };
 
-        if is_named_pipe_path(path)? {
+        if is_named_pipe_path(path, share_root_is_pipe_namespace)? {
             return Ok(None);
         }
 
-        // Zero desired access allows metadata queries without requesting data
-        // access. Backup semantics also allows opening directories for queries.
-        let open = OpenOptions::new()
-            .access_mode(0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path);
-        let Some(file) = existing_target(open)? else {
+        let Some(file) = existing_target(open_windows_metadata(path))? else {
             return Ok(None);
         };
         let handle = file.as_raw_handle();
@@ -104,6 +97,19 @@ impl FileIdentity {
     }
 }
 
+/// Opens a file or directory for metadata queries without requesting data access.
+#[cfg(windows)]
+fn open_windows_metadata(path: &Path) -> io::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
 /// Distinguishes an absent target from a failed lookup by path.
 ///
 /// Run this only on the initial lookup. A later query on an open handle can
@@ -123,16 +129,38 @@ fn existing_target<T>(lookup: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-/// Identifies Windows named-pipe namespaces without connecting to a pipe.
+/// What a Windows path establishes about its target before it is opened.
 #[cfg(windows)]
-fn is_named_pipe_path(path: &Path) -> io::Result<bool> {
+enum PipePath {
+    FileLookup,
+    Pipe,
+    ProbeShare(std::path::PathBuf),
+}
+
+/// Identifies pipe destinations before opening their endpoint. The share
+/// lookup receives only the root, which cannot name a pipe instance.
+#[cfg(windows)]
+fn is_named_pipe_path(
+    path: &Path,
+    share_is_pipe: impl FnOnce(&Path) -> io::Result<bool>,
+) -> io::Result<bool> {
+    match classify_pipe_path(path)? {
+        PipePath::FileLookup => Ok(false),
+        PipePath::Pipe => Ok(true),
+        PipePath::ProbeShare(root) => share_is_pipe(&root),
+    }
+}
+
+/// Determines whether the spelling alone establishes the namespace.
+#[cfg(windows)]
+fn classify_pipe_path(path: &Path) -> io::Result<PipePath> {
     // The native NT prefix is passed directly to the OS by OpenOptions.
     // Other spellings use Win32 path normalization before namespace matching.
     // Namespace names and separators are ASCII, so the rest of the path can
     // stay in the operating system's encoding.
     let original = path.as_os_str().as_encoded_bytes();
     if let Some(device_path) = original.strip_prefix(br"\??\") {
-        return Ok(is_named_pipe_device_path(device_path));
+        return Ok(classify_pipe_device_path(device_path));
     }
 
     let absolute = std::path::absolute(path)?;
@@ -141,19 +169,19 @@ fn is_named_pipe_path(path: &Path) -> io::Result<bool> {
         .strip_prefix(br"\\?\")
         .or_else(|| path.strip_prefix(br"\\.\"))
     {
-        return Ok(is_named_pipe_device_path(device_path));
+        return Ok(classify_pipe_device_path(device_path));
     }
 
-    // A plain UNC path consists of a server name followed by a share name.
-    let share = path
+    Ok(path
         .strip_prefix(br"\\")
-        .and_then(|unc| unc.split(|&byte| byte == b'\\').nth(1));
-    Ok(share.is_some_and(is_named_pipe_share))
+        .map_or(PipePath::FileLookup, |unc| {
+            classify_pipe_share(unc.split(|&byte| byte == b'\\'))
+        }))
 }
 
 /// Checks the components after a Win32 or NT device prefix.
 #[cfg(windows)]
-fn is_named_pipe_device_path(path: &[u8]) -> bool {
+fn classify_pipe_device_path(path: &[u8]) -> PipePath {
     let mut names = path.split(|&byte| byte == b'\\');
     let first_name = names.next().unwrap_or_default();
 
@@ -162,29 +190,143 @@ fn is_named_pipe_device_path(path: &[u8]) -> bool {
     let device = if first_name.eq_ignore_ascii_case(b"GLOBALROOT") {
         let directory = names.next().unwrap_or_default();
         if directory.eq_ignore_ascii_case(b"Device") {
-            return names
-                .next()
-                .is_some_and(|name| name.eq_ignore_ascii_case(b"NamedPipe"));
+            let device = names.next().unwrap_or_default();
+            if device.eq_ignore_ascii_case(b"NamedPipe") {
+                return PipePath::Pipe;
+            }
+            // Mup selects a UNC provider. The explicit SMB redirector does
+            // not make that selection, so its pipe shares are unambiguous.
+            if device.eq_ignore_ascii_case(b"Mup") {
+                return classify_pipe_share(names);
+            }
+            if device.eq_ignore_ascii_case(b"LanmanRedirector")
+                && names.nth(1).and_then(pipe_share_name).is_some()
+            {
+                return PipePath::Pipe;
+            }
+            return PipePath::FileLookup;
         }
         let dos_device_directories: [&[u8]; 3] = [b"??", b"DosDevices", b"GLOBAL??"];
         if !dos_device_directories
             .iter()
             .any(|name| name.eq_ignore_ascii_case(directory))
         {
-            return false;
+            return PipePath::FileLookup;
         }
         names.next().unwrap_or_default()
     } else {
         first_name
     };
 
-    device.eq_ignore_ascii_case(b"pipe")
-        || (device.eq_ignore_ascii_case(b"UNC") && names.nth(1).is_some_and(is_named_pipe_share))
+    if device.eq_ignore_ascii_case(b"pipe") {
+        PipePath::Pipe
+    } else if device.eq_ignore_ascii_case(b"UNC") {
+        classify_pipe_share(names)
+    } else {
+        PipePath::FileLookup
+    }
+}
+
+/// Resolves the lexical part of UNC pipe classification. On a WSL server
+/// spelling the share names a distribution if WSL claims the root, and SMB
+/// can serve a genuine pipe if WSL does not claim it.
+#[cfg(windows)]
+fn classify_pipe_share<'a>(mut names: impl Iterator<Item = &'a [u8]>) -> PipePath {
+    let Some(server) = names.next() else {
+        return PipePath::FileLookup;
+    };
+    let Some(share) = names.next().and_then(pipe_share_name) else {
+        return PipePath::FileLookup;
+    };
+    match wsl_server_name(server) {
+        Some(server) => PipePath::ProbeShare(format!(r"\\{server}\{share}\").into()),
+        None => PipePath::Pipe,
+    }
 }
 
 #[cfg(windows)]
-fn is_named_pipe_share(share: &[u8]) -> bool {
-    share.eq_ignore_ascii_case(b"pipe") || share.eq_ignore_ascii_case(b"IPC$")
+fn pipe_share_name(share: &[u8]) -> Option<&'static str> {
+    ["pipe", "IPC$"]
+        .into_iter()
+        .find(|name| share.eq_ignore_ascii_case(name.as_bytes()))
+}
+
+/// The server names registered by the WSL Plan 9 redirector, in canonical case.
+#[cfg(windows)]
+fn wsl_server_name(server: &[u8]) -> Option<&'static str> {
+    ["wsl.localhost", "wsl$"]
+        .into_iter()
+        .find(|name| server.eq_ignore_ascii_case(name.as_bytes()))
+}
+
+/// Inspects a WSL-looking UNC root with a reserved SMB pipe share name. Some
+/// SMB IPC roots expose a protocol but no file type.
+#[cfg(windows)]
+fn share_root_is_pipe_namespace(root: &Path) -> io::Result<bool> {
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{
+        GetLastError, SetLastError, ERROR_INVALID_PARAMETER, ERROR_SUCCESS,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRemoteProtocolInfo, GetFileInformationByHandleEx, GetFileType,
+        FILE_REMOTE_PROTOCOL_INFO, FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN,
+    };
+
+    let share = open_windows_metadata(root)?;
+    let handle = share.as_raw_handle();
+    // SAFETY: share owns the handle. Clearing the thread's error lets us
+    // distinguish an unknown type from a failed type query.
+    let file_type = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        GetFileType(handle)
+    };
+    match file_type {
+        FILE_TYPE_DISK => return Ok(false),
+        FILE_TYPE_PIPE => return Ok(true),
+        FILE_TYPE_UNKNOWN => {
+            // SMB IPC roots can reject the file-type query with error 87.
+            // The protocol must still confirm SMB before we skip the target.
+            let error = unsafe { GetLastError() };
+            if !matches!(error, ERROR_SUCCESS | ERROR_INVALID_PARAMETER) {
+                return Err(io::Error::from_raw_os_error(error as i32));
+            }
+        }
+        _ => {
+            return Err(io::Error::other(
+                "the UNC share root has an unexpected file type",
+            ))
+        }
+    }
+
+    // The kernel requires eight-byte alignment for FileRemoteProtocolInfo,
+    // even though the Win32 structure's fields need only four.
+    #[repr(C, align(8))]
+    struct AlignedProtocolInfo(FILE_REMOTE_PROTOCOL_INFO);
+    let mut protocol = AlignedProtocolInfo(FILE_REMOTE_PROTOCOL_INFO::default());
+    // SAFETY: the handle remains open and the inner structure has the layout,
+    // alignment, and size required by FileRemoteProtocolInfo.
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileRemoteProtocolInfo,
+            ptr::from_mut(&mut protocol.0).cast(),
+            size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
+        )
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // WNNC_NET_SMB in the Win32 FILE_REMOTE_PROTOCOL_INFO contract.
+    const SMB: u32 = 0x0002_0000;
+    if protocol.0.Protocol == SMB {
+        Ok(true)
+    } else {
+        Err(io::Error::other(
+            "the UNC share root could not be verified as a disk or pipe namespace",
+        ))
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -210,9 +352,14 @@ mod tests {
             r"\\?\GLOBALROOT\??\pipe\artifact",
             r"\\?\GLOBALROOT\DosDevices\pipe\artifact",
             r"\\?\GLOBALROOT\GLOBAL??\pipe\artifact",
+            r"\\?\GLOBALROOT\Device\Mup\server\pipe\artifact",
+            r"\\?\GLOBALROOT\Device\LanmanRedirector\wsl.localhost\pipe\artifact",
         ];
         for path in pipe_paths {
-            assert!(is_named_pipe_path(Path::new(path)).unwrap(), "{path}");
+            assert!(
+                is_named_pipe_path(Path::new(path), |_| panic!("unexpected share lookup")).unwrap(),
+                "{path}"
+            );
         }
 
         let disk_paths = [
@@ -220,9 +367,59 @@ mod tests {
             r"\\?\C:\pipe\artifact",
             r"\\server\share\pipe\artifact",
             r"\\?\GLOBALROOT\Device\HarddiskVolume1\pipe\artifact",
+            r"\\?\GLOBALROOT\Device\P9Rdr\wsl.localhost\pipe\artifact",
         ];
         for path in disk_paths {
-            assert!(!is_named_pipe_path(Path::new(path)).unwrap(), "{path}");
+            assert!(
+                !is_named_pipe_path(Path::new(path), |_| panic!("unexpected share lookup"))
+                    .unwrap(),
+                "{path}"
+            );
         }
+    }
+
+    #[test]
+    fn pipe_named_wsl_shares_are_resolved_before_opening_the_target() {
+        let paths = [
+            (r"\\wsl.localhost\pipe\artifact", r"\\wsl.localhost\pipe\"),
+            (r"//WSL.LOCALHOST/PIPE/artifact", r"\\wsl.localhost\pipe\"),
+            (r"\\?\UNC\wsl$\PiPe\artifact", r"\\wsl$\pipe\"),
+            (
+                r"\\.\UNC\wsl.localhost\pipe\artifact",
+                r"\\wsl.localhost\pipe\",
+            ),
+            (r"\??\UNC\wsl$\pipe\artifact", r"\\wsl$\pipe\"),
+            (
+                r"\\?\GLOBALROOT\GLOBAL??\UNC\wsl$\pipe\artifact",
+                r"\\wsl$\pipe\",
+            ),
+            (
+                r"\\?\GLOBALROOT\Device\Mup\wsl.localhost\pipe\artifact",
+                r"\\wsl.localhost\pipe\",
+            ),
+            (r"\\wsl.localhost\IPC$\artifact", r"\\wsl.localhost\IPC$\"),
+            (r"\\?\unc\WSL$\ipc$\artifact", r"\\wsl$\IPC$\"),
+        ];
+        for (path, expected_root) in paths {
+            // The same spelling can reach a disk or a genuine pipe. Neither
+            // outcome permits the lookup to connect to a named endpoint.
+            for is_pipe in [false, true] {
+                let mut inspected_root = false;
+                let actual = is_named_pipe_path(Path::new(path), |root| {
+                    assert_eq!(root.as_os_str(), expected_root, "{path}");
+                    inspected_root = true;
+                    Ok(is_pipe)
+                });
+                assert!(inspected_root, "{path}");
+                assert_eq!(actual.unwrap(), is_pipe, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_wsl_share_lookup_keeps_pipe_classification_inconclusive() {
+        let path = Path::new(r"\\wsl.localhost\pipe\artifact");
+        let error = is_named_pipe_path(path, |_| Err(io::ErrorKind::NotFound.into())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 }

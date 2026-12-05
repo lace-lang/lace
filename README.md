@@ -449,6 +449,9 @@ standard output unless `-o` selects a file.
 Before writing an artifact, Lace rejects an explicit output path that refers to the same file as any explicit source input.
 The check uses file identity, so different path spellings, symbolic links, and hard links can all trigger the same rejection.
 If the filesystem provides too little information to establish that an existing output is distinct from a source, Lace reports the uncertainty and stops before writing.
+A confirmed alias and an inconclusive comparison both name the input and output and use the `invocation` domain.
+The failure class is `invocation` for a confirmed alias and `environment` for an inconclusive comparison.
+For example, a WSL export can expose Windows-backed files, so a WSL file index and a full Windows file ID cannot establish distinctness by themselves.
 
 Compilation diagnostics always go to standard error, and a successful invocation emits no diagnostic record.
 Human-readable diagnostics are the default:

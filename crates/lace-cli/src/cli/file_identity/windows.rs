@@ -6,6 +6,8 @@
 //! Local NTFS and UDF offer unique indexes within a volume. WSL exports
 //! inodes across multiple mounted filesystems, so matching indexes only
 //! establish an alias when both handles also resolve to the same path.
+//! A WSL export can expose Windows-backed files. A full Windows ID and a
+//! legacy WSL index therefore cannot establish distinctness by themselves.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -15,6 +17,7 @@ use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
 use std::path::{Component, PathBuf, Prefix};
 use std::ptr;
 
+use super::wsl_server_name;
 use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
 use windows_sys::Win32::Storage::FileSystem::{
     FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
@@ -120,6 +123,9 @@ impl WindowsFileIdentity {
                     Err("matching WSL file indexes are ambiguous across mounted filesystems")
                 }
             }
+            (Self::Full { .. }, Self::Wsl { .. }) | (Self::Wsl { .. }, Self::Full { .. }) => Err(
+                "a Windows file ID and a WSL file index cannot establish distinctness because a WSL export can expose Windows-backed files",
+            ),
             // One volume can have multiple GUID paths. A different GUID or
             // identity representation alone cannot rule out an alias.
             _ => Err("the paths have no verified common file identity domain"),
@@ -178,10 +184,7 @@ impl WindowsFileIdentity {
         let mut components = final_path.components();
         if let Some(Component::Prefix(prefix)) = components.next() {
             if let Prefix::VerbatimUNC(server, distribution) = prefix.kind() {
-                if ["wsl$", "wsl.localhost"]
-                    .into_iter()
-                    .any(|name| server.eq_ignore_ascii_case(OsStr::new(name)))
-                {
+                if wsl_server_name(server.as_encoded_bytes()).is_some() {
                     return Ok(Self::Wsl {
                         distribution: distribution.to_owned(),
                         resolved_path: components.as_path().to_owned(),
@@ -308,5 +311,23 @@ mod tests {
 
         assert!(full.is_same_file(&legacy).is_err());
         assert!(legacy.is_same_file(&full).is_err());
+    }
+
+    #[test]
+    fn mixed_windows_and_wsl_ids_remain_inconclusive() {
+        let full = WindowsFileIdentity::Full {
+            volume_serial: 17,
+            file_id: [42; 16],
+        };
+        let wsl = WindowsFileIdentity::Wsl {
+            distribution: "Ubuntu".into(),
+            resolved_path: "source.lace".into(),
+            index: 9,
+        };
+
+        for comparison in [full.is_same_file(&wsl), wsl.is_same_file(&full)] {
+            let reason = comparison.expect_err("the two providers can expose the same file");
+            assert!(reason.contains("Windows-backed files"));
+        }
     }
 }
