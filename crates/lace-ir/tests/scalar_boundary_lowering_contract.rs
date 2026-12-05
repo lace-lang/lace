@@ -15,10 +15,12 @@ mod kernel_environment;
 
 use lace_frontend_test_support::parse_plain_module;
 use lace_ir::{
-    dump_lir_program, lower_checked_program, monomorphize_lir, GenericLIRCompilerOperationKind,
-    GenericLIRProgram, GenericLIRScalarBoundaryOperation, GenericLIRScalarIntegerDomain,
-    GenericLIRTargetOperationKind, MonomorphicLIRCompilerOperationKind,
-    MonomorphicLIRScalarBoundaryOperation, MonomorphicLIRScalarIntegerDomain, MonomorphicLIRType,
+    dump_lir_program, dump_monomorphic_lir, dump_monomorphization_plan, dump_type_specialized_lir,
+    lower_checked_program, monomorphize_lir, plan_monomorphic_specializations,
+    GenericLIRCompilerOperationKind, GenericLIRProgram, GenericLIRScalarBoundaryOperation,
+    GenericLIRScalarIntegerDomain, GenericLIRTargetOperationKind,
+    MonomorphicLIRCompilerOperationKind, MonomorphicLIRScalarBoundaryOperation,
+    MonomorphicLIRScalarIntegerDomain, MonomorphicLIRType,
 };
 use lace_sema::{
     check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
@@ -108,6 +110,11 @@ fn core_checked_int32_seals_its_exact_result_when_the_input_layout_is_available(
 
     let native = monomorphize_lir(&generic);
     let Some(int_layout) = int_layout else {
+        let dump = dump_lir_program(&generic);
+        assert!(dump.lines().any(|line| {
+            line.starts_with("  Core.checked_int32(Int)")
+                && line.contains("[range: LaceInt(layout unavailable) -> Int32,")
+        }));
         let error =
             native.expect_err("native specialization needs a layout for the reachable Int input");
         let [diagnostic] = error.diagnostics() else {
@@ -280,6 +287,60 @@ fn full_standard_inventory_keeps_all_three_families_distinct() {
     assert!(dump.contains("C.size"));
     assert!(dump.contains("Target { carrier: CSize"));
     assert!(dump.contains("outcome: checked(Result enum<"));
+}
+
+#[test]
+fn scalar_boundary_dumps_preserve_the_selected_int_layout_spelling() {
+    let program = lower(
+        CORE_SOURCE,
+        Some(C_SOURCE),
+        Some(POSIX_SOURCE),
+        "import C
+         import POSIX
+         func narrow(value: Int) -> Core.Result<Int32, Core.IntegerConversionError> {
+             return Core.checked_int32(value)
+         }
+         func to_c(value: Int) -> Core.Result<C.Int, Core.IntegerConversionError> {
+             return C.int(value)
+         }
+         func from_posix(value: POSIX.SSize) -> Core.Result<Int, Core.IntegerConversionError> {
+             return POSIX.lace_int(value)
+         }",
+    );
+    let plan = plan_monomorphic_specializations(&program).expect("the scalar calls should plan");
+    let native = monomorphize_lir(&program).expect("the scalar calls should seal");
+
+    // Inspect a source and a destination that use the selected Lace Int
+    // layout. The same spelling identifies that layout in every dump.
+    let int = "LaceInt(LaceIntegerLayout { bit_width: 64, alignment_in_bytes: 8 })";
+    let ranges = [
+        ("Core.checked_int32", format!("[range: {int} -> Int32,")),
+        (
+            "C.int",
+            format!("[range: {int} -> Target {{ carrier: CInt,"),
+        ),
+        ("POSIX.lace_int", format!("-> {int}, outcome: checked")),
+    ];
+    for (phase, dump) in [
+        ("generic LIR", dump_lir_program(&program)),
+        (
+            "specialization plan",
+            dump_monomorphization_plan(&program, &plan),
+        ),
+        (
+            "type-specialized LIR",
+            dump_type_specialized_lir(&program, &plan),
+        ),
+        ("monomorphic LIR", dump_monomorphic_lir(&native)),
+    ] {
+        for (operation, range) in &ranges {
+            assert!(
+                dump.lines()
+                    .any(|line| line.contains(operation) && line.contains(range)),
+                "{phase} should show {operation} with `{range}`",
+            );
+        }
+    }
 }
 
 fn assert_scalar_inventory(

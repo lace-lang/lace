@@ -10,15 +10,15 @@
 
 use std::fmt::Write;
 
+use crate::generic_dump::format_scalar_evidence;
 use crate::{
     CanonicalRequirementImplementationReference, CanonicalSpecializationEnvironmentID,
     CanonicalSpecializationEnvironmentKind, CanonicalSpecializationTermID,
     CanonicalSpecializationTermKind, CanonicalSpecializationValue,
     CanonicalSpecializationWitnessID, GenericLIRBindingName, GenericLIRDeclarationID,
-    GenericLIRFunctionID, GenericLIRGenericID, GenericLIRProgram,
-    GenericLIRScalarBoundaryOutcomeEvidence, GenericLIRScalarBoundaryRangeEvidence,
-    MonomorphizationPlan, PlannedArrayBoundsEvidence, PlannedCallable, PlannedExternalCallable,
-    PlannedIncomingOperand, PlannedTerminatorClosure,
+    GenericLIRFunctionID, GenericLIRGenericID, GenericLIRProgram, MonomorphizationPlan,
+    PlannedArrayBoundsEvidence, PlannedCallable, PlannedExternalCallable, PlannedIncomingOperand,
+    PlannedTerminatorClosure,
 };
 
 /// Renders a stable, human-readable view of one specialization plan.
@@ -603,39 +603,6 @@ pub(crate) fn format_witness(
     format!(
         "{protocol_name}<{proposition_arguments}> via {implementation_name}{implementation_environment} {{{requirements}}}"
     )
-}
-
-/// Keeps scalar proof evidence observable before type-specialized materialization.
-fn format_scalar_evidence(
-    range: Option<GenericLIRScalarBoundaryRangeEvidence>,
-    outcome: Option<GenericLIRScalarBoundaryOutcomeEvidence>,
-) -> String {
-    match (range, outcome) {
-        (None, None) => String::new(),
-        (Some(range), None) => format!(
-            " [range: {:?} -> {:?}, outcome: total]",
-            range.source(),
-            range.destination(),
-        ),
-        (Some(range), Some(outcome)) => format!(
-            " [range: {:?} -> {:?}, outcome: checked(Result enum<{}> \
-             Success case<{}>.payload<{}> Failure case<{}>.payload<{}>; \
-             IntegerConversionError enum<{}> BelowMinimum case<{}> AboveMaximum case<{}>)]",
-            range.source(),
-            range.destination(),
-            outcome.result_enum().index(),
-            outcome.success_case().ordinal(),
-            outcome.success_payload().ordinal(),
-            outcome.failure_case().ordinal(),
-            outcome.failure_payload().ordinal(),
-            outcome.integer_conversion_error_enum().index(),
-            outcome.below_minimum_case().ordinal(),
-            outcome.above_maximum_case().ordinal(),
-        ),
-        (None, Some(_)) => {
-            unreachable!("checked scalar outcome evidence always accompanies range evidence")
-        }
-    }
 }
 
 fn function_name(program: &GenericLIRProgram, id: GenericLIRFunctionID) -> &str {

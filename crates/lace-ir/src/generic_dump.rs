@@ -30,10 +30,11 @@ use crate::{
     GenericLIRInstruction, GenericLIRInstructionKind, GenericLIRKernelIntrinsic, GenericLIRModule,
     GenericLIRProgram, GenericLIRProtocolConstructor, GenericLIRProtocolPropositionID,
     GenericLIRRequirementImplementationReference, GenericLIRScalarBoundaryOutcomeEvidence,
-    GenericLIRScalarBoundaryRangeEvidence, GenericLIRStructDefinition,
-    GenericLIRSubstitutionEnvironmentID, GenericLIRSubstitutionEnvironmentKind,
-    GenericLIRSynthesizedBindingRole, GenericLIRTerminator, GenericLIRTerminatorKind,
-    GenericLIRType, GenericLIRValueID, LIRForeignABIResult, LIRForeignABIValueType,
+    GenericLIRScalarBoundaryRangeEvidence, GenericLIRScalarIntegerDomain,
+    GenericLIRStructDefinition, GenericLIRSubstitutionEnvironmentID,
+    GenericLIRSubstitutionEnvironmentKind, GenericLIRSynthesizedBindingRole, GenericLIRTerminator,
+    GenericLIRTerminatorKind, GenericLIRType, GenericLIRValueID, LIRForeignABIResult,
+    LIRForeignABIValueType,
 };
 
 /// Formats one complete generic LIR program as a deterministic debug tree.
@@ -1655,26 +1656,26 @@ fn render_foreign_abi_result(result: LIRForeignABIResult) -> String {
 
 /// Renders scalar proof objects beside the callable contract they authorize.
 ///
-/// These records are intentionally visible in the debug tree: source and
-/// destination types alone do not prove which selected-target ranges were
-/// compared or which exact nominal constructors checked conversions build.
-fn format_scalar_evidence(
+/// Generic LIR, specialization plans, and type-specialized LIR use the same
+/// domains and outcome evidence. Show each domain with its available layout
+/// and identify the exact nominal constructors used by checked conversions.
+pub(crate) fn format_scalar_evidence(
     range: Option<GenericLIRScalarBoundaryRangeEvidence>,
     outcome: Option<GenericLIRScalarBoundaryOutcomeEvidence>,
 ) -> String {
     match (range, outcome) {
         (None, None) => String::new(),
         (Some(range), None) => format!(
-            " [range: {:?} -> {:?}, outcome: total]",
-            range.source(),
-            range.destination(),
+            " [range: {} -> {}, outcome: total]",
+            format_scalar_domain(range.source()),
+            format_scalar_domain(range.destination()),
         ),
         (Some(range), Some(outcome)) => format!(
-            " [range: {:?} -> {:?}, outcome: checked(Result enum<{}> \
+            " [range: {} -> {}, outcome: checked(Result enum<{}> \
              Success case<{}>.payload<{}> Failure case<{}>.payload<{}>; \
              IntegerConversionError enum<{}> BelowMinimum case<{}> AboveMaximum case<{}>)]",
-            range.source(),
-            range.destination(),
+            format_scalar_domain(range.source()),
+            format_scalar_domain(range.destination()),
             outcome.result_enum().index(),
             outcome.success_case().ordinal(),
             outcome.success_payload().ordinal(),
@@ -1690,6 +1691,19 @@ fn format_scalar_evidence(
     }
 }
 
+/// Preserves the concrete layout spelling and names missing layout evidence.
+fn format_scalar_domain(domain: GenericLIRScalarIntegerDomain) -> String {
+    match domain {
+        GenericLIRScalarIntegerDomain::LaceInt(Some(layout)) => format!(
+            "LaceInt(LaceIntegerLayout {{ bit_width: {}, alignment_in_bytes: {} }})",
+            layout.bit_width(),
+            layout.alignment_in_bytes(),
+        ),
+        GenericLIRScalarIntegerDomain::LaceInt(None) => "LaceInt(layout unavailable)".to_owned(),
+        _ => format!("{domain:?}"),
+    }
+}
+
 fn kernel_intrinsic_name(intrinsic: GenericLIRKernelIntrinsic) -> &'static str {
     intrinsic.stable_code()
 }
@@ -1700,4 +1714,17 @@ fn value_name(value: GenericLIRValueID) -> String {
 
 fn format_block_id(block: crate::GenericLIRBlockID) -> String {
     format!("block<{}>", block.index())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_scalar_domain, GenericLIRScalarIntegerDomain};
+
+    #[test]
+    fn scalar_domain_names_an_unavailable_lace_int_layout() {
+        assert_eq!(
+            format_scalar_domain(GenericLIRScalarIntegerDomain::LaceInt(None)),
+            "LaceInt(layout unavailable)"
+        );
+    }
 }

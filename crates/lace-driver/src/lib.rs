@@ -3857,6 +3857,10 @@ mod tests {
         let int_layout = resolve_target(Target::Host)
             .lace_data_layout()
             .map(|layout| layout.int());
+        let int_domain = match int_layout {
+            Some(layout) => format!("LaceInt({layout:?})"),
+            None => "LaceInt(layout unavailable)".to_owned(),
+        };
         format!(
             concat!(
                 "compiler operations\n",
@@ -3866,11 +3870,11 @@ mod tests {
                 "Failure case<1>.payload<0>; IntegerConversionError enum<1> ",
                 "BelowMinimum case<0> AboveMaximum case<1>)]\n",
                 "  Core.checked_int32(Int) -> Result<Int32, IntegerConversionError> ",
-                "[range: LaceInt({:?}) -> Int32, outcome: checked(Result enum<0> ",
+                "[range: {} -> Int32, outcome: checked(Result enum<0> ",
                 "Success case<0>.payload<0> Failure case<1>.payload<0>; IntegerConversionError enum<1> ",
                 "BelowMinimum case<0> AboveMaximum case<1>)]\n",
             ),
-            int_layout,
+            int_domain,
         )
     }
 
