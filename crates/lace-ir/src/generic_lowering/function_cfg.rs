@@ -1056,11 +1056,11 @@ impl CheckedFunctionCFGLowerer {
         joined_result
     }
 
-    /// Evaluates one initializer and then applies its checked receiver shape.
+    /// Lowers the initializer once, then applies the checked binding pattern.
     ///
-    /// Tuple decomposition reuses the one complete value for every named leaf.
-    /// Wildcards emit no projection because they consume neither local identity
-    /// nor runtime payload.
+    /// Decomposition projects each non-wildcard child by ordinal from its
+    /// immediate parent tuple and uses the child's exact checked element type.
+    /// Wildcards introduce no local place and emit no projection.
     fn lower_binding(&mut self, statement: &HIRBindingStatement, lowerer: &mut Lowerer<'_>) {
         let initializer = statement.initializer();
         let LoweredExpression::Continues(value) = self.lower_expression(initializer, lowerer)
@@ -1092,7 +1092,7 @@ impl CheckedFunctionCFGLowerer {
                 assert_eq!(
                     tuple.checked_type(),
                     value_type,
-                    "a checked tuple pattern decomposes its initializer's exact type"
+                    "a tuple pattern must match the exact checked type of the value it decomposes"
                 );
                 for (ordinal, element) in tuple.elements().iter().enumerate() {
                     let Some(element_type) = element.checked_type() else {

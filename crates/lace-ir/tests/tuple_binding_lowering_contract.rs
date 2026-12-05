@@ -1,9 +1,9 @@
 //! Black-box generic-LIR contracts for tuple binding decomposition.
 //!
-//! Binding lowering evaluates the initializer before it projects any leaf.
-//! The complete tuple SSA value is reused for every source-order projection,
-//! wildcard leaves emit no projection, and later local reads reuse the
-//! projected SSA values without allocation, loading, or copying.
+//! Binding lowering evaluates the initializer once, then projects each
+//! non-wildcard child from its immediate parent tuple in source order. The
+//! flat and nested cases inspect those projection bases and ordinals, along
+//! with the use of a named leaf's projected value by a later local read.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -67,6 +67,65 @@ fn tuple_binding_evaluates_one_initializer_then_projects_named_leaves_in_order()
         right_projection.kind(),
         GenericLIRInstructionKind::ProjectTupleElement { base, ordinal: 2 }
             if *base == call.result()
+    ));
+    let GenericLIRTerminatorKind::Return(value) = block.terminator().kind() else {
+        panic!("unpack should end by returning its right local")
+    };
+    assert_eq!(*value, right_projection.result());
+}
+
+#[test]
+fn nested_tuple_binding_projects_each_child_from_its_parent_value() {
+    let program = lower(
+        "func make() -> Tuple<Int32, Tuple<Int32, Unit, Int32>> {\n\
+             return (5, (7, (), 11))\n\
+         }\n\
+         func unpack() -> Int32 {\n\
+             let (header, (left, _, right)): Tuple<Int32, Tuple<Int32, Unit, Int32>> = make()\n\
+             return right\n\
+         }\n",
+    );
+    let make = function_named(&program, "make");
+    let unpack = function_named(&program, "unpack");
+    let [block] = unpack.blocks() else {
+        panic!("unpack should lower to one straight-line block")
+    };
+    let [call, header_projection, inner_tuple_projection, left_projection, right_projection] =
+        block.instructions()
+    else {
+        panic!("unpack should emit one call and four projections, skipping the wildcard")
+    };
+
+    let GenericLIRInstructionKind::Call {
+        callable: GenericLIRCallableReference::Function(target),
+        arguments,
+        ..
+    } = call.kind()
+    else {
+        panic!("the nested tuple initializer should remain one direct call")
+    };
+    assert_eq!(target.template(), make.id());
+    assert!(arguments.is_empty());
+
+    assert!(matches!(
+        header_projection.kind(),
+        GenericLIRInstructionKind::ProjectTupleElement { base, ordinal: 0 }
+            if *base == call.result()
+    ));
+    assert!(matches!(
+        inner_tuple_projection.kind(),
+        GenericLIRInstructionKind::ProjectTupleElement { base, ordinal: 1 }
+            if *base == call.result()
+    ));
+    assert!(matches!(
+        left_projection.kind(),
+        GenericLIRInstructionKind::ProjectTupleElement { base, ordinal: 0 }
+            if *base == inner_tuple_projection.result()
+    ));
+    assert!(matches!(
+        right_projection.kind(),
+        GenericLIRInstructionKind::ProjectTupleElement { base, ordinal: 2 }
+            if *base == inner_tuple_projection.result()
     ));
     let GenericLIRTerminatorKind::Return(value) = block.terminator().kind() else {
         panic!("unpack should end by returning its right local")

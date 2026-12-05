@@ -1,0 +1,39 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+
+// The mutable binding checks that decode runs once and that updating payload
+// leaves checksum intact. The ascribed let checks the second outer position
+// and the two inner positions on either side of a wildcard.
+
+func decode(calls: inout Int32) -> Tuple<Tuple<Int32, Unit>, Int32>
+{
+    calls = calls + 1
+    return ((20, ()), 3)
+}
+
+func equal(left: Int32, right: Int32) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func main() -> Int32
+{
+    var calls: Int32 = 0
+    var ((payload, _), checksum) = decode(inout calls)
+    if equal(calls, 1) {} else { return 1 }
+    if equal(payload, 20) {} else { return 2 }
+    if equal(checksum, 3) {} else { return 3 }
+
+    payload = 29
+    if equal(payload, 29) {} else { return 4 }
+    if equal(checksum, 3) {} else { return 5 }
+
+    let (header, (left, _, right)): Tuple<Int32, Tuple<Int32, Unit, Int32>> = (5, (7, (), 11))
+    if equal(header, 5) {} else { return 6 }
+    if equal(left, 7) {} else { return 7 }
+    if equal(right, 11) {} else { return 8 }
+    return 0
+}

@@ -1,10 +1,9 @@
-//! Public CST contracts for the first tuple binding-pattern surface.
+//! Public CST contracts for tuple binding patterns.
 //!
 //! Tuple binding syntax preserves the product punctuation, source-order child
-//! patterns, and optional whole-pattern ascription independently from the
-//! initializer. The parser recognizes recursive structure so semantic checking
-//! can diagnose deliberately deferred nested patterns without losing the
-//! programmer's source shape.
+//! patterns, and type ascriptions independently from the initializer. Semantic
+//! checking uses the recursive structure to check nested tuple shapes and the
+//! retained child ascriptions to diagnose their unsupported placement.
 
 use lace_lex::TokenKind;
 use lace_source::{BytePosition, SourceManager};
