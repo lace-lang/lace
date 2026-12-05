@@ -1,0 +1,66 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// The audited host can supply Int values on both sides of the signed Int32
+// range. The helpers inspect the result inside Lace so the process status can
+// identify a failed assertion without encoding any of the Int32 payloads.
+
+func int32_equals(actual: Int32, expected: Int32) -> Bool
+{
+    if actual < expected { return false }
+    if expected < actual { return false }
+    return true
+}
+
+func narrows_to(value: Int, expected: Int32) -> Bool
+{
+    return match Core.checked_int32(value)
+    {
+    case .Success(let actual): int32_equals(actual, expected)
+    case .Failure(_): false
+    }
+}
+
+func rejects_below_minimum(value: Int) -> Bool
+{
+    return match Core.checked_int32(value)
+    {
+    case .Success(_): false
+    case .Failure(let error): match error
+        {
+        case .BelowMinimum: true
+        case .AboveMaximum: false
+        }
+    }
+}
+
+func rejects_above_maximum(value: Int) -> Bool
+{
+    return match Core.checked_int32(value)
+    {
+    case .Success(_): false
+    case .Failure(let error): match error
+        {
+        case .BelowMinimum: false
+        case .AboveMaximum: true
+        }
+    }
+}
+
+func main() -> Int32
+{
+    if narrows_to(-2147483648, -2147483648) {} else { return 1 }
+    if narrows_to(-17, -17) {} else { return 2 }
+    if narrows_to(0, 0) {} else { return 3 }
+    if narrows_to(256, 256) {} else { return 4 }
+    if narrows_to(2147483647, 2147483647) {} else { return 5 }
+    if rejects_below_minimum(-2147483649) {} else { return 6 }
+    if rejects_above_maximum(2147483648) {} else { return 7 }
+
+    // The existing total conversion still supplies the literal's Byte context.
+    if int32_equals(Core.int32(255), 255) {} else { return 8 }
+    return 0
+}

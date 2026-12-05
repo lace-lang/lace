@@ -1,11 +1,11 @@
 //! Semantic identity for the explicit integer scalar-boundary operations.
 //!
 //! Lace keeps `Byte`, `Int32`, target-selected `Int`, and C/POSIX integer
-//! carriers logically distinct. Crossing one of the eight ratified boundaries
-//! therefore requires an explicit module-owned operation. Core and target
-//! components use different source claim forms, but successful provenance and
-//! signature authentication converge on the one closed
-//! [`ScalarBoundaryOperation`] vocabulary defined here.
+//! carriers logically distinct. Each explicit crossing has a module-owned
+//! operation. Core and target components declare their operations using
+//! distinct source claim forms. Authentication checks their provenance and
+//! signatures, then assigns each operation a closed identity from
+//! [`ScalarBoundaryOperation`].
 //!
 //! The operation identity records checked meaning rather than implementation.
 //! It carries no LLVM width and creates no foreign symbol. Later LIR preserves
@@ -27,6 +27,8 @@ pub enum ScalarBoundaryOperation {
     CoreInt32FromByte,
     /// Checked construction of `Core.Byte` from `Int32`.
     CoreByteFromInt32,
+    /// Checked conversion from Lace `Int` to `Int32`.
+    CoreInt32FromLaceInt,
     /// Checked construction of `C.Int` from Lace `Int`.
     CIntFromLaceInt,
     /// Checked construction of Lace `Int` from `C.Int`.
@@ -43,9 +45,10 @@ pub enum ScalarBoundaryOperation {
 
 impl ScalarBoundaryOperation {
     /// Complete operation inventory in stable compiler order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::CoreInt32FromByte,
         Self::CoreByteFromInt32,
+        Self::CoreInt32FromLaceInt,
         Self::CIntFromLaceInt,
         Self::CLaceIntFromCInt,
         Self::CSizeFromLaceInt,
@@ -58,19 +61,22 @@ impl ScalarBoundaryOperation {
         match self {
             Self::CoreInt32FromByte => 0,
             Self::CoreByteFromInt32 => 1,
-            Self::CIntFromLaceInt => 2,
-            Self::CLaceIntFromCInt => 3,
-            Self::CSizeFromLaceInt => 4,
-            Self::CLaceIntFromCSize => 5,
-            Self::POSIXSSizeFromLaceInt => 6,
-            Self::POSIXLaceIntFromSSize => 7,
+            Self::CoreInt32FromLaceInt => 2,
+            Self::CIntFromLaceInt => 3,
+            Self::CLaceIntFromCInt => 4,
+            Self::CSizeFromLaceInt => 5,
+            Self::CLaceIntFromCSize => 6,
+            Self::POSIXSSizeFromLaceInt => 7,
+            Self::POSIXLaceIntFromSSize => 8,
         }
     }
 
     /// Returns the compiler-selected module allowed to authenticate this operation.
     pub const fn environment_module_role(self) -> EnvironmentModuleRole {
         match self {
-            Self::CoreInt32FromByte | Self::CoreByteFromInt32 => EnvironmentModuleRole::Core,
+            Self::CoreInt32FromByte | Self::CoreByteFromInt32 | Self::CoreInt32FromLaceInt => {
+                EnvironmentModuleRole::Core
+            }
             Self::CIntFromLaceInt
             | Self::CLaceIntFromCInt
             | Self::CSizeFromLaceInt
@@ -86,6 +92,7 @@ impl ScalarBoundaryOperation {
         match self {
             Self::CoreInt32FromByte => "int32_from_byte",
             Self::CoreByteFromInt32 => "byte_from_int32",
+            Self::CoreInt32FromLaceInt => "int32_from_lace_int",
             Self::CIntFromLaceInt => "c_int_from_lace_int",
             Self::CLaceIntFromCInt => "lace_int_from_c_int",
             Self::CSizeFromLaceInt => "c_size_from_lace_int",
@@ -100,6 +107,7 @@ impl ScalarBoundaryOperation {
         match self {
             Self::CoreInt32FromByte => "int32",
             Self::CoreByteFromInt32 => "byte",
+            Self::CoreInt32FromLaceInt => "checked_int32",
             Self::CIntFromLaceInt => "int",
             Self::CLaceIntFromCInt | Self::CLaceIntFromCSize => "lace_int",
             Self::CSizeFromLaceInt => "size",
@@ -113,6 +121,7 @@ impl ScalarBoundaryOperation {
         match self {
             Self::CoreInt32FromByte => "Core.int32",
             Self::CoreByteFromInt32 => "Core.byte",
+            Self::CoreInt32FromLaceInt => "Core.checked_int32",
             Self::CIntFromLaceInt => "C.int",
             Self::CLaceIntFromCInt | Self::CLaceIntFromCSize => "C.lace_int",
             Self::CSizeFromLaceInt => "C.size",
@@ -335,7 +344,7 @@ impl CheckedScalarBoundaryOperation {
 /// Complete authenticated scalar-boundary inventory for one semantic program.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckedScalarBoundaryRegistry {
-    operations: [Option<CheckedScalarBoundaryOperation>; 8],
+    operations: [Option<CheckedScalarBoundaryOperation>; ScalarBoundaryOperation::ALL.len()],
 }
 
 impl CheckedScalarBoundaryRegistry {

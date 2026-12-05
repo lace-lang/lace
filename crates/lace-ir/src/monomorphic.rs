@@ -754,6 +754,8 @@ pub enum MonomorphicLIRScalarBoundaryOperation {
     CoreInt32FromByte,
     /// Checked `Core.Byte` construction from `Int32`.
     CoreByteFromInt32,
+    /// Checked `Int32` construction from Lace `Int`.
+    CoreInt32FromLaceInt,
     /// Checked `C.Int` construction from Lace `Int`.
     CIntFromLaceInt,
     /// Checked Lace `Int` construction from `C.Int`.
@@ -864,7 +866,9 @@ impl MonomorphicLIRScalarBoundaryOperation {
     /// Returns the authenticated component that owns this operation.
     pub const fn environment_module_role(self) -> EnvironmentModuleRole {
         match self {
-            Self::CoreInt32FromByte | Self::CoreByteFromInt32 => EnvironmentModuleRole::Core,
+            Self::CoreInt32FromByte | Self::CoreByteFromInt32 | Self::CoreInt32FromLaceInt => {
+                EnvironmentModuleRole::Core
+            }
             Self::CIntFromLaceInt
             | Self::CLaceIntFromCInt
             | Self::CSizeFromLaceInt
@@ -880,6 +884,7 @@ impl MonomorphicLIRScalarBoundaryOperation {
         match self {
             Self::CoreInt32FromByte => "Core.int32",
             Self::CoreByteFromInt32 => "Core.byte",
+            Self::CoreInt32FromLaceInt => "Core.checked_int32",
             Self::CIntFromLaceInt => "C.int",
             Self::CLaceIntFromCInt | Self::CLaceIntFromCSize => "C.lace_int",
             Self::CSizeFromLaceInt => "C.size",
@@ -927,6 +932,7 @@ impl MonomorphicLIRScalarBoundaryOperation {
                 MonomorphicLIRScalarIntegerDomain::Int32,
                 MonomorphicLIRScalarIntegerDomain::Byte,
             ),
+            Self::CoreInt32FromLaceInt => (lace_int(), MonomorphicLIRScalarIntegerDomain::Int32),
             Self::CIntFromLaceInt => (lace_int(), carrier(MonomorphicLIRTargetIntegerType::CInt)),
             Self::CLaceIntFromCInt => (carrier(MonomorphicLIRTargetIntegerType::CInt), lace_int()),
             Self::CSizeFromLaceInt => (lace_int(), carrier(MonomorphicLIRTargetIntegerType::CSize)),
@@ -2888,6 +2894,7 @@ fn seal_scalar_outcome_evidence(
     }
 }
 
+/// Seals the two domains after specialization has accepted the runtime signature.
 fn seal_scalar_range_evidence(
     evidence: GenericLIRScalarBoundaryRangeEvidence,
 ) -> MonomorphicLIRScalarBoundaryRangeEvidence {
@@ -2895,7 +2902,9 @@ fn seal_scalar_range_evidence(
         GenericLIRScalarIntegerDomain::Byte => MonomorphicLIRScalarIntegerDomain::Byte,
         GenericLIRScalarIntegerDomain::Int32 => MonomorphicLIRScalarIntegerDomain::Int32,
         GenericLIRScalarIntegerDomain::LaceInt(layout) => {
-            MonomorphicLIRScalarIntegerDomain::LaceInt(layout)
+            MonomorphicLIRScalarIntegerDomain::LaceInt(
+                layout.expect("a reachable Lace Int endpoint has an audited layout"),
+            )
         }
         GenericLIRScalarIntegerDomain::Target { carrier, layout } => {
             MonomorphicLIRScalarIntegerDomain::Target {
@@ -2962,6 +2971,9 @@ fn seal_compiler_operation(
                 }
                 crate::GenericLIRScalarBoundaryOperation::CoreByteFromInt32 => {
                     MonomorphicLIRScalarBoundaryOperation::CoreByteFromInt32
+                }
+                crate::GenericLIRScalarBoundaryOperation::CoreInt32FromLaceInt => {
+                    MonomorphicLIRScalarBoundaryOperation::CoreInt32FromLaceInt
                 }
                 crate::GenericLIRScalarBoundaryOperation::CIntFromLaceInt => {
                     MonomorphicLIRScalarBoundaryOperation::CIntFromLaceInt

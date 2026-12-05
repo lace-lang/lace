@@ -10,16 +10,14 @@
 
 use std::fmt::Write;
 
+use crate::generic_dump::format_scalar_evidence;
 use crate::specialization_plan_dump::{format_environment, format_term, format_witness};
 use crate::type_specialization::{
     materialize_type_specializations, TypeSpecializationDraft, TypeSpecializedBranchDestination,
     TypeSpecializedCallable, TypeSpecializedIncomingOperand, TypeSpecializedInstructionKind,
     TypeSpecializedTerminatorKind,
 };
-use crate::{
-    GenericLIRProgram, GenericLIRScalarBoundaryOutcomeEvidence,
-    GenericLIRScalarBoundaryRangeEvidence, MonomorphizationPlan,
-};
+use crate::{GenericLIRProgram, MonomorphizationPlan};
 
 /// Materializes and renders the type-specialized intermediate draft.
 ///
@@ -769,39 +767,6 @@ fn format_callable(
         }
         TypeSpecializedCallable::KernelIntrinsic(intrinsic) => {
             format!("kernel::{}", intrinsic.stable_code())
-        }
-    }
-}
-
-/// Preserves proof-bearing scalar metadata in the intermediate debug surface.
-fn format_scalar_evidence(
-    range: Option<GenericLIRScalarBoundaryRangeEvidence>,
-    outcome: Option<GenericLIRScalarBoundaryOutcomeEvidence>,
-) -> String {
-    match (range, outcome) {
-        (None, None) => String::new(),
-        (Some(range), None) => format!(
-            " [range: {:?} -> {:?}, outcome: total]",
-            range.source(),
-            range.destination(),
-        ),
-        (Some(range), Some(outcome)) => format!(
-            " [range: {:?} -> {:?}, outcome: checked(Result enum<{}> \
-             Success case<{}>.payload<{}> Failure case<{}>.payload<{}>; \
-             IntegerConversionError enum<{}> BelowMinimum case<{}> AboveMaximum case<{}>)]",
-            range.source(),
-            range.destination(),
-            outcome.result_enum().index(),
-            outcome.success_case().ordinal(),
-            outcome.success_payload().ordinal(),
-            outcome.failure_case().ordinal(),
-            outcome.failure_payload().ordinal(),
-            outcome.integer_conversion_error_enum().index(),
-            outcome.below_minimum_case().ordinal(),
-            outcome.above_maximum_case().ordinal(),
-        ),
-        (None, Some(_)) => {
-            unreachable!("checked scalar outcome evidence always accompanies range evidence")
         }
     }
 }

@@ -1499,6 +1499,8 @@ unqualified function name.
 func Core.int32(byte: Byte) -> Int32
 func Core.byte(value: Int32)
     -> Core.Result<Byte, Core.IntegerConversionError>
+func Core.checked_int32(value: Int)
+    -> Core.Result<Int32, Core.IntegerConversionError>
 
 func C.int(value: Int)
     -> Core.Result<C.Int, Core.IntegerConversionError>
@@ -1518,13 +1520,18 @@ func POSIX.lace_int(value: POSIX.SSize)
 The single parameter name in each signature is internal, so the calls are
 positional: for example, `Core.byte(value)` and `C.size(count)`. The two
 `C.lace_int` declarations form one ordinary overload family rooted in `C`.
-`POSIX.lace_int` is a separate family rooted in `POSIX`. Core owns Byte
-observation/construction and the error type; C and POSIX own operations that
-mention their optional target carriers.
+`POSIX.lace_int` is a separate family rooted in `POSIX`.
+Core owns the conversions among `Byte`, `Int32`, and `Int` listed here, along with their shared error type.
+C and POSIX own the operations involving their respective target carriers.
 
-`Core.int32` is total. Every other operation is checked against its exact
-destination range. The `Byte` range is target-independent; the selected target
-supplies each C or POSIX carrier range.
+`Core.int32` is total.
+Every other operation is checked against its exact destination range.
+The `Byte` and `Int32` ranges are target-independent, while the selected target supplies each `Int`, C, or POSIX carrier range.
+
+`Core.checked_int32` interprets its input as a signed `Int` in the selected target's Lace data layout.
+For inputs from −2,147,483,648 through 2,147,483,647 inclusive, it returns `Success` with the exact `Int32` value.
+It returns `Failure(.BelowMinimum)` below that range and `Failure(.AboveMaximum)` above it.
+On a target with a 32-bit `Int`, every input produces `Success` with an `Int32` payload.
 
 A checked operation returns `Core.Result` with a
 `Core.IntegerConversionError` whose cases distinguish `BelowMinimum` from

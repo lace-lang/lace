@@ -3852,15 +3852,31 @@ mod tests {
     use lace_syntax::{DeclarationSyntax, StatementSyntax};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    /// Stable LIR metadata contributed by the automatically activated Core component.
-    const CORE_SCALAR_OPERATIONS_LIR: &str = concat!(
-        "compiler operations\n",
-        "  Core.int32(Core.Byte) -> Int32 [range: Byte -> Int32, outcome: total]\n",
-        "  Core.byte(Int32) -> Result<Core.Byte, IntegerConversionError> ",
-        "[range: Int32 -> Byte, outcome: checked(Result enum<0> Success case<0>.payload<0> ",
-        "Failure case<1>.payload<0>; IntegerConversionError enum<1> ",
-        "BelowMinimum case<0> AboveMaximum case<1>)]\n",
-    );
+    /// Expected LIR prefix for automatically activated Core on the selected host.
+    fn core_scalar_operations_lir() -> String {
+        let int_layout = resolve_target(Target::Host)
+            .lace_data_layout()
+            .map(|layout| layout.int());
+        let int_domain = match int_layout {
+            Some(layout) => format!("LaceInt({layout:?})"),
+            None => "LaceInt(layout unavailable)".to_owned(),
+        };
+        format!(
+            concat!(
+                "compiler operations\n",
+                "  Core.int32(Core.Byte) -> Int32 [range: Byte -> Int32, outcome: total]\n",
+                "  Core.byte(Int32) -> Result<Core.Byte, IntegerConversionError> ",
+                "[range: Int32 -> Byte, outcome: checked(Result enum<0> Success case<0>.payload<0> ",
+                "Failure case<1>.payload<0>; IntegerConversionError enum<1> ",
+                "BelowMinimum case<0> AboveMaximum case<1>)]\n",
+                "  Core.checked_int32(Int) -> Result<Int32, IntegerConversionError> ",
+                "[range: {} -> Int32, outcome: checked(Result enum<0> ",
+                "Success case<0>.payload<0> Failure case<1>.payload<0>; IntegerConversionError enum<1> ",
+                "BelowMinimum case<0> AboveMaximum case<1>)]\n",
+            ),
+            int_domain,
+        )
+    }
 
     /// Public source used to prove a wrapper can depend on a hidden provider.
     const PRIVATE_COMPONENT_PUBLIC_POSIX_SOURCE: &str = concat!(
@@ -4737,11 +4753,12 @@ mod tests {
         );
         assert!(second_program.function(first_function.id()).is_none());
         assert!(first_program.function(second_function.id()).is_none());
+        let core_scalar_operations = core_scalar_operations_lir();
         assert_eq!(
             compiled.lir_dump().expect("LIR dump should be available"),
             format!(
-                "{CORE_SCALAR_OPERATIONS_LIR}module\n  function first -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n\
-                 {CORE_SCALAR_OPERATIONS_LIR}module\n  function second -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n"
+                "{core_scalar_operations}module\n  function first -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n\
+                 {core_scalar_operations}module\n  function second -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n"
             )
         );
         assert_eq!(compiled.llvm_ir(), None);
@@ -5880,7 +5897,10 @@ mod tests {
             compiled
                 .lir_dump()
                 .expect("LIR emit should retain the nominal definition"),
-            format!("{CORE_SCALAR_OPERATIONS_LIR}module\n  struct Point\n    let x: Int32\n")
+            format!(
+                "{}module\n  struct Point\n    let x: Int32\n",
+                core_scalar_operations_lir(),
+            )
         );
     }
 
@@ -5898,7 +5918,10 @@ mod tests {
             compiled
                 .lir_dump()
                 .expect("LIR emit should retain the nominal Int definition"),
-            format!("{CORE_SCALAR_OPERATIONS_LIR}module\n  struct Payload\n    let value: Int\n"),
+            format!(
+                "{}module\n  struct Payload\n    let value: Int\n",
+                core_scalar_operations_lir(),
+            ),
         );
     }
 
@@ -5917,7 +5940,8 @@ mod tests {
                 .lir_dump()
                 .expect("LIR emit should retain the lowered Unit program"),
             format!(
-                "{CORE_SCALAR_OPERATIONS_LIR}module\n  function main -> Unit\n    block block<0>() [entry] [display: entry]\n      %0 = unit : Unit\n      return %0\n"
+                "{}module\n  function main -> Unit\n    block block<0>() [entry] [display: entry]\n      %0 = unit : Unit\n      return %0\n",
+                core_scalar_operations_lir(),
             )
         );
     }

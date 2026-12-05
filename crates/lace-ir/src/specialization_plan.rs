@@ -5891,6 +5891,56 @@ mod tests {
     }
 
     #[test]
+    fn reachable_checked_int32_input_requires_a_lace_int_layout() {
+        if resolve_target(Target::Host).lace_data_layout().is_none() {
+            return;
+        }
+        let program = lower_with_core(
+            "func narrow(value: Int) -> Core.Result<Int32, Core.IntegerConversionError> {
+                 return Core.checked_int32(value)
+             }",
+        );
+        let operation = program
+            .compiler_operation_declarations()
+            .iter()
+            .find(|operation| {
+                operation.kind()
+                    == GenericLIRCompilerOperationKind::ScalarBoundary(
+                        GenericLIRScalarBoundaryOperation::CoreInt32FromLaceInt,
+                    )
+            })
+            .expect("generic LIR retains the authenticated narrowing operation");
+        let span = operation.signature_span();
+        let mut planner = Planner::new(&program);
+        let input = planner
+            .close_term(
+                operation.parameters()[0].type_().term(),
+                &ClosingContext::default(),
+                Some(span),
+            )
+            .expect("the operation has a closed logical input type");
+
+        // Reserving a reachable compiler operation closes its parameter types
+        // for runtime use. Exercise that step without the selected Int layout.
+        let error = planner
+            .close_runtime_type_reachability_with_lace_int_layout(
+                input,
+                Some(span),
+                &mut Vec::new(),
+                None,
+            )
+            .expect_err("a reachable narrowing input needs an audited Lace Int layout");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("the missing layout should produce one readiness diagnostic")
+        };
+        assert_eq!(
+            diagnostic.message(),
+            "native specialization cannot represent Lace `Int` for the selected target"
+        );
+        assert_eq!(diagnostic.primary().span(), span);
+    }
+
+    #[test]
     fn nested_tuple_int_without_layout_fails_during_runtime_reachability() {
         let program = lower(
             "func relay(value: Tuple<Int, Bool>) -> Tuple<Int, Bool> {\n\

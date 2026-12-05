@@ -3456,6 +3456,9 @@ fn lower_scalar_boundary(operation: ScalarBoundaryOperation) -> GenericLIRScalar
         ScalarBoundaryOperation::CoreByteFromInt32 => {
             GenericLIRScalarBoundaryOperation::CoreByteFromInt32
         }
+        ScalarBoundaryOperation::CoreInt32FromLaceInt => {
+            GenericLIRScalarBoundaryOperation::CoreInt32FromLaceInt
+        }
         ScalarBoundaryOperation::CIntFromLaceInt => {
             GenericLIRScalarBoundaryOperation::CIntFromLaceInt
         }

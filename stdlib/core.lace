@@ -54,3 +54,5 @@ enum Result<Value, Error>
 core(int32_from_byte) func int32(byte: Byte) -> Int32;
 core(byte_from_int32) func byte(value: Int32)
     -> Result<Byte, IntegerConversionError>;
+core(int32_from_lace_int) func checked_int32(value: Int)
+    -> Result<Int32, IntegerConversionError>;
