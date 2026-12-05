@@ -4624,6 +4624,9 @@ fn compiler_operation_code(operation: GenericLIRCompilerOperationKind) -> &'stat
         GenericLIRCompilerOperationKind::ScalarBoundary(operation) => match operation {
             crate::GenericLIRScalarBoundaryOperation::CoreInt32FromByte => "core_int32_from_byte",
             crate::GenericLIRScalarBoundaryOperation::CoreByteFromInt32 => "core_byte_from_int32",
+            crate::GenericLIRScalarBoundaryOperation::CoreInt32FromLaceInt => {
+                "core_int32_from_lace_int"
+            }
             crate::GenericLIRScalarBoundaryOperation::CIntFromLaceInt => "c_int_from_lace_int",
             crate::GenericLIRScalarBoundaryOperation::CLaceIntFromCInt => "lace_int_from_c_int",
             crate::GenericLIRScalarBoundaryOperation::CSizeFromLaceInt => "c_size_from_lace_int",

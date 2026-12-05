@@ -7766,6 +7766,10 @@ impl<'syntax> SemanticChecker<'syntax> {
         let (expected_parameter, expected_success) = match claim.operation() {
             ScalarBoundaryOperation::CoreInt32FromByte => (byte, int32),
             ScalarBoundaryOperation::CoreByteFromInt32 => (int32, byte),
+            ScalarBoundaryOperation::CoreInt32FromLaceInt => (
+                kernel.checked_type(KernelPrimitiveTypeRole::Int, &self.types),
+                int32,
+            ),
             _ => unreachable!("Core authentication receives only Core-owned boundaries"),
         };
         let result_is_exact = if claim.operation().is_total() {
@@ -7892,7 +7896,8 @@ impl<'syntax> SemanticChecker<'syntax> {
                 (carrier(TargetCarrier::POSIXSSize), lace_int)
             }
             ScalarBoundaryOperation::CoreInt32FromByte
-            | ScalarBoundaryOperation::CoreByteFromInt32 => {
+            | ScalarBoundaryOperation::CoreByteFromInt32
+            | ScalarBoundaryOperation::CoreInt32FromLaceInt => {
                 unreachable!("target authentication receives only target-owned boundaries")
             }
         };

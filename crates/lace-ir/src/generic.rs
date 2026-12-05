@@ -1056,7 +1056,7 @@ impl GenericLIRProgram {
         };
         let core_scalar_count = scalar_operation_count(EnvironmentModuleRole::Core);
         assert!(
-            matches!(core_scalar_count, 0 | 2),
+            matches!(core_scalar_count, 0 | 3),
             "the optional Core scalar-boundary family is complete or absent",
         );
         let c_scalar_count = scalar_operation_count(EnvironmentModuleRole::C);
@@ -1113,7 +1113,7 @@ impl GenericLIRProgram {
         let expected_range = kind.expected_range(self.target_description);
         let actual_range = declaration
             .scalar_range()
-            .expect("every scalar boundary retains exact range evidence");
+            .expect("every scalar boundary retains its logical domains");
         assert_eq!(
             actual_range, expected_range,
             "scalar range evidence is derived from exact operation identity and selected target",
@@ -3249,6 +3249,8 @@ pub enum GenericLIRScalarBoundaryOperation {
     CoreInt32FromByte,
     /// Checked `Core.Byte` construction from `Int32`.
     CoreByteFromInt32,
+    /// Checked `Int32` construction from Lace `Int`.
+    CoreInt32FromLaceInt,
     /// Checked `C.Int` construction from Lace `Int`.
     CIntFromLaceInt,
     /// Checked Lace `Int` construction from `C.Int`.
@@ -3267,21 +3269,27 @@ impl GenericLIRScalarBoundaryOperation {
     /// Derives the one permitted range pair from operation identity and target facts.
     ///
     /// The operation identity chooses logical endpoints. The checked program's
-    /// retained target description remains the only width and signedness
-    /// authority, including when two distinct endpoints happen to have equal
-    /// physical widths.
+    /// retained target description supplies any available layout facts.
+    /// Generic LIR includes unused Core operations, so a logical Lace `Int`
+    /// endpoint can be recorded before a runtime use requires its layout.
     pub(crate) fn expected_range(
         self,
         target: TargetDescription,
     ) -> GenericLIRScalarBoundaryRangeEvidence {
-        let lace_int = || {
-            GenericLIRScalarIntegerDomain::LaceInt(
-                target
-                    .lace_data_layout()
-                    .expect("executable scalar boundaries require Lace target layout")
-                    .int(),
-            )
-        };
+        let lace_int_layout = target
+            .lace_data_layout()
+            .map(lace_target::LaceDataLayout::int);
+        self.expected_range_with_lace_int_layout(target, lace_int_layout)
+    }
+
+    // Keeping the ordinary Lace layout explicit here lets the absence case be
+    // exercised without manufacturing a target description for another host.
+    fn expected_range_with_lace_int_layout(
+        self,
+        target: TargetDescription,
+        lace_int_layout: Option<LaceIntegerLayout>,
+    ) -> GenericLIRScalarBoundaryRangeEvidence {
+        let lace_int = GenericLIRScalarIntegerDomain::LaceInt(lace_int_layout);
         let carrier = |carrier| {
             let layout = match carrier {
                 GenericLIRTargetCarrier::CInt => target
@@ -3311,16 +3319,13 @@ impl GenericLIRScalarBoundaryOperation {
                 GenericLIRScalarIntegerDomain::Int32,
                 GenericLIRScalarIntegerDomain::Byte,
             ),
-            Self::CIntFromLaceInt => (lace_int(), carrier(GenericLIRTargetCarrier::CInt)),
-            Self::CLaceIntFromCInt => (carrier(GenericLIRTargetCarrier::CInt), lace_int()),
-            Self::CSizeFromLaceInt => (lace_int(), carrier(GenericLIRTargetCarrier::CSize)),
-            Self::CLaceIntFromCSize => (carrier(GenericLIRTargetCarrier::CSize), lace_int()),
-            Self::POSIXSSizeFromLaceInt => {
-                (lace_int(), carrier(GenericLIRTargetCarrier::POSIXSSize))
-            }
-            Self::POSIXLaceIntFromSSize => {
-                (carrier(GenericLIRTargetCarrier::POSIXSSize), lace_int())
-            }
+            Self::CoreInt32FromLaceInt => (lace_int, GenericLIRScalarIntegerDomain::Int32),
+            Self::CIntFromLaceInt => (lace_int, carrier(GenericLIRTargetCarrier::CInt)),
+            Self::CLaceIntFromCInt => (carrier(GenericLIRTargetCarrier::CInt), lace_int),
+            Self::CSizeFromLaceInt => (lace_int, carrier(GenericLIRTargetCarrier::CSize)),
+            Self::CLaceIntFromCSize => (carrier(GenericLIRTargetCarrier::CSize), lace_int),
+            Self::POSIXSSizeFromLaceInt => (lace_int, carrier(GenericLIRTargetCarrier::POSIXSSize)),
+            Self::POSIXLaceIntFromSSize => (carrier(GenericLIRTargetCarrier::POSIXSSize), lace_int),
         };
         GenericLIRScalarBoundaryRangeEvidence {
             source,
@@ -3346,15 +3351,15 @@ pub struct GenericLIRScalarBoundaryOutcomeEvidence {
     pub(crate) above_maximum_case: GenericLIREnumCaseID,
 }
 
-/// Exact representable domains compared by one scalar conversion.
+/// A logical integer domain and its available selected-target layout facts.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GenericLIRScalarIntegerDomain {
     /// Core's unsigned eight-bit scalar.
     Byte,
     /// The target-independent signed 32-bit scalar.
     Int32,
-    /// The selected target's ordinary Lace signed integer.
-    LaceInt(LaceIntegerLayout),
+    /// Ordinary Lace `Int` with its layout when the selected target supplies one.
+    LaceInt(Option<LaceIntegerLayout>),
     /// One selected target ABI integer carrier.
     Target {
         /// Logical target-carrier identity.
@@ -3364,7 +3369,7 @@ pub enum GenericLIRScalarIntegerDomain {
     },
 }
 
-/// Source and destination ranges proven while lowering an authenticated boundary.
+/// Logical domains and available layouts for an authenticated boundary.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct GenericLIRScalarBoundaryRangeEvidence {
     pub(crate) source: GenericLIRScalarIntegerDomain,
@@ -3372,12 +3377,12 @@ pub struct GenericLIRScalarBoundaryRangeEvidence {
 }
 
 impl GenericLIRScalarBoundaryRangeEvidence {
-    /// Returns the exact representable source domain.
+    /// Returns the logical source domain with its available layout facts.
     pub const fn source(self) -> GenericLIRScalarIntegerDomain {
         self.source
     }
 
-    /// Returns the exact representable destination domain.
+    /// Returns the logical destination domain with its available layout facts.
     pub const fn destination(self) -> GenericLIRScalarIntegerDomain {
         self.destination
     }
@@ -3429,7 +3434,9 @@ impl GenericLIRScalarBoundaryOperation {
     /// Returns the authenticated component that owns this operation.
     pub const fn environment_module_role(self) -> EnvironmentModuleRole {
         match self {
-            Self::CoreInt32FromByte | Self::CoreByteFromInt32 => EnvironmentModuleRole::Core,
+            Self::CoreInt32FromByte | Self::CoreByteFromInt32 | Self::CoreInt32FromLaceInt => {
+                EnvironmentModuleRole::Core
+            }
             Self::CIntFromLaceInt
             | Self::CLaceIntFromCInt
             | Self::CSizeFromLaceInt
@@ -3445,6 +3452,7 @@ impl GenericLIRScalarBoundaryOperation {
         match self {
             Self::CoreInt32FromByte => "Core.int32",
             Self::CoreByteFromInt32 => "Core.byte",
+            Self::CoreInt32FromLaceInt => "Core.checked_int32",
             Self::CIntFromLaceInt => "C.int",
             Self::CLaceIntFromCInt | Self::CLaceIntFromCSize => "C.lace_int",
             Self::CSizeFromLaceInt => "C.size",
@@ -3642,7 +3650,7 @@ impl GenericLIRCompilerOperationDeclaration {
         self.scalar_outcome
     }
 
-    /// Returns exact selected-target range evidence for a scalar boundary.
+    /// Returns the scalar boundary's logical domains and available layouts.
     ///
     /// Every scalar boundary, including a total observation, carries this
     /// evidence. Target-family operations return `None`.
@@ -5238,9 +5246,18 @@ mod foreign_declaration_publication_tests {
 
 #[cfg(test)]
 mod scalar_boundary_publication_tests {
-    use lace_target::IntegerSignedness;
+    use lace_target::{resolve_target, IntegerSignedness, Target};
 
     use super::*;
+
+    #[test]
+    fn narrowing_retains_its_logical_source_without_a_selected_int_layout() {
+        let range = GenericLIRScalarBoundaryOperation::CoreInt32FromLaceInt
+            .expected_range_with_lace_int_layout(resolve_target(Target::Host), None);
+
+        assert_eq!(range.source(), GenericLIRScalarIntegerDomain::LaceInt(None));
+        assert_eq!(range.destination(), GenericLIRScalarIntegerDomain::Int32);
+    }
 
     fn scalar_program() -> GenericLIRProgram {
         crate::external_callable_test_support::lower_scalar_program(

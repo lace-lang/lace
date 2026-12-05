@@ -6,15 +6,19 @@
 //! component imports C for its descriptor-bearing public wrappers and composes
 //! a private implementation part. These fixtures preserve that dependency
 //! graph while ensuring representation-wide checks do not manufacture an
-//! unrelated activation edge.
+//! unrelated activation edge. The Core narrowing contract also checks that
+//! the reachable operation carries the selected Lace `Int` layout and the
+//! exact types for successful and failed conversions.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
 
 use lace_frontend_test_support::parse_plain_module;
 use lace_ir::{
-    dump_lir_program, lower_checked_program, GenericLIRCompilerOperationKind, GenericLIRProgram,
-    GenericLIRScalarBoundaryOperation, GenericLIRTargetOperationKind,
+    dump_lir_program, lower_checked_program, monomorphize_lir, GenericLIRCompilerOperationKind,
+    GenericLIRProgram, GenericLIRScalarBoundaryOperation, GenericLIRScalarIntegerDomain,
+    GenericLIRTargetOperationKind, MonomorphicLIRCompilerOperationKind,
+    MonomorphicLIRScalarBoundaryOperation, MonomorphicLIRScalarIntegerDomain, MonomorphicLIRType,
 };
 use lace_sema::{
     check_semantic_program, EnvironmentModuleRole, EnvironmentModuleSyntaxInput,
@@ -30,6 +34,28 @@ const C_SOURCE: &str = include_str!("../../../stdlib/c.lace");
 const POSIX_SOURCE: &str = include_str!("../../../stdlib/posix.lace");
 const POSIX_IMPLEMENTATION_SOURCE: &str = include_str!("../../../stdlib/posix-implementation.lace");
 
+// This Core supplies the authenticated vocabulary with no ordinary bodies
+// that would need a target layout to elaborate an Int literal.
+const CORE_BOUNDARY_DECLARATIONS: &str = "
+core(array_type) type Array<N: Int, T>;
+core(byte_type) type Byte;
+core(string_type) type String;
+core(utf8_code_unit_count) func utf8_code_unit_count(of text: String) -> Int;
+core(utf8_code_unit) func utf8_code_unit(of text: String, at index: Int) -> Byte;
+
+enum IntegerConversionError {
+    case BelowMinimum
+    case AboveMaximum
+}
+enum Result<Value, Error> {
+    case Success(Value)
+    case Failure(Error)
+}
+core(int32_from_byte) func int32(byte: Byte) -> Int32;
+core(byte_from_int32) func byte(value: Int32) -> Result<Byte, IntegerConversionError>;
+core(int32_from_lace_int) func checked_int32(value: Int) -> Result<Int32, IntegerConversionError>;
+";
+
 #[test]
 fn core_scalar_family_does_not_activate_c_target_metadata() {
     let program = lower(CORE_SOURCE, None, None, "");
@@ -39,11 +65,129 @@ fn core_scalar_family_does_not_activate_c_target_metadata() {
         &[
             GenericLIRScalarBoundaryOperation::CoreInt32FromByte,
             GenericLIRScalarBoundaryOperation::CoreByteFromInt32,
+            GenericLIRScalarBoundaryOperation::CoreInt32FromLaceInt,
         ],
         false,
     );
     assert!(program.target_carrier_declarations().is_empty());
     assert!(program.target_pointer_constructor_declarations().is_empty());
+}
+
+#[test]
+fn core_checked_int32_seals_its_exact_result_when_the_input_layout_is_available() {
+    let generic = lower(
+        CORE_BOUNDARY_DECLARATIONS,
+        None,
+        None,
+        "func narrow(value: Int) -> Core.Result<Int32, Core.IntegerConversionError> {
+             return Core.checked_int32(value)
+         }",
+    );
+    let source = generic
+        .compiler_operation_declarations()
+        .iter()
+        .find(|operation| {
+            operation.kind()
+                == GenericLIRCompilerOperationKind::ScalarBoundary(
+                    GenericLIRScalarBoundaryOperation::CoreInt32FromLaceInt,
+                )
+        })
+        .expect("generic LIR should retain authenticated narrowing metadata");
+    let range = source
+        .scalar_range()
+        .expect("narrowing retains both domains");
+    let int_layout = generic
+        .target_description()
+        .lace_data_layout()
+        .map(|layout| layout.int());
+    assert_eq!(
+        range.source(),
+        GenericLIRScalarIntegerDomain::LaceInt(int_layout)
+    );
+    assert_eq!(range.destination(), GenericLIRScalarIntegerDomain::Int32);
+
+    let native = monomorphize_lir(&generic);
+    let Some(int_layout) = int_layout else {
+        let error =
+            native.expect_err("native specialization needs a layout for the reachable Int input");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("the missing layout should produce one readiness diagnostic")
+        };
+        assert_eq!(
+            diagnostic.message(),
+            "native specialization cannot represent Lace `Int` for the selected target"
+        );
+        return;
+    };
+    let sealed = native.expect("the target can represent both integer domains");
+    let [operation] = sealed.compiler_operations() else {
+        panic!("the call should make only the narrowing operation reachable")
+    };
+    assert_eq!(
+        operation.environment_module_role(),
+        EnvironmentModuleRole::Core
+    );
+    assert_eq!(
+        operation.kind(),
+        MonomorphicLIRCompilerOperationKind::ScalarBoundary(
+            MonomorphicLIRScalarBoundaryOperation::CoreInt32FromLaceInt,
+        )
+    );
+    let [parameter] = operation.parameters() else {
+        panic!("the narrowing operation accepts one argument")
+    };
+    assert_eq!(parameter.type_(), MonomorphicLIRType::Int);
+    assert_eq!(parameter.external_label(), None);
+
+    let range = operation
+        .scalar_range()
+        .expect("the seal retains both domains");
+    assert_eq!(
+        range.source(),
+        MonomorphicLIRScalarIntegerDomain::LaceInt(int_layout)
+    );
+    assert_eq!(
+        range.destination(),
+        MonomorphicLIRScalarIntegerDomain::Int32
+    );
+
+    // The signature names this exact Result application, whose payload slots
+    // and error cases are the ones the backend will materialize.
+    let outcome = operation
+        .scalar_outcome()
+        .expect("narrowing returns a checked outcome");
+    assert_eq!(
+        operation.result_type(),
+        MonomorphicLIRType::Enum(outcome.result_enum())
+    );
+    let result = sealed
+        .enum_definition(outcome.result_enum())
+        .expect("Result should resolve");
+    let error = sealed
+        .enum_definition(outcome.integer_conversion_error_enum())
+        .expect("IntegerConversionError should resolve");
+    assert_eq!(
+        result
+            .payload_slot(outcome.success_payload())
+            .unwrap()
+            .type_(),
+        MonomorphicLIRType::Int32
+    );
+    assert_eq!(
+        result
+            .payload_slot(outcome.failure_payload())
+            .unwrap()
+            .type_(),
+        error.type_()
+    );
+    assert_eq!(
+        error.case(outcome.below_minimum_case()).unwrap().name(),
+        "BelowMinimum"
+    );
+    assert_eq!(
+        error.case(outcome.above_maximum_case()).unwrap().name(),
+        "AboveMaximum"
+    );
 }
 
 #[test]
@@ -60,6 +204,7 @@ fn c_scalar_family_coexists_with_its_required_core_outcome_family() {
         &[
             GenericLIRScalarBoundaryOperation::CoreInt32FromByte,
             GenericLIRScalarBoundaryOperation::CoreByteFromInt32,
+            GenericLIRScalarBoundaryOperation::CoreInt32FromLaceInt,
             GenericLIRScalarBoundaryOperation::CIntFromLaceInt,
             GenericLIRScalarBoundaryOperation::CLaceIntFromCInt,
             GenericLIRScalarBoundaryOperation::CSizeFromLaceInt,
@@ -85,6 +230,7 @@ fn posix_scalar_family_retains_its_required_c_component_vocabulary() {
         &[
             GenericLIRScalarBoundaryOperation::CoreInt32FromByte,
             GenericLIRScalarBoundaryOperation::CoreByteFromInt32,
+            GenericLIRScalarBoundaryOperation::CoreInt32FromLaceInt,
             GenericLIRScalarBoundaryOperation::CIntFromLaceInt,
             GenericLIRScalarBoundaryOperation::CLaceIntFromCInt,
             GenericLIRScalarBoundaryOperation::CSizeFromLaceInt,
@@ -107,7 +253,7 @@ fn full_standard_inventory_keeps_all_three_families_distinct() {
         "import C\nimport POSIX\nfunc main() -> Int32 { return 0 }\n",
     );
 
-    assert_eq!(program.compiler_operation_declarations().len(), 9);
+    assert_eq!(program.compiler_operation_declarations().len(), 10);
     assert!(program
         .compiler_operation_declarations()
         .iter()
@@ -124,7 +270,7 @@ fn full_standard_inventory_keeps_all_three_families_distinct() {
                 GenericLIRCompilerOperationKind::ScalarBoundary(_)
             ))
             .count(),
-        8,
+        9,
     );
 
     let dump = dump_lir_program(&program);

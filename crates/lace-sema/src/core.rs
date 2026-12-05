@@ -576,7 +576,7 @@ impl<'syntax> AuthenticatedCoreArrayClaim<'syntax> {
 
 // ## Bodyless Scalar Operations
 //
-// Core's two scalar-boundary operations remain ordinary source-visible
+// Core's scalar-boundary operations remain ordinary source-visible
 // callables, but ordinary Lace cannot provide their low-level bodies without
 // first acquiring the conversion machinery they define. Structural validation
 // reserves exact bodyless claims from the selected Core component. Canonical
@@ -793,6 +793,7 @@ pub(crate) fn validate_core_scalar_boundary_claims<'syntax>(
     let expected = [
         ScalarBoundaryOperation::CoreInt32FromByte,
         ScalarBoundaryOperation::CoreByteFromInt32,
+        ScalarBoundaryOperation::CoreInt32FromLaceInt,
     ];
     let mut seen = std::collections::HashMap::new();
     let mut claims = Vec::new();
@@ -888,8 +889,8 @@ pub(crate) fn validate_core_scalar_boundary_claims<'syntax>(
     );
     // Component-contract tests and reduced embeddings may intentionally omit
     // this entire optional facility family. The standard outcome vocabulary
-    // or either operation claim activates the family; once demanded, the pair
-    // is one atomic capability and must be complete.
+    // or any operation claim activates the family. Authentication requires
+    // every operation in an activated family.
     if (result_vocabulary_seen && integer_conversion_error_seen) || !seen.is_empty() {
         for operation in expected {
             if !seen.contains_key(&operation) {

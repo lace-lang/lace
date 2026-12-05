@@ -16,15 +16,27 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Stable metadata prefix contributed by the automatically activated Core component.
-const CORE_SCALAR_OPERATIONS_LIR: &str = concat!(
-    "compiler operations\n",
-    "  Core.int32(Core.Byte) -> Int32 [range: Byte -> Int32, outcome: total]\n",
-    "  Core.byte(Int32) -> Result<Core.Byte, IntegerConversionError> ",
-    "[range: Int32 -> Byte, outcome: checked(Result enum<0> Success case<0>.payload<0> ",
-    "Failure case<1>.payload<0>; IntegerConversionError enum<1> ",
-    "BelowMinimum case<0> AboveMaximum case<1>)]\n",
-);
+/// Expected LIR prefix for automatically activated Core on the selected host.
+fn core_scalar_operations_lir() -> String {
+    let int_layout = lace_target::resolve_target(lace_target::Target::Host)
+        .lace_data_layout()
+        .map(|layout| layout.int());
+    format!(
+        concat!(
+            "compiler operations\n",
+            "  Core.int32(Core.Byte) -> Int32 [range: Byte -> Int32, outcome: total]\n",
+            "  Core.byte(Int32) -> Result<Core.Byte, IntegerConversionError> ",
+            "[range: Int32 -> Byte, outcome: checked(Result enum<0> Success case<0>.payload<0> ",
+            "Failure case<1>.payload<0>; IntegerConversionError enum<1> ",
+            "BelowMinimum case<0> AboveMaximum case<1>)]\n",
+            "  Core.checked_int32(Int) -> Result<Int32, IntegerConversionError> ",
+            "[range: LaceInt({:?}) -> Int32, outcome: checked(Result enum<0> ",
+            "Success case<0>.payload<0> Failure case<1>.payload<0>; IntegerConversionError enum<1> ",
+            "BelowMinimum case<0> AboveMaximum case<1>)]\n",
+        ),
+        int_layout,
+    )
+}
 
 fn lace() -> Command {
     Command::cargo_bin("lace").expect("lace binary should be built")
@@ -606,7 +618,8 @@ fn lir_emission_succeeds_for_unit_values() {
         .assert()
         .success()
         .stdout(format!(
-            "{CORE_SCALAR_OPERATIONS_LIR}module\n  function main -> Unit\n    block block<0>() [entry] [display: entry]\n      %0 = unit : Unit\n      return %0\n",
+            "{}module\n  function main -> Unit\n    block block<0>() [entry] [display: entry]\n      %0 = unit : Unit\n      return %0\n",
+            core_scalar_operations_lir(),
         ))
         .stderr("");
 
@@ -706,7 +719,8 @@ fn json_diagnostic_format_preserves_successful_int_lir_stdout() {
         .assert()
         .success()
         .stdout(format!(
-            "{CORE_SCALAR_OPERATIONS_LIR}module\n  struct Payload\n    let value: Int\n"
+            "{}module\n  struct Payload\n    let value: Int\n",
+            core_scalar_operations_lir(),
         ))
         .stderr("");
 
@@ -1204,7 +1218,8 @@ fn compile_lir_loads_plain_lace_source() {
         .assert()
         .success()
         .stdout(format!(
-            "{CORE_SCALAR_OPERATIONS_LIR}module\n  function main -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n"
+            "{}module\n  function main -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n",
+            core_scalar_operations_lir(),
         ))
         .stderr("");
 
@@ -1228,7 +1243,8 @@ fn compile_lir_exposes_a_generic_template() {
         .assert()
         .success()
         .stdout(format!(
-            "{CORE_SCALAR_OPERATIONS_LIR}{}",
+            "{}{}",
+            core_scalar_operations_lir(),
             concat!(
                 "module\n",
                 "  generic identity<T: Type>\n",
@@ -1267,7 +1283,8 @@ fn compile_lir_writes_output_path() {
     assert_eq!(
         fs::read_to_string(&output_path).unwrap(),
         format!(
-            "{CORE_SCALAR_OPERATIONS_LIR}module\n  function main -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n"
+            "{}module\n  function main -> Int32\n    block block<0>() [entry] [display: entry]\n      %0 = integer 0 : Int32\n      return %0\n",
+            core_scalar_operations_lir(),
         )
     );
 

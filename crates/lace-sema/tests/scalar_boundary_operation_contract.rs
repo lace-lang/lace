@@ -1,4 +1,4 @@
-//! Black-box contracts for the eight explicit integer scalar boundaries.
+//! Black-box contracts for the explicit integer scalar boundaries.
 //!
 //! The standard Core, C, and POSIX components spell the scalar boundaries as
 //! ordinary bodyless functions, but those declarations acquire compiler
@@ -16,11 +16,11 @@ mod kernel_environment;
 use kernel_environment::parse_standard_kernel;
 use lace_frontend_test_support::parse_plain_module;
 use lace_sema::{
-    check_semantic_program, dump_hir_module, CheckedProgram, EnvironmentModuleRole,
-    EnvironmentModuleSyntaxInput, KnownEnvironmentModule, LogicalModuleSyntaxInput,
-    ModuleSyntaxInput, ParsedScrapSyntaxInput, PreludeSyntaxInput, ScalarBoundaryOperation,
-    SemanticProgramCheckError, SemanticProgramInput, EMBEDDED_PRELUDE_SOURCE,
-    EMBEDDED_PRELUDE_SOURCE_NAME,
+    check_semantic_program, dump_hir_module, CheckedProgram, CompileTimeNormalForm,
+    EnvironmentModuleRole, EnvironmentModuleSyntaxInput, KnownEnvironmentModule,
+    LogicalModuleSyntaxInput, ModuleSyntaxInput, ParsedScrapSyntaxInput, PreludeSyntaxInput,
+    ScalarBoundaryOperation, SemanticProgramCheckError, SemanticProgramInput, TypeData,
+    EMBEDDED_PRELUDE_SOURCE, EMBEDDED_PRELUDE_SOURCE_NAME,
 };
 use lace_source::SourceManager;
 
@@ -28,6 +28,7 @@ const CORE_SOURCE: &str = include_str!("../../../stdlib/core.lace");
 const C_SOURCE: &str = include_str!("../../../stdlib/c.lace");
 const POSIX_SOURCE: &str = include_str!("../../../stdlib/posix.lace");
 const POSIX_IMPLEMENTATION_SOURCE: &str = include_str!("../../../stdlib/posix-implementation.lace");
+const CHECKED_INT32_CLAIM: &str = "core(int32_from_lace_int) func checked_int32(value: Int)\n    -> Result<Int32, IntegerConversionError>;";
 
 #[test]
 fn standard_components_publish_all_boundaries_with_exact_outcome_evidence() {
@@ -111,6 +112,56 @@ fn standard_components_publish_all_boundaries_with_exact_outcome_evidence() {
 }
 
 #[test]
+fn checked_int32_authenticates_the_exact_source_and_result_types() {
+    let checked = check(
+        CORE_SOURCE,
+        C_SOURCE,
+        POSIX_SOURCE,
+        "func narrow(value: Int) -> Core.Result<Int32, Core.IntegerConversionError> {\n\
+             return Core.checked_int32(value)\n\
+         }\n\
+         func observe_byte_literal() -> Int32 { return Core.int32(255) }\n",
+    )
+    .expect("Core should accept checked Int narrowing and contextual Byte literals");
+    let operation = checked
+        .scalar_boundary_operations()
+        .operation(ScalarBoundaryOperation::CoreInt32FromLaceInt)
+        .expect("Core.checked_int32 should have an authenticated operation");
+    let signature = operation.signature();
+    let outcome = operation
+        .outcome()
+        .expect("the operation returns a checked outcome");
+    let [source] = signature.parameters() else {
+        panic!("Core.checked_int32 should have one parameter");
+    };
+    assert_eq!(source.checked_type(), checked.types().int());
+
+    let Some(TypeData::Enum(result)) = checked.types().data(signature.return_type().type_id())
+    else {
+        panic!("Core.checked_int32 should return a nominal enum application");
+    };
+    assert_eq!(result.enum_id(), outcome.result_enum());
+    let application = checked
+        .declarations()
+        .substitution_environment(result.declaration().substitutions())
+        .expect("Core.Result retains its concrete type arguments");
+    let [CompileTimeNormalForm::Concrete(success), CompileTimeNormalForm::Concrete(error)] =
+        application.arguments()
+    else {
+        panic!("Core.Result should have two concrete type arguments");
+    };
+    let error_type = checked
+        .enum_signature(outcome.integer_conversion_error_enum())
+        .expect("Core.IntegerConversionError should have an authenticated signature")
+        .checked_type();
+    assert_eq!(
+        success.as_type_value(),
+        Some(checked.types().int32().type_id())
+    );
+    assert_eq!(error.as_type_value(), Some(error_type.type_id()));
+}
+
+#[test]
 fn component_only_builtin_int_and_copied_claims_cannot_forge_authority() {
     let builtin_failure = check(
         CORE_SOURCE,
@@ -127,21 +178,21 @@ fn component_only_builtin_int_and_copied_claims_cannot_forge_authority() {
                 || diagnostic.primary().message().contains("compile-time")
         }));
 
-    let copied_failure = check(
-        CORE_SOURCE,
-        C_SOURCE,
-        POSIX_SOURCE,
+    for claim in [
         "core(int32_from_byte) func int32(byte: Byte) -> Int32;\n",
-    )
-    .expect_err("a copied Core claim must not authenticate");
-    assert!(semantic_error(copied_failure)
-        .diagnostics()
-        .iter()
-        .any(|diagnostic| {
-            diagnostic.message().contains("`core`")
-                && diagnostic.message().contains("Core")
-                && diagnostic.message().contains("component")
-        }));
+        CHECKED_INT32_CLAIM,
+    ] {
+        let copied_failure = check(CORE_SOURCE, C_SOURCE, POSIX_SOURCE, claim)
+            .expect_err("a copied Core claim must not authenticate");
+        assert!(semantic_error(copied_failure)
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic.message().contains("`core`")
+                    && diagnostic.message().contains("Core")
+                    && diagnostic.message().contains("component")
+            }));
+    }
 }
 
 #[test]
@@ -221,6 +272,18 @@ fn malformed_or_incomplete_boundary_claim_families_fail_atomically() {
                 && diagnostic.message().contains("wrong result type")
         }));
 
+    let incomplete_core = CORE_SOURCE.replace(CHECKED_INT32_CLAIM, "");
+    let core_failure = check(&incomplete_core, C_SOURCE, POSIX_SOURCE, "")
+        .expect_err("the Core scalar family requires checked_int32");
+    assert!(semantic_error(core_failure)
+        .diagnostics()
+        .iter()
+        .any(|diagnostic| {
+            diagnostic
+                .message()
+                .contains("Core component is missing operation role `int32_from_lace_int`")
+        }));
+
     let incomplete_c = C_SOURCE.replace(
         "target(lace_int_from_c_size) func lace_int(value: Size)\n    -> Core.Result<builtin(Int), Core.IntegerConversionError>;",
         "",
@@ -273,6 +336,29 @@ fn malformed_or_incomplete_boundary_claim_families_fail_atomically() {
             diagnostic.message().contains("Core.Result")
                 && diagnostic.message().contains("outcome contract")
         }));
+}
+
+#[test]
+fn checked_int32_rejects_mismatched_types_in_its_core_claim() {
+    for (written, replacement, message) in [
+        ("value: Int", "value: Int32", "wrong source type"),
+        ("Result<Int32,", "Result<Int,", "wrong result type"),
+        ("IntegerConversionError>", "Bool>", "wrong result type"),
+    ] {
+        let altered_claim = CHECKED_INT32_CLAIM.replace(written, replacement);
+        let altered_core = CORE_SOURCE.replace(CHECKED_INT32_CLAIM, &altered_claim);
+        let failure = check(&altered_core, C_SOURCE, POSIX_SOURCE, "")
+            .expect_err("signature substitutions must fail Core authentication");
+        let failure = semantic_error(failure);
+        assert!(
+            failure.diagnostics().iter().any(|diagnostic| {
+                diagnostic.message().contains("Core.checked_int32")
+                    && diagnostic.message().contains(message)
+            }),
+            "replacing `{written}` with `{replacement}` should report {message}: {:#?}",
+            failure.diagnostics(),
+        );
+    }
 }
 
 fn check(
