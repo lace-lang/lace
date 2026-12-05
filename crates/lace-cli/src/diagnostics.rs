@@ -76,10 +76,8 @@ pub(crate) fn report_compile_failure(format: DiagnosticFormat, failure: &Compile
 
 /// Reports a CLI-owned failure that has no source diagnostic.
 ///
-/// Output writes happen after the driver has returned successfully, while the
-/// object-output precondition belongs to the CLI rather than the compiler
-/// pipeline. Routing both through this function keeps their class, domain, and
-/// stream behavior consistent with driver failures.
+/// CLI preconditions and CLI artifact writes share the failure classes,
+/// domains, and stream conventions used for driver failures.
 pub(crate) fn report_unlocated_failure(
     format: DiagnosticFormat,
     failure_class: CompileFailureClass,
@@ -316,7 +314,7 @@ fn render_human_link_evidence(output: &mut String, failure: &ExecutableLinkFailu
 }
 
 /// Renders one operating-system string without replacing invalid code units.
-fn render_os_value(value: &OsStr) -> String {
+pub(crate) fn render_os_value(value: &OsStr) -> String {
     if let Some(utf8) = value.to_str() {
         return format!("{utf8:?}");
     }
@@ -964,6 +962,7 @@ mod tests {
 
     use lace_diagnostics::{Diagnostic, Label, Severity};
     use lace_source::BytePosition;
+    #[cfg(unix)]
     use serde_json::json;
 
     #[test]

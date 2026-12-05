@@ -2,9 +2,12 @@
 //!
 //! Clap owns failures that occur while interpreting arguments. Once a compile
 //! command has been parsed, this module translates its options into a driver
-//! request, writes successful artifacts, and delegates every later failure to
-//! the selected diagnostic renderer. That separation keeps command policy here
-//! without flattening compiler diagnostics into presentation strings.
+//! request and checks that the explicit output does not alias a source input.
+//! The driver can write an executable during dispatch, while the CLI writes
+//! text and object output after dispatch. Every failure after argument parsing
+//! goes through the selected diagnostic renderer.
+
+mod file_identity;
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -17,7 +20,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use lace_driver::{CompileFailureClass, CompileFailureDomain};
 use lace_target::Target;
 
-use crate::diagnostics::{report_compile_failure, report_unlocated_failure, DiagnosticFormat};
+use crate::diagnostics::{
+    render_os_value, report_compile_failure, report_unlocated_failure, DiagnosticFormat,
+};
+use file_identity::FileIdentity;
 
 /// Parses command-line arguments, dispatches the selected command, and returns
 /// the process exit code for the Lace executable.
@@ -192,6 +198,11 @@ impl CompileCommand {
             lace_driver::CompileOptions::with_artifact_native_input,
         );
 
+        if let Err(rejection) = check_output_for_source_alias(output.as_deref(), &inputs) {
+            rejection.report(diagnostic_format);
+            return ExitCode::FAILURE;
+        }
+
         match lace_driver::compile_source_files_with_options(inputs, driver_options) {
             Ok(result) => {
                 match emit {
@@ -236,6 +247,110 @@ impl CompileCommand {
                 ExitCode::FAILURE
             }
         }
+    }
+}
+
+/// An explicit output aliases a source or the available evidence cannot
+/// establish distinctness. Paths retain the spellings from the invocation.
+enum OutputPathRejection<'path> {
+    SourceAlias {
+        input: &'path Path,
+        output: &'path Path,
+    },
+    IdentityLookup {
+        path: &'path Path,
+        error: io::Error,
+    },
+    IdentityComparison {
+        input: &'path Path,
+        output: &'path Path,
+        reason: &'static str,
+    },
+}
+
+/// Checks an explicit output against the sources in argument order. A known
+/// alias takes priority over inconclusive identity evidence on another input.
+fn check_output_for_source_alias<'path>(
+    output: Option<&'path Path>,
+    inputs: &'path [PathBuf],
+) -> Result<(), OutputPathRejection<'path>> {
+    // Standard output and a destination that has yet to be created have no
+    // existing file to compare against the explicit source paths.
+    let Some(output) = output else {
+        return Ok(());
+    };
+    let output_identity =
+        FileIdentity::read(output).map_err(|error| OutputPathRejection::IdentityLookup {
+            path: output,
+            error,
+        })?;
+    let Some(output_identity) = output_identity else {
+        return Ok(());
+    };
+
+    // Keep the first failure to establish distinctness while checking later
+    // inputs for a definite alias. Missing sources reach the source loader if
+    // the comparison finds neither an alias nor an identity failure.
+    let mut first_identity_failure = None;
+    for input in inputs {
+        let comparison = match FileIdentity::read(input) {
+            Ok(Some(identity)) => output_identity.is_same_file(&identity).map_err(|reason| {
+                OutputPathRejection::IdentityComparison {
+                    input,
+                    output,
+                    reason,
+                }
+            }),
+            Ok(None) => continue,
+            Err(error) => Err(OutputPathRejection::IdentityLookup { path: input, error }),
+        };
+        match comparison {
+            Ok(true) => {
+                return Err(OutputPathRejection::SourceAlias { input, output });
+            }
+            Ok(false) => {}
+            Err(failure) => {
+                first_identity_failure.get_or_insert(failure);
+            }
+        }
+    }
+
+    first_identity_failure.map_or(Ok(()), Err)
+}
+
+impl OutputPathRejection<'_> {
+    /// Reports the reason the CLI cannot proceed with the requested output.
+    fn report(self, format: DiagnosticFormat) {
+        let (class, message) = match self {
+            Self::SourceAlias { input, output } => {
+                let input = render_os_value(input.as_os_str());
+                let output = render_os_value(output.as_os_str());
+                (
+                    CompileFailureClass::Invocation,
+                    format!("output {output} refers to the same file as source input {input}"),
+                )
+            }
+            Self::IdentityLookup { path, error } => {
+                let path = render_os_value(path.as_os_str());
+                (
+                    CompileFailureClass::Environment,
+                    format!("failed to determine file identity for {path} ({error})"),
+                )
+            }
+            Self::IdentityComparison {
+                input,
+                output,
+                reason,
+            } => {
+                let input = render_os_value(input.as_os_str());
+                let output = render_os_value(output.as_os_str());
+                (
+                    CompileFailureClass::Environment,
+                    format!("could not establish whether output {output} and source input {input} refer to distinct files ({reason})"),
+                )
+            }
+        };
+        report_unlocated_failure(format, class, CompileFailureDomain::Invocation, message);
     }
 }
 

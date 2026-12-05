@@ -1187,6 +1187,335 @@ fn compile_hir_writes_output_path() {
     fs::remove_file(output_path).unwrap();
 }
 
+// An explicit output path can designate the same file as a source input,
+// even when the two argument spellings differ. Exercise path spellings and
+// filesystem links through HIR, then exercise the object writer and executable
+// linker with the same conflict. Each rejection must preserve the source bytes.
+const MAIN_SOURCE: &[u8] = b"func main() -> Int32 { return 0 }\n";
+
+fn compile_command(environment_profile: &str, emit: &str) -> Command {
+    let mut command = lace();
+    command.args([
+        "compile",
+        "--environment-profile",
+        environment_profile,
+        "--emit",
+        emit,
+    ]);
+    command
+}
+
+#[test]
+fn compile_hir_rejects_output_alias_of_later_input_in_json() {
+    let sandbox = tempfile::tempdir().expect("multi-input output alias sandbox");
+    let first_path = sandbox.path().join("first.lace");
+    let second_path = sandbox.path().join("second.lace");
+    let output_path = Path::new("./second.lace");
+    let first_source = b"func first() -> Int32 { return 0 }\n";
+    let second_source = b"func second() -> Int32 { return 1 }\n";
+    fs::write(&first_path, first_source).expect("write first source");
+    fs::write(&second_path, second_source).expect("write second source");
+
+    let output = compile_command("minimal-host-test", "hir")
+        .current_dir(sandbox.path())
+        .arg("first.lace")
+        .arg(&second_path)
+        .arg("-o")
+        .arg(output_path)
+        .args(["--diagnostic-format", "json"])
+        .output()
+        .expect("run Lace CLI");
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "invocation", "invocation");
+    assert_eq!(failure["diagnostics"], json!([]));
+    assert!(failure.get("link").is_none());
+    let message = failure["message"]
+        .as_str()
+        .expect("invocation failure message");
+    assert_output_alias_message(message, &second_path, output_path);
+    assert_eq!(
+        fs::read(&first_path).expect("read first source"),
+        first_source
+    );
+    assert_eq!(
+        fs::read(&second_path).expect("read second source"),
+        second_source
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_hir_reports_alias_despite_earlier_lookup_error() {
+    let sandbox = tempfile::tempdir().expect("input lookup error sandbox");
+    let cyclic_input = Path::new("cycle.lace");
+    let source_path = sandbox.path().join("source.lace");
+    let output_path = Path::new("./source.lace");
+    std::os::unix::fs::symlink(cyclic_input, sandbox.path().join(cyclic_input))
+        .expect("create input symlink loop");
+    fs::write(&source_path, MAIN_SOURCE).expect("write source");
+
+    // The loop prevents resolving the first input's identity. The next input
+    // still establishes that the requested output would overwrite source.
+    let output = compile_command("minimal-host-test", "hir")
+        .current_dir(sandbox.path())
+        .arg(cyclic_input)
+        .arg(&source_path)
+        .arg("-o")
+        .arg(output_path)
+        .output()
+        .expect("run Lace CLI");
+
+    assert_human_output_alias_failure(&output, &source_path, output_path);
+    assert_eq!(fs::read(&source_path).expect("read source"), MAIN_SOURCE);
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_hir_reports_input_lookup_error_before_writing_output() {
+    let sandbox = tempfile::tempdir().expect("unresolved input identity sandbox");
+    let cyclic_input = Path::new("cycle.lace");
+    let output_path = sandbox.path().join("artifact.hir");
+    let original_output = b"existing output\n";
+    std::os::unix::fs::symlink(cyclic_input, sandbox.path().join(cyclic_input))
+        .expect("create input symlink loop");
+    fs::write(&output_path, original_output).expect("write existing output");
+
+    let output = compile_command("minimal-host-test", "hir")
+        .current_dir(sandbox.path())
+        .arg(cyclic_input)
+        .arg("-o")
+        .arg(&output_path)
+        .args(["--diagnostic-format", "json"])
+        .output()
+        .expect("run Lace CLI");
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "environment", "invocation");
+    let message = failure["message"].as_str().expect("lookup failure message");
+    assert!(
+        message.contains("cycle.lace"),
+        "missing input path in {message:?}"
+    );
+    assert_eq!(
+        fs::read(&output_path).expect("read existing output"),
+        original_output
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_hir_reports_output_lookup_error_before_input_lookup() {
+    let sandbox = tempfile::tempdir().expect("output lookup precedence sandbox");
+    let input_path = "input-cycle.lace";
+    let output_path = "./output-cycle.hir";
+    let input_link = sandbox.path().join(input_path);
+    let output_link = sandbox.path().join(output_path);
+    std::os::unix::fs::symlink(input_path, &input_link).expect("create input symlink loop");
+    std::os::unix::fs::symlink(output_path, &output_link).expect("create output symlink loop");
+
+    let output = compile_command("minimal-host-test", "hir")
+        .current_dir(sandbox.path())
+        .arg(input_path)
+        .arg("-o")
+        .arg(output_path)
+        .args(["--diagnostic-format", "json"])
+        .output()
+        .expect("run Lace CLI");
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "environment", "invocation");
+    let message = failure["message"].as_str().expect("lookup failure message");
+    assert!(
+        message.contains(output_path),
+        "missing output path in {message:?}"
+    );
+    assert!(
+        !message.contains(input_path),
+        "unexpected input path in {message:?}"
+    );
+    assert_eq!(
+        fs::read_link(&input_link).expect("read input symlink"),
+        Path::new(input_path)
+    );
+    assert_eq!(
+        fs::read_link(&output_link).expect("read output symlink"),
+        Path::new(output_path)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_hir_rejects_output_alias_through_symlink() {
+    let sandbox = tempfile::tempdir().expect("symlink output alias sandbox");
+    let input_path = Path::new("source.lace");
+    let output_path = Path::new("alias.hir");
+    let source_file = sandbox.path().join(input_path);
+    let output_link = sandbox.path().join(output_path);
+    fs::write(&source_file, MAIN_SOURCE).expect("write source");
+    std::os::unix::fs::symlink(input_path, &output_link).expect("create output symlink");
+
+    let output = compile_command("minimal-host-test", "hir")
+        .current_dir(sandbox.path())
+        .arg(input_path)
+        .arg("-o")
+        .arg(output_path)
+        .output()
+        .expect("run Lace CLI");
+
+    assert_human_output_alias_failure(&output, input_path, output_path);
+    assert_eq!(fs::read(&source_file).expect("read source"), MAIN_SOURCE);
+    assert_eq!(
+        fs::read_link(&output_link).expect("read output symlink"),
+        input_path
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn compile_hir_rejects_output_alias_through_hard_link() {
+    let sandbox = tempfile::tempdir().expect("hard-link output alias sandbox");
+    let input_path = Path::new("source.lace");
+    let output_path = Path::new("alias.hir");
+    let source_file = sandbox.path().join(input_path);
+    let output_link = sandbox.path().join(output_path);
+    fs::write(&source_file, MAIN_SOURCE).expect("write source");
+    fs::hard_link(&source_file, &output_link).expect("create output hard link");
+
+    let output = compile_command("minimal-host-test", "hir")
+        .current_dir(sandbox.path())
+        .arg(input_path)
+        .arg("--output")
+        .arg(output_path)
+        .output()
+        .expect("run Lace CLI");
+
+    assert_human_output_alias_failure(&output, input_path, output_path);
+    assert_eq!(fs::read(&source_file).expect("read source"), MAIN_SOURCE);
+    assert_eq!(
+        fs::read(&output_link).expect("read output hard link"),
+        MAIN_SOURCE
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_hir_accepts_a_shared_null_device_as_input_and_output() {
+    let sandbox = tempfile::tempdir().expect("null device alias sandbox");
+    let input_path = sandbox.path().join("empty.lace");
+    let output_path = Path::new("/dev/null");
+    std::os::unix::fs::symlink(output_path, &input_path)
+        .expect("name the empty stream as Lace input");
+
+    compile_command("minimal-host-test", "hir")
+        .arg(&input_path)
+        .arg("-o")
+        .arg(output_path)
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compile_hir_rejects_output_alias_through_redirected_stdout() {
+    let sandbox = tempfile::tempdir().expect("redirected output alias sandbox");
+    let input_path = sandbox.path().join("source.lace");
+    let output_path = Path::new("/proc/self/fd/1");
+    fs::write(&input_path, MAIN_SOURCE).expect("write source");
+
+    // Redirect the child's descriptor without truncating its target. In the
+    // child, resolving the explicit output path still leads to a regular file.
+    let redirected_stdout = fs::File::options()
+        .write(true)
+        .open(&input_path)
+        .expect("open source as the child's stdout");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_lace"))
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            "--emit",
+            "hir",
+        ])
+        .arg(&input_path)
+        .arg("-o")
+        .arg(output_path)
+        .stdout(redirected_stdout)
+        .output()
+        .expect("run Lace CLI");
+
+    assert_human_output_alias_failure(&output, &input_path, output_path);
+    assert_eq!(fs::read(&input_path).expect("read source"), MAIN_SOURCE);
+}
+
+#[test]
+fn compile_object_rejects_output_alias() {
+    let sandbox = tempfile::tempdir().expect("object output alias sandbox");
+    let input_path = sandbox.path().join("main.lace");
+    let output_path = Path::new("./main.lace");
+    fs::write(&input_path, MAIN_SOURCE).expect("write source");
+
+    let output = compile_command("minimal-host-test", "object")
+        .current_dir(sandbox.path())
+        .arg(&input_path)
+        .arg("-o")
+        .arg(output_path)
+        .output()
+        .expect("run Lace CLI");
+
+    assert_human_output_alias_failure(&output, &input_path, output_path);
+    assert_eq!(fs::read(&input_path).expect("read source"), MAIN_SOURCE);
+}
+
+#[test]
+fn compile_executable_rejects_output_alias() {
+    let sandbox = tempfile::tempdir().expect("executable output alias sandbox");
+    let input_path = sandbox.path().join("main.lace");
+    let output_path = Path::new("./main.lace");
+    fs::write(&input_path, MAIN_SOURCE).expect("write source");
+
+    let output = compile_command("hosted-native-test", "executable")
+        .current_dir(sandbox.path())
+        .arg(&input_path)
+        .arg("-o")
+        .arg(output_path)
+        .output()
+        .expect("run Lace CLI");
+
+    assert_human_output_alias_failure(&output, &input_path, output_path);
+    assert_eq!(fs::read(&input_path).expect("read source"), MAIN_SOURCE);
+}
+
+#[test]
+fn compile_hir_replaces_distinct_output_with_identical_initial_bytes() {
+    let sandbox = tempfile::tempdir().expect("distinct output sandbox");
+    let input_path = sandbox.path().join("source.lace");
+    let output_path = sandbox.path().join("artifact.hir");
+    fs::write(&input_path, MAIN_SOURCE).expect("write source");
+    fs::write(&output_path, MAIN_SOURCE).expect("create distinct file with matching bytes");
+
+    compile_command("minimal-host-test", "hir")
+        .arg(&input_path)
+        .arg("-o")
+        .arg(&output_path)
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+
+    assert_eq!(fs::read(&input_path).expect("read source"), MAIN_SOURCE);
+    let artifact = fs::read_to_string(&output_path).expect("read HIR artifact");
+    assert!(
+        artifact.contains("function main"),
+        "expected HIR: {artifact:?}"
+    );
+}
+
 #[test]
 fn compile_lir_loads_plain_lace_source() {
     let path = temporary_path("lace");
@@ -1582,6 +1911,29 @@ fn assert_diagnostics_only_failure(output: &Output) {
     assert!(
         !output.stderr.is_empty(),
         "failed compilation produced no diagnostic on stderr"
+    );
+}
+
+fn assert_human_output_alias_failure(output: &Output, input_path: &Path, output_path: &Path) {
+    assert_diagnostics_only_failure(output);
+    let message = std::str::from_utf8(&output.stderr).expect("human diagnostic should be UTF-8");
+    assert_output_alias_message(message, input_path, output_path);
+}
+
+fn assert_output_alias_message(message: &str, input_path: &Path, output_path: &Path) {
+    let input = input_path.to_string_lossy();
+    let output = output_path.to_string_lossy();
+    assert!(
+        message.contains("same file"),
+        "expected a file identity conflict: {message:?}"
+    );
+    assert!(
+        message.contains(&format!("{input:?}")),
+        "missing input path {input:?} in {message:?}"
+    );
+    assert!(
+        message.contains(&format!("{output:?}")),
+        "missing output path {output:?} in {message:?}"
     );
 }
 
