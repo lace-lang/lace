@@ -2,19 +2,20 @@
 // RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
 // RUN: exit 2 -- %{artifact}
 
-// This one expression crosses every standard Int32 wrapper and the normative
-// precedence graph. Its result distinguishes multiplication-before-addition,
-// comparison after arithmetic, and the selected subtraction branch. Named
-// intermediates preserve the associated expression's operations because the
-// compiler does not yet propagate expected types through nested overloads.
+// These named steps combine the standard Int32 multiplication, addition,
+// comparison, and subtraction wrappers on one path, and exit status 2
+// identifies the selected subtraction branch. Each literal-only product is
+// annotated as Int32 because integer literals default to Int: without the
+// annotation, the product would select standard Int multiplication, and the
+// Int32 operations that consume it would no longer apply.
 func main() -> Int32
 {
     let two: Int32 = 2
-    let product = 3 * 4
+    let product: Int32 = 3 * 4
     let sum = two + product
     if sum < 15
     {
-        let branch_product = 2 * 3
+        let branch_product: Int32 = 2 * 3
         return 8 - branch_product
     }
     else

@@ -1,0 +1,70 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: exit 0 -- %{artifact}
+// STDOUT: ""
+// STDERR: ""
+
+// Standard target-Int multiplication retains signed products across ordinary
+// and generic calls. The extremal operands are formed using only operations
+// whose results remain representable, and every product checked here is also
+// representable, so normal exit proves the sign rules, zero products, and both
+// boundaries without relying on a foreign carrier or host-width constant.
+//
+// Two products exceed Int32 but not the audited 64-bit Lace Int. The first
+// proves that ordinary Int operands multiply at the target width. The second
+// has only literal operands and no annotation, so it proves that such a
+// product follows the integer-literal default and selects Int multiplication
+// rather than trapping in Int32.
+
+func value<N: Int>() -> Int
+{
+    return N
+}
+
+func equal(left: Int, right: Int) -> Bool
+{
+    if left < right { return false }
+    if right < left { return false }
+    return true
+}
+
+func multiply(left: Int, right: Int) -> Int
+{
+    return left * right
+}
+
+func scale<N: Int>(left: Int) -> Int
+{
+    return left * N
+}
+
+func main() -> Int32
+{
+    let zero = value<0>()
+    let one = value<1>()
+    let maximum = value<9223372036854775807>()
+    let negative_maximum = zero - maximum
+    let minimum = negative_maximum - one
+
+    if equal(multiply(6, 7), 42) {} else { return 1 }
+    if equal(multiply(-6, 7), -42) {} else { return 2 }
+    if equal(multiply(6, -7), -42) {} else { return 3 }
+    if equal(multiply(-6, -7), 42) {} else { return 4 }
+
+    if equal(multiply(zero, -7), zero) {} else { return 5 }
+    if equal(multiply(-7, zero), zero) {} else { return 6 }
+    if equal(multiply(maximum, zero), zero) {} else { return 7 }
+    if equal(multiply(zero, minimum), zero) {} else { return 8 }
+
+    if equal(multiply(maximum, one), maximum) {} else { return 9 }
+    if equal(multiply(minimum, one), minimum) {} else { return 10 }
+    if equal(multiply(maximum, -1), negative_maximum) {} else { return 11 }
+
+    if equal(multiply(46341, 46341), value<2147488281>()) {} else { return 12 }
+    let unannotated_product = 65536 * 65536
+    if equal(unannotated_product, value<4294967296>()) {} else { return 13 }
+
+    if equal(scale<3>(14), 42) {} else { return 14 }
+    if equal(scale<-3>(14), -42) {} else { return 15 }
+    return 0
+}

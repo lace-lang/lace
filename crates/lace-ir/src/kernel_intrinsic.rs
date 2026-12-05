@@ -169,7 +169,7 @@ impl GenericLIRKernelIntrinsic {
             Self::SignedLessThanInt32 => {
                 LIRKernelCallContract::new(INT32_BINARY_PARAMETERS, LIRKernelValueType::Bool)
             }
-            Self::CheckedAddInt | Self::CheckedSubtractInt => {
+            Self::CheckedAddInt | Self::CheckedSubtractInt | Self::CheckedMultiplyInt => {
                 LIRKernelCallContract::new(INT_BINARY_PARAMETERS, LIRKernelValueType::Int)
             }
             Self::SignedLessThanInt => {
@@ -200,6 +200,7 @@ impl GenericLIRKernelIntrinsic {
             Self::CheckedSubtractInt => "checked_subtract_int",
             Self::SignedLessThanInt => "signed_less_than_int",
             Self::Trap => "trap",
+            Self::CheckedMultiplyInt => "checked_multiply_int",
         }
     }
 }
@@ -220,6 +221,7 @@ impl MonomorphicLIRKernelIntrinsic {
             GenericLIRKernelIntrinsic::CheckedSubtractInt => Self::CheckedSubtractInt,
             GenericLIRKernelIntrinsic::SignedLessThanInt => Self::SignedLessThanInt,
             GenericLIRKernelIntrinsic::Trap => Self::Trap,
+            GenericLIRKernelIntrinsic::CheckedMultiplyInt => Self::CheckedMultiplyInt,
         }
     }
 
@@ -238,6 +240,7 @@ impl MonomorphicLIRKernelIntrinsic {
             Self::CheckedSubtractInt => GenericLIRKernelIntrinsic::CheckedSubtractInt,
             Self::SignedLessThanInt => GenericLIRKernelIntrinsic::SignedLessThanInt,
             Self::Trap => GenericLIRKernelIntrinsic::Trap,
+            Self::CheckedMultiplyInt => GenericLIRKernelIntrinsic::CheckedMultiplyInt,
         }
     }
 

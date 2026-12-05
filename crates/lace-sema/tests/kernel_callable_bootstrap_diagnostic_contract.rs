@@ -28,6 +28,7 @@ const COMPLETE_KERNEL: &str = concat!(
     "kernel(checked_subtract_int) func __lace_checked_subtract_int(left: Int, right: Int) -> Int;\n",
     "kernel(signed_less_than_int) func __lace_signed_less_than_int(left: Int, right: Int) -> Bool;\n",
     "kernel(trap) func __lace_trap() -> Unit;\n",
+    "kernel(checked_multiply_int) func __lace_checked_multiply_int(left: Int, right: Int) -> Int;\n",
 );
 
 #[test]

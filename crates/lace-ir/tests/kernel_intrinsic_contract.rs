@@ -91,6 +91,10 @@ fn checked_int_arithmetic_has_exact_executable_cross_lir_contracts() {
             GenericLIRKernelIntrinsic::CheckedSubtractInt,
             "checked_subtract_int",
         ),
+        (
+            GenericLIRKernelIntrinsic::CheckedMultiplyInt,
+            "checked_multiply_int",
+        ),
     ] {
         assert_eq!(generic.call_contract(), expected);
         assert_eq!(generic.stable_code(), stable_code);

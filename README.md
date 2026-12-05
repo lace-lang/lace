@@ -206,9 +206,9 @@ metadata without requiring its runtime layout. Lace `Int`
 uses only the selected target's Lace data layout and remains logically
 distinct from both `Int32` and every C/POSIX carrier even when physical facts
 coincide. Its current ordinary operation subset includes signed less-than
-comparison, signed widening from `Int32`, and checked signed addition and
-subtraction. Those arithmetic operations trap on overflow at the selected
-target's Lace `Int` width; this subset does not imply multiplication, division,
+comparison, signed widening from `Int32`, and checked signed addition,
+subtraction, and multiplication. Those arithmetic operations trap on overflow
+at the selected target's Lace `Int` width; this subset does not imply division,
 remainder, or wrapping arithmetic for `Int`. Semantic runtime and copyability
 checking admits that logical data type independently of target support; native
 specialization reports a structured readiness error if the selected target

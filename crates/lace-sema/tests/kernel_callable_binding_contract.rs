@@ -31,6 +31,7 @@ const COMPLETE_KERNEL: &str = concat!(
     "kernel(checked_subtract_int) func __lace_checked_subtract_int(left: Int, right: Int) -> Int;\n",
     "kernel(signed_less_than_int) func __lace_signed_less_than_int(left: Int, right: Int) -> Bool;\n",
     "kernel(trap) func __lace_trap() -> Unit;\n",
+    "kernel(checked_multiply_int) func __lace_checked_multiply_int(left: Int, right: Int) -> Int;\n",
 );
 
 #[test]
@@ -274,7 +275,7 @@ struct IntrinsicContract {
     written_declaration: &'static str,
 }
 
-fn intrinsic_contracts() -> [IntrinsicContract; 11] {
+fn intrinsic_contracts() -> [IntrinsicContract; 12] {
     use KernelPrimitiveTypeRole::{Bool, Int, Int32, Unit};
 
     [
@@ -354,6 +355,13 @@ fn intrinsic_contracts() -> [IntrinsicContract; 11] {
             parameter_roles: &[],
             return_role: Unit,
             written_declaration: "kernel(trap) func __lace_trap() -> Unit;",
+        },
+        IntrinsicContract {
+            intrinsic: KernelIntrinsic::CheckedMultiplyInt,
+            declaration_name: "__lace_checked_multiply_int",
+            parameter_roles: &[Int, Int],
+            return_role: Int,
+            written_declaration: "kernel(checked_multiply_int) func __lace_checked_multiply_int(left: Int, right: Int) -> Int;",
         },
     ]
 }

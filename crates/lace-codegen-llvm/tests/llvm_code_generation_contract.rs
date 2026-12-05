@@ -456,7 +456,8 @@ fn source_standard_int32_wrappers_retain_ordinary_calls_and_checked_llvm_operati
             | MonomorphicLIRKernelIntrinsic::CheckedAddInt
             | MonomorphicLIRKernelIntrinsic::CheckedSubtractInt
             | MonomorphicLIRKernelIntrinsic::SignedLessThanInt
-            | MonomorphicLIRKernelIntrinsic::Trap => {
+            | MonomorphicLIRKernelIntrinsic::Trap
+            | MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt => {
                 unreachable!("the Int32 operator fixture cannot select this kernel role")
             }
         }

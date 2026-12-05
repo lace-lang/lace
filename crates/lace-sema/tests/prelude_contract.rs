@@ -334,6 +334,13 @@ fn checked_prelude_publishes_the_exact_standard_int_operator_roles() {
             KernelIntrinsic::CheckedSubtractInt,
         ),
         (
+            "*",
+            int_roles.multiplication(),
+            int32_roles.multiplication(),
+            int32_roles.multiplication_precedence(),
+            KernelIntrinsic::CheckedMultiplyInt,
+        ),
+        (
             "<",
             int_roles.less_than(),
             int32_roles.less_than(),
@@ -415,6 +422,7 @@ fn runtime_int_operators_select_only_their_exact_int_prelude_wrappers() {
         STANDARD_PRELUDE,
         "func add_int(left: Int, right: Int) -> Int { return left + right }\n\
          func subtract_int(left: Int, right: Int) -> Int { return left - right }\n\
+         func multiply_int(left: Int, right: Int) -> Int { return left * right }\n\
          func less_than_int(left: Int, right: Int) -> Bool { return left < right }\n",
     );
     let checked = fixture
@@ -429,6 +437,7 @@ fn runtime_int_operators_select_only_their_exact_int_prelude_wrappers() {
     for (function_name, role) in [
         ("add_int", roles.addition()),
         ("subtract_int", roles.subtraction()),
+        ("multiply_int", roles.multiplication()),
         ("less_than_int", roles.less_than()),
     ] {
         let call = returned_call(user_function_named(&checked, function_name));
@@ -438,6 +447,79 @@ fn runtime_int_operators_select_only_their_exact_int_prelude_wrappers() {
             Some(role.operator()),
         );
     }
+}
+
+#[test]
+fn literal_products_default_to_int_unless_int32_is_expected_or_supplied() {
+    let fixture = Fixture::new(
+        STANDARD_PRELUDE,
+        "func take_int32(value: Int32) -> Int32 { return value }\n\
+         func take_int(value: Int) -> Int { return value }\n\
+         func unannotated() -> Int {\n\
+             let product = 3 * 4\n\
+             return product\n\
+         }\n\
+         func annotated() -> Int32 {\n\
+             let product: Int32 = 3 * 4\n\
+             return product\n\
+         }\n\
+         func returned() -> Int32 { return 3 * 4 }\n\
+         func int32_argument() -> Int32 { return take_int32(3 * 4) }\n\
+         func nested() -> Int32 { return (2 * 3) * 4 }\n\
+         func int_argument() -> Int { return take_int(3 * 4) }\n\
+         func int32_operand(three: Int32) -> Int { return take_int(three * 4) }\n",
+    );
+    let checked = fixture
+        .check()
+        .expect("every literal-product context should select one standard wrapper");
+    let roles = checked
+        .prelude()
+        .expect("standard checking should publish prelude roles")
+        .roles();
+    let int_product = roles.standard_int_operators().multiplication().function();
+    let int32_product = roles.standard_int32_operators().multiplication().function();
+
+    // With no expected type and no typed operand, both products apply equally
+    // to the literal operands, and the integer-literal default selects Int.
+    let unannotated = bound_call(user_function_named(&checked, "unannotated"));
+    assert_eq!(unannotated.callee(), int_product);
+    assert_eq!(unannotated.checked_type(), checked.types().int());
+
+    // An expected Int result prefers the Int product's identity result over
+    // the Int32 product's widening before the literal default is consulted.
+    let int_argument = returned_call(user_function_named(&checked, "int_argument"));
+    assert_eq!(first_argument_call(int_argument).callee(), int_product);
+
+    // An expected Int32 result excludes the Int product, including for a
+    // product nested inside another contextual product.
+    let annotated = bound_call(user_function_named(&checked, "annotated"));
+    assert_eq!(annotated.callee(), int32_product);
+    let returned = returned_call(user_function_named(&checked, "returned"));
+    assert_eq!(returned.callee(), int32_product);
+    let int32_argument = returned_call(user_function_named(&checked, "int32_argument"));
+    assert_eq!(first_argument_call(int32_argument).callee(), int32_product);
+    let nested = returned_call(user_function_named(&checked, "nested"));
+    assert_eq!(nested.callee(), int32_product);
+    assert_eq!(first_argument_call(nested).callee(), int32_product);
+
+    // An Int32 operand wins by argument identity even where Int is expected,
+    // so the Int32 product is widened only after it has been checked.
+    let int32_operand = returned_call(user_function_named(&checked, "int32_operand"));
+    let [argument] = int32_operand.arguments() else {
+        panic!("the Int consumer should receive one argument");
+    };
+    let HIRExpression::Coercion(widening) = strip_identity_coercions(argument.value()) else {
+        panic!("the Int32 product should reach the Int parameter through a conversion");
+    };
+    let TypeConvertibilityWitness::UserDefined(witness) = widening.witness() else {
+        panic!("the Int32 product should be widened by the standard conversion");
+    };
+    assert_eq!(witness.source_type(), checked.types().int32());
+    assert_eq!(witness.destination_type(), checked.types().int());
+    let HIRExpression::Call(product) = strip_identity_coercions(widening.operand()) else {
+        panic!("the widened operand should be the ordinary product call");
+    };
+    assert_eq!(product.callee(), int32_product);
 }
 
 #[test]
@@ -809,6 +891,29 @@ fn returned_call(function: &HIRFunction) -> &HIRCallExpression {
     };
 
     call
+}
+
+fn bound_call(function: &HIRFunction) -> &HIRCallExpression {
+    let [HIRStatement::Binding(binding), HIRStatement::Return(_)] = function.body().statements()
+    else {
+        panic!("the binding fixture should bind one value and then return")
+    };
+    let HIRExpression::Call(call) = strip_identity_coercions(binding.initializer()) else {
+        panic!("the binding fixture should initialize from one ordinary call")
+    };
+
+    call
+}
+
+fn first_argument_call(call: &HIRCallExpression) -> &HIRCallExpression {
+    let Some(argument) = call.arguments().first() else {
+        panic!("the call fixture should supply at least one argument")
+    };
+    let HIRExpression::Call(argument_call) = strip_identity_coercions(argument.value()) else {
+        panic!("the first argument should be one ordinary call")
+    };
+
+    argument_call
 }
 
 fn assert_exact_kernel_wrapper(

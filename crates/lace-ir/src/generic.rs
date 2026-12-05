@@ -2788,6 +2788,8 @@ pub enum GenericLIRKernelIntrinsic {
     SignedLessThanInt,
     /// Terminates the current execution without a successor.
     Trap,
+    /// Multiplies two target-resolved `Int` values and traps on signed overflow.
+    CheckedMultiplyInt,
 }
 
 /// One exact declaration-content layer.

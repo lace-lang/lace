@@ -92,6 +92,13 @@ fn standard_integer_operators_preserve_wrapper_and_kernel_identities_through_eve
             "checked_subtract_int",
         ),
         (
+            "multiply_int",
+            "*",
+            GenericLIRKernelIntrinsic::CheckedMultiplyInt,
+            MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt,
+            "checked_multiply_int",
+        ),
+        (
             "compare_int",
             "<",
             GenericLIRKernelIntrinsic::SignedLessThanInt,
@@ -138,6 +145,10 @@ fn standard_integer_operators_preserve_wrapper_and_kernel_identities_through_eve
             GenericLIRKernelIntrinsic::CheckedSubtractInt,
         ),
         (
+            "__lace_checked_multiply_int",
+            GenericLIRKernelIntrinsic::CheckedMultiplyInt,
+        ),
+        (
             "__lace_signed_less_than_int",
             GenericLIRKernelIntrinsic::SignedLessThanInt,
         ),
@@ -155,6 +166,7 @@ fn standard_integer_operators_preserve_wrapper_and_kernel_identities_through_eve
             expected_kernel,
             GenericLIRKernelIntrinsic::CheckedAddInt
                 | GenericLIRKernelIntrinsic::CheckedSubtractInt
+                | GenericLIRKernelIntrinsic::CheckedMultiplyInt
                 | GenericLIRKernelIntrinsic::SignedLessThanInt
         ) {
             assert!(
@@ -199,6 +211,7 @@ fn standard_integer_operators_preserve_wrapper_and_kernel_identities_through_eve
             expected_kernel,
             MonomorphicLIRKernelIntrinsic::CheckedAddInt
                 | MonomorphicLIRKernelIntrinsic::CheckedSubtractInt
+                | MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt
                 | MonomorphicLIRKernelIntrinsic::SignedLessThanInt
         ) {
             assert!(
@@ -297,6 +310,7 @@ fn standard_integer_operator_program() -> (GenericLIRProgram, SourceID) {
                      func compare(left: Int32, right: Int32) -> Bool { return left < right }\n\
                      func add_int(left: Int, right: Int) -> Int { return left + right }\n\
                      func subtract_int(left: Int, right: Int) -> Int { return left - right }\n\
+                     func multiply_int(left: Int, right: Int) -> Int { return left * right }\n\
                      func compare_int(left: Int, right: Int) -> Bool { return left < right }\n";
     let prelude_source = sources.add_source(EMBEDDED_PRELUDE_SOURCE_NAME, EMBEDDED_PRELUDE_SOURCE);
     let user_source = sources.add_source("integer-kernel-lowering-contract.lace", user_text);

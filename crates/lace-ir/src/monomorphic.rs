@@ -2478,6 +2478,8 @@ pub enum MonomorphicLIRKernelIntrinsic {
     SignedLessThanInt,
     /// Terminates the current execution without returning.
     Trap,
+    /// Multiplies two target-resolved `Int` values and traps on signed overflow.
+    CheckedMultiplyInt,
 }
 
 /// A block's mandatory final control-flow operation and source metadata.

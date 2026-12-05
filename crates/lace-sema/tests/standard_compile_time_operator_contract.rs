@@ -249,6 +249,27 @@ fn standard_target_int_addition_does_not_acquire_int32_compile_time_authority() 
 }
 
 #[test]
+fn standard_target_int_multiplication_remains_runtime_only() {
+    let text = "func value<N: Int>() -> Int { return N }\n\
+                func invalid() -> Int { return value<3 * 1>() }\n";
+    let error = check_with_standard_prelude(text)
+        .expect_err("the standard Int product must not acquire compile-time authority");
+    let [diagnostic] = error.diagnostics() else {
+        panic!("the runtime-only product should produce one diagnostic");
+    };
+
+    assert_eq!(
+        diagnostic.message(),
+        "generic argument 1 to `value` is not available at compile time"
+    );
+    assert_eq!(diagnostic.primary().span().len(), "3 * 1".len());
+    assert_eq!(
+        diagnostic.primary().message(),
+        "this expression requires runtime evaluation"
+    );
+}
+
+#[test]
 fn runtime_int32_operands_still_fail_the_generic_argument_category_check() {
     let text = "func value<N: Int32>() -> Int32 { return N }\n\
                 func invalid(n: Int32) -> Int32 { return value<n + 1>() }\n";

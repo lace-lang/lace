@@ -30,6 +30,7 @@ fn the_intrinsic_identity_owns_its_hidden_name_and_primitive_role_signature() {
             KernelIntrinsic::CheckedSubtractInt,
             KernelIntrinsic::SignedLessThanInt,
             KernelIntrinsic::Trap,
+            KernelIntrinsic::CheckedMultiplyInt,
         ]
     );
 
@@ -97,6 +98,12 @@ fn the_intrinsic_identity_owns_its_hidden_name_and_primitive_role_signature() {
             Bool,
         ),
         (KernelIntrinsic::Trap, "__lace_trap", &[][..], Unit),
+        (
+            KernelIntrinsic::CheckedMultiplyInt,
+            "__lace_checked_multiply_int",
+            &[Int, Int][..],
+            Int,
+        ),
     ] {
         let signature = intrinsic.signature();
         assert_eq!(intrinsic.declaration_name(), name);

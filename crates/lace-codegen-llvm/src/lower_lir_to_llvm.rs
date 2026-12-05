@@ -3402,7 +3402,8 @@ impl<'ctx, 'request> LLVMModuleLowerer<'ctx, 'request> {
                     right,
                     instruction.result(),
                 ),
-            MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt32 => self
+            MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt32
+            | MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt => self
                 .lower_checked_signed_integer_arithmetic(
                     llvm_function,
                     checked_signed_integer_arithmetic::CheckedSignedIntegerArithmeticOperation::Multiply,
