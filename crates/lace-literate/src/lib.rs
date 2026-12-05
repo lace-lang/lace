@@ -18,16 +18,16 @@
 //! A [`ResolvedScrapGraph`] is similarly local to the ordered code-block input
 //! passed to [`resolve_scraps_in_document`]. Every stored code-block index refers
 //! to that input order. The graph owns names, spans, ranges, and definition
-//! order, while the lexed blocks continue to own token text and trivia. The
-//! current normalizer deliberately preserves exact scrap-name spelling.
+//! order, while the lexed blocks continue to own token text and trivia.
 //!
 //! # Construction and dependency direction
 //!
 //! [`chunk_code_block`] scans one attached token stream for line-start scrap
 //! definition introducers and partitions it into a leading module range plus
 //! definition bodies. [`resolve_scraps_in_document`] then collects references
-//! and definitions across a document, diagnoses duplicate, missing, and
-//! unreferenced sites, and builds the resolved graph.
+//! and definitions across a document, matches them by normalized name,
+//! diagnoses duplicate, missing, and unreferenced sites, and builds the
+//! resolved graph.
 //!
 //! This crate depends downward on `lace-lex`, `lace-source`, and structured
 //! diagnostics. The driver owns document ordering and invokes both passes;
@@ -36,12 +36,56 @@
 //! representation beside these constructors protects private invariants and is
 //! not, by itself, a reason to split the crate.
 //!
+//! # Scrap name matching
+//!
+//! The language reference's name-matching rule
+//! (`docs/reference/literate/scraps.md`) compares two scrap names after a
+//! six-step normalization. That rule removes Markdown formatting, apostrophes,
+//! and quotation marks; turns other punctuation into spaces; trims and
+//! collapses whitespace; and folds case. This resolver implements the
+//! whitespace and case steps, and records their result for every site as a
+//! [`NormalizedScrapName`]:
+//!
+//! 1. Remove leading and trailing spaces and horizontal tabs.
+//! 2. Replace each internal run of spaces and horizontal tabs with one space.
+//! 3. Fold ASCII letters to lower case.
+//!
+//! Every other code point is compared exactly. Spaces and horizontal tabs are
+//! the horizontal whitespace of Lace's lexical syntax, and the lexer never
+//! forms a scrap name that contains a line break, so these steps cover every
+//! character that the lexical syntax treats as whitespace inside a name.
+//!
+//! A **plain scrap name** is written only with letters, digits, spaces, and
+//! horizontal tabs. For plain names the three steps are the complete reference
+//! rule: such a name has no Markdown formatting or punctuation to remove, and
+//! the rule requires case folding only for ASCII letters. The prototype folds
+//! no other letters, as the rule permits, so `<<Élan>>` and `<<élan>>` name
+//! different scraps.
+//!
+//! The prototype does not implement the rest of the reference rule, which
+//! matters only for names outside the plain subset. It does not:
+//!
+//! - remove Markdown formatting;
+//! - remove apostrophes and quotation marks;
+//! - replace other punctuation with spaces; or
+//! - treat other whitespace, such as U+00A0 NO-BREAK SPACE, as spacing.
+//!
+//! Names outside the plain subset are still accepted and normalized by the
+//! three steps above, so they match only names that agree in every remaining
+//! code point. For example, `<<read-value>>` does not match `<<read value>>`,
+//! although the reference rule treats the two as the same name.
+//!
+//! Normalization decides which sites name the same scrap; it does not replace
+//! what the author wrote. Every site keeps its exact spelling as its raw name,
+//! so diagnostics can quote the text written at each location and later stages
+//! can display a reference as it appears in the source.
+//!
 //! # Reading order
 //!
 //! Read [`TokenRange`], [`CodeBlockChunks`], and [`ScrapDefinitionChunk`] first;
-//! then [`chunk_code_block`]. Continue with [`DocumentCodeBlock`], the reference
-//! and definition site types, [`ResolvedScrapGraph`], and finally
-//! [`resolve_scraps_in_document`].
+//! then [`chunk_code_block`]. Continue with [`DocumentCodeBlock`],
+//! [`NormalizedScrapName`], the reference and definition site types,
+//! [`ResolvedScrapGraph`], and finally [`resolve_scraps_in_document`].
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -166,18 +210,48 @@ impl<'a> DocumentCodeBlock<'a> {
     }
 }
 
-/// A scrap name after resolver normalization.
+/// The form of a scrap name that resolution compares.
 ///
-/// The first resolver uses exact raw-name matching while keeping normalized
-/// names explicit in the graph API for the later Markdown-aware normalizer.
+/// Two scrap sites name the same scrap exactly when their normalized names are
+/// equal. A normalized name is the raw name with leading and trailing spaces
+/// and horizontal tabs removed, each internal run of them replaced by one
+/// space, and ASCII letters folded to lower case; every other code point is
+/// unchanged. The crate-level "Scrap name matching" section relates this
+/// normalization to the language reference's rule.
+///
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct NormalizedScrapName(String);
 
 impl NormalizedScrapName {
+    /// Normalizes the exact text written between `<<` and `>>`.
+    ///
+    fn from_raw_name(raw_name: &str) -> Self {
+        // Splitting at horizontal whitespace yields the name's words, along
+        // with an empty piece wherever whitespace begins the name, ends it, or
+        // repeats. Discarding the empty pieces and joining the remaining words
+        // with single spaces trims the name and collapses its internal runs;
+        // folding each word to ASCII lower case completes the normalization.
+        //
+        let folded_words = raw_name
+            .split(is_horizontal_whitespace)
+            .filter(|word| !word.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>();
+
+        Self(folded_words.join(" "))
+    }
+
     /// Returns the normalized name text used for resolver comparisons.
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Returns whether `character` is horizontal whitespace as defined by Lace's
+/// lexical syntax: a space (U+0020) or a horizontal tab (U+0009).
+///
+fn is_horizontal_whitespace(character: char) -> bool {
+    matches!(character, ' ' | '\t')
 }
 
 /// One scrap reference discovered in a resolution scope.
@@ -338,8 +412,28 @@ impl Error for ScrapResolutionError {}
 
 /// Resolves scrap references and definitions within one source document.
 ///
-/// This first resolver uses exact scrap-name matching and does not enforce
-/// definition-ordering or `=`/`+=` mix diagnostics yet.
+/// A reference and a definition match when their [`NormalizedScrapName`]s are
+/// equal, which happens exactly when their names contain the same words in the
+/// same order after ASCII case folding. A word is a maximal run of characters
+/// other than spaces and horizontal tabs, so the spaces and tabs around and
+/// between words do not affect matching, but joining or splitting words does:
+/// `read value` and `readvalue` name different scraps.
+///
+/// Resolution reports each of these problems and fails if it finds any of them:
+///
+/// - a reference whose name matches an earlier reference;
+/// - a referenced name that no definition matches, reported at the name's
+///   first reference; and
+/// - a definition that matches no reference.
+///
+/// Otherwise the graph lists each reference with its matching definitions in
+/// definition order.
+///
+/// This resolver does not check the structural constraints on where a
+/// definition may appear relative to its reference, or the rule that a scrap
+/// with an `=` definition has no other definitions. Documents that violate only
+/// those rules resolve without a diagnostic.
+///
 pub fn resolve_scraps_in_document<'a>(
     code_blocks: impl IntoIterator<Item = DocumentCodeBlock<'a>>,
 ) -> Result<ResolvedScrapGraph, ScrapResolutionError> {
@@ -459,7 +553,7 @@ fn scrap_reference_site(
         return None;
     };
     let raw_name = raw_scrap_reference_name(token_info.text());
-    let normalized_name = normalize_scrap_name(&raw_name);
+    let normalized_name = NormalizedScrapName::from_raw_name(&raw_name);
 
     Some(ScrapReferenceSite {
         code_block_index,
@@ -478,7 +572,7 @@ fn scrap_definition_site(
     let introduction_token =
         &lexed_code_block.tokens()[definition_chunk.introduction_token_index()];
     let raw_name = definition_chunk.raw_name().to_owned();
-    let normalized_name = normalize_scrap_name(&raw_name);
+    let normalized_name = NormalizedScrapName::from_raw_name(&raw_name);
 
     ScrapDefinitionSite {
         code_block_index,
@@ -495,17 +589,28 @@ fn duplicate_reference_diagnostic(
     duplicate_reference: &ScrapReferenceSite,
     first_reference: &ScrapReferenceSite,
 ) -> Diagnostic {
+    // The two references may be spelled differently, so the message names the
+    // scrap they share by its normalized name. Each label quotes the spelling
+    // written at its own location, so an author can find both references even
+    // when a presentation shows only label locations and messages.
+    //
     Diagnostic::new(
         Severity::Error,
         format!(
             "duplicate scrap reference `{}`",
             duplicate_reference.normalized_name().as_str()
         ),
-        Label::new(duplicate_reference.span(), "duplicate reference"),
+        Label::new(
+            duplicate_reference.span(),
+            format!(
+                "duplicate reference spelled `{}`",
+                duplicate_reference.raw_name()
+            ),
+        ),
     )
     .with_secondary_label(Label::new(
         first_reference.span(),
-        "first reference with this name",
+        format!("first reference spelled `{}`", first_reference.raw_name()),
     ))
 }
 
@@ -533,10 +638,6 @@ fn raw_scrap_reference_name(text: &str) -> String {
         .and_then(|text_after_opener| text_after_opener.strip_suffix(">>"))
         .expect("scrap reference token should be enclosed in << and >>")
         .to_owned()
-}
-
-fn normalize_scrap_name(raw_name: &str) -> NormalizedScrapName {
-    NormalizedScrapName(raw_name.to_owned())
 }
 
 /// Divides one lexed code block into module code and scrap definitions.
@@ -867,11 +968,14 @@ mod tests {
         let diagnostic = &error.diagnostics()[0];
 
         assert_eq!(diagnostic.message(), "duplicate scrap reference `same`");
-        assert_eq!(diagnostic.primary().message(), "duplicate reference");
+        assert_eq!(
+            diagnostic.primary().message(),
+            "duplicate reference spelled `same`"
+        );
         assert_eq!(diagnostic.secondary_labels().len(), 1);
         assert_eq!(
             diagnostic.secondary_labels()[0].message(),
-            "first reference with this name"
+            "first reference spelled `same`"
         );
     }
 
