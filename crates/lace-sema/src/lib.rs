@@ -4497,9 +4497,8 @@ struct MatchArmStatementInput<'arm> {
 /// Returns every identifier leaf of one binding pattern in source order.
 ///
 /// Future-scope planning and reached-statement reservation both use this exact
-/// traversal. Keeping one recursive definition prevents nested syntax support
-/// from making those two lexical cursors disagree, even while semantic
-/// checking diagnoses nested tuple decomposition in the initial subset.
+/// traversal. Visiting nested leaves in the same order keeps reservation aligned
+/// with future-scope planning and checked-pattern publication.
 fn named_binding_pattern_leaves(pattern: &BindingPatternSyntax) -> Vec<(String, Span)> {
     fn collect(pattern: &BindingPatternSyntax, leaves: &mut Vec<(String, Span)>) {
         match pattern.kind() {

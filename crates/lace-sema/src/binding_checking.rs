@@ -14,12 +14,10 @@
 //! lowering to evaluate the initializer once and project it without repeating
 //! type analysis.
 //!
-//! The first tuple-binding subset accepts one outer tuple with at least two
-//! identifier or wildcard leaves. The parser preserves nested tuples and child
-//! ascriptions, but this checker diagnoses those forms deliberately. This
-//! boundary supplies the product decomposition needed by `divmod` without
-//! introducing general pattern matching or underspecified recursive
-//! bidirectional ascription rules.
+//! Before checking the initializer, this checker rejects any ascription below
+//! the root pattern. The binding supplies an expected type only through a
+//! whole-pattern ascription. Shape checking then follows the tuple tree,
+//! presenting each child with the exact element type at its ordinal.
 
 use lace_diagnostics::{format_diagnostic_display, Diagnostic, Label, Severity};
 use lace_source::Span;
@@ -159,11 +157,10 @@ impl CheckedBindingStatementDraft {
 impl<'syntax> SemanticChecker<'syntax> {
     /// Checks one binding without publishing any named leaf.
     ///
-    /// An ascription resolves to a canonical data type before it supplies the
-    /// expected type to ordinary expression checking. Without an ascription,
-    /// synthesis chooses contextual defaults. The resulting source type then
-    /// checks the complete irrefutable pattern and assigns exact tuple element
-    /// types to its leaves.
+    /// Validate ascription placement before checking the initializer. A
+    /// whole-pattern ascription supplies its canonical data type as the
+    /// expected type. Otherwise, expression synthesis chooses contextual
+    /// defaults. Check the complete pattern against the resulting type.
     pub(super) fn check_binding_statement_pattern(
         &mut self,
         statement_root: &ActiveInferenceRoot,
@@ -171,7 +168,7 @@ impl<'syntax> SemanticChecker<'syntax> {
         reserved_bindings: &[ReservedLocalBinding],
         environment: &FunctionBodyEnvironment<'_>,
     ) -> Option<CheckedBindingStatementDraft> {
-        if !self.validate_initial_tuple_pattern_subset(statement_root, statement.pattern()) {
+        if !self.validate_tuple_child_ascriptions(statement_root, statement.pattern()) {
             return None;
         }
 
@@ -211,7 +208,7 @@ impl<'syntax> SemanticChecker<'syntax> {
             statement_root,
             statement.pattern(),
             initializer_type,
-            statement.initializer().span(),
+            Some(statement.initializer().span()),
             mutability,
             &mut reserved_bindings,
         )?;
@@ -232,8 +229,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         })
     }
 
-    /// Restricts recursively parsed syntax to one outer product of simple leaves.
-    fn validate_initial_tuple_pattern_subset(
+    /// Rejects ascriptions on tuple children at any depth in source order.
+    ///
+    /// The caller handles the root pattern's ascription as part of initializer
+    /// checking.
+    fn validate_tuple_child_ascriptions(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         pattern: &BindingPatternSyntax,
@@ -257,18 +257,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 );
                 return false;
             }
-            if let BindingPatternKindSyntax::Tuple(nested) = element.kind() {
-                self.emit_inference_diagnostic(
-                    inference_root,
-                    Diagnostic::new(
-                        Severity::Error,
-                        "nested tuple binding patterns are not implemented yet",
-                        Label::new(
-                            nested.span(),
-                            "bind this nested tuple as one local and destructure it separately",
-                        ),
-                    ),
-                );
+            if !self.validate_tuple_child_ascriptions(inference_root, element) {
                 return false;
             }
         }
@@ -277,12 +266,16 @@ impl<'syntax> SemanticChecker<'syntax> {
     }
 
     /// Relates one source pattern to an exact, already-checked data type.
+    ///
+    /// The initializer span is present for the root pattern. A child receives
+    /// its type from the parent tuple, and shape errors label the pattern
+    /// receiving the incompatible type.
     fn check_binding_pattern_shape(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         pattern: &BindingPatternSyntax,
         checked_type: CheckedTypeTerm,
-        initializer_span: Span,
+        initializer_span: Option<Span>,
         mutability: LocalBindingMutability,
         reserved_bindings: &mut impl Iterator<Item = ReservedLocalBinding>,
     ) -> Option<CheckedBindingPatternDraft> {
@@ -291,7 +284,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                 if !checked_type.contains_error() && !self.types.is_data_type(checked_type) {
                     self.diagnose_non_data_binding_initializer(
                         inference_root,
-                        initializer_span,
+                        initializer_span.unwrap_or(pattern.span()),
                         checked_type,
                     );
                     return None;
@@ -319,13 +312,13 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
     }
 
-    /// Checks product identity and assigns one canonical type to each ordinal.
+    /// Checks tuple shape, then passes each element type to its child pattern.
     fn check_tuple_binding_pattern_shape(
         &mut self,
         inference_root: &ActiveInferenceRoot,
         pattern: &BindingPatternSyntax,
         checked_type: CheckedTypeTerm,
-        initializer_span: Span,
+        initializer_span: Option<Span>,
         mutability: LocalBindingMutability,
         reserved_bindings: &mut impl Iterator<Item = ReservedLocalBinding>,
     ) -> Option<CheckedBindingPatternDraft> {
@@ -337,11 +330,16 @@ impl<'syntax> SemanticChecker<'syntax> {
         }
         let Some(tuple_type) = self.types.tuple_type_data(checked_type) else {
             let actual = format_diagnostic_display(&self.types.display(checked_type));
+            let message = if initializer_span.is_some() {
+                "tuple binding pattern requires a tuple initializer"
+            } else {
+                "tuple binding pattern requires a tuple-valued element"
+            };
             self.emit_inference_diagnostic(
                 inference_root,
                 Diagnostic::new(
                     Severity::Error,
-                    "tuple binding pattern requires a tuple initializer",
+                    message,
                     Label::new(
                         tuple.span(),
                         format!("this pattern cannot decompose `{actual}`"),
@@ -379,7 +377,7 @@ impl<'syntax> SemanticChecker<'syntax> {
                     inference_root,
                     element,
                     *element_type,
-                    initializer_span,
+                    None,
                     mutability,
                     reserved_bindings,
                 )

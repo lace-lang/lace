@@ -297,6 +297,9 @@ fixture exercises independently specialized generic products, nested
 tuple/struct containment, functional update, and distinct zero-field nominal
 applications.
 
+The hosted [`nested-tuple-binding-destructuring.lace`](tests/fixtures/compiler/executable/nested-tuple-binding-destructuring.lace) fixture checks ordinal decomposition in nested local `let` and `var` bindings.
+It observes one side-effecting initializer call and checks that assigning one mutable leaf preserves the other leaf's value.
+
 The hosted
 [`payload-free-enum-match.lace`](tests/fixtures/compiler/executable/payload-free-enum-match.lace)
 fixture proves exact-over-wildcard best-match selection independently of source

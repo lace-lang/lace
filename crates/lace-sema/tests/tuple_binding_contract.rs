@@ -1,9 +1,11 @@
-//! Black-box semantic contracts for the first tuple destructuring bindings.
+//! Semantic contracts for local tuple destructuring.
 //!
-//! One outer tuple pattern decomposes a checked structural product into
-//! source-order local places. The initializer remains one HIR expression;
-//! each leaf receives the exact canonical element type and source identity,
-//! and wildcard leaves receive no identity.
+//! A tuple pattern decomposes one checked initializer by element ordinal.
+//! Named leaves introduce local places in source order, each with its own
+//! identity and its element's canonical type. Wildcards introduce no places.
+//!
+//! Nested patterns follow the same scope and mutability rules as flat patterns.
+//! Diagnostics label the offending subpattern, ascription, or name.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -11,8 +13,9 @@ mod kernel_environment;
 use kernel_environment::StandardKernelModule;
 use lace_sema::{
     check_module, dump_hir_program, CheckedProgram, HIRBindingPattern, HIRDeclaration,
-    HIRExpression, HIRFunction, HIRStatement, LocalBindingMutability,
+    HIRExpression, HIRFunction, HIRStatement, LocalBindingMutability, SemanticError,
 };
+use lace_source::Span;
 
 #[test]
 fn tuple_binding_publishes_typed_source_order_names_and_discards_wildcards() {
@@ -197,21 +200,147 @@ fn tuple_duplicates_retain_the_actual_active_binding_as_their_origin() {
 }
 
 #[test]
-fn deliberately_deferred_pattern_forms_are_diagnosed_without_general_matching() {
-    assert_error(
-        "func invalid(value: Tuple<Tuple<Int32, Int32>, Int32>) { let ((a, b), c) = value }\n",
-        "nested tuple binding patterns are not implemented yet",
+fn whole_ascription_types_nested_leaves_in_source_order() {
+    let checked = check(
+        "func unpack() -> Int32 {\n\
+             let (flag, (left, _, right)): Tuple<Bool, Tuple<Int32, Unit, Int32>> = (true, (7, (), 11))\n\
+             return right\n\
+         }\n",
     );
+    let function = function_named(&checked, "unpack");
+    let HIRStatement::Binding(binding) = &function.body().statements()[0] else {
+        panic!("unpack should begin with its nested tuple binding")
+    };
+    let locals = binding.pattern().introduced_locals();
+    let [flag, left, right] = locals.as_slice() else {
+        panic!("the nested pattern should introduce exactly its three named leaves")
+    };
+
+    assert_eq!(flag.name(), "flag");
+    assert_eq!(flag.stored_type(), checked.types().bool_type());
+    assert_eq!(left.name(), "left");
+    assert_eq!(left.stored_type(), checked.types().int32());
+    assert_eq!(right.name(), "right");
+    assert_eq!(right.stored_type(), checked.types().int32());
+}
+
+#[test]
+fn nested_tuple_shape_errors_label_the_inner_pattern() {
+    assert_focused_error(
+        "func invalid(value: Tuple<Tuple<Int32, Int32, Int32>, Int32>) {\n\
+             let ((left, right), tail) = value\n\
+         }\n",
+        "tuple binding pattern has the wrong number of elements",
+        "(left, right)",
+    );
+    assert_focused_error(
+        "func invalid(value: Tuple<Int32, Int32>) {\n\
+             let ((left, right), tail) = value\n\
+         }\n",
+        "tuple binding pattern requires a tuple-valued element",
+        "(left, right)",
+    );
+}
+
+#[test]
+fn duplicate_names_across_nested_branches_label_both_leaves() {
+    let source = "func invalid(value: Tuple<Tuple<Int32, Unit>, Tuple<Unit, Int32>>) {\n\
+                      let ((repeated, _), (_, repeated)) = value\n\
+                  }\n";
+    let error = check_error(source);
+    let [diagnostic] = error.diagnostics() else {
+        panic!("one repeated name should produce one diagnostic")
+    };
+
+    assert_eq!(diagnostic.message(), "duplicate local binding `repeated`");
+    assert_source_extent(
+        diagnostic.primary().span(),
+        source.rfind("repeated").unwrap(),
+        "repeated".len(),
+    );
+    let [origin] = diagnostic.secondary_labels() else {
+        panic!("the diagnostic should identify the first leaf")
+    };
+    assert_eq!(origin.message(), "first bound here");
+    assert_source_extent(
+        origin.span(),
+        source.find("repeated").unwrap(),
+        "repeated".len(),
+    );
+}
+
+#[test]
+fn nested_tuple_names_enter_scope_after_the_initializer() {
+    let source = "func invalid() {\n\
+                      let ((left, _), right) = ((left, ()), right)\n\
+                      let _ = left\n\
+                      let _ = right\n\
+                  }\n";
+    let error = check_error(source);
+    let [left_use, right_use] = error.diagnostics() else {
+        panic!("both initializer uses should be diagnosed without cascading to later uses")
+    };
+
+    let initializer = "((left, ()), right)";
+    let initializer_start = source.find(initializer).unwrap();
+    for (diagnostic, name) in [(left_use, "left"), (right_use, "right")] {
+        assert_eq!(
+            diagnostic.message(),
+            format!("use of local binding `{name}` before its introduction")
+        );
+        assert_source_extent(
+            diagnostic.primary().span(),
+            initializer_start + initializer.find(name).unwrap(),
+            name.len(),
+        );
+    }
+}
+
+#[test]
+fn nested_let_leaves_are_read_only() {
+    let source = "func invalid(value: Tuple<Tuple<Int32, Unit>, Int32>) {\n\
+                      let ((left, _), tail) = value\n\
+                      left = tail\n\
+                  }\n";
+    let error = check_error(source);
+    let [diagnostic] = error.diagnostics() else {
+        panic!("assigning to a nested `let` leaf should produce one diagnostic")
+    };
+    assert_eq!(
+        diagnostic.message(),
+        "cannot assign to immutable local `left`"
+    );
+    assert_source_extent(
+        diagnostic.primary().span(),
+        source.find("left = tail").unwrap(),
+        "left".len(),
+    );
+}
+
+#[test]
+fn tuple_element_ascriptions_are_rejected_at_any_depth() {
     assert_error(
         "func invalid(value: Tuple<Int32, Int32>) { let (a: Int32, b) = value }\n",
         "tuple-element type ascriptions are not implemented yet",
     );
+    assert_focused_error(
+        "func invalid(value: Tuple<Tuple<Int32, Unit>, Int32>) {\n\
+             let ((left, _): Tuple<Int32, Unit>, tail) = value\n\
+         }\n",
+        "tuple-element type ascriptions are not implemented yet",
+        ": Tuple<Int32, Unit>",
+    );
+    assert_focused_error(
+        "func invalid(value: Tuple<Tuple<Int32, Unit>, Int32>) {\n\
+             let ((left: Int32, _), tail) = value\n\
+         }\n",
+        "tuple-element type ascriptions are not implemented yet",
+        ": Int32",
+    );
 }
 
 fn assert_error(source: &str, expected_message: &str) {
-    let module = StandardKernelModule::parse(file!(), source);
-    let error = check_module(module.kernel_input(), module.module())
-        .expect_err("source should be rejected");
+    let error = check_error(source);
     assert!(
         error
             .diagnostics()
@@ -220,6 +349,29 @@ fn assert_error(source: &str, expected_message: &str) {
         "expected `{expected_message}`, found {:#?}",
         error.diagnostics()
     );
+}
+
+fn assert_focused_error(source: &str, expected_message: &str, primary_text: &str) {
+    let error = check_error(source);
+    let [diagnostic] = error.diagnostics() else {
+        panic!("expected one diagnostic for this source, found {error:#?}")
+    };
+    assert_eq!(diagnostic.message(), expected_message);
+    assert_source_extent(
+        diagnostic.primary().span(),
+        source.find(primary_text).unwrap(),
+        primary_text.len(),
+    );
+}
+
+fn assert_source_extent(span: Span, expected_start: usize, expected_length: usize) {
+    assert_eq!(span.start().offset(), expected_start);
+    assert_eq!(span.end().offset(), expected_start + expected_length);
+}
+
+fn check_error(source: &str) -> SemanticError {
+    let module = StandardKernelModule::parse(file!(), source);
+    check_module(module.kernel_input(), module.module()).expect_err("source should be rejected")
 }
 
 fn strip_identity_coercion(expression: &HIRExpression) -> &HIRExpression {
