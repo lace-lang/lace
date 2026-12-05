@@ -2,8 +2,9 @@
 
 # Scrap Names Match After Normalization
 
-A scrap reference and a definition name the same scrap when their names differ
-only in ASCII capitalization or in the spacing between words.
+A scrap reference and a definition name the same scrap when their names contain
+the same words in the same order, ignoring ASCII case and the spaces and
+horizontal tabs around and between the words.
 
 ```lace
 func assembled(input: Int32) -> Int32

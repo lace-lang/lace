@@ -41,7 +41,7 @@ fn matches_a_definition_that_differs_in_ascii_case_and_internal_spacing() {
 
     let graph = document
         .resolve()
-        .expect("names that differ only in ASCII case and spacing should match");
+        .expect("names with the same words in different ASCII case and spacing should match");
     let [resolved] = graph.references() else {
         panic!("expected one resolved reference: {:?}", graph.references());
     };
@@ -68,7 +68,7 @@ fn treats_tabs_and_trailing_whitespace_as_spacing() {
 
     let graph = document
         .resolve()
-        .expect("tabs and trailing whitespace should not prevent a match");
+        .expect("a tab between words and trailing spaces and tabs should not prevent a match");
     let [resolved] = graph.references() else {
         panic!("expected one resolved reference: {:?}", graph.references());
     };
@@ -229,7 +229,7 @@ fn keeps_differently_spelled_appending_definitions_in_definition_order() {
 
     let graph = document
         .resolve()
-        .expect("differently spelled appending definitions should match one reference");
+        .expect("appending definitions with equivalent names should match one reference");
     let [resolved] = graph.references() else {
         panic!("expected one resolved reference: {:?}", graph.references());
     };

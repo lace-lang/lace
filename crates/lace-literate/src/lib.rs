@@ -413,9 +413,13 @@ impl Error for ScrapResolutionError {}
 /// Resolves scrap references and definitions within one source document.
 ///
 /// A reference and a definition match when their [`NormalizedScrapName`]s are
-/// equal, so names that differ only in spacing or ASCII capitalization name the
-/// same scrap. Resolution reports each of these problems and fails if it finds
-/// any of them:
+/// equal, which happens exactly when their names contain the same words in the
+/// same order after ASCII case folding. A word is a maximal run of characters
+/// other than spaces and horizontal tabs, so the spaces and tabs around and
+/// between words do not affect matching, but joining or splitting words does:
+/// `read value` and `readvalue` name different scraps.
+///
+/// Resolution reports each of these problems and fails if it finds any of them:
 ///
 /// - a reference whose name matches an earlier reference;
 /// - a referenced name that no definition matches, reported at the name's
