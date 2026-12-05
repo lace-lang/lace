@@ -495,9 +495,11 @@ fn literal_products_default_to_int_unless_int32_is_expected_or_supplied() {
     assert_eq!(unannotated.callee(), int_product);
     assert_eq!(unannotated.checked_type(), checked.types().int());
 
-    // An expected Int result prefers the Int product's identity result over
-    // the Int32 product's widening before the literal default is consulted.
-    // The default would also select Int here, so
+    // In `take_int(3 * 4)`, the literal operands also leave the products tied
+    // on argument evidence, so the expected Int result decides next: it prefers
+    // the Int product's identity result over the Int32 product's widening
+    // before the literal default is consulted. Because the default would also
+    // select Int here, the ranking-order test
     // `expected_result_evidence_precedes_the_integer_literal_default` pins that
     // order with overloads on which the two rules disagree.
     let int_argument = returned_call(user_function_named(&checked, "int_argument"));
@@ -515,8 +517,11 @@ fn literal_products_default_to_int_unless_int32_is_expected_or_supplied() {
     assert_eq!(nested.callee(), int32_product);
     assert_eq!(first_argument_call(nested).callee(), int32_product);
 
-    // An Int32 operand wins by argument identity even where Int is expected,
-    // so the Int32 product is widened only after it has been checked.
+    // In `take_int(three * 4)`, the products tie on the literal, but the Int32
+    // product accepts the Int32 operand by identity and the Int product only
+    // through a conversion. Argument evidence therefore selects the Int32
+    // product even though Int is expected, so its result is widened only after
+    // it has been checked.
     let int32_operand = returned_call(user_function_named(&checked, "int32_operand"));
     let [argument] = int32_operand.arguments() else {
         panic!("the Int consumer should receive one argument");
@@ -537,14 +542,17 @@ fn literal_products_default_to_int_unless_int32_is_expected_or_supplied() {
 
 #[test]
 fn expected_result_evidence_precedes_the_integer_literal_default() {
-    // Under both the expected-result rule and the integer-literal default, the
-    // standard products select Int multiplication in an Int position, so the
-    // matrix above cannot show which rule decides there. On these overloads
-    // the two rules disagree. The literal argument materializes equally well
-    // as Int32 or as Int, so the overloads tie on argument evidence. An
-    // expected Int result then favors `choose(value: Int32)`, whose result
-    // needs no conversion, over `choose(value: Int)`, whose Int32 result needs
-    // the prelude's conversion. The integer-literal default favors
+    // The matrix above cannot show which ranking rule decides when literal
+    // operands leave the products tied on argument evidence in an Int
+    // position. In `take_int(3 * 4)`, the expected-result rule and the
+    // integer-literal default would both select Int multiplication. In
+    // `take_int(three * 4)`, argument evidence selects Int32 multiplication
+    // before either rule applies. On the `choose` overloads below, the two
+    // rules disagree. The literal argument materializes equally well as Int32
+    // or as Int, so the overloads tie on argument evidence. An expected Int
+    // result then favors `choose(value: Int32)`, whose result needs no
+    // conversion, over `choose(value: Int)`, whose Int32 result needs the
+    // prelude's conversion. The integer-literal default favors
     // `choose(value: Int)`.
     for declarations in [
         "func choose(value: Int32) -> Int { return 1 }\n\
