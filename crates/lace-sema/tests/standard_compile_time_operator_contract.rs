@@ -250,23 +250,46 @@ fn standard_target_int_addition_does_not_acquire_int32_compile_time_authority() 
 
 #[test]
 fn standard_target_int_multiplication_remains_runtime_only() {
-    let text = "func value<N: Int>() -> Int { return N }\n\
-                func invalid() -> Int { return value<3 * 1>() }\n";
-    let error = check_with_standard_prelude(text)
-        .expect_err("the standard Int product must not acquire compile-time authority");
-    let [diagnostic] = error.diagnostics() else {
-        panic!("the runtime-only product should produce one diagnostic");
-    };
+    // Selecting `Int32 *` for the literal product would produce the same
+    // rejection, because that product is runtime-only too. Generic `Int`
+    // operands are accepted only by `Int *`, so the second case observes the
+    // target-`Int` product itself.
+    let cases = [
+        (
+            "func value<N: Int>() -> Int { return N }\n\
+             func invalid() -> Int { return value<3 * 1>() }\n",
+            "3 * 1",
+        ),
+        (
+            "func value<N: Int>() -> Int { return N }\n\
+             func invalid<Left: Int, Right: Int>() -> Int {\n\
+                 return value<Left * Right>()\n\
+             }\n",
+            "Left * Right",
+        ),
+    ];
 
-    assert_eq!(
-        diagnostic.message(),
-        "generic argument 1 to `value` is not available at compile time"
-    );
-    assert_eq!(diagnostic.primary().span().len(), "3 * 1".len());
-    assert_eq!(
-        diagnostic.primary().message(),
-        "this expression requires runtime evaluation"
-    );
+    for (text, product) in cases {
+        let error = check_with_standard_prelude(text)
+            .expect_err("the standard Int product must not acquire compile-time authority");
+        let [diagnostic] = error.diagnostics() else {
+            panic!("the runtime-only product `{product}` should produce one diagnostic");
+        };
+        let product_start = text
+            .rfind(product)
+            .expect("the fixture should contain the runtime-only product");
+
+        assert_eq!(
+            diagnostic.message(),
+            "generic argument 1 to `value` is not available at compile time"
+        );
+        assert_eq!(diagnostic.primary().span().start().offset(), product_start);
+        assert_eq!(diagnostic.primary().span().len(), product.len());
+        assert_eq!(
+            diagnostic.primary().message(),
+            "this expression requires runtime evaluation"
+        );
+    }
 }
 
 #[test]

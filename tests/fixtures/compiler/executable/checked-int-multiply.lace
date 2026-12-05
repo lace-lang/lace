@@ -5,16 +5,19 @@
 // STDERR: ""
 
 // Standard target-Int multiplication retains signed products across ordinary
-// and generic calls. The extremal operands are formed using only operations
-// whose results remain representable, and every product checked here is also
-// representable, so normal exit proves the sign rules, zero products, and both
-// boundaries without relying on a foreign carrier or host-width constant.
+// and generic calls. The boundary checks assume the audited host target, whose
+// Lace Int is signed 64-bit, so 9223372036854775807 is its maximum. The
+// minimum is formed from that maximum using only operations whose results
+// remain representable. Every product checked here is also representable, so
+// on that target normal exit proves the sign rules, zero products, and both
+// boundaries.
 //
-// Two products exceed Int32 but not the audited 64-bit Lace Int. The first
-// proves that ordinary Int operands multiply at the target width. The second
-// has only literal operands and no annotation, so it proves that such a
-// product follows the integer-literal default and selects Int multiplication
-// rather than trapping in Int32.
+// Two products of Int32-representable operands exceed Int32 but not the
+// audited 64-bit Lace Int. The first, 46341 * 46341 (exit code 12), proves
+// that ordinary Int operands multiply at the target width. The second, the
+// unannotated 65536 * 65536 (exit code 13), has only literal operands, so it
+// proves that such a product follows the integer-literal default and selects
+// Int multiplication rather than trapping in Int32.
 
 func value<N: Int>() -> Int
 {

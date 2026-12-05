@@ -2,9 +2,10 @@
 // RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
 // RUN: trap -- %{artifact}
 
-// The minimum target-Int value is formed through representable subtractions.
-// Doubling it falls below that minimum and must trap before exposing the
-// wrapped result zero.
+// The audited host target selects signed 64-bit Lace Int. Its minimum value is
+// formed from the maximum 9223372036854775807 through representable
+// subtractions. Doubling that minimum falls below it and must trap before
+// exposing the wrapped result zero.
 
 func value<N: Int>() -> Int
 {

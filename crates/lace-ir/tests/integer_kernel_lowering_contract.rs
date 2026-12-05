@@ -248,8 +248,8 @@ fn standard_integer_operators_preserve_wrapper_and_kernel_identities_through_eve
             monomorphic_dump.as_str(),
         ] {
             assert!(
-                dump.contains(stable_code),
-                "every LIR observation surface should preserve `{stable_code}`:\n{dump}"
+                names_kernel_intrinsic(dump, stable_code),
+                "every post-planning LIR dump should preserve `kernel::{stable_code}`:\n{dump}"
             );
         }
     }
@@ -296,6 +296,21 @@ fn assert_generic_kernel_wrapper(
     assert_eq!(*actual, expected);
     assert_eq!(arguments, &[left.value(), right.value()]);
     assert_eq!(instruction.result_type(), wrapper.return_type());
+}
+
+/// Reports whether a dump names `stable_code` as a complete kernel callable.
+///
+/// The plan, type-specialized, and monomorphic dumps render kernel callables
+/// as `kernel::<code>`. The `Int` codes are prefixes of their `Int32` peers, so
+/// a plain substring search would let `kernel::checked_multiply_int32` satisfy
+/// the `checked_multiply_int` row. The named code must therefore end before the
+/// next identifier character.
+fn names_kernel_intrinsic(dump: &str, stable_code: &str) -> bool {
+    let callable = format!("kernel::{stable_code}");
+    dump.match_indices(&callable).any(|(start, _)| {
+        !dump[start + callable.len()..]
+            .starts_with(|next: char| next.is_ascii_alphanumeric() || next == '_')
+    })
 }
 
 fn standard_integer_operator_program() -> (GenericLIRProgram, SourceID) {
