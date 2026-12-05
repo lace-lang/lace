@@ -41,16 +41,22 @@ impl FileIdentity {
         }
     }
 
-    /// Reads the target's identity, or returns `None` for a missing target.
+    /// Reads the identity of a regular file reached through `path`.
+    ///
+    /// Returns `None` for a missing or non-regular target.
     #[cfg(unix)]
     pub(super) fn read(path: &Path) -> io::Result<Option<Self>> {
         use std::os::unix::fs::MetadataExt;
 
+        // The guard protects regular source files from truncation. Metadata
+        // follows descriptor paths, including those redirected to regular files.
         let target = existing_target(std::fs::metadata(path))?;
-        Ok(target.map(|metadata| Self {
-            filesystem: metadata.dev(),
-            inode: metadata.ino(),
-        }))
+        Ok(target
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| Self {
+                filesystem: metadata.dev(),
+                inode: metadata.ino(),
+            }))
     }
 
     /// Reads identity evidence for a disk file without opening it for data.

@@ -14,11 +14,13 @@ use std::fs::File;
 use std::io;
 use std::mem::size_of;
 use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
-use std::path::{Component, PathBuf, Prefix};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr;
 
 use super::wsl_server_name;
-use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
     GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -56,25 +58,47 @@ impl WindowsFileIdentity {
                 size_of::<FILE_ID_INFO>() as u32,
             )
         };
-        if success != 0 {
-            // MS-FSCC FileIdInformation defines a zero ID for providers that
-            // return the record without a 128-bit file ID.
-            if information.FileId.Identifier == [0; 16] {
-                return Self::read_legacy(file);
+        let response = if success != 0 {
+            Ok(information)
+        } else {
+            Err(io::Error::last_os_error())
+        };
+        match Self::from_file_id_info(response)? {
+            Some(identity) => Ok(identity),
+            None => Self::read_legacy(file),
+        }
+    }
+
+    /// Interprets the `FileIdInfo` response.
+    ///
+    /// Returns `None` when the caller must query and verify a legacy index.
+    /// Other query errors propagate to the caller.
+    fn from_file_id_info(response: io::Result<FILE_ID_INFO>) -> io::Result<Option<Self>> {
+        match response {
+            // MS-FSCC section 2.1.10 reserves zero for an unsupported ID and
+            // all ones when the provider cannot establish a unique ID.
+            Ok(information)
+                if information.FileId.Identifier == [0; 16]
+                    || information.FileId.Identifier == [u8::MAX; 16] =>
+            {
+                Ok(None)
             }
-            return Ok(Self::Full {
+            Ok(information) => Ok(Some(Self::Full {
                 volume_serial: information.VolumeSerialNumber,
                 file_id: information.FileId.Identifier,
-            });
-        }
-        let error = io::Error::last_os_error();
-        if matches!(
-            error.raw_os_error().map(|code| code as u32),
-            Some(ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION)
-        ) {
-            Self::read_legacy(file)
-        } else {
+            })),
+            // The handle, information class, and buffer are valid. A provider
+            // can still reject this class with ERROR_INVALID_PARAMETER. The
+            // legacy lookup must verify the provider and the index's scope.
             Err(error)
+                if matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER)
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -151,7 +175,8 @@ impl WindowsFileIdentity {
 
         let filesystem = filesystem_name(file)?;
         if filesystem.eq_ignore_ascii_case(OsStr::new("9P")) {
-            return Self::read_wsl_scope(file, index);
+            let path = final_path(file, VOLUME_NAME_DOS | FILE_NAME_NORMALIZED)?;
+            return Self::from_wsl_final_path(&path, index);
         }
         // MS-FSCC section 2.1.9 documents stable, unique 64-bit IDs on NTFS and
         // UDF. A local volume GUID establishes their scope without relying on
@@ -178,13 +203,13 @@ impl WindowsFileIdentity {
         ))
     }
 
-    /// Identifies a WSL distribution and the resolved path inside its export.
-    fn read_wsl_scope(file: &File, index: u64) -> io::Result<Self> {
-        let final_path = final_path(file, VOLUME_NAME_DOS | FILE_NAME_NORMALIZED)?;
-        let mut components = final_path.components();
+    /// Builds WSL evidence from the normalized handle path of a verified 9P file.
+    fn from_wsl_final_path(path: &Path, index: u64) -> io::Result<Self> {
+        let mut components = path.components();
         if let Some(Component::Prefix(prefix)) = components.next() {
             if let Prefix::VerbatimUNC(server, distribution) = prefix.kind() {
-                if wsl_server_name(server.as_encoded_bytes()).is_some() {
+                if !distribution.is_empty() && wsl_server_name(server.as_encoded_bytes()).is_some()
+                {
                     return Ok(Self::Wsl {
                         distribution: distribution.to_owned(),
                         resolved_path: components.as_path().to_owned(),
@@ -258,6 +283,104 @@ fn final_path(file: &File, flags: u32) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND};
+    use windows_sys::Win32::Storage::FileSystem::FILE_ID_128;
+
+    #[test]
+    fn unavailable_full_file_ids_request_scoped_legacy_lookup() {
+        for code in [
+            ERROR_INVALID_FUNCTION,
+            ERROR_NOT_SUPPORTED,
+            ERROR_INVALID_PARAMETER,
+        ] {
+            let response = Err(io::Error::from_raw_os_error(code as i32));
+            assert!(WindowsFileIdentity::from_file_id_info(response)
+                .expect("unsupported query should permit legacy lookup")
+                .is_none());
+        }
+
+        for identifier in [[0; 16], [u8::MAX; 16]] {
+            let response = Ok(FILE_ID_INFO {
+                VolumeSerialNumber: 17,
+                FileId: FILE_ID_128 {
+                    Identifier: identifier,
+                },
+            });
+            assert!(WindowsFileIdentity::from_file_id_info(response)
+                .expect("a reserved file ID should permit legacy lookup")
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn full_file_id_is_retained_for_comparison() {
+        let information = FILE_ID_INFO {
+            VolumeSerialNumber: 17,
+            FileId: FILE_ID_128 {
+                Identifier: [42; 16],
+            },
+        };
+        let identity = WindowsFileIdentity::from_file_id_info(Ok(information))
+            .expect("read a usable full file ID")
+            .expect("retain the full file ID");
+        assert!(matches!(
+            identity,
+            WindowsFileIdentity::Full {
+                volume_serial: 17,
+                file_id,
+            } if file_id == [42; 16]
+        ));
+    }
+
+    #[test]
+    fn other_full_file_id_query_errors_are_preserved() {
+        for code in [ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND] {
+            let response = Err(io::Error::from_raw_os_error(code as i32));
+            let error = WindowsFileIdentity::from_file_id_info(response)
+                .err()
+                .expect("propagate the unexpected handle query error");
+            assert_eq!(error.raw_os_error(), Some(code as i32));
+        }
+    }
+
+    #[test]
+    fn parses_wsl_final_paths_and_preserves_linux_path_spelling() {
+        let paths = [
+            (r"\\?\UNC\WSL.LOCALHOST\Ubuntu\home\Source.lace", "Ubuntu"),
+            (r"\\?\UNC\WSL$\ubuntu\home\Source.lace", "ubuntu"),
+        ];
+        for (path, expected_distribution) in paths {
+            let identity = WindowsFileIdentity::from_wsl_final_path(Path::new(path), 700)
+                .expect("recognized WSL final path");
+            let WindowsFileIdentity::Wsl {
+                distribution,
+                resolved_path,
+                index,
+            } = identity
+            else {
+                panic!("expected a scoped WSL identity");
+            };
+            assert_eq!(distribution.as_os_str(), OsStr::new(expected_distribution));
+            assert_eq!(resolved_path.as_os_str(), OsStr::new(r"\home\Source.lace"));
+            assert_eq!(index, 700);
+        }
+    }
+
+    #[test]
+    fn rejects_final_paths_without_a_recognized_wsl_distribution() {
+        let paths = [
+            r"\\?\UNC\server\Ubuntu\home\source.lace",
+            r"\\?\UNC\wsl.localhost.example\Ubuntu\home\source.lace",
+            r"\\?\UNC\wsl.localhost\",
+            r"\\?\C:\wsl.localhost\Ubuntu\home\source.lace",
+        ];
+        for path in paths {
+            let error = WindowsFileIdentity::from_wsl_final_path(Path::new(path), 700)
+                .err()
+                .expect("the final path does not identify a WSL distribution");
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{path}");
+        }
+    }
 
     #[test]
     fn compares_legacy_indexes_in_the_same_local_volume() {

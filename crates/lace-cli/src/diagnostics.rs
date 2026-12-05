@@ -962,6 +962,7 @@ mod tests {
 
     use lace_diagnostics::{Diagnostic, Label, Severity};
     use lace_source::BytePosition;
+    #[cfg(unix)]
     use serde_json::json;
 
     #[test]

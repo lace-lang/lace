@@ -1359,6 +1359,58 @@ fn compile_hir_rejects_output_alias_through_hard_link() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn compile_hir_accepts_a_shared_null_device_as_input_and_output() {
+    let sandbox = tempfile::tempdir().expect("null device alias sandbox");
+    let input_path = sandbox.path().join("empty.lace");
+    let output_path = Path::new("/dev/null");
+    std::os::unix::fs::symlink(output_path, &input_path)
+        .expect("name the empty stream as Lace input");
+
+    compile_command("minimal-host-test", "hir")
+        .arg(&input_path)
+        .arg("-o")
+        .arg(output_path)
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compile_hir_rejects_output_alias_through_redirected_stdout() {
+    let sandbox = tempfile::tempdir().expect("redirected output alias sandbox");
+    let input_path = sandbox.path().join("source.lace");
+    let output_path = Path::new("/proc/self/fd/1");
+    fs::write(&input_path, MAIN_SOURCE).expect("write source");
+
+    // Redirect the child's descriptor without truncating its target. In the
+    // child, resolving the explicit output path still leads to a regular file.
+    let redirected_stdout = fs::File::options()
+        .write(true)
+        .open(&input_path)
+        .expect("open source as the child's stdout");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_lace"))
+        .args([
+            "compile",
+            "--environment-profile",
+            "minimal-host-test",
+            "--emit",
+            "hir",
+        ])
+        .arg(&input_path)
+        .arg("-o")
+        .arg(output_path)
+        .stdout(redirected_stdout)
+        .output()
+        .expect("run Lace CLI");
+
+    assert_human_output_alias_failure(&output, &input_path, output_path);
+    assert_eq!(fs::read(&input_path).expect("read source"), MAIN_SOURCE);
+}
+
 #[test]
 fn compile_object_rejects_output_alias() {
     let sandbox = tempfile::tempdir().expect("object output alias sandbox");

@@ -446,14 +446,35 @@ require the distinct `main() -> Int32` contract described above.
 `lace compile` requires an explicit environment profile; it never infers one
 from the requested artifact kind. It writes successful textual artifacts to
 standard output unless `-o` selects a file.
-Before writing an artifact, Lace rejects an explicit output path that refers to the same file as any explicit source input.
-The check uses file identity, so different path spellings, symbolic links, and hard links can all trigger the same rejection.
-If the filesystem provides too little information to establish that an existing output is distinct from a source, Lace reports the uncertainty and stops before writing.
-A confirmed alias and an inconclusive comparison both name the input and output and use the `invocation` domain.
-The failure class is `invocation` for a confirmed alias and `environment` for an inconclusive comparison.
-For example, a WSL export can expose Windows-backed files, so a WSL file index and a full Windows file ID cannot establish distinctness by themselves.
+Before dispatching compilation, Lace rejects an explicit output that refers to
+the same file as any explicit source input. The check uses file identity, so
+different spellings, symbolic links, and hard links can all trigger it. On Unix,
+it compares regular files and lets device and pipe output proceed. On Windows,
+the preflight checks the share root when a WSL UNC spelling could name either a
+disk file or an SMB pipe. Opening a pipe for metadata would connect to its
+server before the artifact is ready to write.
 
-Compilation diagnostics always go to standard error, and a successful invocation emits no diagnostic record.
+The preflight uses the `invocation` diagnostic domain. A confirmed alias names
+both paths and has failure class `invocation`. An inconclusive comparison names
+both paths, explains the missing evidence, and has failure class `environment`.
+A failed identity lookup has class `environment` and names the path whose
+lookup failed. When checking an existing file output, an input lookup
+failure such as a symbolic-link loop is reported by the preflight instead of
+the source loader. A confirmed alias on another input takes precedence over
+any earlier lookup failure or inconclusive comparison. Missing inputs still
+reach the source loader when the preflight permits dispatch.
+
+On Windows, providers without usable 128-bit file IDs need a verified legacy
+identity. Lace can compare supported legacy IDs on a known local NTFS or UDF
+volume and can compare scoped indices on a WSL 9P share. A provider that offers
+neither, such as FAT, FAT32, or exFAT, can block a rebuild over an existing file
+even when the output is distinct. A Windows file ID and a WSL index can also
+leave distinctness unresolved because WSL can expose Windows-backed files.
+Within a WSL share, mounted filesystems can reuse the same index. Two different
+resolved names with a matching index are inconclusive, even for a hard link.
+
+Compilation diagnostics always go to standard error, and a successful
+invocation emits no diagnostic record.
 Human-readable diagnostics are the default:
 
 ```sh
