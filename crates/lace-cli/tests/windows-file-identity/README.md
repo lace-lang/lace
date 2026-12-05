@@ -1,22 +1,25 @@
 # Windows File Identity Tests
 
-With Windows LLVM available, run the tests through the production CLI manifest from the repository root.
-
-```powershell
-cargo test --locked -p lace-cli --lib cli::file_identity
-```
-
-On a Windows host without LLVM, the independent manifest compiles the same production file identity module and runs its unit tests.
-This exercises Windows identity and named-pipe classification without linking the CLI.
+Run the standalone suite from the repository root on every Windows host, including hosts with LLVM installed.
+It compiles the production file identity module without linking LLVM and runs the module's unit tests and the default live test.
+The live test uses the Windows temporary directory and needs a volume with hard links and comparable file identities, such as NTFS.
+It checks that a repeated path and a hard link identify the source, a separate file with the same contents is distinct, and the lookup skips `NUL`.
 
 ```powershell
 cargo test --locked --manifest-path crates/lace-cli/tests/windows-file-identity/Cargo.toml
 ```
 
+With Windows LLVM available, the production CLI manifest can also run just the module's unit tests.
+The live NTFS test and the opt-in WSL case run through the standalone suite.
+
+```powershell
+cargo test --locked -p lace-cli --lib cli::file_identity
+```
+
 ## Live WSL Fixture
 
 The ignored fixture test exercises the Win32 lookups that supply WSL legacy identity evidence.
-Use a running WSL distribution whose Windows share provides legacy indexes for regular files.
+Use a running WSL distribution exposed as a Windows UNC disk share, such as `\\wsl.localhost\Ubuntu`, whose regular files supply legacy indexes when `FileIdInfo` is unavailable.
 The commands below create a source, its hard link, and a distinct file on the distribution's Linux filesystem.
 Replace `Ubuntu` with the distribution name if needed.
 
@@ -32,7 +35,8 @@ $env:LACE_WSL_IDENTITY_DISTINCT = Join-Path $share distinct.lace
 cargo test --locked --manifest-path crates/lace-cli/tests/windows-file-identity/Cargo.toml compares_live_wsl_legacy_file_identities -- --ignored
 ```
 
-The test opens each supplied path for metadata and checks that a repeated path confirms identity, a reported index shared by two paths remains inconclusive, and the distinct file is established as distinct.
+The test verifies that the source's UNC share root is a disk share before opening the three fixture paths for metadata.
+It checks that a repeated path confirms identity, matching indexes under different hard-link names remain inconclusive, and the distinct file is identified as distinct.
 After the test, remove the fixture files and their now-empty directory.
 
 ```powershell

@@ -1,9 +1,9 @@
-//! Windows file identity tests for hosts without the Windows LLVM libraries.
+//! Standalone Windows tests for the CLI's file identity lookup.
 //!
-//! Compile the CLI's file identity module directly so the harness exercises
-//! the production Win32 calls and shares the module's unit tests.
-//! The live tests look up files on the native Windows volume and, with an
-//! opt-in fixture, on a WSL share that supplies legacy file indexes.
+//! This harness compiles the production module directly and runs its unit
+//! tests without linking LLVM. The default suite also checks live Windows
+//! file identities and `NUL`. The opt-in fixture checks a WSL UNC disk share
+//! that supplies legacy file indexes.
 
 #![cfg(all(windows, test))]
 
