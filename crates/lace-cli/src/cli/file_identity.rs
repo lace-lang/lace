@@ -1,66 +1,67 @@
 //! Filesystem identity for paths supplied to the compiler command.
 //!
-//! A path lookup follows symbolic links so every spelling that reaches the
-//! same file yields the same identity. Each identity pairs a filesystem ID
-//! with a file ID within that filesystem. Obtaining those IDs requires only
-//! metadata access, so a destination need not permit reading its contents.
+//! A path lookup follows symbolic links and obtains metadata for the target.
+//! Comparing two observations requires a file ID with a known scope. Some
+//! Windows providers report only partial evidence, so a comparison can be
+//! inconclusive even when both lookups succeed.
 //! On Windows, named pipes are identified from their namespace because
 //! opening a pipe, even for metadata, connects to its server.
+
+#[cfg(windows)]
+#[path = "file_identity/windows.rs"]
+mod windows;
 
 use std::io;
 use std::path::Path;
 
-/// The identity of the filesystem object reached by a path.
-#[derive(Eq, PartialEq)]
+/// Identity evidence for the filesystem object reached by a path.
+#[cfg_attr(not(windows), derive(Eq, PartialEq))]
 pub(super) struct FileIdentity {
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     filesystem: u64,
     #[cfg(unix)]
     inode: u64,
     #[cfg(windows)]
-    file_id: [u8; 16],
+    windows: windows::WindowsFileIdentity,
 }
 
 impl FileIdentity {
-    /// Reads the identity of the filesystem object reached through `path`.
+    /// Determines whether the observations identify the same file.
     ///
-    /// Returns `None` for an absent target or a Windows character device or pipe.
-    /// Returns an error if the lookup cannot determine the identity.
-    pub(super) fn read(path: &Path) -> io::Result<Option<Self>> {
-        match Self::read_existing(path) {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(None)
-            }
-            result => result,
+    /// Returns a reason if the evidence establishes neither outcome.
+    pub(super) fn is_same_file(&self, other: &Self) -> Result<bool, &'static str> {
+        #[cfg(windows)]
+        {
+            self.windows.is_same_file(&other.windows)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(self == other)
         }
     }
 
+    /// Reads the target's identity, or returns `None` for a missing target.
     #[cfg(unix)]
-    fn read_existing(path: &Path) -> io::Result<Option<Self>> {
+    pub(super) fn read(path: &Path) -> io::Result<Option<Self>> {
         use std::os::unix::fs::MetadataExt;
 
-        let metadata = std::fs::metadata(path)?;
-        Ok(Some(Self {
+        let target = existing_target(std::fs::metadata(path))?;
+        Ok(target.map(|metadata| Self {
             filesystem: metadata.dev(),
             inode: metadata.ino(),
         }))
     }
 
+    /// Reads identity evidence for a disk file without opening it for data.
+    ///
+    /// Returns `None` for an absent target, a character device, or a pipe.
     #[cfg(windows)]
-    fn read_existing(path: &Path) -> io::Result<Option<Self>> {
+    pub(super) fn read(path: &Path) -> io::Result<Option<Self>> {
         use std::fs::OpenOptions;
-        use std::mem::size_of;
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
-        use std::ptr;
         use windows_sys::Win32::Storage::FileSystem::{
-            FileIdInfo, GetFileInformationByHandleEx, GetFileType, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_ID_INFO, FILE_TYPE_CHAR, FILE_TYPE_PIPE,
+            GetFileType, FILE_FLAG_BACKUP_SEMANTICS, FILE_TYPE_CHAR, FILE_TYPE_PIPE,
         };
 
         if is_named_pipe_path(path)? {
@@ -69,10 +70,13 @@ impl FileIdentity {
 
         // Zero desired access allows metadata queries without requesting data
         // access. Backup semantics also allows opening directories for queries.
-        let file = OpenOptions::new()
+        let open = OpenOptions::new()
             .access_mode(0)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?;
+            .open(path);
+        let Some(file) = existing_target(open)? else {
+            return Ok(None);
+        };
         let handle = file.as_raw_handle();
 
         // Devices such as NUL and pipes can be destinations but have no disk
@@ -82,35 +86,40 @@ impl FileIdentity {
             return Ok(None);
         }
 
-        // The full ID is needed on filesystems such as ReFS with 128-bit IDs.
-        let mut information = FILE_ID_INFO::default();
-        // SAFETY: `file` holds the handle open. The writable buffer has the
-        // layout and byte length required by the FileIdInfo request.
-        let success = unsafe {
-            GetFileInformationByHandleEx(
-                handle,
-                FileIdInfo,
-                ptr::from_mut(&mut information).cast(),
-                size_of::<FILE_ID_INFO>() as u32,
-            )
-        };
-        if success == 0 {
-            return Err(io::Error::last_os_error());
-        }
-
         Ok(Some(Self {
-            filesystem: information.VolumeSerialNumber,
-            file_id: information.FileId.Identifier,
+            windows: windows::WindowsFileIdentity::read(&file)?,
         }))
     }
 
+    /// Reports that identity is unsupported when the target exists.
     #[cfg(not(any(unix, windows)))]
-    fn read_existing(path: &Path) -> io::Result<Option<Self>> {
-        std::fs::metadata(path)?;
+    pub(super) fn read(path: &Path) -> io::Result<Option<Self>> {
+        if existing_target(std::fs::metadata(path))?.is_none() {
+            return Ok(None);
+        }
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "file identity is unavailable on this host",
         ))
+    }
+}
+
+/// Distinguishes an absent target from a failed lookup by path.
+///
+/// Run this only on the initial lookup. A later query on an open handle can
+/// report a missing volume name even though the destination exists.
+fn existing_target<T>(lookup: io::Result<T>) -> io::Result<Option<T>> {
+    match lookup {
+        Ok(target) => Ok(Some(target)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 

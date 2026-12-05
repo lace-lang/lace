@@ -448,6 +448,7 @@ from the requested artifact kind. It writes successful textual artifacts to
 standard output unless `-o` selects a file.
 Before writing an artifact, Lace rejects an explicit output path that refers to the same file as any explicit source input.
 The check uses file identity, so different path spellings, symbolic links, and hard links can all trigger the same rejection.
+If the filesystem provides too little information to establish that an existing output is distinct from a source, Lace reports the uncertainty and stops before writing.
 
 Compilation diagnostics always go to standard error, and a successful invocation emits no diagnostic record.
 Human-readable diagnostics are the default:

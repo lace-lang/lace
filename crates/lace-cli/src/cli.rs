@@ -250,8 +250,8 @@ impl CompileCommand {
     }
 }
 
-/// An explicit output aliases a source or a lookup prevents establishing that
-/// the paths are distinct. The paths retain the spellings from the invocation.
+/// An explicit output aliases a source or the available evidence cannot
+/// establish distinctness. Paths retain the spellings from the invocation.
 enum OutputPathRejection<'path> {
     SourceAlias {
         input: &'path Path,
@@ -261,10 +261,15 @@ enum OutputPathRejection<'path> {
         path: &'path Path,
         error: io::Error,
     },
+    IdentityComparison {
+        input: &'path Path,
+        output: &'path Path,
+        reason: &'static str,
+    },
 }
 
 /// Checks an explicit output against the sources in argument order. A known
-/// alias takes priority over an identity lookup failure on another input.
+/// alias takes priority over inconclusive identity evidence on another input.
 fn check_output_for_source_alias<'path>(
     output: Option<&'path Path>,
     inputs: &'path [PathBuf],
@@ -283,24 +288,34 @@ fn check_output_for_source_alias<'path>(
         return Ok(());
     };
 
-    // A failed lookup cannot establish distinctness, but a later input can
-    // still establish a conflict. A missing source reaches the usual source
-    // loader if there is no conflict or lookup error to report.
-    let mut first_lookup_error = None;
+    // Keep the first failure to establish distinctness while checking later
+    // inputs for a definite alias. Missing sources reach the source loader if
+    // the comparison finds neither an alias nor an identity failure.
+    let mut first_identity_failure = None;
     for input in inputs {
-        match FileIdentity::read(input) {
-            Ok(Some(identity)) if identity == output_identity => {
+        let comparison = match FileIdentity::read(input) {
+            Ok(Some(identity)) => output_identity.is_same_file(&identity).map_err(|reason| {
+                OutputPathRejection::IdentityComparison {
+                    input,
+                    output,
+                    reason,
+                }
+            }),
+            Ok(None) => continue,
+            Err(error) => Err(OutputPathRejection::IdentityLookup { path: input, error }),
+        };
+        match comparison {
+            Ok(true) => {
                 return Err(OutputPathRejection::SourceAlias { input, output });
             }
-            Ok(_) => {}
-            Err(error) => {
-                first_lookup_error
-                    .get_or_insert(OutputPathRejection::IdentityLookup { path: input, error });
+            Ok(false) => {}
+            Err(failure) => {
+                first_identity_failure.get_or_insert(failure);
             }
         }
     }
 
-    first_lookup_error.map_or(Ok(()), Err)
+    first_identity_failure.map_or(Ok(()), Err)
 }
 
 impl OutputPathRejection<'_> {
@@ -320,6 +335,18 @@ impl OutputPathRejection<'_> {
                 (
                     CompileFailureClass::Environment,
                     format!("failed to determine file identity for {path} ({error})"),
+                )
+            }
+            Self::IdentityComparison {
+                input,
+                output,
+                reason,
+            } => {
+                let input = render_os_value(input.as_os_str());
+                let output = render_os_value(output.as_os_str());
+                (
+                    CompileFailureClass::Environment,
+                    format!("could not establish whether output {output} and source input {input} refer to distinct files ({reason})"),
                 )
             }
         };
