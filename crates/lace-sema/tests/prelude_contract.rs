@@ -4,6 +4,14 @@
 //! occupies a scope and HIR module between the irreducible kernel and user
 //! modules. Compiler-known behavior is bound to validated declaration
 //! identities published atomically with that checked prelude.
+//!
+//! User operator expressions reach the standard wrappers through ordinary
+//! overload selection. When both the `Int` and `Int32` wrappers accept the
+//! operands, overload selection decides between them, and an `Int32` result
+//! reaches an `Int` position through the prelude's conversion. The selection
+//! contracts pin which wrapper each context selects. Where two ranking rules
+//! would select the same wrapper, a user overload pair that relies on that
+//! conversion pins which rule applies first.
 
 #[path = "support/kernel_environment.rs"]
 mod kernel_environment;
@@ -12,11 +20,12 @@ use kernel_environment::parse_standard_kernel;
 use lace_literate::TokenRange;
 use lace_sema::KernelSyntaxInput;
 use lace_sema::{
-    check_modules_with_prelude_and_scraps, CheckedProgram, DeclContentKind, DeclOrigin, DeclRef,
-    HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction, HIRStatement, KernelIntrinsic,
-    ModuleSyntaxInput, NameLookup, OperatorMetadataProviderSource, PrecedenceAssociativity,
-    PrecedenceComparison, PreludeSyntaxInput, ProtocolSignature, SemanticError, SemanticFact,
-    SemanticQuery, SynthesizedDeclRole, TypeConvertibilityWitness, EMBEDDED_PRELUDE_SOURCE,
+    check_modules_with_prelude_and_scraps, CheckedProgram, CheckedTypeTerm, DeclContentKind,
+    DeclOrigin, DeclRef, HIRCallExpression, HIRDeclaration, HIRExpression, HIRFunction,
+    HIRStatement, KernelIntrinsic, ModuleSyntaxInput, NameLookup, OperatorMetadataProviderSource,
+    PrecedenceAssociativity, PrecedenceComparison, PreludeSyntaxInput, ProtocolSignature,
+    SemanticError, SemanticFact, SemanticQuery, SynthesizedDeclRole, TypeConvertibilityWitness,
+    EMBEDDED_PRELUDE_SOURCE,
 };
 use lace_source::{BytePosition, SourceID, SourceManager, Span};
 use lace_syntax::{ModuleSyntax, OperatorFixity};
@@ -489,8 +498,8 @@ fn literal_products_default_to_int_unless_int32_is_expected_or_supplied() {
     // An expected Int result prefers the Int product's identity result over
     // the Int32 product's widening before the literal default is consulted.
     // The default would also select Int here, so
-    // `implicit_conversion_overload_contract.rs` pins that order with overloads
-    // on which the two rules disagree.
+    // `expected_result_evidence_precedes_the_integer_literal_default` pins that
+    // order with overloads on which the two rules disagree.
     let int_argument = returned_call(user_function_named(&checked, "int_argument"));
     assert_eq!(first_argument_call(int_argument).callee(), int_product);
 
@@ -524,6 +533,78 @@ fn literal_products_default_to_int_unless_int32_is_expected_or_supplied() {
         panic!("the widened operand should be the ordinary product call");
     };
     assert_eq!(product.callee(), int32_product);
+}
+
+#[test]
+fn expected_result_evidence_precedes_the_integer_literal_default() {
+    // Under both the expected-result rule and the integer-literal default, the
+    // standard products select Int multiplication in an Int position, so the
+    // matrix above cannot show which rule decides there. On these overloads
+    // the two rules disagree. The literal argument materializes equally well
+    // as Int32 or as Int, so the overloads tie on argument evidence. An
+    // expected Int result then favors `choose(value: Int32)`, whose result
+    // needs no conversion, over `choose(value: Int)`, whose Int32 result needs
+    // the prelude's conversion. The integer-literal default favors
+    // `choose(value: Int)`.
+    for declarations in [
+        "func choose(value: Int32) -> Int { return 1 }\n\
+         func choose(value: Int) -> Int32 { return 2 }\n",
+        "func choose(value: Int) -> Int32 { return 2 }\n\
+         func choose(value: Int32) -> Int { return 1 }\n",
+    ] {
+        let fixture = Fixture::new(
+            STANDARD_PRELUDE,
+            &format!(
+                "{declarations}\
+                 func expected_int() -> Int {{ return choose(7) }}\n\
+                 func context_free() -> Int {{\n\
+                     let selected = choose(7)\n\
+                     return selected\n\
+                 }}\n"
+            ),
+        );
+        let checked = fixture
+            .check()
+            .expect("each call should select one overload in either declaration order");
+        let int32_parameter =
+            user_overload_with_parameter_type(&checked, "choose", checked.types().int32());
+        let int_parameter =
+            user_overload_with_parameter_type(&checked, "choose", checked.types().int());
+
+        // A default-first ranking would select `choose(value: Int)` here and
+        // widen its Int32 result. The call is therefore read beneath the
+        // result conversion, whatever its witness, so that a wrong winner fails
+        // on its callee.
+        let expected_int = user_function_named(&checked, "expected_int");
+        let [HIRStatement::Return(return_statement)] = expected_int.body().statements() else {
+            panic!("the expected-result fixture should contain one return");
+        };
+        let HIRExpression::Coercion(result) = return_statement.expression() else {
+            panic!("the selected call's result should retain its conversion evidence");
+        };
+        let HIRExpression::Call(call) = result.operand() else {
+            panic!("the result conversion should wrap the selected call");
+        };
+        assert_eq!(
+            call.callee(),
+            int32_parameter.declaration(),
+            "the expected Int result must decide before the integer-literal default",
+        );
+        assert!(
+            matches!(result.witness(), TypeConvertibilityWitness::Identity(_)),
+            "the selected overload's Int result should need no conversion",
+        );
+
+        // Either overload's result can initialize the unannotated binding and
+        // then reach the Int return, so a wrong winner would still type-check
+        // and fail only on its callee.
+        let context_free = bound_call(user_function_named(&checked, "context_free"));
+        assert_eq!(
+            context_free.callee(),
+            int_parameter.declaration(),
+            "with no expected result, the integer-literal default must decide",
+        );
+    }
 }
 
 #[test]
@@ -884,6 +965,34 @@ fn user_function_named<'program>(
             HIRDeclaration::Function(_) | HIRDeclaration::Generic(_) => None,
         })
         .unwrap_or_else(|| panic!("expected one user function named `{name}`"))
+}
+
+/// Returns the user overload of `name` whose single parameter has
+/// `parameter_type`.
+fn user_overload_with_parameter_type<'program>(
+    checked: &'program CheckedProgram,
+    name: &str,
+    parameter_type: CheckedTypeTerm,
+) -> &'program HIRFunction {
+    checked
+        .primary_hir_module()
+        .declarations()
+        .iter()
+        .find_map(|declaration| match declaration {
+            HIRDeclaration::Function(function)
+                if function.name() == name
+                    && matches!(
+                        function.parameters(),
+                        [parameter] if parameter.checked_type() == parameter_type
+                    ) =>
+            {
+                Some(function)
+            }
+            HIRDeclaration::Function(_) | HIRDeclaration::Generic(_) => None,
+        })
+        .unwrap_or_else(|| {
+            panic!("expected one user `{name}` overload with the requested parameter type")
+        })
 }
 
 fn returned_call(function: &HIRFunction) -> &HIRCallExpression {

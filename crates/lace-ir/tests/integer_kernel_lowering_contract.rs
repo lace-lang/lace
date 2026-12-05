@@ -301,15 +301,19 @@ fn assert_generic_kernel_wrapper(
 /// Reports whether a dump names `stable_code` as a complete kernel callable.
 ///
 /// The plan, type-specialized, and monomorphic dumps render kernel callables
-/// as `kernel::<code>`. The `Int` codes are prefixes of their `Int32` peers, so
-/// a plain substring search would let `kernel::checked_multiply_int32` satisfy
-/// the `checked_multiply_int` row. The named code must therefore end before the
-/// next identifier character.
+/// as `kernel::<code>`. A plain substring search would also match inside a
+/// longer path. On the right, the `Int` codes are prefixes of their `Int32`
+/// peers, so `kernel::checked_multiply_int32` would satisfy the
+/// `checked_multiply_int` row. On the left, so would
+/// `other_kernel::checked_multiply_int`. A match therefore counts only when no
+/// identifier character or path separator adjoins it on either side.
 fn names_kernel_intrinsic(dump: &str, stable_code: &str) -> bool {
+    let continues_path =
+        |adjacent: char| adjacent.is_ascii_alphanumeric() || adjacent == '_' || adjacent == ':';
     let callable = format!("kernel::{stable_code}");
     dump.match_indices(&callable).any(|(start, _)| {
-        !dump[start + callable.len()..]
-            .starts_with(|next: char| next.is_ascii_alphanumeric() || next == '_')
+        !dump[..start].ends_with(continues_path)
+            && !dump[start + callable.len()..].starts_with(continues_path)
     })
 }
 

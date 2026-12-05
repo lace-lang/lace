@@ -278,60 +278,6 @@ fn expected_result_identity_beats_user_conversion_in_both_orders_without_committ
     }
 }
 
-#[test]
-fn expected_result_evidence_precedes_the_integer_literal_default() {
-    // The literal argument materializes equally well as `Int32` or as `Int`, so
-    // these overloads tie on argument evidence. The two later ranking stages
-    // then favor different overloads. An expected `Int` result favors
-    // `choose(value: Int32)`, whose result needs no conversion, over
-    // `choose(value: Int)`, whose `Int32` result needs the standard edge. The
-    // integer-literal default favors `choose(value: Int)`. So `expected_int`
-    // shows which stage runs first, and `context_free` shows the default
-    // deciding when no result is expected.
-    for declarations in [
-        "func choose(value: Int32) -> Int { return 1 }\n\
-         func choose(value: Int) -> Int32 { return 2 }\n",
-        "func choose(value: Int) -> Int32 { return 2 }\n\
-         func choose(value: Int32) -> Int { return 1 }\n",
-    ] {
-        let checked = check(&format!(
-            "{declarations}\
-             func expected_int() -> Int {{ return choose(7) }}\n\
-             func context_free() -> Int {{\n\
-                 let selected = choose(7)\n\
-                 return selected\n\
-             }}\n"
-        ))
-        .expect("each call should select one overload in either declaration order");
-        let int32_parameter =
-            overloaded_function_with_parameter_type(&checked, "choose", checked.types().int32());
-        let int_parameter =
-            overloaded_function_with_parameter_type(&checked, "choose", checked.types().int());
-
-        // A default-first ranking would select `choose(value: Int)` here and
-        // widen its `Int32` result through the standard edge.
-        let expected_int = unique_function_named(&checked, "expected_int");
-        let result_coercion = returned_coercion(expected_int);
-        let call = coercion_operand_as_call(result_coercion);
-        assert_eq!(
-            call.callee(),
-            int32_parameter.declaration(),
-            "the expected Int result must decide before the integer-literal default",
-        );
-        assert_identity_conversion(result_coercion, checked.types().int());
-
-        // Either overload's result can initialize the unannotated binding and
-        // then reach the `Int` return, so a wrong winner would still type-check
-        // and fail only on its callee.
-        let context_free = unique_function_named(&checked, "context_free");
-        assert_eq!(
-            bound_call(context_free).callee(),
-            int_parameter.declaration(),
-            "with no expected result, the integer-literal default must decide",
-        );
-    }
-}
-
 fn assert_exact_standard_conversion(
     checked: &CheckedProgram,
     coercion: &HIRCoercionExpression,
@@ -457,18 +403,6 @@ fn returned_coercion(function: &HIRFunction) -> &HIRCoercionExpression {
 fn coercion_operand_as_call(coercion: &HIRCoercionExpression) -> &HIRCallExpression {
     let HIRExpression::Call(call) = coercion.operand() else {
         panic!("the return coercion should wrap the selected call");
-    };
-
-    call
-}
-
-fn bound_call(function: &HIRFunction) -> &HIRCallExpression {
-    let [HIRStatement::Binding(binding), HIRStatement::Return(_)] = function.body().statements()
-    else {
-        panic!("the fixture function should bind one value and then return it");
-    };
-    let HIRExpression::Call(call) = binding.initializer() else {
-        panic!("an unannotated binding should hold the selected call directly");
     };
 
     call
