@@ -229,10 +229,11 @@ impl<'syntax> SemanticChecker<'syntax> {
         })
     }
 
-    /// Rejects ascriptions on tuple children at any depth in source order.
+    /// Rejects ascriptions on tuple children at any depth.
     ///
-    /// The caller handles the root pattern's ascription as part of initializer
-    /// checking.
+    /// Visits each child before its descendants and stops at the first
+    /// ascription. The caller handles the root pattern's ascription when
+    /// checking the initializer.
     fn validate_tuple_child_ascriptions(
         &mut self,
         inference_root: &ActiveInferenceRoot,
