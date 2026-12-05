@@ -458,6 +458,7 @@ impl SemanticChecker<'_> {
                     self.validate_standard_int32_operator_roles(prelude_span)?;
                 let standard_int_operators = self.validate_standard_int_operator_roles(
                     prelude_span,
+                    standard_int32_operators.multiplication_precedence(),
                     standard_int32_operators.addition_precedence(),
                     standard_int32_operators.comparison_precedence(),
                 )?;

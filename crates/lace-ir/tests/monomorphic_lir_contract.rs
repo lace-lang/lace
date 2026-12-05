@@ -634,7 +634,8 @@ fn assert_callable_is_closed(program: &MonomorphicLIRProgram, callable: Monomorp
             | MonomorphicLIRKernelIntrinsic::CheckedAddInt
             | MonomorphicLIRKernelIntrinsic::CheckedSubtractInt
             | MonomorphicLIRKernelIntrinsic::SignedLessThanInt
-            | MonomorphicLIRKernelIntrinsic::Trap => {}
+            | MonomorphicLIRKernelIntrinsic::Trap
+            | MonomorphicLIRKernelIntrinsic::CheckedMultiplyInt => {}
         },
     }
 }

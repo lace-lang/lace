@@ -211,8 +211,8 @@ arithmetic is checked arithmetic. The currently specified executable contract
 is narrower: it covers the exact standard-library function declaration
 identities for `Int32` addition, subtraction, multiplication, division,
 remainder, and less-than comparison, plus target-resolved `Int` addition,
-subtraction, and less-than comparison. Ordinary association and overload
-resolution must first select one of those declarations:
+subtraction, multiplication, and less-than comparison. Ordinary association and
+overload resolution must first select one of those declarations:
 
 ```
 infix func +(left: Int32, right: Int32) -> Int32
@@ -223,6 +223,7 @@ infix func %(left: Int32, right: Int32) -> Int32
 infix func <(left: Int32, right: Int32) -> Bool
 infix func +(left: Int, right: Int) -> Int
 infix func -(left: Int, right: Int) -> Int
+infix func *(left: Int, right: Int) -> Int
 infix func <(left: Int, right: Int) -> Bool
 ```
 
@@ -231,8 +232,36 @@ semantics. A user overload named `+` has the contract expressed by that
 function, not either standard addition contract. Broader checked arithmetic
 for `Int`, behavior for the other fixed-width types, and other operations
 remains intended but is not specified by this initial executable subset. The
-three standard `Int` operations use the signed range determined by the selected
+four standard `Int` operations use the signed range determined by the selected
 target's ordinary Lace integer width. Comparison cannot overflow.
+
+When both multiplication declarations accept a product's operands, the
+ordinary overload rules decide between them, and operand evidence comes first.
+An `Int32` operand therefore selects the `Int32` declaration even where an
+`Int` result is expected, and the standard conversion then widens its result.
+An integer literal whose value both `Int32` and `Int` can represent
+materializes equally well at either operand type, so for such literal-only
+operands an expected result decides next. An expected `Int32` result eliminates
+the `Int` declaration, because `Int` does not implicitly convert to `Int32`.
+An expected `Int` result prefers the `Int` declaration, whose result needs no
+conversion, over the `Int32` declaration, whose result the standard conversion
+would have to widen. Only when no expected result distinguishes them does the
+integer-literal default select the `Int` declaration. Whether a literal's value
+fits the operand type of the selected declaration is the separate
+representability check described below.
+
+For example:
+
+```
+func scale(count: Int32) -> Int32
+{
+    let wide = 3 * 4           // Int: the literal default
+    let total: Int = 3 * 4     // Int: the expected result
+    let narrow: Int32 = 3 * 4  // Int32: the expected result
+    let index: Int = count * 4 // Int32: the operand, despite the expected Int
+    return count * narrow      // Int32: the operands
+}
+```
 
 Of these initial declarations, only standard `Int32` addition is designated as
 compile-time evaluable. In a context that requires a compile-time term, a
@@ -242,8 +271,8 @@ an operand remains symbolic, as in `N + 1` inside a generic declaration
 parameterized by `N: Int32`, the selected addition remains a symbolic
 compile-time term. Substitution that makes the operands concrete performs the
 same checked evaluation and can diagnose overflow then. `Int32` subtraction,
-multiplication, division, and remainder; both less-than comparisons; and both
-`Int` arithmetic operations remain runtime-only in this initial executable
+multiplication, division, and remainder; both less-than comparisons; and the
+three `Int` arithmetic operations remain runtime-only in this initial executable
 subset.
 
 For example:
@@ -271,13 +300,13 @@ check: an out-of-range literal is diagnosed while materializing the literal as
 
 At runtime, executing standard `Int32` addition, subtraction, or multiplication
 traps when its mathematical result is outside the `Int32` range. Standard
-`Int` addition and subtraction apply the same rule at the selected target's
-ordinary Lace `Int` width. These operations never wrap, and their
-implementations may not turn overflow into LLVM poison, undefined behavior, or
-any other optimization assumption that erases the trap. An expression in
-runtime context is not rejected merely because its operands look constant or an
-optimizer can fold it; if execution reaches that operation, the checked runtime
-behavior remains observable.
+`Int` addition, subtraction, and multiplication apply the same rule at the
+selected target's ordinary Lace `Int` width. These operations never wrap, and
+their implementations may not turn overflow into LLVM poison, undefined
+behavior, or any other optimization assumption that erases the trap. An
+expression in runtime context is not rejected merely because its operands look
+constant or an optimizer can fold it; if execution reaches that operation, the
+checked runtime behavior remains observable.
 
 Standard division computes the signed mathematical quotient rounded toward
 zero. Standard remainder satisfies

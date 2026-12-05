@@ -191,6 +191,8 @@ pub enum KernelIntrinsic {
     /// The callable's source-level result is `Unit`; noncontinuation is an
     /// independent effect authenticated by this exact kernel identity.
     Trap,
+    /// Multiplies two target-selected `Int` values and traps on signed overflow.
+    CheckedMultiplyInt,
 }
 
 impl KernelIntrinsic {
@@ -207,6 +209,7 @@ impl KernelIntrinsic {
         Self::CheckedSubtractInt,
         Self::SignedLessThanInt,
         Self::Trap,
+        Self::CheckedMultiplyInt,
     ];
 
     /// Returns the exact spelling accepted inside `kernel(role)`.
@@ -223,6 +226,7 @@ impl KernelIntrinsic {
             Self::CheckedSubtractInt => "checked_subtract_int",
             Self::SignedLessThanInt => "signed_less_than_int",
             Self::Trap => "trap",
+            Self::CheckedMultiplyInt => "checked_multiply_int",
         }
     }
 
@@ -240,6 +244,7 @@ impl KernelIntrinsic {
             Self::CheckedSubtractInt => "__lace_checked_subtract_int",
             Self::SignedLessThanInt => "__lace_signed_less_than_int",
             Self::Trap => "__lace_trap",
+            Self::CheckedMultiplyInt => "__lace_checked_multiply_int",
         }
     }
 
@@ -262,7 +267,7 @@ impl KernelIntrinsic {
                 INT32_BINARY_PARAMETERS,
                 KernelPrimitiveTypeRole::Bool,
             ),
-            Self::CheckedAddInt | Self::CheckedSubtractInt => {
+            Self::CheckedAddInt | Self::CheckedSubtractInt | Self::CheckedMultiplyInt => {
                 KernelIntrinsicSignature::new(INT_BINARY_PARAMETERS, KernelPrimitiveTypeRole::Int)
             }
             Self::SignedLessThanInt => {
@@ -274,6 +279,11 @@ impl KernelIntrinsic {
         }
     }
 
+    /// Returns this identity's stable slot in complete bootstrap registries.
+    ///
+    /// A slot is a storage position and grants no authority. Slots must form
+    /// a dense permutation of `0..ALL.len()`; a new identity is appended to
+    /// `ALL` with the next slot, so existing slots never move.
     pub(super) const fn ordinal(self) -> usize {
         match self {
             Self::WidenInt32ToInt => 0,
@@ -287,6 +297,7 @@ impl KernelIntrinsic {
             Self::CheckedSubtractInt => 8,
             Self::SignedLessThanInt => 9,
             Self::Trap => 10,
+            Self::CheckedMultiplyInt => 11,
         }
     }
 

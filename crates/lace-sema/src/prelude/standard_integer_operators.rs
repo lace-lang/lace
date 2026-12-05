@@ -123,6 +123,7 @@ impl StandardInt32OperatorRoles {
 pub struct StandardIntOperatorRoles {
     addition: StandardOperatorRole,
     subtraction: StandardOperatorRole,
+    multiplication: StandardOperatorRole,
     less_than: StandardOperatorRole,
 }
 
@@ -135,6 +136,11 @@ impl StandardIntOperatorRoles {
     /// Returns the standard checked `Int - Int -> Int` role.
     pub fn subtraction(self) -> StandardOperatorRole {
         self.subtraction
+    }
+
+    /// Returns the standard checked `Int * Int -> Int` role.
+    pub fn multiplication(self) -> StandardOperatorRole {
+        self.multiplication
     }
 
     /// Returns the standard signed `Int < Int -> Bool` role.
@@ -228,6 +234,13 @@ const INT_SUBTRACTION: StandardOperatorContract = StandardOperatorContract {
     operand: StandardIntegerType::Int,
     result: StandardOperatorResult::Int,
     intrinsic: KernelIntrinsic::CheckedSubtractInt,
+};
+const INT_MULTIPLICATION: StandardOperatorContract = StandardOperatorContract {
+    spelling: "*",
+    role_name: "Int.*",
+    operand: StandardIntegerType::Int,
+    result: StandardOperatorResult::Int,
+    intrinsic: KernelIntrinsic::CheckedMultiplyInt,
 };
 
 impl SemanticChecker<'_> {
@@ -332,18 +345,25 @@ impl SemanticChecker<'_> {
 
     /// Validates the currently executable standard `Int` wrapper family.
     ///
-    /// The caller supplies the already-authenticated comparison group from the
+    /// The caller supplies the precedence groups already authenticated for the
     /// `Int32` family. Both overloads must consequently share syntax metadata,
-    /// while this pass independently authenticates the `Int` callable identity
+    /// while this pass independently authenticates each `Int` callable identity
     /// and its exact delegation to the `Int` kernel operation.
     pub(super) fn validate_standard_int_operator_roles(
         &mut self,
         prelude_span: Span,
+        multiplication_precedence: PrecedenceGroupID,
         addition_precedence: PrecedenceGroupID,
         comparison_precedence: PrecedenceGroupID,
     ) -> Option<StandardIntOperatorRoles> {
         self.operator_metadata.as_ref()?;
         let visibility = self.provider_visibility_context(self.declarations.prelude_scope());
+        let multiplication = self.validate_standard_operator_wrapper(
+            visibility,
+            prelude_span,
+            INT_MULTIPLICATION,
+            multiplication_precedence,
+        )?;
         let addition = self.validate_standard_operator_wrapper(
             visibility,
             prelude_span,
@@ -365,6 +385,7 @@ impl SemanticChecker<'_> {
         Some(StandardIntOperatorRoles {
             addition,
             subtraction,
+            multiplication,
             less_than,
         })
     }

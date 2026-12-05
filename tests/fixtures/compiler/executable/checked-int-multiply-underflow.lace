@@ -1,0 +1,28 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// The audited host target selects signed 64-bit Lace Int. Its minimum value is
+// formed from the maximum 9223372036854775807 through representable
+// subtractions. Doubling that minimum falls below it and must trap before
+// exposing the wrapped result zero.
+
+func value<N: Int>() -> Int
+{
+    return N
+}
+
+func double(operand: Int) -> Int
+{
+    return operand * 2
+}
+
+func main() -> Int32
+{
+    let zero = value<0>()
+    let maximum = value<9223372036854775807>()
+    let negative_maximum = zero - maximum
+    let minimum = negative_maximum - 1
+    let _ = double(minimum)
+    return 0
+}

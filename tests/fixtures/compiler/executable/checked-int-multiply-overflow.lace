@@ -1,0 +1,23 @@
+// PROFILE: hosted-native-test
+// RUN: %{lace} compile %s --environment-profile %{profile} --emit executable -o %{artifact}
+// RUN: trap -- %{artifact}
+
+// The audited host target selects signed 64-bit Lace Int. Doubling its maximum
+// value exceeds that maximum and must trap rather than wrap to -2 or become
+// LLVM poison.
+
+func value<N: Int>() -> Int
+{
+    return N
+}
+
+func double(operand: Int) -> Int
+{
+    return operand * 2
+}
+
+func main() -> Int32
+{
+    let _ = double(value<9223372036854775807>())
+    return 0
+}
