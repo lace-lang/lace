@@ -188,7 +188,11 @@ fn classify_pipe_path(path: &Path) -> io::Result<PipePath> {
 /// Checks the components after a Win32 or NT device prefix.
 #[cfg(windows)]
 fn classify_pipe_device_path(path: &[u8]) -> PipePath {
-    let mut names = path.split(|&byte| byte == b'\\');
+    // Global selects the system-wide DOS-device directory. It can appear
+    // more than once before the device or UNC name.
+    let mut names = path
+        .split(|&byte| byte == b'\\')
+        .skip_while(|name| name.eq_ignore_ascii_case(b"Global"));
     let first_name = names.next().unwrap_or_default();
 
     // GLOBALROOT exposes the NT object namespace. NamedPipe can be reached
@@ -219,7 +223,9 @@ fn classify_pipe_device_path(path: &[u8]) -> PipePath {
         {
             return PipePath::FileLookup;
         }
-        names.next().unwrap_or_default()
+        names
+            .find(|name| !name.eq_ignore_ascii_case(b"Global"))
+            .unwrap_or_default()
     } else {
         first_name
     };
@@ -265,10 +271,13 @@ fn wsl_server_name(server: &[u8]) -> Option<&'static str> {
         .find(|name| server.eq_ignore_ascii_case(name.as_bytes()))
 }
 
-/// Inspects a WSL-looking UNC root with a reserved SMB pipe share name. Some
-/// SMB IPC roots expose a protocol but no file type.
+/// Classifies the UNC share root selected by pipe path routing.
+///
+/// A disk file type identifies a disk share. Some SMB IPC roots expose a
+/// protocol but no file type, so we use the protocol to resolve those
+/// reserved share names. Unresolved roots yield a lookup error.
 #[cfg(windows)]
-fn share_root_is_pipe_namespace(root: &Path) -> io::Result<bool> {
+pub(super) fn share_root_is_pipe_namespace(root: &Path) -> io::Result<bool> {
     use std::mem::size_of;
     use std::os::windows::io::AsRawHandle;
     use std::ptr;
@@ -346,8 +355,13 @@ mod tests {
             r"//./PIPE/artifact",
             r"\\.\ignored\..\Pipe.\artifact",
             r"\\?\pipe\artifact",
+            r"\\.\Global\pipe\artifact",
+            r"\\?\Global\pipe\artifact",
+            r"\??\Global\pipe\artifact",
+            r"\\?\Global\gLoBaL\pipe\artifact",
             r"\\server\pipe\artifact",
             r"\\server\IPC$\artifact",
+            r"\\.\Global\UNC\server\IPC$\artifact",
             r"\\?\unc\server\pipe\artifact",
             r"\\.\UNC\server\pipe\artifact",
             r"\??\pipe\artifact",
@@ -356,8 +370,11 @@ mod tests {
             r"\\.\GLOBALROOT\Device\NamedPipe\artifact",
             r"\??\GLOBALROOT\Device\NamedPipe\artifact",
             r"\\?\GLOBALROOT\??\pipe\artifact",
+            r"\\?\GLOBALROOT\??\Global\pipe\artifact",
             r"\\?\GLOBALROOT\DosDevices\pipe\artifact",
+            r"\\?\GLOBALROOT\DosDevices\Global\pipe\artifact",
             r"\\?\GLOBALROOT\GLOBAL??\pipe\artifact",
+            r"\\?\GLOBALROOT\GLOBAL??\Global\pipe\artifact",
             r"\\?\GLOBALROOT\Device\Mup\server\pipe\artifact",
             r"\\?\GLOBALROOT\Device\LanmanRedirector\wsl.localhost\pipe\artifact",
         ];
@@ -370,8 +387,11 @@ mod tests {
 
         let disk_paths = [
             r"pipe\artifact",
+            r"Global\pipe\artifact",
             r"\\?\C:\pipe\artifact",
+            r"\\?\Global\C:\pipe\artifact",
             r"\\server\share\pipe\artifact",
+            r"\\?\Global\UNC\server\share\pipe\artifact",
             r"\\?\GLOBALROOT\Device\HarddiskVolume1\pipe\artifact",
             r"\\?\GLOBALROOT\Device\P9Rdr\wsl.localhost\pipe\artifact",
         ];
@@ -395,6 +415,7 @@ mod tests {
                 r"\\wsl.localhost\pipe\",
             ),
             (r"\??\UNC\wsl$\pipe\artifact", r"\\wsl$\pipe\"),
+            (r"\??\Global\UNC\wsl$\pipe\artifact", r"\\wsl$\pipe\"),
             (
                 r"\\?\GLOBALROOT\GLOBAL??\UNC\wsl$\pipe\artifact",
                 r"\\wsl$\pipe\",

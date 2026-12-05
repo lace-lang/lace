@@ -464,11 +464,11 @@ both paths and has failure class `invocation`. An inconclusive comparison names
 both paths, explains the missing evidence, and has failure class `environment`.
 A failed identity lookup has class `environment` and names the path whose
 lookup failed. If the output lookup fails, Lace stops before checking the
-inputs. When checking an existing output with a known identity, Lace reports
-the first input lookup failure or inconclusive comparison, unless another
-input is a confirmed alias. Input lookup failures such as a symbolic-link
-loop are reported by the preflight instead of the source loader. Missing
-inputs still reach the source loader when the preflight permits dispatch.
+inputs. The preflight checks input identities only when it has the identity
+of an existing output. It reports the first input lookup failure or
+inconclusive comparison unless another input is a confirmed alias. When
+compilation proceeds, the source loader reports missing inputs and any
+lookup failures for inputs the preflight skipped.
 
 On Windows, providers without usable 128-bit file IDs need a verified legacy
 identity. Lace can compare supported legacy IDs on a known local NTFS or UDF

@@ -1307,6 +1307,48 @@ fn compile_hir_reports_input_lookup_error_before_writing_output() {
 
 #[cfg(unix)]
 #[test]
+fn compile_hir_reports_output_lookup_error_before_input_lookup() {
+    let sandbox = tempfile::tempdir().expect("output lookup precedence sandbox");
+    let input_path = "input-cycle.lace";
+    let output_path = "./output-cycle.hir";
+    let input_link = sandbox.path().join(input_path);
+    let output_link = sandbox.path().join(output_path);
+    std::os::unix::fs::symlink(input_path, &input_link).expect("create input symlink loop");
+    std::os::unix::fs::symlink(output_path, &output_link).expect("create output symlink loop");
+
+    let output = compile_command("minimal-host-test", "hir")
+        .current_dir(sandbox.path())
+        .arg(input_path)
+        .arg("-o")
+        .arg(output_path)
+        .args(["--diagnostic-format", "json"])
+        .output()
+        .expect("run Lace CLI");
+
+    assert_diagnostics_only_failure(&output);
+    let failure = parse_json_failure(&output);
+    assert_json_failure_identity(&failure, "environment", "invocation");
+    let message = failure["message"].as_str().expect("lookup failure message");
+    assert!(
+        message.contains(output_path),
+        "missing output path in {message:?}"
+    );
+    assert!(
+        !message.contains(input_path),
+        "unexpected input path in {message:?}"
+    );
+    assert_eq!(
+        fs::read_link(&input_link).expect("read input symlink"),
+        Path::new(input_path)
+    );
+    assert_eq!(
+        fs::read_link(&output_link).expect("read output symlink"),
+        Path::new(output_path)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn compile_hir_rejects_output_alias_through_symlink() {
     let sandbox = tempfile::tempdir().expect("symlink output alias sandbox");
     let input_path = Path::new("source.lace");
